@@ -117,6 +117,8 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
             NativeCtx *ctx = &G->ctx[slot];
             memset(ctx, 0, sizeof *ctx);
             ctx->shared = shared;
+            ctx->csr_ftz = G->csr | 0x8040;
+            ctx->csr_default = G->csr & ~0x8040u;
             ctx->subgroup = g;
             for (u32 d = 0; d < 3; d++) { ctx->group_id[d] = group_id[d]; ctx->group_count[d] = group_count[d]; }
             for (u32 l = 0; l < NL; l++) {
@@ -179,6 +181,19 @@ static void native_dispatch(Interp *I, Frame *fr, IrInst *in) {
         native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
         native_collect(I, k->param_types[i], value, ks->sig.params[i].name, a);
     }
+
+    // Module variables: created (and initialized) by the interpreter, compared like buffers.
+    for (u32 i = 0; i < nk->global_count && !I->failed; i++) {
+        u32 g = nk->globals[i];
+        IrInst probe = { .op = IR_GLOBAL_ADDR, .imm = g, .node = in->node };
+        u8 *p = global_address(I, fr, &probe);
+        nk->global_table[g] = p;
+        IrGlobal *gl = &I->m->globals[g];
+        if (p && a->count < ARRAY_COUNT(a->buffers)) {
+            a->buffers[a->count++] = (GpuBuffer){ p, tsize(I, gl->type), I->c->syms[gl->sym]->name, gl->type, NULL, NULL };
+        }
+    }
+    if (I->failed) { free(a); free(block); return; }
 
     // The interpreter first, from a snapshot; then native code from the same memory.
     for (u32 i = 0; i < a->count; i++) {

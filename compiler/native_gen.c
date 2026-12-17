@@ -16,7 +16,39 @@ static u32 param_block_offset(NGen *G, IrFunc *g, u32 index) {
     return off;
 }
 
+// Whether an instruction computes in f64 (and so runs with the default MXCSR).
+static bool computes_f64(NGen *G, IrInst *in) {
+    IrValue probe = 0;
+    switch ((IrOp)in->op) {
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_NEG:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_MATH: case IR_MATMUL: case IR_REDUCE: case IR_PREFIX_ADD:
+        probe = in->a;
+        break;
+    case IR_CONVERT: {
+        // f64 to an integer or bool compares in f64; float to float stays in FTZ mode.
+        NLeaves *to = leaves(G, in->type);
+        if (to->ok && to->n && to->l[0].kind == LF_FLOAT) return false;
+        probe = in->a;
+    } break;
+    default:
+        return false;
+    }
+    NLeaves *ls = leaves(G, vt_(G, probe));
+    for (u32 i = 0; ls->ok && i < ls->n; i++) if (ls->l[i].kind == LF_FLOAT && ls->l[i].bits == 64) return true;
+    return false;
+}
+
+static void ng_inst_body(NGen *G, IrValue v, IrInst *in);
+
 static void ng_inst(NGen *G, IrValue v, IrInst *in) {
+    bool f64 = computes_f64(G, in);
+    if (f64) csr_set(G, false);
+    ng_inst_body(G, v, in);
+    if (f64) csr_set(G, true);
+}
+
+static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     X86 *x = &G->x;
     IrFunc *f = G->f;
     u32 node = in->node;
@@ -85,13 +117,12 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *l = L_(G, v, li);
             u32 bl = nleaves(G, in->b) == 1 ? 0 : li;
-            if (l->kind == LF_FLOAT && l->bits != 32) { ng_fail(G, node, "f64 arithmetic"); return; }
             for (u32 k = 0; k < nl; k++) {
                 u32 ka = vy(G, in->a) ? k : 0, kb = vy(G, in->b) ? k : 0;
                 if (l->kind == LF_FLOAT) {
                     ld_f(G, 0, in->a, li, ka);
                     ld_f(G, 1, in->b, bl, kb);
-                    float_binary_lane(G, in, node);
+                    float_binary_lane(G, in, node, l->bits == 64);
                     st_f(G, v, li, k, 0);
                 } else {
                     ld_int(G, RAX, in->a, li, ka);
@@ -114,13 +145,12 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
         if (vec_compare(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *ol = L_(G, in->a, li);
-            if (ol->kind == LF_FLOAT && ol->bits != 32) { ng_fail(G, node, "f64 comparisons"); return; }
             for (u32 k = 0; k < nl; k++) {
                 u32 ka = vy(G, in->a) ? k : 0, kb = vy(G, in->b) ? k : 0;
                 if (ol->kind == LF_FLOAT) {
                     ld_f(G, 0, in->a, li, ka);
                     ld_f(G, 1, in->b, li, kb);
-                    float_compare_lane(G, in->op);
+                    float_compare_lane(G, in->op, ol->bits == 64);
                 } else {
                     ld_int(G, RAX, in->a, li, ka);
                     ld_int(G, RCX, in->b, li, kb);
@@ -141,7 +171,13 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
             for (u32 k = 0; k < nl; k++) {
                 u32 ka = vy(G, in->a) ? k : 0;
                 if (l->kind == LF_FLOAT) {
-                    if (l->bits != 32) { ng_fail(G, node, "f64 arithmetic"); return; }
+                    if (l->bits == 64) {   // flip the sign bit, as the interpreter's -x
+                        x_mov_load64(x, RAX, S(G, in->a, li, ka));
+                        x_mov_imm64(x, RCX, 0x8000000000000000ull);
+                        x_alu_rr(x, ALU_XOR, RAX, RCX);
+                        x_mov_store64(x, S(G, v, li, k), RAX);
+                        continue;
+                    }
                     ld_f(G, 0, in->a, li, ka);
                     x_mov_imm64(x, RAX, 0xBF800000u);   // * -1.0: flushes a denormal input like the interpreter
                     x_movq_x_r(x, 1, RAX);
@@ -402,7 +438,7 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
         TypeId at = vt_(G, in->a);
         NLeaf *l0 = &leaves(G, at)->l[0];
         bool fl = l0->kind == LF_FLOAT;
-        if (fl && l0->bits != 32) { ng_fail(G, node, "f64 math"); return; }
+        bool dbl = fl && l0->bits == 64;
         u32 kind = in->imm;
         if (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE || kind == MATH_CROSS) {
             u32 n = leaves(G, at)->n;
@@ -411,9 +447,9 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
                 if (kind == MATH_CROSS) {
                     for (u32 i = 0; i < 3; i++) {
                         u32 j = (i + 1) % 3, q = (i + 2) % 3;
-                        ld_f(G, 0, in->a, j, ka); ld_f(G, 1, in->b, q, kb); x_fop(x, false, 0x59, 0, 1);
-                        ld_f(G, 2, in->a, q, ka); ld_f(G, 3, in->b, j, kb); x_fop(x, false, 0x59, 2, 3);
-                        x_fop(x, false, 0x5C, 0, 2);
+                        ld_f(G, 0, in->a, j, ka); ld_f(G, 1, in->b, q, kb); x_fop(x, dbl, 0x59, 0, 1);
+                        ld_f(G, 2, in->a, q, ka); ld_f(G, 3, in->b, j, kb); x_fop(x, dbl, 0x59, 2, 3);
+                        x_fop(x, dbl, 0x5C, 0, 2);
                         st_f(G, v, i, k, 0);
                     }
                     continue;
@@ -424,15 +460,15 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
                 for (u32 i = 0; i < n; i++) {
                     ld_f(G, 0, in->a, i, ka);
                     if (kind == MATH_DOT) ld_f(G, 1, in->b, i, kb); else ld_f(G, 1, in->a, i, ka);
-                    x_fop(x, false, 0x59, 0, 1);
-                    x_fop(x, false, 0x58, 4, 0);
+                    x_fop(x, dbl, 0x59, 0, 1);
+                    x_fop(x, dbl, 0x58, 4, 0);
                 }
                 if (kind == MATH_DOT) { st_f(G, v, 0, k, 4); continue; }
-                x_fop(x, false, 0x51, 4, 4);   // sqrt
+                x_fop(x, dbl, 0x51, 4, 4);   // sqrt
                 if (kind == MATH_LENGTH) { st_f(G, v, 0, k, 4); continue; }
                 for (u32 i = 0; i < n; i++) {
                     ld_f(G, 0, in->a, i, ka);
-                    x_fop(x, false, 0x5E, 0, 4);
+                    x_fop(x, dbl, 0x5E, 0, 4);
                     st_f(G, v, i, k, 0);
                 }
             }
@@ -448,25 +484,31 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
                     if (in->b) ld_f(G, 1, in->b, bli, kb);
                     if (in->c) ld_f(G, 2, in->c, li, kc);
                     switch (kind) {
-                    case MATH_SQRT:  x_fop(x, false, 0x51, 0, 0); break;
-                    case MATH_FLOOR: x_rounds(x, false, 0, 0, 9); break;
-                    case MATH_CEIL:  x_rounds(x, false, 0, 0, 10); break;
-                    case MATH_ROUND: x_rounds(x, false, 0, 0, 8); break;
+                    case MATH_SQRT:  x_fop(x, dbl, 0x51, 0, 0); break;
+                    case MATH_FLOOR: x_rounds(x, dbl, 0, 0, 9); break;
+                    case MATH_CEIL:  x_rounds(x, dbl, 0, 0, 10); break;
+                    case MATH_ROUND: x_rounds(x, dbl, 0, 0, 8); break;
                     case MATH_ABS:
-                        flush_xmm(G, 0, false);
+                        if (!dbl) flush_xmm(G, 0, false);
                         x_movq_r_x(x, RAX, 0);
-                        x_mov_imm64(x, RCX, 0x7FFFFFFFu);
+                        x_mov_imm64(x, RCX, dbl ? 0x7FFFFFFFFFFFFFFFull : 0x7FFFFFFFu);
                         x_alu_rr(x, ALU_AND, RAX, RCX);
                         x_movq_x_r(x, 0, RAX);
                         break;
-                    case MATH_MIN: float_min_max_lane(G, false); break;
-                    case MATH_MAX: float_min_max_lane(G, true); break;
+                    case MATH_MIN: float_min_max_lane(G, false, dbl); break;
+                    case MATH_MAX: float_min_max_lane(G, true, dbl); break;
                     case MATH_CLAMP:
-                        float_min_max_lane(G, true);
+                        float_min_max_lane(G, true, dbl);
                         x_sse_rr(x, 0, 0x0F28, 1, 2, false);   // movaps xmm1, xmm2
-                        float_min_max_lane(G, false);
+                        float_min_max_lane(G, false, dbl);
                         break;
                     case MATH_FMA: case MATH_SIN: case MATH_COS: case MATH_EXP: case MATH_LOG: case MATH_POW: {
+                        if (dbl) {
+                            call_c(G, kind == MATH_FMA ? (const void *)nh_fma : kind == MATH_SIN ? (const void *)nh_sin
+                                    : kind == MATH_COS ? (const void *)nh_cos : kind == MATH_EXP ? (const void *)nh_exp
+                                    : kind == MATH_LOG ? (const void *)nh_log : (const void *)nh_pow);
+                            break;
+                        }
                         flush_xmm(G, 0, false);
                         if (in->b) flush_xmm(G, 1, false);
                         if (in->c) flush_xmm(G, 2, false);
@@ -558,13 +600,12 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
     case IR_PREFIX_ADD:
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *l = L_(G, v, li);
-            if (l->kind == LF_FLOAT && l->bits != 32) { ng_fail(G, node, "f64 prefix_add"); return; }
             if (l->kind == LF_FLOAT) { x_alu_rr(x, ALU_XOR, RAX, RAX); x_movq_x_r(x, 4, RAX); }
             else x_alu_rr(x, ALU_XOR, R8, R8);
             for (u32 k = 0; k < NL; k++) {
                 if (l->kind == LF_FLOAT) st_f(G, v, li, k, 4); else { x_mov_rr(x, RAX, R8); st_int(G, v, li, k, RAX); }
                 u32 skip = lane_guard(G, in->c, k);
-                if (l->kind == LF_FLOAT) { ld_f(G, 0, in->a, li, vy(G, in->a) ? k : 0); x_fop(x, false, 0x58, 4, 0); }
+                if (l->kind == LF_FLOAT) { ld_f(G, 0, in->a, li, vy(G, in->a) ? k : 0); x_fop(x, l->bits == 64, 0x58, 4, 0); }
                 else { ld_int(G, RAX, in->a, li, vy(G, in->a) ? k : 0); x_alu_rr(x, ALU_ADD, R8, RAX); norm_reg(G, R8, l); }
                 lane_guard_end(G, skip);
             }
@@ -630,7 +671,7 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
         // rounded: the interpreter's order. Matrices are column-major leaves.
         TypeId at = vt_(G, in->a), bt = vt_(G, in->b);
         const Type ta = *type_get(G->t, at), tb = *type_get(G->t, bt);
-        if (L_(G, in->a, 0)->bits != 32) { ng_fail(G, node, "f64 matrix products"); return; }
+        bool dbl = L_(G, in->a, 0)->bits == 64;
         u32 a_rows = ta.kind == TY_MATRIX ? ta.bits : 1, a_cols = (u32)ta.count;
         u32 b_rows = tb.kind == TY_MATRIX ? tb.bits : (u32)tb.count, b_cols = tb.kind == TY_MATRIX ? (u32)tb.count : 1;
         for (u32 k = 0; k < nl; k++) {
@@ -642,8 +683,8 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
                     for (u32 j = 0; j < a_cols; j++) {
                         ld_f(G, 0, in->a, j * a_rows + r, ka);
                         ld_f(G, 1, in->b, cc * b_rows + j, kb);
-                        x_fop(x, false, 0x59, 0, 1);
-                        x_fop(x, false, 0x58, 4, 0);
+                        x_fop(x, dbl, 0x59, 0, 1);
+                        x_fop(x, dbl, 0x58, 4, 0);
                     }
                     st_f(G, v, cc * a_rows + r, k, 4);
                 }
@@ -651,7 +692,14 @@ static void ng_inst(NGen *G, IrValue v, IrInst *in) {
         }
         return;
     }
-    case IR_GLOBAL_ADDR:  ng_fail(G, node, "module variables and constants that are not numbers"); return;
+    case IR_GLOBAL_ADDR:
+        // Module variables live in the interpreter's memory; the dispatch
+        // fills the kernel's table with their addresses.
+        G->global_used[in->imm] = 1;
+        x_mov_imm64(x, RAX, (u64)(uintptr_t)&G->global_table[in->imm]);
+        x_mov_load64(x, RAX, xm(RAX, 0));
+        x_mov_store64(x, S(G, v, 0, 0), RAX);
+        return;
     case IR_CALL_EXTERN:  ng_fail(G, node, "extern functions"); return;
     case IR_DISPATCH:     ng_fail(G, node, "cpu.dispatch inside native code"); return;
     case IR_INTRINSIC: {
@@ -834,6 +882,8 @@ typedef struct NativeKernel {
     NativeFn fn;
     u8      *code;
     u32      code_size;
+    u8     **global_table;
+    u32     *globals, global_count;   // the module variables the kernel reaches
     u32      param_off[64];
     u32      args_size;
 } NativeKernel;
@@ -846,6 +896,8 @@ static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel 
     G->arena = c->arena;
     G->x.arena = c->arena;
     G->fn_labels = arena_array(c->arena, u32, m->fn_count + 1);
+    G->global_table = arena_array(c->arena, u8 *, m->global_count + 1);
+    G->global_used = arena_array(c->arena, u8, m->global_count + 1);
     memset(out, 0, sizeof *out);
     u32 entry = native_fn_label(G, kernel_fi);
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
@@ -869,6 +921,9 @@ static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel 
         out->param_off[i] = param_block_offset(G, k, i);
     }
     out->args_size = param_block_offset(G, k, k->param_count);
+    out->global_table = G->global_table;
+    out->globals = arena_array(c->arena, u32, m->global_count + 1);
+    for (u32 g = 0; g < m->global_count; g++) if (G->global_used[g]) out->globals[out->global_count++] = g;
     (void)nh_saved_csr;
     return true;
 }

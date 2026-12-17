@@ -44,6 +44,8 @@ typedef struct NativeCtx {
     u32 fail_fn, fail_node, fail_lane;
     u64 fail_a, fail_b;
     u8 *shared;
+    u32 csr_ftz;         // MXCSR for f32 code: FTZ and DAZ, as the interpreter flushes f32
+    u32 csr_default;     // MXCSR for f64 code: no flushing
 } NativeCtx;
 
 #define CTX_OFF(field) ((i32)offsetof(NativeCtx, field))
@@ -70,6 +72,8 @@ typedef struct NGen {
     u32       exit_label;
     u32       frame;
     u32       scratch, phi_stage, call_area;
+    u8      **global_table;  // per module variable: its address, filled before each dispatch
+    u8       *global_used;   // per module variable: whether this kernel reaches it
 } NGen;
 
 enum { F_ARGS = 32, F_RET = 40, F_CTX = 48, F_MASK = 56, F_SCRATCH = 64, SCRATCH_SIZE = 512 };
@@ -321,6 +325,12 @@ static void flush_xmm(NGen *G, int xr, bool dbl) {
     x_fop(&G->x, dbl, 0x59, xr, 7);
 }
 
+// f64 code runs with the default MXCSR: the interpreter flushes only f32.
+static void csr_set(NGen *G, bool ftz) {
+    ctx_reg(G, R11);
+    x_ldmxcsr(&G->x, xm(R11, ftz ? CTX_OFF(csr_ftz) : CTX_OFF(csr_default)));
+}
+
 // ---------------------------------------------------------------------------
 // Helpers in C, called from native code. Each matches the interpreter.
 
@@ -333,6 +343,15 @@ static float nh_logf(float x) { float r; NH_DEFAULT_CSR(r = logf(x)); return r; 
 static float nh_powf(float x, float y) { float r; NH_DEFAULT_CSR(r = powf(x, y)); return r; }
 static float nh_fmaf(float x, float y, float z) { float r; NH_DEFAULT_CSR(r = fmaf(x, y, z)); return r; }
 static float nh_fmodf(float x, float y) { float r; NH_DEFAULT_CSR(r = (float)fmod((double)x, (double)y)); return r; }
+// f64 helpers run under the default MXCSR already (see csr_set).
+static double nh_sin(double x) { return sin(x); }
+static double nh_cos(double x) { return cos(x); }
+static double nh_exp(double x) { return exp(x); }
+static double nh_log(double x) { return log(x); }
+static double nh_pow(double x, double y) { return pow(x, y); }
+static double nh_fma(double x, double y, double z) { return fma(x, y, z); }
+static double nh_fmod(double x, double y) { return fmod(x, y); }
+static double nh_u64_to_f64(u64 v) { return (double)v; }
 static float nh_u64_to_f32(u64 v) { float r; NH_DEFAULT_CSR(r = (float)(double)v); return r; }
 static float nh_i64_to_f32(i64 v) { float r; NH_DEFAULT_CSR(r = (float)(double)v); return r; }
 
@@ -559,25 +578,28 @@ static void bool_result(NGen *G, int cc) {
     x_neg(&G->x, RAX);
 }
 
-// xmm0 = a, xmm1 = b (f32): result in xmm0, or a bool in rax for comparisons.
-static void float_binary_lane(NGen *G, IrInst *in, u32 node) {
+// xmm0 = a, xmm1 = b (f32, or f64 when dbl): result in xmm0.
+static void float_binary_lane(NGen *G, IrInst *in, u32 node, bool dbl) {
     X86 *x = &G->x;
     switch (in->op) {
-    case IR_ADD: x_fop(x, false, 0x58, 0, 1); break;
-    case IR_SUB: x_fop(x, false, 0x5C, 0, 1); break;
-    case IR_MUL: x_fop(x, false, 0x59, 0, 1); break;
-    case IR_DIV: x_fop(x, false, 0x5E, 0, 1); break;
-    case IR_REM: flush_xmm(G, 0, false); flush_xmm(G, 1, false); call_c(G, (const void *)nh_fmodf); flush_xmm(G, 0, false); break;
+    case IR_ADD: x_fop(x, dbl, 0x58, 0, 1); break;
+    case IR_SUB: x_fop(x, dbl, 0x5C, 0, 1); break;
+    case IR_MUL: x_fop(x, dbl, 0x59, 0, 1); break;
+    case IR_DIV: x_fop(x, dbl, 0x5E, 0, 1); break;
+    case IR_REM:
+        if (dbl) { call_c(G, (const void *)nh_fmod); break; }
+        flush_xmm(G, 0, false); flush_xmm(G, 1, false); call_c(G, (const void *)nh_fmodf); flush_xmm(G, 0, false);
+        break;
     default: ng_fail(G, node, "float operation %s", ir_op_names[in->op]);
     }
 }
 
-static void float_compare_lane(NGen *G, u8 op) {
+static void float_compare_lane(NGen *G, u8 op, bool dbl) {
     X86 *x = &G->x;
     // ucomiss: unordered sets ZF, PF and CF.
     switch (op) {
     case IR_EQ:
-        x_ucomis(x, false, 0, 1);
+        x_ucomis(x, dbl, 0, 1);
         x_setcc(x, CC_E, RAX);
         x_setcc(x, CC_NP, RCX);
         x_alu_rr(x, ALU_AND, RAX, RCX);
@@ -585,28 +607,28 @@ static void float_compare_lane(NGen *G, u8 op) {
         x_neg(x, RAX);
         return;
     case IR_NE:
-        x_ucomis(x, false, 0, 1);
+        x_ucomis(x, dbl, 0, 1);
         x_setcc(x, CC_NE, RAX);
         x_setcc(x, CC_P, RCX);
         x_alu_rr(x, ALU_OR, RAX, RCX);
         x_movzx8_rr(x, RAX, RAX);
         x_neg(x, RAX);
         return;
-    case IR_LT: x_ucomis(x, false, 1, 0); bool_result(G, CC_A); return;    // b > a
-    case IR_LE: x_ucomis(x, false, 1, 0); bool_result(G, CC_AE); return;
-    case IR_GT: x_ucomis(x, false, 0, 1); bool_result(G, CC_A); return;
-    case IR_GE: x_ucomis(x, false, 0, 1); bool_result(G, CC_AE); return;
+    case IR_LT: x_ucomis(x, dbl, 1, 0); bool_result(G, CC_A); return;    // b > a
+    case IR_LE: x_ucomis(x, dbl, 1, 0); bool_result(G, CC_AE); return;
+    case IR_GT: x_ucomis(x, dbl, 0, 1); bool_result(G, CC_A); return;
+    case IR_GE: x_ucomis(x, dbl, 0, 1); bool_result(G, CC_AE); return;
     }
 }
 
 // xmm0 = min/max(xmm0, xmm1) by the Lane rule: a NaN operand gives the other.
-static void float_min_max_lane(NGen *G, bool is_max) {
+static void float_min_max_lane(NGen *G, bool is_max, bool dbl) {
     X86 *x = &G->x;
     u32 take_b = x_label(x), done = x_label(x);
-    x_ucomis(x, false, 0, 0);
+    x_ucomis(x, dbl, 0, 0);
     x_jcc(x, CC_P, take_b);   // a is NaN
-    if (is_max) x_ucomis(x, false, 1, 0);   // b > a ?
-    else x_ucomis(x, false, 0, 1);          // a > b ?
+    if (is_max) x_ucomis(x, dbl, 1, 0);   // b > a ?
+    else x_ucomis(x, dbl, 0, 1);          // a > b ?
     x_jcc(x, CC_A, take_b);
     x_jmp(x, done);
     x_place(x, take_b);
@@ -624,14 +646,13 @@ static void gen_convert_lane(NGen *G, IrInst *in, IrValue v, u32 li, u32 k) {
     X86 *x = &G->x;
     NLeaf *fl = L_(G, in->a, li), *tl = L_(G, v, li);
     u32 ka = vy(G, in->a) ? k : 0;
-    if (fl->kind == LF_FLOAT && fl->bits == 64) { ng_fail(G, in->node, "f64 in native code"); return; }
-    if (tl->kind == LF_FLOAT && tl->bits == 64) { ng_fail(G, in->node, "f64 in native code"); return; }
+    bool fd = fl->kind == LF_FLOAT && fl->bits == 64, td = tl->kind == LF_FLOAT && tl->bits == 64;
     if (tl->kind == LF_BOOL) {
         ld_any(G, RAX, 0, in->a, li, ka);
         if (fl->kind == LF_FLOAT) {
             x_alu_rr(x, ALU_XOR, RCX, RCX);
             x_movq_x_r(x, 1, RCX);
-            x_ucomis(x, false, 0, 1);
+            x_ucomis(x, fd, 0, 1);
             x_setcc(x, CC_NE, RAX);
             x_setcc(x, CC_P, RCX);
             x_alu_rr(x, ALU_OR, RAX, RCX);
@@ -645,22 +666,32 @@ static void gen_convert_lane(NGen *G, IrInst *in, IrValue v, u32 li, u32 k) {
         return;
     }
     if (tl->kind == LF_FLOAT) {
-        if (fl->kind == LF_FLOAT) { ld_f(G, 0, in->a, li, ka); st_f(G, v, li, k, 0); return; }
+        if (fl->kind == LF_FLOAT) {
+            // f32 -> f64 under DAZ (a denormal f32 reads as zero); f64 -> f32 under FTZ.
+            ld_f(G, 0, in->a, li, ka);
+            if (fd && !td) x_cvtsd2ss(x, 0, 0);
+            if (!fd && td) x_cvtss2sd(x, 0, 0);
+            st_f(G, v, li, k, 0);
+            return;
+        }
         ld_int(G, RAX, in->a, li, ka);
         if (fl->kind == LF_BOOL) x_alu_imm(x, ALU_AND, RAX, 1);
-        if (fl->bits > 32 && fl->kind == LF_INT) {
+        if (fl->bits > 32 && fl->kind == LF_INT && !(td && fl->sg)) {
+            // Through double, like the interpreter: (float)(double)v.
             x_mov_rr(x, RCX, RAX);
-            call_c(G, fl->sg ? (const void *)nh_i64_to_f32 : (const void *)nh_u64_to_f32);
+            call_c(G, td ? (const void *)nh_u64_to_f64 : fl->sg ? (const void *)nh_i64_to_f32 : (const void *)nh_u64_to_f32);
         } else {
-            x_cvtsi2s(x, false, 0, RAX);
+            x_cvtsi2s(x, td, 0, RAX);
         }
         st_f(G, v, li, k, 0);
         return;
     }
     if (fl->kind == LF_FLOAT) {
         ld_f(G, 0, in->a, li, ka);
-        flush_xmm(G, 0, false);
-        x_cvtss2sd(x, 0, 0);
+        if (!fd) {
+            flush_xmm(G, 0, false);
+            x_cvtss2sd(x, 0, 0);
+        }
         x_mov_imm64(x, RDX, tl->bits);
         x_mov_imm64(x, R8, tl->sg);
         call_c(G, (const void *)nh_f2i);
@@ -770,7 +801,10 @@ static u32 member_leaf(NGen *G, TypeId agg, u32 index) {
 
 static void identity_to(NGen *G, NLeaf *l, u32 kind, int r) {
     u64 v = 0;
-    if (l->kind == LF_FLOAT) {
+    if (l->kind == LF_FLOAT && l->bits == 64) {
+        double d = kind == RED_ADD ? 0.0 : kind == RED_MIN ? INFINITY : -INFINITY;
+        memcpy(&v, &d, 8);
+    } else if (l->kind == LF_FLOAT) {
         float f = kind == RED_ADD ? 0.0f : kind == RED_MIN ? INFINITY : -INFINITY;
         u32 b;
         memcpy(&b, &f, 4);
@@ -793,11 +827,12 @@ static void combine_scratch(NGen *G, NLeaf *l, u32 kind, u32 i, u32 j) {
     X86 *x = &G->x;
     XMem a = xm(RSP, F_SCRATCH + 64 + (i32)(i * 8)), b = xm(RSP, F_SCRATCH + 64 + (i32)(j * 8));
     if (l->kind == LF_FLOAT) {
-        x_movss_load(x, 0, a);
-        x_movss_load(x, 1, b);
-        if (kind == RED_ADD) x_fop(x, false, 0x58, 0, 1);
-        else float_min_max_lane(G, kind == RED_MAX);
-        x_movss_store(x, a, 0);
+        bool dbl = l->bits == 64;
+        if (dbl) { x_movsd_load(x, 0, a); x_movsd_load(x, 1, b); }
+        else { x_movss_load(x, 0, a); x_movss_load(x, 1, b); }
+        if (kind == RED_ADD) x_fop(x, dbl, 0x58, 0, 1);
+        else float_min_max_lane(G, kind == RED_MAX, dbl);
+        if (dbl) x_movsd_store(x, a, 0); else x_movss_store(x, a, 0);
         return;
     }
     x_mov_load64(x, RAX, a);
@@ -816,7 +851,6 @@ static void gen_reduce(NGen *G, IrValue v, IrInst *in) {
     X86 *x = &G->x;
     for (u32 li = 0; li < nleaves(G, v); li++) {
         NLeaf *l = L_(G, v, li);
-        if (l->kind == LF_FLOAT && l->bits != 32) { ng_fail(G, in->node, "f64 reductions"); return; }
         // Active lanes, or the identity, into 8 scratch entries.
         for (u32 k = 0; k < NL; k++) {
             u32 use_identity = x_label(x), next = x_label(x);
@@ -824,7 +858,10 @@ static void gen_reduce(NGen *G, IrValue v, IrInst *in) {
                 x_cmp_mem32_imm(x, S(G, in->c, 0, vy(G, in->c) ? k : 0), 0);
                 x_jcc(x, CC_E, use_identity);
             }
-            if (l->kind == LF_FLOAT) x_mov_load32(x, RAX, S(G, in->a, li, vy(G, in->a) ? k : 0));
+            if (l->kind == LF_FLOAT) {
+                if (l->size == 8) x_mov_load64(x, RAX, S(G, in->a, li, vy(G, in->a) ? k : 0));
+                else x_mov_load32(x, RAX, S(G, in->a, li, vy(G, in->a) ? k : 0));
+            }
             else ld_int(G, RAX, in->a, li, vy(G, in->a) ? k : 0);
             x_jmp(x, next);
             x_place(x, use_identity);

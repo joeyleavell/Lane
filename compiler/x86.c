@@ -228,6 +228,7 @@ static void x_sse_rr(X86 *x, int prefix, u32 opcode, int dst, int src, bool w) {
 
 static void x_movss_load(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF3, 0x0F10, xr, m, false); }
 static void x_movss_store(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF3, 0x0F11, xr, m, false); }
+static void x_ldmxcsr(X86 *x, XMem m) { x_op_mem(x, false, 0x0FAE, 2, m, 0); }
 static void x_movsd_load(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF2, 0x0F10, xr, m, false); }
 static void x_movsd_store(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF2, 0x0F11, xr, m, false); }
 // 58 add, 59 mul, 5C sub, 5E div, 51 sqrt; prefix F3 single, F2 double

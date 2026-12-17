@@ -126,4 +126,10 @@ For tests:
   node and lane in the context and returns; every caller checks after a call.
 - f32 code runs with MXCSR FTZ and DAZ, like the interpreter. Helpers in C
   (`sinf`, `fmaf`, sampling, …) run under the default MXCSR and their results
-  are flushed.
+  are flushed. An instruction that computes in f64 switches to the default
+  MXCSR (from the context) and back: the interpreter never flushes f64.
+  Conversions between f32 and f64 stay in FTZ/DAZ mode, which flushes the f32
+  side as the interpreter does.
+- Module variables and constants that are not numbers live in the
+  interpreter's memory; a kernel reads their addresses from a table the
+  dispatch fills, and `lane test --native` compares them like buffers.

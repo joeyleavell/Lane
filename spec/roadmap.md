@@ -55,7 +55,8 @@ Milestones are ordered so that each one produces something that runs.
       32-bit element-wise operations and per-lane scalar code for the rest; JIT into executable memory
 - [x] `lane test --native`: every dispatch runs in the interpreter and as native code and must match bit for bit;
       tests/run, tests/spirv and the examples pass (about 10x the interpreter's speed so far)
-- f64 arithmetic, module variables, local arrays indexed per lane, `cpu.dispatch` from native code (L0701)
+- [x] f64 in native code (default MXCSR around f64 instructions; f32 keeps FTZ/DAZ), module variables and constants
+- Extern functions and `cpu.dispatch` inside native code (L0701)
 - Instruction selection: AVX2 first, then SSE4.2 and AVX-512/AVX10
 - Linear-scan register allocation, COFF `.obj` output, linked with `lld-link`
 - Multiple ISAs per binary with CPUID patching at load
