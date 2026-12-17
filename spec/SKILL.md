@@ -141,6 +141,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 ## Arithmetic rules worth remembering
 
 - Integers wrap. `+| -| *|` saturate. Dividing by 0 gives 0. A shift of at least the width gives 0.
+- Float `min`/`max` return the other operand when one is NaN. If several lanes `scatter` to the same element, which write wins is unspecified.
 - Floats never use fast-math implicitly. Write `fma()` explicitly, or wrap code in `fast { }`.
 - Every operation is defined; nothing is undefined behaviour.
 
@@ -189,6 +190,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
 - `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and writes SPIR-V for `build.spirv` outputs (`build.exe` comes later).
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's `group(...)` must be a multiple of the lane count (L0602). Not supported there yet: textures, local arrays, module variables (L0601).
+- `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane build`, `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

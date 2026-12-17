@@ -631,7 +631,11 @@ static u32 combine(SpvGen *G, u32 kind, TypeId type, u32 a, u32 b) {
     u32 ty = vt(G, type, 0);
     if (is_float_t(G, type)) {
         if (kind == RED_ADD) return op2(G, SpvOpFAdd, ty, a, b);
-        return ext2(G, ty, kind == RED_MIN ? GLSL_FMin : GLSL_FMax, a, b);
+        // As float min/max (spirv_gen.c): a NaN operand gives the other one.
+        u32 bty = vt(G, bool_like_t(G, type), 0);
+        u32 better = op2(G, kind == RED_MIN ? SpvOpFOrdLessThan : SpvOpFOrdGreaterThan, bty, b, a);
+        u32 r = op3(G, SpvOpSelect, ty, better, b, a);
+        return op3(G, SpvOpSelect, ty, op1(G, SpvOpIsNan, bty, a), b, r);
     }
     if (is_bool_t(G, type)) return op2(G, kind == RED_AND ? SpvOpLogicalAnd : SpvOpLogicalOr, ty, a, b);
     IntT it = int_t(G, type);

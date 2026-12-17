@@ -2,6 +2,17 @@
 
 The C runtime that Lane programs link against. It is written in C first so GPU kernels can run from a C host before the x86 backend exists (roadmap M3). It may be ported into Lane later.
 
+## gpu/ today
+
+`lane_gpu.h` / `lane_gpu.c`: a small compute layer, used by `lane test --gpu`:
+
+- Vulkan is loaded at run time from `vulkan-1.dll`. It picks a Vulkan 1.3 device (a discrete GPU if there is one) and checks the features the SPIR-V backend needs, naming any that are missing.
+- One host-visible, coherent heap (device-local too when the GPU offers it) whose memory has device addresses. `lane_gpu_address` turns a host pointer inside it into the address a kernel uses.
+- Pipelines are built from the compiler's SPIR-V with a required subgroup size (the lane count) and full subgroups. Each kernel has one push-constant range.
+- Dispatches are synchronous: the kernel runs, then its writes are made visible to the host.
+
+The compiler builds it in when the Vulkan SDK headers are present (`VULKAN_SDK`), and links nothing.
+
 Planned modules:
 
 - **gpu/**

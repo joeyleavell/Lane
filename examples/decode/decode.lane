@@ -1,6 +1,9 @@
 // Bit packing: decoding 32-bit RISC-V-style instructions, many per gang.
 // Every field width is checked at compile time.
 
+import std.mem;
+import std.cpu;
+
 enum Opcode : u7 {
     op_imm = 0b0010011,
     op     = 0b0110011,
@@ -66,4 +69,22 @@ pub kernel decode(words: []const u32, out: []Decoded) grid(1) group(64) {
             imm    = imm,
         };
     }
+}
+
+
+test "decode a few instructions" {
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let words = mem.alloc(&arena, u32, 4);
+    let out = mem.alloc(&arena, Decoded, 4);
+    words[0] = 0xFFF00093;   // addi x1, x0, -1
+    words[1] = 0x00112423;   // sw x1, 8(x2)
+    words[2] = 0xFE000EE3;   // beq x0, x0, -4
+    words[3] = 0x002081B3;   // add x3, x1, x2
+    cpu.dispatch(&pool, decode, 4, words, out);
+    expect(out[0].opcode == 0x13 && out[0].rd == 1 && out[0].imm == -1);
+    expect(out[1].opcode == 0x23 && out[1].rs1 == 2 && out[1].rs2 == 1 && out[1].imm == 8);
+    expect(out[2].opcode == 0x63 && out[2].imm == -4);
+    expect(out[3].opcode == 0x33 && out[3].rd == 3 && out[3].rs1 == 1 && out[3].rs2 == 2);
 }

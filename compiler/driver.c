@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.7-bootstrap"
+#define LANE_VERSION "0.0.8-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -16,6 +16,8 @@ static void print_usage(void) {
         "  lane check --parse-only ...         stop after parsing\n"
         "  lane ir [--all] <files|dirs>        print the IR of the given modules (--all: and their imports)\n"
         "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n"
+        "  lane test --gpu <files|dirs>        also run every dispatch on the GPU; results must match bit for bit\n"
+        "  lane gpu                            show the GPU lane test --gpu uses\n"
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
@@ -360,7 +362,9 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     PathList paths = {0};
     u32 lane_counts[8] = { 4, 8, 16, 64 };
     u32 nlanes = 4;
+    bool use_gpu = false, lanes_given = false;
     for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--gpu") == 0) { use_gpu = true; continue; }
         if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) {
             nlanes = 0;
             for (char *p = argv[++a]; *p && nlanes < 8;) {
@@ -372,6 +376,7 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
                 lane_counts[nlanes++] = v;
                 if (*p == ',') p++;
             }
+            lanes_given = true;
             continue;
         }
         path_list_add(arena, &paths, argv[a]);
@@ -380,6 +385,26 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     Checker c;
     IrModule ir;
     if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    GpuRunner *runner = NULL;
+    if (use_gpu) {
+        char err[512];
+        runner = calloc(1, sizeof *runner);
+        runner->gpu = lane_gpu_create(256ull << 20, err, sizeof err);
+        if (!runner->gpu) { fprintf(stderr, "error: no GPU: %s\n", err); return 1; }
+        const LaneGpuInfo *gi = lane_gpu_info(runner->gpu);
+        // The lane counts this GPU can run: all of them unless --lanes picked some.
+        u32 kept = 0;
+        if (!lanes_given) {
+            for (u32 l = gi->min_lanes; l <= gi->max_lanes && kept < 8; l *= 2) lane_counts[kept++] = l;
+        } else {
+            for (u32 i = 0; i < nlanes; i++) {
+                if (lane_counts[i] >= gi->min_lanes && lane_counts[i] <= gi->max_lanes) lane_counts[kept++] = lane_counts[i];
+            }
+        }
+        if (!kept) { fprintf(stderr, "error: %s runs lane counts %u to %u only\n", gi->device_name, gi->min_lanes, gi->max_lanes); return 1; }
+        nlanes = kept;
+        printf("GPU: %s\n", gi->device_name);
+    }
     u32 passed = 0, failed = 0;
     u64 t0 = time_now_ns();
     for (u32 i = 0; i < ir.fn_count; i++) {
@@ -394,6 +419,10 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         for (u32 l = 0; l < nlanes && ok; l++) {
             Interp I;
             interp_init(&I, &c, &ir, lane_counts[l], false);
+            if (runner) {
+                I.gpu = runner;
+                lane_gpu_reset_heap(runner->gpu);
+            }
             if (!interp_run(&I, i, NULL)) {
                 printf("FAIL %.*s (lane_count %u)\n    %s\n", (int)f->name.len, f->name.ptr, lane_counts[l], I.message);
                 ok = false;
@@ -407,6 +436,13 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     printf("%u passed, %u failed (lane counts", passed, failed);
     for (u32 l = 0; l < nlanes; l++) printf(" %u", lane_counts[l]);
     printf("; %.1f ms)\n", ms);
+    if (runner) {
+        printf("GPU: %u dispatch(es), %u compared with the interpreter bit for bit", runner->dispatches, runner->compared);
+        if (runner->approximate) printf(", %u within 1e-3 (they divide floats, or use sqrt or transcendental functions)", runner->approximate);
+        if (runner->gpu_only) printf(", %u run on the GPU only (the interpreter cannot run them yet)", runner->gpu_only);
+        printf("\n");
+        lane_gpu_destroy(runner->gpu);
+    }
     return failed ? 1 : 0;
 }
 
@@ -803,6 +839,18 @@ static int cmd_spirv(Arena *arena, int argc, char **argv) {
     return failed ? 1 : 0;
 }
 
+// lane gpu: the GPU lane test --gpu would use.
+static int cmd_gpu(void) {
+    char err[512];
+    LaneGpu *g = lane_gpu_create(16ull << 20, err, sizeof err);
+    if (!g) { fprintf(stderr, "no GPU: %s\n", err); return 1; }
+    const LaneGpuInfo *gi = lane_gpu_info(g);
+    printf("%s\n  lane counts %u to %u\n  push constants %u bytes\n  f32 denormal flush: %s\n", gi->device_name,
+           gi->min_lanes, gi->max_lanes, gi->max_push_constants, gi->denorm_flush_f32 ? "yes" : "no");
+    lane_gpu_destroy(g);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
@@ -817,6 +865,8 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "gpu") == 0) {
+        rc = cmd_gpu();
     } else if (strcmp(cmd, "spirv") == 0) {
         rc = cmd_spirv(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "explain") == 0) {

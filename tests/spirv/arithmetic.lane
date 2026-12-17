@@ -68,3 +68,35 @@ kernel bit_ops(words: []u32, out: []u32) grid(1) group(64) {
         out[i] = r;
     }
 }
+
+// Only operations that are exactly rounded on every target (no division):
+// compared bit for bit.
+kernel float_ops(xs: []f32, ys: []f32, out: []f32, ints: []i32, flags: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(xs)) {
+        let x = xs[i];
+        let y = ys[i];
+        let s = x + y - x * y * 0.125;
+        let r = fma(x, y, s) + floor(x) - ceil(y) + round(x * 0.5) + abs(y);
+        let m = min(x, y) + max(x, 0.0) + clamp(y, -1.0, 1.0);
+        out[i] = select(x < y, r, m) + f32(ints[i]) * 0.25;
+        ints[i] = i32(x * 1000.0) +| i32(u16(abs(y)));
+        var f: u32 = 0;
+        if (x == y) { f |= 1; }
+        if (x != y) { f |= 2; }
+        if (x < y) { f |= 4; }
+        if (x >= y) { f |= 8; }
+        flags[i] = f | (u32(u1(x * y > 1.0)) << 4);
+    }
+}
+
+kernel linear_algebra(ps: []f32x4, out: []f32x4) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(ps)) {
+        let p = ps[i];
+        let m = f32x4x4(p, p.yzwx, p.zwxy * 0.5, f32x4(1.0, -2.0, 0.25, p.x));
+        let q = m * p;
+        let c = cross(p.xyz, q.xyz);
+        out[i] = f32x4(c, dot(p, q)) + p * m;
+    }
+}

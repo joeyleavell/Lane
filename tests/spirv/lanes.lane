@@ -35,11 +35,11 @@ kernel cross_lane(xs: []f32, ns: []u32, flags: []Flags, out: []f32) grid(1) grou
     let scan = prefix_add(x) + f32(prefix_add(n));
     let first = broadcast_first(x) + extract(x, 3) + shuffle(x, lane_id ^ 1) + rotate(x, 2);
     let counts = f32(active_count() + first_active() + popcount(ballot(x > 0.5)));
-    var f = gather(flags, i % 4);
+    var f = gather(flags, i % len(flags));
     f.on = !f.on && some;
     f.count = f.count +| trunc(u16, steps(n));
     if (inside) {
-        scatter(flags, i % 4, f);
+        scatter(flags, i % len(flags), f);   // distinct elements: which conflicting write wins is unspecified
         out[i] = total + f32(bits) + scan + first + counts + sign(x) + f32(lane_count);
     }
 }

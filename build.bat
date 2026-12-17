@@ -30,9 +30,14 @@ if /i "%MODE%"=="release" (
     set "FLAGS=/Od /Zi /DLANE_DEBUG=1"
 )
 
+rem The GPU runtime needs the Vulkan headers (from the Vulkan SDK); without them
+rem lane.exe builds without GPU support. vulkan-1.dll is loaded at run time.
+set "VK="
+if defined VULKAN_SDK if exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" set VK=/I"%VULKAN_SDK%\Include" /DLANE_HAVE_VULKAN
+
 set "EXTRA="
 echo %CC% | findstr /i "clang-cl" >nul && set "EXTRA=-fuse-ld=lld -Wno-unused-function"
 
-"%CC%" %COMMON% %FLAGS% %EXTRA% "%ROOT%compiler\main.c" /link /DEBUG /INCREMENTAL:NO
+"%CC%" %COMMON% %FLAGS% %EXTRA% %VK% "%ROOT%compiler\main.c" /link /DEBUG /INCREMENTAL:NO
 if errorlevel 1 exit /b 1
 echo built bin\lane.exe (%MODE%)

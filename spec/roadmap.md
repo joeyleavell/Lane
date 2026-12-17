@@ -36,7 +36,12 @@ Milestones are ordered so that each one produces something that runs.
       `lane build` writes `build.spirv` outputs; every test kernel passes `spirv-val` at lane counts 4, 32, 64
 - [x] Reflection JSON (push-constant layout, workgroup size, lane count)
 - Textures, samplers and the descriptor heap; local arrays in GPU code; GPU bounds checks in debug builds
-- Running the SPIR-V on a GPU and comparing with the interpreter (needs `runtime/gpu`)
+- [x] `runtime/gpu`, first part: Vulkan loaded at run time, device with the required features, device-address heap,
+      pipelines with a required subgroup size, synchronous dispatch
+- [x] `lane test --gpu`: every dispatch runs in the interpreter and on the GPU and must match (exact, or 1e-3 for
+      float division/sqrt/transcendentals); tests/spirv and the examples pass on an RX 7900 XTX at 32 and 64 lanes
+- A correctly rounded f32 division on the GPU; a GPU path for `group_barrier` comparisons (the interpreter needs
+      multi-gang workgroups)
 - Generated C headers
 - `runtime/gpu`: Vulkan 1.3, bindless, a few large memory blocks, static frame graph, timeline semaphores
 - `tools/vkgen`: bindings generated from vk.xml

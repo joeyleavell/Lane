@@ -1,0 +1,320 @@
+// lane_gpu.c: the Lane GPU runtime (see lane_gpu.h).
+
+#define VK_NO_PROTOTYPES
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <vulkan/vulkan.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lane_gpu.h"
+
+#define LANE_VK_INSTANCE_FNS(X) \
+    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties2) \
+    X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)
+
+#define LANE_VK_DEVICE_FNS(X) \
+    X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
+    X(vkGetBufferDeviceAddress) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateCommandPool) \
+    X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
+    X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) \
+    X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkDeviceWaitIdle)
+
+struct LaneGpuKernel {
+    VkShaderModule   module;
+    VkPipelineLayout layout;
+    VkPipeline       pipeline;
+    uint32_t         push_size;
+    LaneGpuKernel   *next;
+};
+
+struct LaneGpu {
+    HMODULE                   dll;
+    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
+#define X(name) PFN_##name name;
+    LANE_VK_INSTANCE_FNS(X)
+    LANE_VK_DEVICE_FNS(X)
+#undef X
+    VkInstance       instance;
+    VkPhysicalDevice physical;
+    VkDevice         device;
+    VkQueue          queue;
+    uint32_t         queue_family;
+    VkCommandPool    pool;
+    VkCommandBuffer  cmd;
+    VkFence          fence;
+    VkDeviceMemory   heap_memory;
+    VkBuffer         heap_buffer;
+    uint8_t         *heap_host;
+    uint64_t         heap_address, heap_size, heap_used;
+    LaneGpuKernel   *kernels;
+    LaneGpuInfo      info;
+};
+
+static void gpu_err(char *err, size_t size, const char *fmt, const char *detail, int code) {
+    if (err && size) snprintf(err, size, fmt, detail, code);
+}
+
+const LaneGpuInfo *lane_gpu_info(LaneGpu *gpu) { return &gpu->info; }
+
+LaneGpu *lane_gpu_create(uint64_t heap_size, char *err, size_t err_size) {
+    LaneGpu *g = calloc(1, sizeof *g);
+    g->dll = LoadLibraryA("vulkan-1.dll");
+    if (!g->dll) { gpu_err(err, err_size, "%s", "vulkan-1.dll not found: no Vulkan driver is installed", 0); free(g); return NULL; }
+    g->vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(g->dll, "vkGetInstanceProcAddr");
+    PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)g->vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+    if (!create_instance) { gpu_err(err, err_size, "%s", "the Vulkan loader is unusable", 0); lane_gpu_destroy(g); return NULL; }
+
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "lane",
+                              .pEngineName = "lane", .apiVersion = VK_API_VERSION_1_3 };
+    const char *layers[] = { "VK_LAYER_KHRONOS_validation" };
+    const char *validate = getenv("LANE_GPU_VALIDATION");
+    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                                 .enabledLayerCount = validate && *validate == '1' ? 1u : 0u, .ppEnabledLayerNames = layers };
+    VkResult r = create_instance(&ici, NULL, &g->instance);
+    if (r != VK_SUCCESS) { gpu_err(err, err_size, "vkCreateInstance failed (%s%d)", "", r); lane_gpu_destroy(g); return NULL; }
+#define X(name) g->name = (PFN_##name)g->vkGetInstanceProcAddr(g->instance, #name);
+    LANE_VK_INSTANCE_FNS(X)
+#undef X
+
+    // The first Vulkan 1.3 device with a compute queue, preferring a discrete GPU.
+    VkPhysicalDevice devices[16];
+    uint32_t n = 16;
+    g->vkEnumeratePhysicalDevices(g->instance, &n, devices);
+    int best = -1, best_score = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        g->vkGetPhysicalDeviceProperties2(devices[i], &p);
+        if (p.properties.apiVersion < VK_API_VERSION_1_3) continue;
+        int score = p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2
+                  : p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
+        if (score > best_score) { best = (int)i; best_score = score; }
+    }
+    if (best < 0) { gpu_err(err, err_size, "%s", "no Vulkan 1.3 GPU found", 0); lane_gpu_destroy(g); return NULL; }
+    g->physical = devices[best];
+
+    VkPhysicalDeviceSubgroupSizeControlProperties sizes = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES };
+    VkPhysicalDeviceFloatControlsProperties floats = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES, .pNext = &sizes };
+    VkPhysicalDeviceProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &floats };
+    g->vkGetPhysicalDeviceProperties2(g->physical, &props);
+    snprintf(g->info.device_name, sizeof g->info.device_name, "%s", props.properties.deviceName);
+    g->info.min_lanes = sizes.minSubgroupSize;
+    g->info.max_lanes = (sizes.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) ? sizes.maxSubgroupSize : sizes.minSubgroupSize;
+    g->info.max_push_constants = props.properties.limits.maxPushConstantsSize;
+    g->info.denorm_flush_f32 = floats.shaderDenormFlushToZeroFloat32;
+
+    // Features the SPIR-V backend relies on.
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13 };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
+    VkPhysicalDeviceFeatures2 feats = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    g->vkGetPhysicalDeviceFeatures2(g->physical, &feats);
+    struct { VkBool32 have; const char *name; } need[] = {
+        { feats.features.shaderInt64, "shaderInt64" }, { feats.features.shaderInt16, "shaderInt16" },
+        { f12.shaderInt8, "shaderInt8" }, { f12.bufferDeviceAddress, "bufferDeviceAddress" },
+        { f12.scalarBlockLayout, "scalarBlockLayout" }, { f12.storageBuffer8BitAccess, "storageBuffer8BitAccess" },
+        { f12.storagePushConstant8, "storagePushConstant8" }, { f12.shaderSubgroupExtendedTypes, "shaderSubgroupExtendedTypes" },
+        { f11.storageBuffer16BitAccess, "storageBuffer16BitAccess" }, { f11.storagePushConstant16, "storagePushConstant16" },
+        { f13.subgroupSizeControl, "subgroupSizeControl" }, { f13.computeFullSubgroups, "computeFullSubgroups" },
+    };
+    for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
+        if (!need[i].have) {
+            gpu_err(err, err_size, "the GPU lacks the %s feature", need[i].name, 0);
+            lane_gpu_destroy(g);
+            return NULL;
+        }
+    }
+    VkPhysicalDeviceVulkan13Features e13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .subgroupSizeControl = VK_TRUE, .computeFullSubgroups = VK_TRUE };
+    VkPhysicalDeviceVulkan12Features e12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &e13,
+        .shaderInt8 = VK_TRUE, .bufferDeviceAddress = VK_TRUE, .scalarBlockLayout = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
+        .storagePushConstant8 = VK_TRUE, .shaderSubgroupExtendedTypes = VK_TRUE, .shaderFloat16 = f12.shaderFloat16 };
+    VkPhysicalDeviceVulkan11Features e11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &e12,
+        .storageBuffer16BitAccess = VK_TRUE, .storagePushConstant16 = VK_TRUE };
+    VkPhysicalDeviceFeatures2 enable = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &e11 };
+    enable.features.shaderInt64 = VK_TRUE;
+    enable.features.shaderInt16 = VK_TRUE;
+    enable.features.shaderFloat64 = feats.features.shaderFloat64;
+
+    VkQueueFamilyProperties families[16];
+    uint32_t nf = 16;
+    g->vkGetPhysicalDeviceQueueFamilyProperties(g->physical, &nf, families);
+    g->queue_family = UINT32_MAX;
+    for (uint32_t i = 0; i < nf; i++) {
+        if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { g->queue_family = i; break; }
+    }
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g->queue_family,
+                                    .queueCount = 1, .pQueuePriorities = &priority };
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &enable, .queueCreateInfoCount = 1,
+                               .pQueueCreateInfos = &qci };
+    r = g->vkCreateDevice(g->physical, &dci, NULL, &g->device);
+    if (r != VK_SUCCESS) { gpu_err(err, err_size, "vkCreateDevice failed (%s%d)", "", r); lane_gpu_destroy(g); return NULL; }
+#define X(name) g->name = (PFN_##name)g->vkGetDeviceProcAddr(g->device, #name);
+    LANE_VK_DEVICE_FNS(X)
+#undef X
+    g->vkGetDeviceQueue(g->device, g->queue_family, 0, &g->queue);
+
+    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = g->queue_family };
+    g->vkCreateCommandPool(g->device, &pci, NULL, &g->pool);
+    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g->pool,
+                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    g->vkAllocateCommandBuffers(g->device, &cai, &g->cmd);
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    g->vkCreateFence(g->device, &fci, NULL, &g->fence);
+
+    // The heap: one buffer in host-visible, coherent memory (device-local too
+    // when the GPU offers it), with a device address.
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = heap_size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    r = g->vkCreateBuffer(g->device, &bci, NULL, &g->heap_buffer);
+    if (r != VK_SUCCESS) { gpu_err(err, err_size, "vkCreateBuffer failed (%s%d)", "", r); lane_gpu_destroy(g); return NULL; }
+    VkMemoryRequirements req;
+    g->vkGetBufferMemoryRequirements(g->device, g->heap_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem;
+    g->vkGetPhysicalDeviceMemoryProperties(g->physical, &mem);
+    VkMemoryPropertyFlags want[] = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    uint32_t type = UINT32_MAX;
+    for (int w = 0; w < 2 && type == UINT32_MAX; w++) {
+        for (uint32_t i = 0; i < mem.memoryTypeCount; i++) {
+            bool fits = (req.memoryTypeBits >> i) & 1;
+            bool props_ok = (mem.memoryTypes[i].propertyFlags & want[w]) == want[w];
+            bool big = mem.memoryHeaps[mem.memoryTypes[i].heapIndex].size >= heap_size;
+            if (fits && props_ok && big) { type = i; break; }
+        }
+    }
+    if (type == UINT32_MAX) { gpu_err(err, err_size, "%s", "no host-visible memory for the heap", 0); lane_gpu_destroy(g); return NULL; }
+    VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
+                                 .allocationSize = req.size, .memoryTypeIndex = type };
+    r = g->vkAllocateMemory(g->device, &mai, NULL, &g->heap_memory);
+    if (r != VK_SUCCESS) { gpu_err(err, err_size, "allocating the heap failed (%s%d)", "", r); lane_gpu_destroy(g); return NULL; }
+    g->vkBindBufferMemory(g->device, g->heap_buffer, g->heap_memory, 0);
+    g->vkMapMemory(g->device, g->heap_memory, 0, VK_WHOLE_SIZE, 0, (void **)&g->heap_host);
+    VkBufferDeviceAddressInfo bai = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = g->heap_buffer };
+    g->heap_address = g->vkGetBufferDeviceAddress(g->device, &bai);
+    g->heap_size = heap_size;
+    g->info.heap_size = heap_size;
+    return g;
+}
+
+void lane_gpu_destroy(LaneGpu *g) {
+    if (!g) return;
+    if (g->device) {
+        g->vkDeviceWaitIdle(g->device);
+        for (LaneGpuKernel *k = g->kernels; k;) {
+            LaneGpuKernel *next = k->next;
+            g->vkDestroyPipeline(g->device, k->pipeline, NULL);
+            g->vkDestroyPipelineLayout(g->device, k->layout, NULL);
+            g->vkDestroyShaderModule(g->device, k->module, NULL);
+            free(k);
+            k = next;
+        }
+        if (g->heap_buffer) g->vkDestroyBuffer(g->device, g->heap_buffer, NULL);
+        if (g->heap_memory) g->vkFreeMemory(g->device, g->heap_memory, NULL);
+        if (g->fence) g->vkDestroyFence(g->device, g->fence, NULL);
+        if (g->pool) g->vkDestroyCommandPool(g->device, g->pool, NULL);
+        g->vkDestroyDevice(g->device, NULL);
+    }
+    if (g->instance) g->vkDestroyInstance(g->instance, NULL);
+    if (g->dll) FreeLibrary(g->dll);
+    free(g);
+}
+
+void *lane_gpu_alloc(LaneGpu *g, uint64_t size, uint64_t align) {
+    if (!align) align = 1;
+    uint64_t start = (g->heap_used + align - 1) & ~(align - 1);
+    if (start + size > g->heap_size) return NULL;
+    g->heap_used = start + size;
+    memset(g->heap_host + start, 0, size);
+    return g->heap_host + start;
+}
+
+void lane_gpu_reset_heap(LaneGpu *g) { g->heap_used = 0; }
+
+bool lane_gpu_address(LaneGpu *g, const void *host, uint64_t *address) {
+    const uint8_t *p = host;
+    if (p < g->heap_host || p > g->heap_host + g->heap_size) return false;
+    *address = g->heap_address + (uint64_t)(p - g->heap_host);
+    return true;
+}
+
+LaneGpuKernel *lane_gpu_kernel(LaneGpu *g, const uint32_t *spirv, size_t words, const char *entry,
+                               uint32_t push_size, uint32_t lanes, char *err, size_t err_size) {
+    if (lanes < g->info.min_lanes || lanes > g->info.max_lanes) {
+        char d[64];
+        snprintf(d, sizeof d, "%u to %u", g->info.min_lanes, g->info.max_lanes);
+        gpu_err(err, err_size, "this GPU runs kernels with lane counts %s only", d, 0);
+        return NULL;
+    }
+    if (push_size > g->info.max_push_constants) {
+        gpu_err(err, err_size, "the kernel's parameters need more push-constant space than the GPU has (%s%d bytes)", "",
+                (int)g->info.max_push_constants);
+        return NULL;
+    }
+    LaneGpuKernel *k = calloc(1, sizeof *k);
+    VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = words * 4, .pCode = spirv };
+    VkResult r = g->vkCreateShaderModule(g->device, &smci, NULL, &k->module);
+    if (r != VK_SUCCESS) { gpu_err(err, err_size, "vkCreateShaderModule failed (%s%d)", "", r); free(k); return NULL; }
+    VkPushConstantRange range = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = (push_size + 3) & ~3u };
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                        .pushConstantRangeCount = push_size ? 1u : 0u, .pPushConstantRanges = &range };
+    g->vkCreatePipelineLayout(g->device, &plci, NULL, &k->layout);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = lanes };
+    VkComputePipelineCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = k->layout,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &size,
+                   .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = k->module, .pName = entry } };
+    r = g->vkCreateComputePipelines(g->device, VK_NULL_HANDLE, 1, &cpci, NULL, &k->pipeline);
+    if (r != VK_SUCCESS) {
+        gpu_err(err, err_size, "vkCreateComputePipelines failed (%s%d)", "", r);
+        g->vkDestroyPipelineLayout(g->device, k->layout, NULL);
+        g->vkDestroyShaderModule(g->device, k->module, NULL);
+        free(k);
+        return NULL;
+    }
+    k->push_size = push_size;
+    k->next = g->kernels;
+    g->kernels = k;
+    return k;
+}
+
+bool lane_gpu_dispatch(LaneGpu *g, LaneGpuKernel *k, const void *push, uint32_t push_size,
+                       uint32_t gx, uint32_t gy, uint32_t gz, char *err, size_t err_size) {
+    uint8_t padded[256] = {0};
+    if (push_size > sizeof padded) { gpu_err(err, err_size, "%s", "push constants too large", 0); return false; }
+    if (push_size) memcpy(padded, push, push_size);
+    g->vkResetCommandBuffer(g->cmd, 0);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    g->vkBeginCommandBuffer(g->cmd, &bi);
+    g->vkCmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->pipeline);
+    if (push_size) g->vkCmdPushConstants(g->cmd, k->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (push_size + 3) & ~3u, padded);
+    g->vkCmdDispatch(g->cmd, gx, gy, gz);
+    // Make the kernel's writes visible to the host.
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                           .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    g->vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    g->vkEndCommandBuffer(g->cmd);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g->cmd };
+    g->vkResetFences(g->device, 1, &g->fence);
+    VkResult r = g->vkQueueSubmit(g->queue, 1, &si, g->fence);
+    if (r == VK_SUCCESS) r = g->vkWaitForFences(g->device, 1, &g->fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    if (r != VK_SUCCESS) {
+        gpu_err(err, err_size, "the dispatch failed (%s%d)", r == VK_TIMEOUT ? "timed out after 10 s, " : "", r);
+        return false;
+    }
+    return true;
+}

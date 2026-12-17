@@ -30,7 +30,16 @@ static u32 float_to_int(SpvGen *G, TypeId from, TypeId to, u32 x) {
     u32 zero = spv_const_of(G, from, 0);
     u32 clamped = ext3(G, fty, GLSL_FClamp, x, spv_const_of(G, from, lo_bits), spv_const_of(G, from, hi_bits));
     u32 safe = op3(G, SpvOpSelect, fty, nan, zero, clamped);
-    return op1(G, it.sg ? SpvOpConvertFToS : SpvOpConvertFToU, vt(G, to, 0), safe);
+    u32 r = op1(G, it.sg ? SpvOpConvertFToS : SpvOpConvertFToU, vt(G, to, 0), safe);
+    // The clamp limit was rounded down to a float; at or above max + 1 (a power
+    // of two, exact as a float) the answer is the integer maximum itself.
+    double limit = hi + 1.0;
+    u64 limit_bits;
+    if (fbits == 64) memcpy(&limit_bits, &limit, 8);
+    else { float l = (float)limit; u32 b; memcpy(&b, &l, 4); limit_bits = b; }
+    u32 over = op2(G, SpvOpFOrdGreaterThanEqual, vt(G, bool_like_t(G, from), 0), x, spv_const_of(G, from, limit_bits));
+    u64 max_bits = it.sg ? (1ull << (it.bits - 1)) - 1 : (it.bits >= 64 ? ~0ull : (1ull << it.bits) - 1);
+    return op3(G, SpvOpSelect, vt(G, to, 0), over, spv_const_of(G, to, max_bits), r);
 }
 
 static u32 convert(SpvGen *G, TypeId from, TypeId to, u32 x, u32 mode, u32 node) {
@@ -137,7 +146,10 @@ static u32 int_binary(SpvGen *G, IrInst *in, u32 a, u32 b) {
         u32 r = op2(G, o, wty, wa, wb);
         u64 hi = it.sg ? (1ull << (it.bits - 1)) - 1 : (1ull << it.bits) - 1;
         u64 lo = it.sg ? (u64)(-(i64)(1ull << (it.bits - 1))) : 0;
-        r = ext3(G, wty, it.sg ? GLSL_SClamp : GLSL_UClamp, r, c_int(G, wide, lo), c_int(G, wide, hi));
+        // An unsigned difference can go below zero: read it as signed. (The wide
+        // type has room: both operands are at most half its width.)
+        bool signed_clamp = it.sg || in->op == IR_SAT_SUB;
+        r = ext3(G, wty, signed_clamp ? GLSL_SClamp : GLSL_UClamp, r, c_int(G, wide, lo), c_int(G, wide, hi));
         return normalize(G, type, op1(G, SpvOpUConvert, ty, r));
     }
     }
@@ -158,6 +170,30 @@ static u32 compare(SpvGen *G, IrInst *in, u32 a, u32 b) {
     return op2(G, (int_t(G, ot).sg ? sops : uops)[in->op - IR_EQ], ty, a, b);
 }
 
+// Float min and max: when one operand is NaN, the other; otherwise a select
+// on <, written out because the built-in FMin/FMax leave NaN undefined.
+static u32 float_min_max(SpvGen *G, TypeId type, u32 a, u32 b, bool is_max) {
+    u32 ty = vt(G, type, 0), bty = vt(G, bool_like_t(G, type), 0);
+    u32 better = op2(G, is_max ? SpvOpFOrdGreaterThan : SpvOpFOrdLessThan, bty, b, a);
+    u32 r = op3(G, SpvOpSelect, ty, better, b, a);
+    return op3(G, SpvOpSelect, ty, op1(G, SpvOpIsNan, bty, a), b, r);
+}
+
+// sum(a[i] * b[i]) from 0.0, in order, every step rounded: the interpreter's
+// order, where the built-in OpDot may reorder or fuse.
+static u32 exact_dot(SpvGen *G, TypeId vec, u32 a, u32 b) {
+    TypeId e = scalar_of_t(G, vec);
+    u32 ety = vt(G, e, 0);
+    u32 acc = spv_const_of(G, e, 0);
+    for (u32 i = 0; i < type_get(G->t, vec)->count; i++) {
+        u32 x = spv_id(G), y = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, ety, x, a, i);
+        SPV(G, &G->code, SpvOpCompositeExtract, ety, y, b, i);
+        acc = op2(G, SpvOpFAdd, ety, acc, op2(G, SpvOpFMul, ety, x, y));
+    }
+    return acc;
+}
+
 static u32 gen_math(SpvGen *G, IrInst *in) {
     TypeId type = in->type;
     u32 ty = vt(G, type, in->node);
@@ -176,12 +212,33 @@ static u32 gen_math(SpvGen *G, IrInst *in) {
     case MATH_EXP:   return ext1(G, ty, GLSL_Exp, a);
     case MATH_LOG:   return ext1(G, ty, GLSL_Log, a);
     case MATH_POW:   return ext2(G, ty, GLSL_Pow, a, b);
-    case MATH_MIN:   return ext2(G, ty, fl ? GLSL_FMin : it.sg ? GLSL_SMin : GLSL_UMin, a, b);
-    case MATH_MAX:   return ext2(G, ty, fl ? GLSL_FMax : it.sg ? GLSL_SMax : GLSL_UMax, a, b);
-    case MATH_CLAMP: return ext3(G, ty, fl ? GLSL_FClamp : it.sg ? GLSL_SClamp : GLSL_UClamp, a, b, c);
+    case MATH_MIN:   return fl ? float_min_max(G, type, a, b, false) : ext2(G, ty, it.sg ? GLSL_SMin : GLSL_UMin, a, b);
+    case MATH_MAX:   return fl ? float_min_max(G, type, a, b, true) : ext2(G, ty, it.sg ? GLSL_SMax : GLSL_UMax, a, b);
+    case MATH_CLAMP:
+        if (fl) return float_min_max(G, type, float_min_max(G, type, a, b, true), c, false);
+        return ext3(G, ty, it.sg ? GLSL_SClamp : GLSL_UClamp, a, b, c);
     case MATH_FMA:   return ext3(G, ty, GLSL_Fma, a, b, c);
-    case MATH_DOT:   return op2(G, SpvOpDot, ty, a, b);
-    case MATH_CROSS: return ext2(G, ty, GLSL_Cross, a, b);
+    case MATH_DOT:   return exact_dot(G, at, a, b);
+    case MATH_CROSS: {
+        // a.y*b.z - a.z*b.y, ..., each product and difference rounded on its own.
+        TypeId e = scalar_of_t(G, at);
+        u32 ety = vt(G, e, in->node);
+        u32 ac[3], bc[3];
+        for (u32 i = 0; i < 3; i++) {
+            ac[i] = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, ety, ac[i], a, i);
+            bc[i] = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, ety, bc[i], b, i);
+        }
+        u32 r[3];
+        for (u32 i = 0; i < 3; i++) {
+            u32 j = (i + 1) % 3, k = (i + 2) % 3;
+            r[i] = op2(G, SpvOpFSub, ety, op2(G, SpvOpFMul, ety, ac[j], bc[k]), op2(G, SpvOpFMul, ety, ac[k], bc[j]));
+        }
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeConstruct, ty, id, r[0], r[1], r[2]);
+        return id;
+    }
     case MATH_LENGTH: return ext1(G, ty, GLSL_Length, a);
     case MATH_NORMALIZE: return ext1(G, ty, GLSL_Normalize, a);
     case MATH_POPCOUNT: case MATH_CLZ: case MATH_CTZ: case MATH_BIT_REVERSE: {
@@ -368,10 +425,49 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         if (is_bool_t(G, in->type)) return op1(G, SpvOpLogicalNot, ty, val(G, in->a));
         return normalize(G, in->type, op1(G, SpvOpNot, ty, val(G, in->a)));
     case IR_MATMUL: {
-        TypeKind ka = type_kind(G->t, f->insts[in->a].type), kb = type_kind(G->t, f->insts[in->b].type);
-        u16 o = ka == TY_MATRIX && kb == TY_MATRIX ? SpvOpMatrixTimesMatrix
-              : ka == TY_MATRIX ? SpvOpMatrixTimesVector : SpvOpVectorTimesMatrix;
-        return op2(G, o, ty, val(G, in->a), val(G, in->b));
+        // Element (r, c) = sum over j of A(r, j) * B(j, c), from 0.0 in order of
+        // j, every step rounded, as the interpreter does; the built-in products
+        // may reorder or fuse.
+        TypeId at = f->insts[in->a].type, bt = f->insts[in->b].type;
+        const Type ta = *type_get(G->t, at), tb = *type_get(G->t, bt), tr = *type_get(G->t, in->type);
+        u32 ety = vt(G, ta.elem, node);
+        u32 a_rows = ta.kind == TY_MATRIX ? ta.bits : 1, a_cols = (u32)ta.count;
+        u32 b_cols = tb.kind == TY_MATRIX ? (u32)tb.count : 1;
+        u32 A = val(G, in->a), B = val(G, in->b);
+        u32 results[16];
+        for (u32 c = 0; c < b_cols; c++) {
+            for (u32 r = 0; r < a_rows; r++) {
+                u32 acc = spv_const_of(G, ta.elem, 0);
+                for (u32 j = 0; j < a_cols; j++) {
+                    u32 x = spv_id(G), y = spv_id(G);
+                    if (ta.kind == TY_MATRIX) SPV(G, &G->code, SpvOpCompositeExtract, ety, x, A, j, r);
+                    else SPV(G, &G->code, SpvOpCompositeExtract, ety, x, A, j);
+                    if (tb.kind == TY_MATRIX) SPV(G, &G->code, SpvOpCompositeExtract, ety, y, B, c, j);
+                    else SPV(G, &G->code, SpvOpCompositeExtract, ety, y, B, j);
+                    acc = op2(G, SpvOpFAdd, ety, acc, op2(G, SpvOpFMul, ety, x, y));
+                }
+                results[c * a_rows + r] = acc;
+            }
+        }
+        u32 id = spv_id(G);
+        if (tr.kind == TY_VECTOR) {
+            u32 words[18] = { ty, id };
+            for (u32 i = 0; i < tr.count; i++) words[2 + i] = results[i];
+            spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + (u32)tr.count);
+            return id;
+        }
+        u32 col_ty = vt(G, type_vector(G->t, tr.elem, tr.bits), node);
+        u32 cols[4];
+        for (u32 c = 0; c < tr.count; c++) {
+            cols[c] = spv_id(G);
+            u32 words[6] = { col_ty, cols[c] };
+            for (u32 r = 0; r < tr.bits; r++) words[2 + r] = results[c * tr.bits + r];
+            spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + tr.bits);
+        }
+        u32 words[6] = { ty, id };
+        for (u32 c = 0; c < tr.count; c++) words[2 + c] = cols[c];
+        spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + (u32)tr.count);
+        return id;
     }
     case IR_CONVERT:
         return convert(G, f->insts[in->a].type, in->type, val(G, in->a), in->imm, node);

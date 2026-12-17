@@ -40,17 +40,22 @@ typedef struct Interp {
     bool      out_of_fuel;
     bool      used_spmd;      // the result may depend on lane_count
     bool      callee_errors;  // a function it called has errors (already reported)
+    struct GpuRunner *gpu;    // lane test --gpu: dispatches also run on the GPU and must agree
+    bool      barrier_unsupported;
     bool      failed;
     char      message[1024];
 } Interp;
 
 static bool ensure_lowered(Checker *c, IrModule *m, u32 fi);   // comptime.c
+typedef struct Frame Frame;
+static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in);    // gpu_run.c
+static void *gpu_heap_alloc(Interp *I, u64 size, u64 align);  // gpu_run.c
 
-typedef struct Frame {
+struct Frame {
     IrFunc   *f;
     FnLayout *lay;
     u8       *base;
-} Frame;
+};
 
 static void interp_fail_at(Interp *I, IrFunc *f, u32 node, const char *fmt, ...) {
     if (I->failed) return;
@@ -509,29 +514,31 @@ static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         const u8 *pa = lane_ptr(A, k), *pb = lane_ptr(B, k), *pc = lane_ptr(C, k);
         u8 *pr = out + (u64)rsize * k;
         switch (in->imm) {
-        case MATH_DOT: case MATH_LENGTH: {
+        // Every product and sum is rounded on its own (f32: and flushed), in
+        // a fixed order: what the SPIR-V backend emits, so both agree exactly.
+        #define ROUND_F(v) (f32 ? (double)ftz((float)(v)) : (v))
+        case MATH_DOT: case MATH_LENGTH: case MATH_NORMALIZE: {
             double acc = 0;
             for (u32 e = 0; e < E; e++) {
                 double x = rd_float(pa + e * s.size, s), y = in->imm == MATH_DOT ? rd_float(pb + e * s.size, s) : x;
-                acc = f32 ? (double)(float)(acc + (double)(float)(x * y)) : acc + x * y;
+                acc = ROUND_F(acc + ROUND_F(x * y));
             }
-            wr_float(pr, sr, in->imm == MATH_LENGTH ? sqrt(acc) : acc);
-            continue;
-        }
-        case MATH_NORMALIZE: {
-            double acc = 0;
-            for (u32 e = 0; e < E; e++) { double x = rd_float(pa + e * s.size, s); acc += x * x; }
-            double len = f32 ? (double)(float)sqrt((double)(float)acc) : sqrt(acc);
+            if (in->imm == MATH_DOT) { wr_float(pr, sr, acc); continue; }
+            double len = ROUND_F(sqrt(acc));
+            if (in->imm == MATH_LENGTH) { wr_float(pr, sr, len); continue; }
             for (u32 e = 0; e < E; e++) wr_float(pr + e * s.size, s, rd_float(pa + e * s.size, s) / len);
             continue;
         }
         case MATH_CROSS: {
             double a[3], b[3];
             for (u32 e = 0; e < 3; e++) { a[e] = rd_float(pa + e * s.size, s); b[e] = rd_float(pb + e * s.size, s); }
-            double r[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
-            for (u32 e = 0; e < 3; e++) wr_float(pr + e * s.size, s, r[e]);
+            for (u32 e = 0; e < 3; e++) {
+                u32 j = (e + 1) % 3, k = (e + 2) % 3;
+                wr_float(pr + e * s.size, s, ROUND_F(ROUND_F(a[j] * b[k]) - ROUND_F(a[k] * b[j])));
+            }
             continue;
         }
+        #undef ROUND_F
         }
         for (u32 e = 0; e < E; e++) {
             const u8 *xa = pa + e * s.size, *xb = pb + e * s.size, *xc = pc + e * s.size;
@@ -546,9 +553,14 @@ static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
                 double x = rd_float(xa, s), r;
                 if (kind == MATH_FMA) r = f32 ? (double)fmaf((float)x, (float)rd_float(xb, s), (float)rd_float(xc, s))
                                               : fma(x, rd_float(xb, s), rd_float(xc, s));
-                else if (kind == MATH_MIN) { double y = rd_float(xb, s); r = y < x ? y : x; }
-                else if (kind == MATH_MAX) { double y = rd_float(xb, s); r = y > x ? y : x; }
-                else if (kind == MATH_CLAMP) { double lo = rd_float(xb, s), hi = rd_float(xc, s); r = x < lo ? lo : x > hi ? hi : x; }
+                // min/max: a NaN operand gives the other one; clamp is min(max(x, lo), hi).
+                else if (kind == MATH_MIN) { double y = rd_float(xb, s); r = x != x ? y : y < x ? y : x; }
+                else if (kind == MATH_MAX) { double y = rd_float(xb, s); r = x != x ? y : y > x ? y : x; }
+                else if (kind == MATH_CLAMP) {
+                    double lo = rd_float(xb, s), hi = rd_float(xc, s);
+                    double m = x != x ? lo : lo > x ? lo : x;
+                    r = m != m ? hi : hi < m ? hi : m;
+                }
                 else if (kind == MATH_POW) r = f32 ? (double)powf((float)x, (float)rd_float(xb, s)) : pow(x, rd_float(xb, s));
                 else r = math1(kind, x, f32);
                 wr_float(xr, sr, r);
@@ -577,7 +589,7 @@ static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
 static void reduce_combine(u32 kind, Sc s, u8 *acc, const u8 *x) {
     if (s.k == SC_FLOAT) {
         double a = rd_float(acc, s), b = rd_float(x, s), r;
-        r = kind == RED_ADD ? a + b : kind == RED_MIN ? (b < a ? b : a) : (b > a ? b : a);
+        r = kind == RED_ADD ? a + b : a != a ? b : kind == RED_MIN ? (b < a ? b : a) : (b > a ? b : a);
         if (s.bits == 32) r = (double)(float)r;
         wr_float(acc, s, r);
         return;
@@ -645,7 +657,9 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
     if (str_eq(s->name, STR("lane_arena_reserve")) && n == 1) {
         u64 size;
         memcpy(&size, lane_ptr(vref(fr, args[0]), 0), 8);
-        HostArena a = { (u64)(uintptr_t)VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE), size, 0, 0 };
+        // Under --gpu, arenas allocate from the GPU heap (base 0 marks them).
+        HostArena a = { I->gpu ? 0 : (u64)(uintptr_t)VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE), size, 0, 0 };
+        if (I->gpu) { memcpy(out, &a, sizeof a); return; }
         if (!a.base) { interp_fail_at(I, fr->f, in->node, "cannot reserve %llu bytes", (unsigned long long)size); return; }
         memcpy(out, &a, sizeof a);
         return;
@@ -656,6 +670,13 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         memcpy(&size, lane_ptr(vref(fr, args[1]), 0), 8);
         memcpy(&align, lane_ptr(vref(fr, args[2]), 0), 8);
         if (!align) align = 1;
+        if (!a->base) {
+            void *p = gpu_heap_alloc(I, size, align);
+            if (!p) { interp_fail_at(I, fr->f, in->node, "the GPU heap is full"); return; }
+            u64 addr = (u64)(uintptr_t)p;
+            memcpy(out, &addr, 8);
+            return;
+        }
         u64 start = (a->used + align - 1) & ~(align - 1);
         if (start + size > a->reserved) { interp_fail_at(I, fr->f, in->node, "arena is out of reserved space"); return; }
         if (start + size > a->committed) {
@@ -722,7 +743,7 @@ static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
     return I->global_mem[g];
 }
 
-static void exec_dispatch(Interp *I, Frame *fr, IrInst *in) {
+static void exec_dispatch_cpu(Interp *I, Frame *fr, IrInst *in) {
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
     IrFunc *k = I->m->fns[in->imm];
@@ -826,6 +847,7 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
             switch ((IrOp)in->op) {
             case IR_NOP: case IR_UNDEF: case IR_PHI: case IR_BARRIER:
                 if (in->op == IR_BARRIER && I->kernel && I->kernel->gangs > 1) {
+                    I->barrier_unsupported = true;
                     interp_fail_at(I, f, in->node, "group_barrier with more than one gang per workgroup is not "
                                    "supported by the interpreter yet (lane_count %u)", I->lanes);
                 }
@@ -878,8 +900,10 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                             for (u32 j = 0; j < a_cols; j++) {
                                 double x = rd_float(pa + (u64)(j * a_rows + r) * s.size, s);
                                 double y = rd_float(pb + (u64)(c * b_rows + j) * s.size, s);
-                                acc += x * y;
-                                if (s.bits == 32) acc = (double)(float)acc;
+                                double prod = x * y;
+                                if (s.bits == 32) prod = (double)ftz((float)prod);
+                                acc += prod;
+                                if (s.bits == 32) acc = (double)ftz((float)acc);
                             }
                             wr_float(pr + (u64)(c * a_rows + r) * s.size, s, acc);
                         }
@@ -1205,7 +1229,8 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                 exec_extern(I, fr, in, out);
                 break;
             case IR_DISPATCH:
-                exec_dispatch(I, fr, in);
+                if (I->gpu) gpu_dispatch(I, fr, in);
+                else exec_dispatch_cpu(I, fr, in);
                 break;
             case IR_INTRINSIC:
                 interp_fail_at(I, f, in->node, "%s is not supported by the interpreter yet", builtin_info[in->imm].name);

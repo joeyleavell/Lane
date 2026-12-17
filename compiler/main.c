@@ -21,4 +21,11 @@
 #include "explain.c"
 #include "spirv.c"
 #include "spirv_gen.c"
+#include "../runtime/gpu/lane_gpu.h"
+#ifdef LANE_HAVE_VULKAN
+#include "../runtime/gpu/lane_gpu.c"
+#else
+#include "gpu_stub.c"
+#endif
+#include "gpu_run.c"
 #include "driver.c"

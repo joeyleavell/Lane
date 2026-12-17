@@ -194,6 +194,8 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 
 - Both operands of a binary operator must have the same type after implicit widening (§5.3).
 - Floats: no reassociation and no automatic contraction into FMA. Write `fma(a, b, c)` explicitly. `fast { … }` blocks allow reassociation, contraction and reciprocal approximations inside the block only.
+- `min(a, b)` and `max(a, b)` on floats return the other operand when one is NaN; otherwise `min` is `b < a ? b : a` and `max` is `b > a ? b : a`. `clamp(x, lo, hi)` is `min(max(x, lo), hi)`. Every target computes exactly this.
+- The bits of a NaN (its sign and payload) are unspecified; only `bitcast` can see them.
 - Denormals are flushed to zero for `f32` and `f16` on every target (the MXCSR FTZ/DAZ bits on CPU, `DenormFlushToZero` in SPIR-V). This avoids a well-known cliff where CPU work slows down dramatically. `f64` keeps denormals.
 - Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask. Comparing small vectors gives a vector of `bool` (`boolx3`), and `select` accepts one element-wise.
 - `&&` and `||` short-circuit when the left operand is uniform. When it is varying, both sides are evaluated (masked): a branch per lane would cost the same anyway.
@@ -417,6 +419,9 @@ How a kernel runs on the GPU:
 - **Cross-lane operations:** these are subgroup operations. Reductions use a butterfly of shuffles in the same tree order as the CPU, so float results match bit for bit. A float `prefix_add` adds in lane order.
 - **Defined behaviour:** division by zero, `MIN / -1`, oversized shifts, and float-to-int conversions are guarded, so they give the same results as on the CPU. Integers of other widths are wrapped after every operation.
 - **Floats:** float arithmetic is decorated `NoContraction`, and f32 denormals flush to zero (`DenormFlushToZero`).
+- **Exact results:** integer arithmetic, bits, conversions, comparisons, `min`/`max`/`clamp`, `floor`/`ceil`/`round`, `abs`, float `+ - *`, `dot`, `cross`, and matrix products give the same bits on the GPU as on the CPU. `dot`, `cross` and matrix products are written out as separate rounded multiplies and adds in a fixed order, so they never fuse. Reductions give the same bits too.
+- **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `exp`, `log` and `pow` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
+- **Conflicting writes:** when several lanes `scatter` to the same element, one of them wins, and which one is unspecified. The same holds for two gangs writing the same address.
 - **Not supported yet (L0601):**
   - textures and samplers;
   - local arrays, and locals whose address is taken;
@@ -622,6 +627,12 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - `lane check --expect <files|dirs>` checks each file as a module of its own and compares its diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. `--parse-only` stops after parsing. The compiler's own tests in `tests/parse` and `tests/check` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
 - `lane test <dirs>` runs every `test` block in the interpreter, once each at lane counts 4, 8, 16 and 64, so a test also shows its code does not depend on `lane_count`. `--lanes 8` picks one. `lane ir <dirs>` prints the IR (`spec/ir.md`). `lane eval <dir> <const>` prints a constant's value in Lane syntax.
+- `lane test --gpu <dirs>` runs every `cpu.dispatch` in a test twice, from the same starting memory: once in the interpreter at the GPU's lane count, and once on the GPU through `runtime/gpu`.
+  - Every buffer the arguments reach must come out the same, compared field by field. A mismatch names the kernel, the argument, the element, and both values.
+  - It runs at every lane count the GPU supports (`--lanes` picks some).
+  - Kernels that divide floats, or use `sqrt` or transcendental functions, are compared within a relative 1e-3.
+  - In this mode `std.mem` arenas allocate from the GPU heap, so slices have device addresses.
+  - `lane gpu` shows the device it would use.
 - `lane explain <dir> [fn ...]` prints each `spmd fn` and kernel (or the functions named; `--all` adds `fn` code) with every source line annotated:
   - uniform (`U`) or varying (`V`) values;
   - IR operations: a static count, not cycles;

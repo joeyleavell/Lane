@@ -2,6 +2,9 @@
 // `foreach` splits the range across lanes; i is varying and contiguous,
 // so x[i] and y[i] are plain vector loads and stores, and the tail is masked.
 
+import std.mem;
+import std.cpu;
+
 pub spmd fn saxpy(a: uniform f32, x: uniform []const f32, y: uniform []f32) {
     foreach (i in 0..len(y)) {
         y[i] = fma(a, x[i], y[i]);      // explicit fma: no implicit contraction
@@ -23,4 +26,18 @@ test "saxpy matches scalar" {
     for (i in 0..100) { xs[i] = f32(i); ys[i] = 1.0; }
     saxpy(2.0, xs[..], ys[..]);
     for (i in 0..100) { expect(ys[i] == 2.0 * f32(i) + 1.0); }
+}
+
+
+test "the kernel matches the spmd fn" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let xs = mem.alloc(&arena, f32, 1000);
+    let ys = mem.alloc(&arena, f32, 1000);
+    let zs = mem.alloc(&arena, f32, 1000);
+    for (i in 0..u32(1000)) { xs[i] = f32(i) * 0.5; ys[i] = 3.0; zs[i] = 3.0; }
+    cpu.dispatch(&pool, saxpy_k, 1000, 2.0, xs, ys);   // on the GPU too, under lane test --gpu
+    saxpy(2.0, xs, zs);
+    for (i in 0..u32(1000)) { expect(ys[i] == zs[i]); }
 }
