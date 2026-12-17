@@ -1,0 +1,4 @@
+// expect: L0106
+spmd fn f() -> varying u32 {
+    return global_id.x;
+}

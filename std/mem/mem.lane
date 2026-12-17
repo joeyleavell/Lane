@@ -1,0 +1,32 @@
+// std.mem: arenas.
+//
+// Lane programs allocate up front. An arena reserves address space once and
+// commits pages as it grows; allocation is a pointer bump, and nothing is
+// freed one object at a time. Release the arena to free everything at once.
+
+pub struct Arena {
+    base:      *u8,
+    reserved:  u64,
+    committed: u64,
+    used:      u64,
+}
+
+extern "C" fn lane_arena_reserve(size: u64) -> Arena;
+extern "C" fn lane_arena_release(a: *Arena);
+extern "C" fn lane_arena_push(a: *Arena, size: u64, align: u64) -> *u8;
+
+// Reserves `size` bytes of address space. No memory is committed yet.
+pub fn arena_reserve(size: u64) -> Arena {
+    return lane_arena_reserve(size);
+}
+
+// Frees every allocation made from the arena.
+pub fn arena_release(a: *Arena) {
+    lane_arena_release(a);
+}
+
+// Allocates `n` values of type T, aligned for T. The memory is zeroed.
+pub fn alloc(a: *Arena, comptime T: type, n: u64) -> []T {
+    let p = lane_arena_push(a, size_of(T) * n, align_of(T));
+    return slice(ptr_cast(T, p), n);
+}

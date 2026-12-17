@@ -1,0 +1,6 @@
+// expect: L0228
+const LANES: u32 = 8;
+
+fn f() {
+    static_assert(LANES % 16 == 0, "LANES must be a multiple of 16");
+}

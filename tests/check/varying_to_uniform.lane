@@ -1,0 +1,5 @@
+// expect: L0102
+spmd fn f(x: varying u32) -> uniform u32 {
+    let y: uniform u32 = x;
+    return y;
+}

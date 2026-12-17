@@ -1,0 +1,11 @@
+// expect: L0221
+enum Op : u2 { add, sub, mul }
+
+fn f(op: Op, a: u32, b: u32) -> u32 {
+    var r: u32 = 0;
+    switch (op) {
+        case Op.add: { r = a + b; }
+        case Op.sub: { r = a - b; }
+    }
+    return r;
+}

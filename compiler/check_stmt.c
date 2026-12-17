@@ -1,0 +1,988 @@
+// check_stmt.c: declaration resolution, statements, function bodies, and the
+// program-level driver (check_program).
+
+static void check_stmt(Checker *c, u32 n);
+static void check_block(Checker *c, u32 n);
+
+static u8 *unit_varying(Checker *c) {
+    Unit *u = cur_unit(c);
+    if (!u->node_varying) u->node_varying = arena_array(c->arena, u8, u->ast.count + 1);
+    return u->node_varying;
+}
+
+// ---------------------------------------------------------------------------
+// Signatures and generics
+
+static void push_bindings(Checker *c, const Binding *b, u32 nb) {
+    for (u32 i = 0; i < nb; i++) {
+        Local l = { .name = b[i].name, .type = b[i].type, .kind = b[i].is_type ? LK_TYPE : LK_CONST,
+                    .value = b[i].value };
+        GROW(c, c->locals, c->local_count, c->local_cap);
+        c->locals[c->local_count++] = l;
+    }
+}
+
+static u32 unwrap_attrs(Ast *ast, u32 n) { return ast->kind[n] == N_ATTRS ? ast->b[n] : n; }
+
+// Resolves a function's parameters and return type. With bindings, this is
+// the signature of one generic instance.
+static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig *out) {
+    Symbol *s = c->syms[sym];
+    SavedCtx saved = ctx_enter(c, s->module, s->unit);
+    Ast *ast = cur_ast(c);
+    push_bindings(c, b, nb);
+    FnExtra fe = ast_fn(ast, s->node);
+    u32 count = ast_list_count(ast, fe.params);
+    out->params = arena_array(c->arena, Param, count + 1);
+    out->param_count = count;
+    for (u32 i = 0; i < count; i++) {
+        u32 pn = unwrap_attrs(ast, ast_list_items(ast, fe.params)[i]);
+        Param *p = &out->params[i];
+        p->name = node_str(c, pn);
+        p->node = pn;
+        p->comptime = (ast->flags[pn] & NF_COMPTIME) != 0;
+        if (p->comptime) {
+            p->is_type = ast->kind[ast->a[pn]] == N_TYPE_TYPE;
+            p->type = p->is_type ? c->types.t_type : resolve_type(c, ast->a[pn]);
+            continue;
+        }
+        u8 q;
+        p->type = resolve_type_q(c, ast->a[pn], &q);
+        if (s->fn_kind == FK_SPMD) {
+            if (!q) {
+                error_at(c, pn, DIAG_MISSING_QUALIFIER,
+                         "parameter '%.*s' of an spmd fn must say 'uniform' or 'varying'", (int)p->name.len, p->name.ptr);
+            }
+            p->varying = q == 2;
+        } else if (q == 2) {
+            error_at(c, pn, DIAG_VARYING_OUTSIDE, "%s parameters are always uniform; 'varying' needs an 'spmd fn'",
+                     s->fn_kind == FK_KERNEL ? "kernel" : "fn");
+        }
+        if (s->fn_kind == FK_KERNEL && type_kind(&c->types, p->type) == TY_TYPE) {
+            error_at(c, pn, DIAG_BAD_KERNEL_ATTR, "kernels cannot take type parameters");
+        }
+    }
+    out->ret = 0;
+    if (fe.ret) {
+        u8 q;
+        out->ret = resolve_type_q(c, fe.ret, &q);
+        if (s->fn_kind == FK_SPMD && !q) {
+            error_at(c, fe.ret, DIAG_MISSING_QUALIFIER, "the return type of an spmd fn must say 'uniform' or 'varying'");
+        } else if (s->fn_kind != FK_SPMD && q == 2) {
+            error_at(c, fe.ret, DIAG_VARYING_OUTSIDE, "a fn returns a uniform value; 'varying' needs an 'spmd fn'");
+        }
+        if (s->fn_kind == FK_KERNEL) error_at(c, fe.ret, DIAG_BAD_KERNEL_ATTR, "kernels return nothing; write results to a buffer");
+        out->ret_varying = q == 2;
+    }
+    ctx_leave(c, saved);
+}
+
+static void push_job(Checker *c, u32 sym, u32 instance) {
+    GROW(c, c->jobs, c->job_count, c->job_cap);
+    c->jobs[c->job_count++] = (Job){ sym, instance };
+}
+
+static bool bindings_equal(const Binding *a, const Binding *b, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        if (a[i].is_type != b[i].is_type) return false;
+        if (a[i].is_type ? a[i].type != b[i].type : a[i].value.i != b[i].value.i) return false;
+    }
+    return true;
+}
+
+// Evaluates a call's comptime arguments and returns the matching instance
+// (index + 1), creating it and queueing its body the first time.
+static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args) {
+    Symbol *s = c->syms[sym];
+    Ast *ast = cur_ast(c);
+    const u32 *items = ast_list_items(ast, args);
+    Binding b[16];
+    u32 nb = 0;
+    (void)call;
+    for (u32 i = 0; i < s->sig.param_count && nb < 16; i++) {
+        Param *p = &s->sig.params[i];
+        if (!p->comptime) continue;
+        if (p->is_type) {
+            Val v = type_arg(c, items[i]);
+            if (v_err(c, v)) return 0;
+            b[nb++] = (Binding){ .name = p->name, .is_type = true, .type = v.type };
+        } else {
+            Val v = check_value(c, items[i], p->type);
+            if (v_err(c, v)) return 0;
+            if (!(v.flags & VF_CONST)) {
+                error_at(c, items[i], DIAG_NOT_CONST, "argument for comptime parameter '%.*s' must be a compile-time constant",
+                         (int)p->name.len, p->name.ptr);
+                return 0;
+            }
+            v = coerce(c, v, p->type, items[i]);
+            b[nb++] = (Binding){ .name = p->name, .type = v.type, .value = v.cv };
+        }
+    }
+    for (u32 i = 0; i < c->instance_count; i++) {
+        Instance *in = c->instances[i];
+        if (in->sym == sym && in->binding_count == nb && bindings_equal(in->bindings, b, nb)) return i + 1;
+    }
+    Instance *in = arena_item(c->arena, Instance);
+    in->sym = sym;
+    in->binding_count = nb;
+    in->bindings = arena_array(c->arena, Binding, nb + 1);
+    memcpy(in->bindings, b, sizeof(Binding) * nb);
+    resolve_fn_sig(c, sym, b, nb, &in->sig);
+    GROW(c, c->instances, c->instance_count, c->instance_cap);
+    c->instances[c->instance_count] = in;
+    u32 id = ++c->instance_count;
+    push_job(c, sym, id);
+    return id;
+}
+
+static void record_call(Checker *c, u32 callee) {
+    if (!c->fn) return;
+    if (c->edge_count + 2 > c->edge_cap) {
+        u32 cap = c->edge_cap ? c->edge_cap * 2 : 256;
+        u32 *e = arena_array(c->arena, u32, cap);
+        if (c->edge_count) memcpy(e, c->edges, sizeof(u32) * c->edge_count);
+        c->edges = e;
+        c->edge_cap = cap;
+    }
+    c->edges[c->edge_count++] = c->fn->sym;
+    c->edges[c->edge_count++] = callee;
+}
+
+// ---------------------------------------------------------------------------
+// Declaration resolution
+
+static void resolve_kernel_attrs(Checker *c, Symbol *s) {
+    Ast *ast = cur_ast(c);
+    FnExtra fe = ast_fn(ast, s->node);
+    u32 count = ast_list_count(ast, fe.attrs);
+    u32 grid = 0, group_node = 0, grid_node = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 a = ast_list_items(ast, fe.attrs)[i];
+        Str name = node_str(c, a);
+        u32 args = ast->a[a];
+        u32 nargs = ast_list_count(ast, args);
+        if (str_eq(name, STR("grid"))) {
+            grid_node = a;
+            if (nargs != 1) { error_at(c, a, DIAG_BAD_KERNEL_ATTR, "grid takes one number: grid(1), grid(2) or grid(3)"); continue; }
+            Val v = check_value(c, ast_list_items(ast, args)[0], 0);
+            if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT || v.cv.i < 1 || v.cv.i > 3) {
+                error_at(c, a, DIAG_BAD_KERNEL_ATTR, "grid takes a constant 1, 2 or 3");
+                continue;
+            }
+            grid = (u32)v.cv.i;
+        } else if (str_eq(name, STR("group"))) {
+            group_node = a;
+            for (u32 j = 0; j < nargs; j++) {
+                u32 e = ast_list_items(ast, args)[j];
+                Val v = check_value(c, e, 0);
+                if (!v_err(c, v) && (!(v.flags & VF_CONST) || v.cv.kind != CV_INT || v.cv.i < 1)) {
+                    error_at(c, e, DIAG_BAD_KERNEL_ATTR, "workgroup sizes must be positive constants");
+                }
+            }
+        } else {
+            error_at(c, a, DIAG_BAD_KERNEL_ATTR, "unknown kernel attribute '%.*s'; kernels take grid(n) and group(...)",
+                     (int)name.len, name.ptr);
+        }
+    }
+    if (!grid_node || !group_node) {
+        error_at(c, s->node, DIAG_BAD_KERNEL_ATTR, "kernel '%.*s' needs grid(n) and group(...) after its parameters",
+                 (int)s->name.len, s->name.ptr);
+    } else if (grid && ast_list_count(ast, ast->a[group_node]) != grid) {
+        error_at(c, group_node, DIAG_BAD_KERNEL_ATTR, "grid(%u) needs %u workgroup size%s, found %u", grid, grid,
+                 grid == 1 ? "" : "s", ast_list_count(ast, ast->a[group_node]));
+    }
+    s->grid_dims = grid ? grid : 1;
+}
+
+static void resolve_fields(Checker *c, Symbol *s, u32 list, bool resources) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 count = ast_list_count(ast, list);
+    s->fields = arena_array(c->arena, Field, count + 1);
+    s->field_count = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 fn = unwrap_attrs(ast, ast_list_items(ast, list)[i]);
+        Field *f = &s->fields[s->field_count];
+        f->name = node_str(c, fn);
+        f->node = fn;
+        f->type = resolve_type(c, ast->a[fn]);
+        bool underscore = f->name.len == 1 && f->name.ptr[0] == '_';
+        if (!underscore) {
+            for (u32 j = 0; j < s->field_count; j++) {
+                if (str_eq(s->fields[j].name, f->name)) {
+                    error_at(c, fn, DIAG_DUPLICATE_DECL, "field '%.*s' is declared twice", (int)f->name.len, f->name.ptr);
+                }
+            }
+        }
+        if (resources && !ty_is_error(t, f->type)) {
+            TypeKind k = type_kind(t, f->type);
+            if (k != TY_SLICE && k != TY_PTR && k != TY_TEXTURE && k != TY_SAMPLER && k != TY_ACCEL) {
+                error_at(c, fn, DIAG_TYPE_MISMATCH,
+                         "resources fields must be buffers ([]T, *T), textures, samplers or accel, found %s",
+                         TN(c, f->type, x));
+            }
+        }
+        s->field_count++;
+    }
+}
+
+static void resolve_type_decl(Checker *c, Symbol *s) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 n = s->node;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_STRUCT:    resolve_fields(c, s, ast->a[n], false); break;
+    case N_RESOURCES: resolve_fields(c, s, ast->a[n], true); break;
+    case N_PACKED_STRUCT: {
+        s->backing = resolve_type(c, ast->b[n]);
+        resolve_fields(c, s, ast->a[n], false);
+        if (ty_is_error(t, s->backing)) break;
+        if (!ty_is_int(t, s->backing) || ty_is_signed(t, s->backing)) {
+            error_at(c, ast->b[n], DIAG_PACKED_WIDTH, "a packed struct's backing type must be unsigned, found %s",
+                     TN(c, s->backing, x));
+            break;
+        }
+        u32 offset = 0;
+        bool ok = true;
+        for (u32 i = 0; i < s->field_count; i++) {
+            Field *f = &s->fields[i];
+            if (ty_is_error(t, f->type)) { ok = false; continue; }
+            u32 w = type_bit_width(c, f->type);
+            TypeKind k = type_kind(t, f->type);
+            if (!w || (k != TY_INT && k != TY_BOOL && k != TY_ENUM && k != TY_PACKED)) {
+                error_at(c, f->node, DIAG_PACKED_WIDTH,
+                         "packed struct fields must be integers, bools, enums or packed structs, found %s",
+                         TN(c, f->type, x));
+                ok = false;
+                continue;
+            }
+            f->bit_offset = offset;
+            offset += w;
+        }
+        u32 want = ty_bits(t, s->backing);
+        if (ok && offset != want) {
+            error_at(c, n, DIAG_PACKED_WIDTH,
+                     "packed struct field widths add up to %u bits, but the backing type %s has %u; "
+                     "fix a width or add a padding field '_: u%u'",
+                     offset, TN(c, s->backing, x), want, offset < want ? want - offset : 0);
+        }
+    } break;
+    case N_ENUM: {
+        s->backing = resolve_type(c, ast->a[n]);
+        if (ty_is_error(t, s->backing)) break;
+        if (!ty_is_int(t, s->backing)) {
+            error_at(c, ast->a[n], DIAG_ENUM_VALUE, "an enum's backing type must be an integer, found %s",
+                     TN(c, s->backing, x));
+            break;
+        }
+        u32 list = ast->b[n];
+        u32 count = ast_list_count(ast, list);
+        s->values = arena_array(c->arena, EnumValue, count + 1);
+        s->value_count = 0;
+        i64 next = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 vn = ast_list_items(ast, list)[i];
+            EnumValue *ev = &s->values[s->value_count];
+            ev->name = node_str(c, vn);
+            if (ast->a[vn]) {
+                Val v = check_value(c, ast->a[vn], s->backing);
+                if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT) {
+                    if (!v_err(c, v)) error_at(c, ast->a[vn], DIAG_NOT_CONST, "enum values must be compile-time constants");
+                } else {
+                    next = v.cv.i;
+                }
+            }
+            ConstVal cv = { .kind = CV_INT, .i = next };
+            if (!const_fits(cv, ty_bits(t, s->backing), ty_is_signed(t, s->backing))) {
+                error_at(c, vn, DIAG_ENUM_VALUE, "value %lld of '%.*s' does not fit in the backing type %s",
+                         (long long)next, (int)ev->name.len, ev->name.ptr, TN(c, s->backing, x));
+            }
+            for (u32 j = 0; j < s->value_count; j++) {
+                if (str_eq(s->values[j].name, ev->name)) {
+                    error_at(c, vn, DIAG_DUPLICATE_DECL, "enum value '%.*s' is declared twice", (int)ev->name.len, ev->name.ptr);
+                }
+            }
+            ev->value = next++;
+            s->value_count++;
+        }
+    } break;
+    default:
+        break;
+    }
+}
+
+static void resolve_symbol(Checker *c, u32 sym) {
+    Symbol *s = c->syms[sym];
+    if (s->state == RES_DONE) return;
+    if (s->state == RES_ACTIVE) {
+        SavedCtx saved = ctx_enter(c, s->module, s->unit);
+        error_at(c, s->node, DIAG_RECURSIVE_DEF, "'%.*s' is defined in terms of itself", (int)s->name.len, s->name.ptr);
+        ctx_leave(c, saved);
+        if (s->kind == SYM_CONST || s->kind == SYM_GLOBAL) s->type = c->types.t_error;
+        return;
+    }
+    s->state = RES_ACTIVE;
+    SavedCtx saved = ctx_enter(c, s->module, s->unit);
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    u32 n = s->node;
+    switch ((SymKind)s->kind) {
+    case SYM_CONST: {
+        TypeId declared = ast->a[n] ? resolve_type(c, ast->a[n]) : 0;
+        Val v = check_value(c, ast->b[n], declared);
+        if (declared) v = coerce(c, v, declared, ast->b[n]);
+        s->type = v.type;
+        if (v.flags & VF_CONST) {
+            s->value = v.cv;
+        } else if (!v_err(c, v)) {
+            TypeKind k = type_kind(t, v.type);
+            if (k == TY_INT || k == TY_BOOL || k == TY_UNTYPED_INT || k == TY_ENUM) {
+                error_at(c, ast->b[n], DIAG_NOT_CONST, "the value of a const must be known at compile time");
+            }
+        }
+    } break;
+    case SYM_GLOBAL: {
+        TypeId declared = ast->a[n] ? resolve_type(c, ast->a[n]) : 0;
+        if (!ast->b[n]) {
+            error_at(c, n, DIAG_UNINITIALIZED, "a module variable must be initialized");
+            s->type = declared ? declared : t->t_error;
+            break;
+        }
+        Val v = check_value(c, ast->b[n], declared);
+        v = declared ? coerce(c, v, declared, ast->b[n]) : default_type(c, v, ast->b[n]);
+        s->type = v.type;
+    } break;
+    case SYM_FN: {
+        FnExtra fe = ast_fn(ast, n);
+        u32 count = ast_list_count(ast, fe.params);
+        bool generic = false;
+        for (u32 i = 0; i < count; i++) {
+            if (ast->flags[unwrap_attrs(ast, ast_list_items(ast, fe.params)[i])] & NF_COMPTIME) generic = true;
+        }
+        if (s->fn_kind == FK_KERNEL) resolve_kernel_attrs(c, s);
+        if (s->builtin) break;
+        if (generic) {
+            // The header: names and comptime flags only; types are resolved per instance.
+            s->is_generic = true;
+            s->sig.params = arena_array(c->arena, Param, count + 1);
+            s->sig.param_count = count;
+            for (u32 i = 0; i < count; i++) {
+                u32 pn = unwrap_attrs(ast, ast_list_items(ast, fe.params)[i]);
+                Param *p = &s->sig.params[i];
+                p->name = node_str(c, pn);
+                p->node = pn;
+                p->comptime = (ast->flags[pn] & NF_COMPTIME) != 0;
+                p->is_type = p->comptime && ast->kind[ast->a[pn]] == N_TYPE_TYPE;
+                p->type = p->is_type ? t->t_type : (p->comptime ? resolve_type(c, ast->a[pn]) : 0);
+            }
+        } else {
+            ctx_leave(c, saved);
+            resolve_fn_sig(c, sym, NULL, 0, &s->sig);
+            s->state = RES_DONE;
+            return;
+        }
+    } break;
+    case SYM_TYPE:
+        resolve_type_decl(c, s);
+        break;
+    default:
+        break;
+    }
+    ctx_leave(c, saved);
+    s->state = RES_DONE;
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+static void loop_enter(Checker *c, bool is_foreach) {
+    FnCtx *f = c->fn;
+    if (f->loop_depth < ARRAY_COUNT(f->loop_lanes_off)) {
+        f->loop_lanes_off[f->loop_depth] = false;
+        f->loop_is_foreach[f->loop_depth] = is_foreach;
+    }
+    f->loop_depth++;
+}
+
+static void loop_leave(Checker *c) { c->fn->loop_depth--; }
+
+static void declare_local(Checker *c, u32 node, Str name, u8 kind, TypeId type, Val init, u8 qual, bool mutable_) {
+    Local l = { .name = name, .type = type, .node = node, .kind = kind, .mutable_ = mutable_ };
+    if (qual && !in_spmd(c)) {
+        if (qual == 2) {
+            error_at(c, node, DIAG_VARYING_OUTSIDE, "'varying' locals need SPMD code (an spmd fn or kernel)");
+        }
+        qual = 0;
+    }
+    if (qual) {
+        l.explicit_q = 1;
+        l.varying = qual == 2;
+        if (qual == 1 && init.varying) {
+            error_at(c, node, DIAG_VARYING_TO_UNIFORM, "'%.*s' is declared uniform, but its initial value is varying",
+                     (int)name.len, name.ptr);
+        }
+    } else if (in_spmd(c)) {
+        l.varying = init.varying || unit_varying(c)[node];
+    }
+    if (!mutable_ && kind == LK_LET) {
+        if (init.varying == l.varying) l.pattern = init.pattern;
+        if (init.flags & VF_CONST) l.value = init.cv;
+    }
+    push_local(c, l, node);
+}
+
+static void assign_to(Checker *c, Val lhs, Val rhs, u32 lhs_node) {
+    if (v_err(c, lhs) || v_err(c, rhs)) return;
+    if (!(lhs.flags & VF_LVALUE)) {
+        error_at(c, lhs_node, DIAG_NOT_ASSIGNABLE, "cannot assign to this expression");
+        return;
+    }
+    if (lhs.flags & VF_CONST_MEM) {
+        error_at(c, lhs_node, DIAG_CONST_MEMORY, "cannot write through a read-only ([]const or *const) slice or pointer");
+        return;
+    }
+    if (!(lhs.flags & VF_MUTABLE)) {
+        if (lhs.local) {
+            Local *l = &c->locals[lhs.local - 1];
+            error_at(c, lhs_node, DIAG_IMMUTABLE, "'%.*s' is %s; declare it with 'var' to change it", (int)l->name.len,
+                     l->name.ptr, l->kind == LK_PARAM ? "a parameter" : l->kind == LK_LOOP ? "a loop variable" : "a 'let'");
+        } else {
+            error_at(c, lhs_node, DIAG_IMMUTABLE, "this value cannot be assigned");
+        }
+        return;
+    }
+    if (!in_spmd(c)) return;
+    if (lhs.local) {
+        Local *l = &c->locals[lhs.local - 1];
+        bool needs_varying = rhs.varying || in_vcf(c) || (lhs.varying && !l->varying);
+        if (needs_varying && !l->varying) {
+            if (l->explicit_q) {
+                if (rhs.varying) {
+                    error_at(c, lhs_node, DIAG_VARYING_TO_UNIFORM, "'%.*s' is declared uniform, but this value is varying",
+                             (int)l->name.len, l->name.ptr);
+                } else {
+                    error_at(c, lhs_node, DIAG_UNIFORM_UNDER_VCF,
+                             "'%.*s' is declared uniform, but it is assigned under varying control flow, where lanes may "
+                             "disagree; make it varying or test with if (any(...))", (int)l->name.len, l->name.ptr);
+                }
+            } else {
+                unit_varying(c)[l->node] = 1;
+                l->varying = 1;
+                c->fn->changed = true;
+            }
+        }
+    } else if ((lhs.flags & VF_MEMORY) && !lhs.varying && rhs.varying) {
+        error_at(c, lhs_node, DIAG_VARYING_TO_UNIFORM,
+                 "storing a varying value to a single address: every lane would write the same location; "
+                 "index it per lane, or reduce the value first");
+    }
+}
+
+static TypeId check_range(Checker *c, u32 range, bool *varying) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    Val lo = check_value(c, ast->a[range], 0);
+    Val hi = check_value(c, ast->b[range], 0);
+    *varying = lo.varying || hi.varying;
+    TypeId ty = unify(c, &lo, &hi, range, false);
+    if (ty_is_error(t, ty)) return ty;
+    if (ty_is_untyped(t, ty)) ty = default_type(c, v_rvalue(ty, false), range).type;
+    if (!ty_is_int(t, ty)) {
+        error_at(c, range, DIAG_TYPE_MISMATCH, "range bounds must be integers, found %s", TN(c, ty, x));
+        return t->t_error;
+    }
+    return ty;
+}
+
+static void check_condition(Checker *c, u32 n, Val *out) {
+    char x[96];
+    Val v = check_value(c, n, c->types.t_bool);
+    if (!v_err(c, v) && v.type != c->types.t_bool) {
+        error_at(c, n, DIAG_CONDITION_NOT_BOOL, "a condition must be a bool, found %s%s", TN(c, v.type, x),
+                 type_kind(&c->types, v.type) == TY_VECTOR ? " (use any(...), all(...) or select)" : "");
+    }
+    *out = v;
+}
+
+static bool always_returns(Checker *c, u32 n) {
+    Ast *ast = cur_ast(c);
+    if (!n) return false;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_RETURN: return true;
+    case N_ATTRS:  return always_returns(c, ast->b[n]);
+    case N_BLOCK: {
+        u32 count = ast_list_count(ast, ast->a[n]);
+        for (u32 i = 0; i < count; i++) if (always_returns(c, ast_list_items(ast, ast->a[n])[i])) return true;
+        return false;
+    }
+    case N_IF: return ast->c[n] && always_returns(c, ast->b[n]) && always_returns(c, ast->c[n]);
+    case N_SWITCH: {
+        u32 cases = ast->b[n];
+        u32 count = ast_list_count(ast, cases);
+        bool has_default = false;
+        for (u32 i = 0; i < count; i++) {
+            u32 cs = ast_list_items(ast, cases)[i];
+            if (ast->flags[cs] & NF_DEFAULT) has_default = true;
+            if (!always_returns(c, ast->b[cs])) return false;
+        }
+        return has_default && count > 0;
+    }
+    default: return false;
+    }
+}
+
+static void check_switch(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    Val v = check_value(c, ast->a[n], 0);
+    v = default_type(c, v, ast->a[n]);
+    bool ok_type = !v_err(c, v) && (ty_is_int(t, v.type) || type_kind(t, v.type) == TY_ENUM);
+    if (!v_err(c, v) && !ok_type) {
+        error_at(c, ast->a[n], DIAG_TYPE_MISMATCH, "switch needs an integer or enum, found %s", TN(c, v.type, x));
+    }
+    if (v.varying) c->fn->vcf++;
+    i64 seen[512];
+    u32 nseen = 0;
+    bool has_default = false;
+    u32 cases = ast->b[n];
+    u32 count = ast_list_count(ast, cases);
+    for (u32 i = 0; i < count; i++) {
+        u32 cs = ast_list_items(ast, cases)[i];
+        if (ast->flags[cs] & NF_DEFAULT) has_default = true;
+        u32 vals = ast->a[cs];
+        u32 nv = ast_list_count(ast, vals);
+        for (u32 j = 0; j < nv; j++) {
+            u32 e = ast_list_items(ast, vals)[j];
+            Val cv = check_value(c, e, ok_type ? v.type : 0);
+            if (v_err(c, cv) || !ok_type) continue;
+            cv = coerce(c, cv, v.type, e);
+            if (!(cv.flags & VF_CONST)) {
+                error_at(c, e, DIAG_NOT_CONST, "case values must be compile-time constants");
+                continue;
+            }
+            for (u32 k = 0; k < nseen; k++) {
+                if (seen[k] == cv.cv.i) error_at(c, e, DIAG_SWITCH_DUPLICATE, "this case value appears twice");
+            }
+            if (nseen < ARRAY_COUNT(seen)) seen[nseen++] = cv.cv.i;
+        }
+        check_block(c, ast->b[cs]);
+    }
+    if (ok_type && !has_default && type_kind(t, v.type) == TY_ENUM) {
+        Symbol *es = c->syms[type_get(t, v.type)->decl];
+        resolve_symbol(c, type_get(t, v.type)->decl);
+        for (u32 i = 0; i < es->value_count; i++) {
+            bool found = false;
+            for (u32 k = 0; k < nseen; k++) if (seen[k] == es->values[i].value) found = true;
+            if (!found) {
+                error_at(c, n, DIAG_SWITCH_EXHAUSTIVE, "switch does not handle %s.%.*s; add the case or a default",
+                         TN(c, v.type, x), (int)es->values[i].name.len, es->values[i].name.ptr);
+                break;
+            }
+        }
+    }
+    if (v.varying) c->fn->vcf--;
+}
+
+static void check_var_decl(Checker *c, u32 n, bool is_let) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    Str name = node_str(c, n);
+    bool shared = (ast->flags[n] & NF_GROUP_SHARED) != 0;
+    u8 qual = 0;
+    TypeId declared = ast->a[n] ? resolve_type_q(c, ast->a[n], &qual) : 0;
+    if (shared) {
+        if (!in_kernel(c)) error_at(c, n, DIAG_KERNEL_ONLY, "group_shared variables are only allowed inside kernels");
+        if (ast->b[n]) error_at(c, ast->b[n], DIAG_UNINITIALIZED, "group_shared variables cannot have an initializer");
+        if (!declared) { error_at(c, n, DIAG_UNINITIALIZED, "a group_shared variable needs a type"); declared = t->t_error; }
+        Local l = { .name = name, .type = declared, .node = n, .kind = LK_SHARED, .mutable_ = 1, .explicit_q = 1 };
+        push_local(c, l, n);
+        return;
+    }
+    Val init = v_rvalue(declared ? declared : t->t_error, false);
+    if (!ast->b[n]) {
+        error_at(c, n, DIAG_UNINITIALIZED, "'%.*s' must be initialized; write '= undefined' to leave it uninitialized",
+                 (int)name.len, name.ptr);
+    } else {
+        init = check_value(c, ast->b[n], declared);
+        init = declared ? coerce(c, init, declared, ast->b[n]) : default_type(c, init, ast->b[n]);
+    }
+    declare_local(c, n, name, is_let ? LK_LET : LK_VAR, declared ? declared : init.type, init, qual, !is_let);
+}
+
+static void check_stmt(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    FnCtx *f = c->fn;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_ERROR:
+        break;
+    case N_ATTRS:
+        check_stmt(c, ast->b[n]);
+        break;
+    case N_BLOCK:
+        check_block(c, n);
+        break;
+    case N_LET:
+        check_var_decl(c, n, true);
+        break;
+    case N_VAR:
+        check_var_decl(c, n, false);
+        break;
+    case N_CONST: {
+        Str name = node_str(c, n);
+        TypeId declared = ast->a[n] ? resolve_type(c, ast->a[n]) : 0;
+        Val v = check_value(c, ast->b[n], declared);
+        if (declared) v = coerce(c, v, declared, ast->b[n]);
+        if (!v_err(c, v) && !(v.flags & VF_CONST)) {
+            error_at(c, ast->b[n], DIAG_NOT_CONST, "the value of a const must be known at compile time");
+        }
+        Local l = { .name = name, .type = v.type, .node = n, .kind = LK_CONST, .value = v.cv };
+        push_local(c, l, n);
+    } break;
+    case N_LET_TUPLE: {
+        Val v = check_value(c, ast->b[n], 0);
+        u32 names = ast->a[n];
+        u32 count = ast_list_count(ast, names);
+        if (!v_err(c, v) && (type_kind(t, v.type) != TY_TUPLE || type_tuple_count(t, v.type) != count)) {
+            error_at(c, ast->b[n], DIAG_TYPE_MISMATCH, "cannot destructure %s into %u names", TN(c, v.type, x), count);
+            v = v_error(c);
+        }
+        for (u32 i = 0; i < count; i++) {
+            u32 nn = ast_list_items(ast, names)[i];
+            TypeId et = v_err(c, v) ? t->t_error : type_tuple_elem(t, v.type, i);
+            declare_local(c, nn, node_str(c, nn), LK_LET, et, v_rvalue(et, v.varying), 0, false);
+        }
+    } break;
+    case N_ASSIGN: {
+        Val lhs = check_expr(c, ast->a[n], 0);
+        TokenKind op = (TokenKind)cur_unit(c)->toks.kind[ast->token[n]];
+        Val rhs;
+        if (op == TOK_EQ) {
+            rhs = check_value(c, ast->b[n], v_err(c, lhs) ? 0 : lhs.type);
+            if (!v_err(c, lhs)) rhs = coerce(c, rhs, lhs.type, ast->b[n]);
+        } else {
+            static const struct { TokenKind assign, op; } map[] = {
+                { TOK_PLUS_EQ, TOK_PLUS }, { TOK_MINUS_EQ, TOK_MINUS }, { TOK_STAR_EQ, TOK_STAR },
+                { TOK_SLASH_EQ, TOK_SLASH }, { TOK_PERCENT_EQ, TOK_PERCENT }, { TOK_AMP_EQ, TOK_AMP },
+                { TOK_PIPE_EQ, TOK_PIPE }, { TOK_CARET_EQ, TOK_CARET }, { TOK_LSHIFT_EQ, TOK_LSHIFT },
+                { TOK_RSHIFT_EQ, TOK_RSHIFT },
+            };
+            TokenKind bin = TOK_PLUS;
+            for (u32 i = 0; i < ARRAY_COUNT(map); i++) if (map[i].assign == op) bin = map[i].op;
+            Val r = check_value(c, ast->b[n], v_err(c, lhs) ? 0 : lhs.type);
+            Val l = lhs;
+            l.flags &= (u16)~(VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_BITS | VF_BITFIELD | VF_CONST_MEM);
+            rhs = check_binary_vals(c, bin, l, r, n, lhs.type);
+            if (!v_err(c, lhs) && !v_err(c, rhs)) rhs = coerce(c, rhs, lhs.type, ast->b[n]);
+            rhs.varying = r.varying;
+        }
+        assign_to(c, lhs, rhs, ast->a[n]);
+    } break;
+    case N_EXPR_STMT: {
+        u32 e = ast->a[n];
+        Val v = check_expr(c, e, 0);
+        if (!v_err(c, v) && ast->kind[e] != N_CALL) {
+            error_at(c, e, DIAG_UNUSED_RESULT, "this expression's value is unused");
+        }
+    } break;
+    case N_IF: {
+        Val cond;
+        check_condition(c, ast->a[n], &cond);
+        if (cond.varying) f->vcf++;
+        check_block(c, ast->b[n]);
+        if (ast->c[n]) check_stmt(c, ast->c[n]);
+        if (cond.varying) f->vcf--;
+    } break;
+    case N_WHILE: {
+        Val cond;
+        check_condition(c, ast->a[n], &cond);
+        if (cond.varying) f->vcf++;
+        loop_enter(c, false);
+        check_block(c, ast->b[n]);
+        loop_leave(c);
+        if (cond.varying) f->vcf--;
+    } break;
+    case N_FOR: {
+        bool varying;
+        TypeId ty = check_range(c, ast->a[n], &varying);
+        if (ast->c[n]) {
+            Val step = check_value(c, ast->c[n], ty);
+            step = coerce(c, step, ty, ast->c[n]);
+            varying |= step.varying;
+        }
+        u32 mark = c->local_count;
+        declare_local(c, n, node_str(c, n), LK_LOOP, ty, v_rvalue(ty, varying), 0, false);
+        if (varying) f->vcf++;
+        loop_enter(c, false);
+        check_block(c, ast->b[n]);
+        loop_leave(c);
+        if (varying) f->vcf--;
+        c->local_count = mark;
+    } break;
+    case N_FOREACH: {
+        if (!in_spmd(c)) {
+            error_at(c, n, DIAG_VARYING_OUTSIDE, "foreach is only available in SPMD code; use for in a fn");
+        }
+        u32 mark = c->local_count;
+        u32 dims = ast->a[n];
+        u32 count = ast_list_count(ast, dims);
+        for (u32 i = 0; i < count; i++) {
+            u32 d = ast_list_items(ast, dims)[i];
+            bool varying;
+            TypeId ty = check_range(c, ast->a[d], &varying);
+            if (varying) {
+                error_at(c, ast->a[d], DIAG_VARYING_TO_UNIFORM, "foreach bounds must be uniform");
+            }
+            Local l = { .name = node_str(c, d), .type = ty, .node = d, .kind = LK_LOOP, .varying = in_spmd(c),
+                        .explicit_q = 1, .pattern = (u8)(i == 0 ? PAT_LINEAR : PAT_NONE) };
+            push_local(c, l, d);
+        }
+        loop_enter(c, true);
+        check_block(c, ast->b[n]);
+        loop_leave(c);
+        c->local_count = mark;
+    } break;
+    case N_SWITCH:
+        check_switch(c, n);
+        break;
+    case N_RETURN: {
+        u32 e = ast->a[n];
+        if (!f->ret || f->ret == t->t_void) {
+            if (e) {
+                check_expr(c, e, 0);
+                error_at(c, e, DIAG_TYPE_MISMATCH, "this function returns nothing, so 'return' takes no value");
+            }
+        } else if (!e) {
+            error_at(c, n, DIAG_TYPE_MISMATCH, "this function returns %s; 'return' needs a value", TN(c, f->ret, x));
+        } else {
+            Val v = check_value(c, e, f->ret);
+            v = coerce(c, v, f->ret, e);
+            if (in_spmd(c) && !f->ret_varying && !v_err(c, v)) {
+                if (v.varying) {
+                    error_at(c, e, DIAG_VARYING_TO_UNIFORM, "the return type is uniform, but this value is varying");
+                } else if (in_vcf(c) && f->kind == FK_SPMD) {
+                    error_at(c, n, DIAG_UNIFORM_UNDER_VCF,
+                             "returning a uniform value under varying control flow: lanes could return at different "
+                             "times; make the return type varying or branch with if (any(...))");
+                }
+            }
+        }
+        if (in_vcf(c)) f->lanes_off = true;
+    } break;
+    case N_BREAK: case N_CONTINUE: {
+        bool is_break = ast->kind[n] == N_BREAK;
+        if (!f->loop_depth) {
+            error_at(c, n, DIAG_NOT_IN_LOOP, "'%s' is only allowed inside a loop", is_break ? "break" : "continue");
+            break;
+        }
+        u32 d = f->loop_depth - 1;
+        if (is_break && d < ARRAY_COUNT(f->loop_is_foreach) && f->loop_is_foreach[d]) {
+            error_at(c, n, DIAG_BREAK_IN_FOREACH, "'break' is not allowed in foreach (every lane runs every "
+                     "iteration); use continue, or a for loop with a uniform condition");
+            break;
+        }
+        if (in_vcf(c) && d < ARRAY_COUNT(f->loop_lanes_off)) f->loop_lanes_off[d] = true;
+    } break;
+    case N_DEFER:
+        check_stmt(c, ast->a[n]);
+        break;
+    default:
+        error_at(c, n, DIAG_TYPE_MISMATCH, "expected a statement");
+        break;
+    }
+}
+
+static void check_block(Checker *c, u32 n) {
+    Ast *ast = cur_ast(c);
+    if (!n || ast->kind[n] != N_BLOCK) {
+        if (n) check_stmt(c, n);
+        return;
+    }
+    u32 mark = c->local_count;
+    u32 list = ast->a[n];
+    u32 count = ast_list_count(ast, list);
+    for (u32 i = 0; i < count; i++) check_stmt(c, ast_list_items(ast, list)[i]);
+    c->local_count = mark;
+}
+
+// ---------------------------------------------------------------------------
+// Function bodies
+
+static void check_fn_body(Checker *c, u32 sym, u32 instance) {
+    Symbol *s = c->syms[sym];
+    Instance *inst = instance ? c->instances[instance - 1] : NULL;
+    FnSig sig = inst ? inst->sig : s->sig;
+
+    SavedCtx saved = ctx_enter(c, s->module, s->unit);
+    Ast *ast = cur_ast(c);
+    u32 body = s->kind == SYM_TEST ? ast->a[s->node] : ast_fn(ast, s->node).body;
+    if (!body) { ctx_leave(c, saved); return; }
+
+    FnCtx fc;
+    c->fn = &fc;
+    for (u32 iter = 0; iter < 64; iter++) {
+        u32 diag_mark = c->diags->count, error_mark = c->diags->error_count;
+        memset(&fc, 0, sizeof fc);
+        fc.sym = sym;
+        fc.instance = instance;
+        fc.kind = s->kind == SYM_TEST ? FK_FN : s->fn_kind;
+        fc.is_test = s->kind == SYM_TEST;
+        fc.grid_dims = s->grid_dims;
+        fc.ret = sig.ret;
+        fc.ret_varying = sig.ret_varying;
+        c->local_count = c->scope_base;
+
+        if (inst) push_bindings(c, inst->bindings, inst->binding_count);
+        for (u32 i = 0; i < sig.param_count; i++) {
+            Param *p = &sig.params[i];
+            if (p->comptime) continue;
+            Local l = { .name = p->name, .type = p->type, .node = p->node, .kind = LK_PARAM,
+                        .varying = p->varying, .explicit_q = 1 };
+            push_local(c, l, p->node);
+        }
+        check_block(c, body);
+
+        if (sig.ret && sig.ret != c->types.t_void && !always_returns(c, body)) {
+            error_at(c, s->node, DIAG_MISSING_RETURN, "'%.*s' can reach its end without returning a value",
+                     (int)s->name.len, s->name.ptr);
+        }
+        if (!fc.changed) break;
+        // Uniformity inference made a local varying: diagnostics from this
+        // pass may be wrong, so drop them and check the body again.
+        c->diags->count = diag_mark;
+        c->diags->error_count = error_mark;
+    }
+    ctx_leave(c, saved);
+}
+
+// ---------------------------------------------------------------------------
+// Program
+
+// SPMD code cannot recurse: its stack size must be known statically. Finds
+// every cycle in the call graph with Tarjan's strongly connected components,
+// in time linear in the number of functions and calls.
+static void check_recursion(Checker *c) {
+    u32 n = c->sym_count, ne = c->edge_count / 2;
+    if (!ne) return;
+    u32 *start = arena_array(c->arena, u32, n + 2);       // CSR adjacency
+    u32 *adj = arena_array(c->arena, u32, ne + 1);
+    for (u32 e = 0; e < ne; e++) start[c->edges[2 * e] + 1]++;
+    for (u32 v = 0; v < n; v++) start[v + 1] += start[v];
+    u32 *fill = arena_array(c->arena, u32, n + 1);
+    memcpy(fill, start, sizeof(u32) * n);
+    bool *self_loop = arena_array(c->arena, bool, n + 1);
+    for (u32 e = 0; e < ne; e++) {
+        u32 from = c->edges[2 * e], to = c->edges[2 * e + 1];
+        adj[fill[from]++] = to;
+        if (from == to) self_loop[from] = true;
+    }
+
+    u32 *index = arena_array(c->arena, u32, n + 1);       // 0 = unvisited, else dfs index + 1
+    u32 *low = arena_array(c->arena, u32, n + 1);
+    bool *on_stack = arena_array(c->arena, bool, n + 1);
+    u32 *stack = arena_array(c->arena, u32, n + 1);
+    u32 *call_v = arena_array(c->arena, u32, n + 1);      // explicit DFS: vertex and next edge
+    u32 *call_e = arena_array(c->arena, u32, n + 1);
+    u32 next_index = 1, sp = 0;
+
+    for (u32 root = 0; root < n; root++) {
+        if (index[root] || start[root] == start[root + 1]) continue;
+        u32 depth = 0;
+        call_v[0] = root;
+        call_e[0] = start[root];
+        index[root] = low[root] = next_index++;
+        stack[sp++] = root;
+        on_stack[root] = true;
+        while (depth != UINT32_MAX) {
+            u32 v = call_v[depth];
+            if (call_e[depth] < start[v + 1]) {
+                u32 w = adj[call_e[depth]++];
+                if (!index[w]) {
+                    index[w] = low[w] = next_index++;
+                    stack[sp++] = w;
+                    on_stack[w] = true;
+                    depth++;
+                    call_v[depth] = w;
+                    call_e[depth] = start[w];
+                } else if (on_stack[w] && index[w] < low[v]) {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            if (low[v] == index[v]) {
+                u32 first = sp;
+                do { first--; } while (stack[first] != v);
+                bool cyclic = sp - first > 1 || self_loop[v];
+                for (u32 i = first; i < sp; i++) {
+                    u32 m = stack[i];
+                    on_stack[m] = false;
+                    Symbol *sym = c->syms[m];
+                    if (!cyclic || sym->kind != SYM_FN || sym->fn_kind == FK_FN) continue;
+                    SavedCtx saved = ctx_enter(c, sym->module, sym->unit);
+                    error_at(c, sym->node, DIAG_SPMD_RECURSION,
+                             "'%.*s' is recursive; SPMD code cannot recurse (its stack size must be static); use a "
+                             "loop with an explicit stack array", (int)sym->name.len, sym->name.ptr);
+                    ctx_leave(c, saved);
+                }
+                sp = first;
+            }
+            depth = depth ? depth - 1 : UINT32_MAX;
+            if (depth != UINT32_MAX && low[v] < low[call_v[depth]]) low[call_v[depth]] = low[v];
+        }
+    }
+}
+
+static void check_program(Checker *c) {
+    u32 module_count = c->module_count;
+    for (u32 m = 0; m < module_count; m++) {
+        Module *mod = c->modules[m];
+        if (mod->broken) continue;
+        for (u32 i = 0; i < mod->sym_count; i++) resolve_symbol(c, mod->syms[i]);
+    }
+    for (u32 m = 0; m < module_count; m++) {
+        Module *mod = c->modules[m];
+        if (mod->broken) continue;
+        for (u32 i = 0; i < mod->sym_count; i++) {
+            Symbol *s = c->syms[mod->syms[i]];
+            if (s->kind == SYM_TEST) check_fn_body(c, mod->syms[i], 0);
+            else if (s->kind == SYM_FN && !s->is_generic && !s->builtin && !s->is_extern) check_fn_body(c, mod->syms[i], 0);
+        }
+    }
+    for (u32 j = 0; j < c->job_count; j++) check_fn_body(c, c->jobs[j].sym, c->jobs[j].instance);
+    check_recursion(c);
+}
+
+static void checker_init(Checker *c, Arena *arena, Diags *diags) {
+    memset(c, 0, sizeof(*c));
+    c->arena = arena;
+    c->diags = diags;
+    types_init(&c->types, arena);
+
+    const char *env = getenv("LANE_STD");
+    if (env && *env) {
+        snprintf(c->std_root, sizeof c->std_root, "%s", env);
+        return;
+    }
+    // <root>\bin\lane.exe -> <root>\std
+    char exe[1024];
+    DWORD len = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (len == 0 || len >= sizeof exe) { snprintf(c->std_root, sizeof c->std_root, "std"); return; }
+    char *slash = strrchr(exe, '\\');
+    if (slash) *slash = 0;
+    slash = strrchr(exe, '\\');
+    if (slash) *slash = 0;
+    snprintf(c->std_root, sizeof c->std_root, "%s\\std", exe);
+}
+
+// Loads a root module (a directory, or one file) and everything it imports.
+static bool checker_add_root(Checker *c, const char *path) {
+    u32 m = load_module(c, path, path);
+    if (m == UINT32_MAX) return false;
+    if (c->modules[m]->state == MOD_NEW) collect_module(c, m);
+    return true;
+}

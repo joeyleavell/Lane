@@ -1,0 +1,1809 @@
+// check_expr.c: expression checking, conversions and builtins.
+
+typedef struct Val {
+    TypeId   type;
+    u8       varying;
+    u8       pattern;      // PAT_*: how a varying integer relates to the lane index
+    u16      flags;        // VF_*
+    u32      local;        // lvalues rooted in a local: local index + 1
+    u32      ref;          // VF_FN: symbol, VF_MODULE: module, VF_BUILTIN: builtin id
+    ConstVal cv;
+} Val;
+
+enum {
+    VF_CONST     = 1 << 0,   // cv holds a compile-time value
+    VF_LVALUE    = 1 << 1,
+    VF_MUTABLE   = 1 << 2,   // lvalue may be assigned
+    VF_MEMORY    = 1 << 3,   // lvalue is in memory (slice, pointer, global, group_shared)
+    VF_TYPE      = 1 << 4,   // the expression names a type
+    VF_BITS      = 1 << 5,   // x.bits view
+    VF_MODULE    = 1 << 6,
+    VF_FN        = 1 << 7,
+    VF_BUILTIN   = 1 << 8,
+    VF_UNDEF     = 1 << 9,
+    VF_CONST_MEM = 1 << 10,  // lvalue is read-only memory ([]const T, *const T)
+    VF_BITFIELD  = 1 << 11,  // lvalue is a bit range or packed field: assignable, no address
+};
+
+static Val check_expr(Checker *c, u32 n, TypeId want);
+static TypeId resolve_type_q(Checker *c, u32 n, u8 *qual);
+static TypeId resolve_type(Checker *c, u32 n);
+static void resolve_symbol(Checker *c, u32 sym);
+static void record_call(Checker *c, u32 callee);
+static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args);
+
+static Val v_error(Checker *c) { return (Val){ .type = c->types.t_error }; }
+static bool v_err(Checker *c, Val v) { return ty_is_error(&c->types, v.type); }
+static Val v_rvalue(TypeId t, bool varying) { return (Val){ .type = t, .varying = varying }; }
+
+// ---------------------------------------------------------------------------
+// Builtins
+
+enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4 };
+
+#define LANE_BUILTINS(X) \
+    X(LEN, "len", 0) X(SELECT, "select", 0) \
+    X(ANY, "any", BF_SPMD) X(ALL, "all", BF_SPMD) X(NONE, "none", BF_SPMD) X(BALLOT, "ballot", BF_SPMD) \
+    X(REDUCE_ADD, "reduce_add", BF_SPMD) X(REDUCE_MIN, "reduce_min", BF_SPMD) \
+    X(REDUCE_MAX, "reduce_max", BF_SPMD) X(REDUCE_AND, "reduce_and", BF_SPMD) \
+    X(REDUCE_OR, "reduce_or", BF_SPMD) X(PREFIX_ADD, "prefix_add", BF_SPMD) \
+    X(BROADCAST_FIRST, "broadcast_first", BF_SPMD) X(EXTRACT, "extract", BF_SPMD) \
+    X(SHUFFLE, "shuffle", BF_SPMD) X(ROTATE, "rotate", BF_SPMD) \
+    X(ACTIVE_COUNT, "active_count", BF_SPMD) X(FIRST_ACTIVE, "first_active", BF_SPMD) \
+    X(GATHER, "gather", BF_SPMD) X(SCATTER, "scatter", BF_SPMD) \
+    X(POPCOUNT, "popcount", 0) X(CLZ, "clz", 0) X(CTZ, "ctz", 0) X(BIT_REVERSE, "bit_reverse", 0) \
+    X(BYTE_SWAP, "byte_swap", 0) X(ROTL, "rotl", 0) X(ROTR, "rotr", 0) \
+    X(FMA, "fma", 0) X(ABS, "abs", 0) X(SQRT, "sqrt", 0) X(MIN, "min", 0) X(MAX, "max", 0) \
+    X(CLAMP, "clamp", 0) X(DOT, "dot", 0) X(CROSS, "cross", 0) X(LENGTH, "length", 0) \
+    X(NORMALIZE, "normalize", 0) X(FLOOR, "floor", 0) X(CEIL, "ceil", 0) X(ROUND, "round", 0) \
+    X(SIN, "sin", 0) X(COS, "cos", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
+    X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
+    X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
+    X(EXPECT, "expect", 0) X(STATIC_ASSERT, "static_assert", 0) \
+    X(GROUP_BARRIER, "group_barrier", BF_KERNEL) \
+    X(SAMPLE_LOD, "sample_lod", 0) X(LOAD, "load", 0) X(STORE, "store", 0) \
+    X(CPU_DISPATCH, "cpu.dispatch", BF_ATTR) X(GPU_RUN, "gpu.run", BF_ATTR) \
+    X(GPU_COMPUTE_PASS, "gpu.compute_pass", BF_ATTR) X(GPU_READS, "gpu.reads", BF_ATTR) \
+    X(GPU_WRITES, "gpu.writes", BF_ATTR)
+
+enum {
+    B_INVALID,
+#define X(id, name, flags) B_##id,
+    LANE_BUILTINS(X)
+#undef X
+    B_COUNT
+};
+
+static const struct { const char *name; u8 flags; } builtin_info[B_COUNT] = {
+    [B_INVALID] = { "", 0 },
+#define X(id, name, flags) [B_##id] = { name, flags },
+    LANE_BUILTINS(X)
+#undef X
+};
+
+static u16 builtin_lookup(Str name, bool qualified) {
+    for (u16 i = 1; i < B_COUNT; i++) {
+        bool attr = (builtin_info[i].flags & BF_ATTR) != 0;
+        if (attr != qualified) continue;
+        if (str_eq(name, (Str){ builtin_info[i].name, (i64)strlen(builtin_info[i].name) })) return i;
+    }
+    return 0;
+}
+static u16 builtin_by_qualified_name(Str name) { return builtin_lookup(name, true); }
+
+// ---------------------------------------------------------------------------
+// Literals
+
+static ConstVal parse_int_literal(Checker *c, u32 n, bool *overflow) {
+    Str s = node_str(c, n);
+    u64 base = 10, v = 0;
+    i64 i = 0;
+    if (s.len > 2 && s.ptr[0] == '0') {
+        char p = s.ptr[1];
+        if (p == 'x' || p == 'X') { base = 16; i = 2; }
+        else if (p == 'b' || p == 'B') { base = 2; i = 2; }
+        else if (p == 'o' || p == 'O') { base = 8; i = 2; }
+    }
+    *overflow = false;
+    for (; i < s.len; i++) {
+        char ch = s.ptr[i];
+        if (ch == '_') continue;
+        u64 d = (ch >= '0' && ch <= '9') ? (u64)(ch - '0') : (ch >= 'a' && ch <= 'f') ? (u64)(ch - 'a' + 10)
+              : (ch >= 'A' && ch <= 'F') ? (u64)(ch - 'A' + 10) : 99;
+        if (d >= base) break;   // malformed literals were already reported by the lexer
+        if (v > (UINT64_MAX - d) / base) { *overflow = true; break; }
+        v = v * base + d;
+    }
+    return (ConstVal){ .kind = CV_INT, .i = (i64)v, .big = v > (u64)INT64_MAX };
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+
+static bool v_is_value(Checker *c, Val v, u32 n) {
+    if (v.flags & VF_TYPE) { error_at(c, n, DIAG_TYPE_MISMATCH, "a type is not a value here"); return false; }
+    if (v.flags & VF_MODULE) { error_at(c, n, DIAG_TYPE_MISMATCH, "a module is not a value"); return false; }
+    if (v.flags & VF_BUILTIN) { error_at(c, n, DIAG_TYPE_MISMATCH, "builtin '%s' must be called", builtin_info[v.ref].name); return false; }
+    if (v.flags & VF_FN) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "a function can only be passed to cpu.dispatch, gpu.run or gpu.compute_pass");
+        return false;
+    }
+    if (v.type == c->types.t_void) { error_at(c, n, DIAG_TYPE_MISMATCH, "this call returns no value"); return false; }
+    return true;
+}
+
+// Implicit conversion of `v` to `to` (spec §5.3). Reports and still returns a
+// value of type `to`, so one mistake produces one diagnostic.
+static Val coerce(Checker *c, Val v, TypeId to, u32 n) {
+    Types *t = &c->types;
+    if (!to) return v;
+    if (ty_is_error(t, to) || v_err(c, v)) { v.type = t->t_error; return v; }
+    if (v.flags & VF_UNDEF) { v.type = to; return v; }
+    if (!v_is_value(c, v, n)) return v_error(c);
+    v.flags &= (u16)~(VF_BITS);
+    if (v.type == to) return v;
+
+    char a[96], b[96];
+    TypeKind fk = type_kind(t, v.type), tk = type_kind(t, to);
+    if (fk == TY_UNTYPED_INT && tk == TY_INT) {
+        if (v.cv.kind == CV_INT && !const_fits(v.cv, ty_bits(t, to), ty_is_signed(t, to))) {
+            char num[32];
+            const_print(v.cv, num, sizeof num);
+            error_at(c, n, DIAG_DOES_NOT_FIT, "value %s does not fit in %s", num, TN(c, to, b));
+        }
+        v.type = to;
+        return v;
+    }
+    if (fk == TY_UNTYPED_INT && tk == TY_FLOAT) { v.type = to; v.cv.kind = CV_NONE; v.flags &= (u16)~VF_CONST; return v; }
+    if (fk == TY_UNTYPED_FLOAT && tk == TY_FLOAT) { v.type = to; return v; }
+    if (fk == TY_INT && tk == TY_INT) {
+        if (int_widens_to(t, v.type, to)) {
+            if (v.cv.kind == CV_INT) v.cv.i = const_wrap(v.cv.i, ty_bits(t, to), ty_is_signed(t, to));
+            v.type = to;
+            return v;
+        }
+        if (ty_bits(t, v.type) == ty_bits(t, to)) {
+            error_at(c, n, DIAG_DOES_NOT_FIT, "%s does not convert implicitly to %s (the sign differs); use bitcast(%s, x)",
+                     TN(c, v.type, a), TN(c, to, b), b);
+        } else {
+            error_at(c, n, DIAG_DOES_NOT_FIT,
+                     "%s does not fit in %s; narrow explicitly with trunc(%s, x) or sat(%s, x)",
+                     TN(c, v.type, a), TN(c, to, b), b, b);
+        }
+        v.type = to;
+        return v;
+    }
+    if ((fk == TY_PTR || fk == TY_SLICE) && fk == tk && type_get(t, v.type)->elem == type_get(t, to)->elem &&
+        (type_get(t, to)->flags & TF_CONST)) {
+        v.type = to;
+        return v;
+    }
+    error_at(c, n, DIAG_TYPE_MISMATCH, "expected %s, found %s", TN(c, to, b), TN(c, v.type, a));
+    v.type = to;
+    return v;
+}
+
+// Gives an untyped literal its default type: integers become i32, floats f32.
+static Val default_type(Checker *c, Val v, u32 n) {
+    TypeKind k = type_kind(&c->types, v.type);
+    if (k == TY_UNTYPED_INT) return coerce(c, v, c->types.t_i32, n);
+    if (k == TY_UNTYPED_FLOAT) return coerce(c, v, c->types.t_f32, n);
+    return v;
+}
+
+static Val check_value(Checker *c, u32 n, TypeId want) {
+    Val v = check_expr(c, n, want);
+    if (v_err(c, v)) return v;
+    if (v.flags & VF_UNDEF) return v;
+    if (!v_is_value(c, v, n)) return v_error(c);
+    return v;
+}
+
+static void require_uniform(Checker *c, Val v, u32 n, const char *what) {
+    if (v.varying && !v_err(c, v)) {
+        error_at(c, n, DIAG_VARYING_TO_UNIFORM,
+                 "%s must be uniform, but this value is varying; reduce it first (reduce_*, broadcast_first, extract)",
+                 what);
+    }
+}
+
+// Both operands to one type, broadcasting scalars into vectors where allowed.
+static TypeId unify(Checker *c, Val *a, Val *b, u32 n, bool broadcast) {
+    Types *t = &c->types;
+    if (v_err(c, *a) || v_err(c, *b)) return t->t_error;
+    if (a->type == b->type) return a->type;
+    bool ua = ty_is_untyped(t, a->type), ub = ty_is_untyped(t, b->type);
+    if (ua && ub) {
+        TypeId r = (type_kind(t, a->type) == TY_UNTYPED_FLOAT || type_kind(t, b->type) == TY_UNTYPED_FLOAT)
+                       ? t->t_untyped_float : t->t_untyped_int;
+        if (r == t->t_untyped_float) { a->cv.kind = b->cv.kind = CV_NONE; a->type = b->type = r; }
+        return r;
+    }
+    if (ua || ub) {
+        Val *lit = ua ? a : b, *typed = ua ? b : a;
+        TypeId target = ty_scalar(t, typed->type);
+        if (ty_is_numeric_scalar(t, target) && !(type_kind(t, lit->type) == TY_UNTYPED_FLOAT && ty_is_int(t, target))) {
+            *lit = coerce(c, *lit, target, n);
+            if (lit->type == typed->type) return typed->type;
+            return typed->type;   // scalar literal broadcast into a vector or matrix
+        }
+    }
+    TypeId ta = a->type, tb = b->type;
+    if (broadcast) {
+        TypeKind ka = type_kind(t, ta), kb = type_kind(t, tb);
+        if ((ka == TY_VECTOR || ka == TY_MATRIX) && type_get(t, ta)->elem == tb) return ta;
+        if ((kb == TY_VECTOR || kb == TY_MATRIX) && type_get(t, tb)->elem == ta) return tb;
+    }
+    if (ty_is_int(t, ta) && ty_is_int(t, tb)) {
+        if (int_widens_to(t, ta, tb)) { a->type = tb; return tb; }
+        if (int_widens_to(t, tb, ta)) { b->type = ta; return ta; }
+    }
+    char x[96], y[96];
+    error_at(c, n, DIAG_MIXED_OPERANDS, "mixed operand types %s and %s; convert one side explicitly",
+             TN(c, ta, x), TN(c, tb, y));
+    return t->t_error;
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+
+static i64 fold_int(Checker *c, TokenKind op, i64 x, i64 y, TypeId ty, bool *ok) {
+    Types *t = &c->types;
+    bool untyped = type_kind(t, ty) == TY_UNTYPED_INT;
+    u32 bits = untyped ? 64 : ty_bits(t, ty);
+    bool sgn = untyped ? true : ty_is_signed(t, ty);
+    u64 ux = (u64)x, uy = (u64)y;
+    i64 r = 0;
+    *ok = true;
+    switch (op) {
+    case TOK_PLUS:    r = (i64)(ux + uy); break;
+    case TOK_MINUS:   r = (i64)(ux - uy); break;
+    case TOK_STAR:    r = (i64)(ux * uy); break;
+    case TOK_SLASH:   r = y == 0 ? 0 : sgn ? (x == INT64_MIN && y == -1 ? x : x / y) : (i64)(ux / uy); break;
+    case TOK_PERCENT: r = y == 0 ? x : sgn ? (y == -1 ? 0 : x % y) : (i64)(ux % uy); break;
+    case TOK_AMP:     r = x & y; break;
+    case TOK_PIPE:    r = x | y; break;
+    case TOK_CARET:   r = x ^ y; break;
+    case TOK_LSHIFT:  r = uy >= bits ? 0 : (i64)(ux << uy); break;
+    case TOK_RSHIFT:
+        if (sgn) r = uy >= bits ? (x < 0 ? -1 : 0) : x >> uy;
+        else r = uy >= bits ? 0 : (i64)(ux >> uy);
+        break;
+    default: *ok = false; return 0;
+    }
+    return untyped ? r : const_wrap(r, bits, sgn);
+}
+
+static bool fold_compare(Checker *c, TokenKind op, i64 x, i64 y, TypeId ty) {
+    bool sgn = type_kind(&c->types, ty) == TY_UNTYPED_INT || ty_is_signed(&c->types, ty);
+    int cmp = sgn ? (x < y ? -1 : x > y) : ((u64)x < (u64)y ? -1 : (u64)x > (u64)y);
+    switch (op) {
+    case TOK_EQ_EQ:  return cmp == 0;
+    case TOK_NOT_EQ: return cmp != 0;
+    case TOK_LT:     return cmp < 0;
+    case TOK_LT_EQ:  return cmp <= 0;
+    case TOK_GT:     return cmp > 0;
+    default:         return cmp >= 0;
+    }
+}
+
+static TypeId bool_like(Checker *c, TypeId operand) {
+    Types *t = &c->types;
+    if (type_kind(t, operand) == TY_VECTOR) return type_vector(t, t->t_bool, (u32)type_get(t, operand)->count);
+    return t->t_bool;
+}
+
+static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, TypeId want) {
+    Types *t = &c->types;
+    char x[96], y[96];
+    const char *op_text = token_kind_names[op];
+    if (v_err(c, a) || v_err(c, b)) return v_error(c);
+    bool varying = a.varying || b.varying;
+    Val r = v_rvalue(t->t_error, varying);
+
+    switch (op) {
+    case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_PERCENT:
+    case TOK_SAT_ADD: case TOK_SAT_SUB: case TOK_SAT_MUL: {
+        TypeKind ka = type_kind(t, a.type), kb = type_kind(t, b.type);
+        bool linalg = op == TOK_STAR && ((ka == TY_MATRIX && (kb == TY_MATRIX || kb == TY_VECTOR)) ||
+                                         (ka == TY_VECTOR && kb == TY_MATRIX));
+        if (linalg) {
+            const Type ta = *type_get(t, a.type), tb = *type_get(t, b.type);
+            if (ka == TY_MATRIX && kb == TY_MATRIX && ta.elem == tb.elem && ta.count == tb.bits) {
+                r.type = type_matrix(t, ta.elem, (u32)tb.count, ta.bits);
+                return r;
+            }
+            if (ka == TY_MATRIX && kb == TY_VECTOR && ta.elem == tb.elem && ta.count == tb.count) {
+                r.type = type_vector(t, ta.elem, ta.bits);
+                return r;
+            }
+            if (ka == TY_VECTOR && kb == TY_MATRIX && ta.elem == tb.elem && ta.count == tb.bits) {
+                r.type = type_vector(t, ta.elem, (u32)tb.count);
+                return r;
+            }
+            error_at(c, n, DIAG_MIXED_OPERANDS, "cannot multiply %s by %s: the dimensions do not match",
+                     TN(c, a.type, x), TN(c, b.type, y));
+            return v_error(c);
+        }
+        TypeId ty = unify(c, &a, &b, n, true);
+        if (ty_is_error(t, ty)) return v_error(c);
+        bool sat = op == TOK_SAT_ADD || op == TOK_SAT_SUB || op == TOK_SAT_MUL;
+        if (sat ? !ty_is_int_like(t, ty) : !ty_is_numeric(t, ty)) {
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs %s, found %s", op_text,
+                     sat ? "integers" : "numbers", TN(c, ty, x));
+            return v_error(c);
+        }
+        r.type = ty;
+        if ((a.flags & b.flags & VF_CONST) && a.cv.kind == CV_INT && b.cv.kind == CV_INT && !sat) {
+            bool ok;
+            r.cv = (ConstVal){ .kind = CV_INT, .i = fold_int(c, op, a.cv.i, b.cv.i, ty, &ok) };
+            if (ok) r.flags |= VF_CONST;
+        }
+        if (op == TOK_PLUS && varying) {
+            if ((a.pattern == PAT_LINEAR && !b.varying) || (b.pattern == PAT_LINEAR && !a.varying)) r.pattern = PAT_LINEAR;
+        } else if (op == TOK_MINUS && a.pattern == PAT_LINEAR && !b.varying) {
+            r.pattern = PAT_LINEAR;
+        }
+        return r;
+    }
+    case TOK_AMP: case TOK_PIPE: case TOK_CARET: {
+        TypeId ty = unify(c, &a, &b, n, true);
+        if (ty_is_error(t, ty)) return v_error(c);
+        if (!ty_is_int_like(t, ty) && !ty_is_bool_like(t, ty)) {
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs integers or bools, found %s", op_text, TN(c, ty, x));
+            return v_error(c);
+        }
+        r.type = ty;
+        if ((a.flags & b.flags & VF_CONST) && a.cv.kind == b.cv.kind && a.cv.kind != CV_NONE) {
+            bool ok;
+            r.cv = (ConstVal){ .kind = a.cv.kind, .i = fold_int(c, op, a.cv.i, b.cv.i, ty, &ok) };
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    case TOK_LSHIFT: case TOK_RSHIFT: {
+        if (!ty_is_int_like(t, a.type) || !ty_is_int_like(t, b.type)) {
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs integers, found %s and %s", op_text,
+                     TN(c, a.type, x), TN(c, b.type, y));
+            return v_error(c);
+        }
+        if (ty_is_untyped(t, a.type) && !(a.flags & b.flags & VF_CONST)) {
+            a = (want && ty_is_int(t, want)) ? coerce(c, a, want, n) : default_type(c, a, n);
+        }
+        if (ty_is_untyped(t, b.type) && !ty_is_untyped(t, a.type)) b = coerce(c, b, t->t_u32, n);
+        r.type = a.type;
+        if ((a.flags & b.flags & VF_CONST) && a.cv.kind == CV_INT && b.cv.kind == CV_INT) {
+            bool ok;
+            r.cv = (ConstVal){ .kind = CV_INT, .i = fold_int(c, op, a.cv.i, b.cv.i, a.type, &ok) };
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    case TOK_EQ_EQ: case TOK_NOT_EQ: case TOK_LT: case TOK_LT_EQ: case TOK_GT: case TOK_GT_EQ: {
+        bool ordered = op != TOK_EQ_EQ && op != TOK_NOT_EQ;
+        TypeId ty = unify(c, &a, &b, n, true);
+        if (ty_is_error(t, ty)) return v_error(c);
+        TypeKind k = type_kind(t, ty_scalar(t, ty));
+        bool ok = ty_is_numeric(t, ty) ||
+                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR));
+        if (!ok) {
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s", op_text, TN(c, ty, x));
+            return v_error(c);
+        }
+        r.type = bool_like(c, ty);
+        if ((a.flags & b.flags & VF_CONST) && a.cv.kind != CV_NONE && a.cv.kind == b.cv.kind) {
+            r.cv = (ConstVal){ .kind = CV_BOOL, .i = fold_compare(c, op, a.cv.i, b.cv.i, ty) };
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    case TOK_AND_AND: case TOK_OR_OR: {
+        if (type_kind(t, a.type) != TY_BOOL || type_kind(t, b.type) != TY_BOOL) {
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs bools, found %s and %s", op_text,
+                     TN(c, a.type, x), TN(c, b.type, y));
+            return v_error(c);
+        }
+        r.type = t->t_bool;
+        if ((a.flags & b.flags & VF_CONST) && a.cv.kind == CV_BOOL && b.cv.kind == CV_BOOL) {
+            r.cv = (ConstVal){ .kind = CV_BOOL, .i = op == TOK_AND_AND ? (a.cv.i && b.cv.i) : (a.cv.i || b.cv.i) };
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    default:
+        error_at(c, n, DIAG_BAD_OPERATOR, "unexpected operator '%s'", op_text);
+        return v_error(c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+static Val val_of_symbol(Checker *c, u32 sym, u32 n) {
+    Symbol *s = c->syms[sym];
+    resolve_symbol(c, sym);
+    switch ((SymKind)s->kind) {
+    case SYM_CONST: {
+        Val v = v_rvalue(s->type, false);
+        if (s->value.kind != CV_NONE) { v.cv = s->value; v.flags |= VF_CONST; }
+        return v;
+    }
+    case SYM_GLOBAL: {
+        Val v = v_rvalue(s->type, false);
+        v.flags |= VF_LVALUE | VF_MUTABLE | VF_MEMORY;
+        return v;
+    }
+    case SYM_FN: {
+        Val v = v_rvalue(type_fn(&c->types, sym), false);
+        v.flags |= VF_FN;
+        v.ref = sym;
+        return v;
+    }
+    case SYM_TYPE: {
+        Val v = v_rvalue(s->type, false);
+        v.flags |= VF_TYPE;
+        return v;
+    }
+    case SYM_IMPORT: {
+        Val v = v_rvalue(type_module(&c->types, s->import_module), false);
+        v.flags |= VF_MODULE;
+        v.ref = s->import_module;
+        return v;
+    }
+    default:
+        (void)n;
+        return v_error(c);
+    }
+}
+
+static bool spmd_only(Checker *c, u32 n, const char *name) {
+    if (in_spmd(c)) return true;
+    error_at(c, n, DIAG_VARYING_OUTSIDE, "'%s' is only available in 'spmd fn' and 'kernel' code", name);
+    return false;
+}
+
+static bool kernel_only(Checker *c, u32 n, const char *name) {
+    if (in_kernel(c)) return true;
+    error_at(c, n, DIAG_KERNEL_ONLY, "'%s' is only available inside a kernel", name);
+    return false;
+}
+
+static Val check_ident(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Str name = node_str(c, n);
+
+    i64 li = find_local(c, name);
+    if (li >= 0) {
+        Local *l = &c->locals[li];
+        if (l->kind == LK_TYPE) { Val v = v_rvalue(l->type, false); v.flags |= VF_TYPE; return v; }
+        Val v = v_rvalue(l->type, l->varying);
+        v.pattern = l->pattern;
+        if (l->kind == LK_CONST || (l->kind == LK_LET && l->value.kind != CV_NONE)) {
+            if (l->value.kind != CV_NONE) { v.cv = l->value; v.flags |= VF_CONST; }
+        }
+        if (l->kind != LK_CONST) {
+            v.flags |= VF_LVALUE;
+            if (l->mutable_) v.flags |= VF_MUTABLE;
+            if (l->kind == LK_SHARED) v.flags |= VF_MEMORY;
+            else v.local = (u32)li + 1;
+        }
+        return v;
+    }
+
+    u32 s = module_lookup(c, cur_module(c), name);
+    if (s) return val_of_symbol(c, s - 1, n);
+
+    u16 b = builtin_lookup(name, false);
+    if (b) { Val v = v_rvalue(t->t_void, false); v.flags |= VF_BUILTIN; v.ref = b; return v; }
+
+    if (str_eq(name, STR("lane_count"))) {
+        if (!spmd_only(c, n, "lane_count")) return v_error(c);
+        return v_rvalue(t->t_u32, false);
+    }
+    if (str_eq(name, STR("lane_id"))) {
+        if (!spmd_only(c, n, "lane_id")) return v_error(c);
+        Val v = v_rvalue(t->t_u32, true);
+        v.pattern = PAT_LINEAR;
+        return v;
+    }
+    if (str_eq(name, STR("global_id")) || str_eq(name, STR("local_id"))) {
+        if (!kernel_only(c, n, str_eq(name, STR("global_id")) ? "global_id" : "local_id")) return v_error(c);
+        Val v = v_rvalue(t->t_u32x3, true);
+        if (c->fn->grid_dims == 1) v.pattern = PAT_LINEAR_X;
+        return v;
+    }
+    if (str_eq(name, STR("group_id")) || str_eq(name, STR("group_count"))) {
+        if (!kernel_only(c, n, str_eq(name, STR("group_id")) ? "group_id" : "group_count")) return v_error(c);
+        return v_rvalue(t->t_u32x3, false);
+    }
+    if (str_eq(name, STR("subgroup_id"))) {
+        if (!kernel_only(c, n, "subgroup_id")) return v_error(c);
+        return v_rvalue(t->t_u32, false);
+    }
+
+    TypeId bt = builtin_type_from_name(t, name);
+    if (bt) { Val v = v_rvalue(bt, false); v.flags |= VF_TYPE; return v; }
+
+    error_at(c, n, DIAG_UNKNOWN_NAME, "unknown name '%.*s'", (int)name.len, name.ptr);
+    return v_error(c);
+}
+
+static i64 find_field(Symbol *s, Str name) {
+    for (u32 i = 0; i < s->field_count; i++) if (str_eq(s->fields[i].name, name)) return i;
+    return -1;
+}
+
+static int swizzle_index(char ch) {
+    switch (ch) {
+    case 'x': case 'r': return 0;
+    case 'y': case 'g': return 1;
+    case 'z': case 'b': return 2;
+    case 'w': case 'a': return 3;
+    default: return -1;
+    }
+}
+
+static Val check_field(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    Str name = node_str(c, n);
+    char x[96];
+    Val base = check_expr(c, ast->a[n], 0);
+    if (v_err(c, base)) return base;
+
+    if (base.flags & VF_MODULE) {
+        Module *m = c->modules[base.ref];
+        if (m->broken) return v_error(c);
+        u32 s = module_lookup(c, m, name);
+        if (!s) {
+            error_at(c, n, DIAG_UNKNOWN_NAME, "module '%s' has no declaration named '%.*s'", m->display,
+                     (int)name.len, name.ptr);
+            return v_error(c);
+        }
+        Symbol *sym = c->syms[s - 1];
+        if (!sym->is_pub) {
+            error_at(c, n, DIAG_NOT_PUBLIC, "'%.*s' is not public in module '%s'; mark it 'pub' to use it here",
+                     (int)name.len, name.ptr, m->display);
+        }
+        return val_of_symbol(c, s - 1, n);
+    }
+
+    if (base.flags & VF_TYPE) {
+        if (type_kind(t, base.type) == TY_ENUM) {
+            Symbol *s = c->syms[type_get(t, base.type)->decl];
+            resolve_symbol(c, type_get(t, base.type)->decl);
+            for (u32 i = 0; i < s->value_count; i++) {
+                if (str_eq(s->values[i].name, name)) {
+                    Val v = v_rvalue(base.type, false);
+                    v.flags |= VF_CONST;
+                    v.cv = (ConstVal){ .kind = CV_INT, .i = s->values[i].value };
+                    return v;
+                }
+            }
+            error_at(c, n, DIAG_NO_FIELD, "enum %s has no value '%.*s'", TN(c, base.type, x), (int)name.len, name.ptr);
+            return v_error(c);
+        }
+        error_at(c, n, DIAG_NO_FIELD, "type %s has no member '%.*s'", TN(c, base.type, x), (int)name.len, name.ptr);
+        return v_error(c);
+    }
+    if (!v_is_value(c, base, ast->a[n])) return v_error(c);
+
+    // One level of automatic dereference.
+    TypeId bt = base.type;
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u32 root = base.local;
+    if (type_kind(t, bt) == TY_PTR) {
+        const Type pt = *type_get(t, bt);
+        bt = pt.elem;
+        lv = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
+        root = 0;
+    }
+
+    TypeKind k = type_kind(t, bt);
+    if (k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED) {
+        Symbol *s = c->syms[type_get(t, bt)->decl];
+        resolve_symbol(c, type_get(t, bt)->decl);
+        i64 f = find_field(s, name);
+        if (f < 0) {
+            error_at(c, n, DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, bt, x), (int)name.len, name.ptr);
+            return v_error(c);
+        }
+        Val v = v_rvalue(s->fields[f].type, base.varying);
+        v.flags = lv;
+        if (k == TY_PACKED) v.flags |= VF_BITFIELD;
+        v.local = root;
+        return v;
+    }
+    if (k == TY_VECTOR) {
+        const Type vt = *type_get(t, bt);
+        if (name.len < 1 || name.len > 4) goto bad_swizzle;
+        bool dup = false;
+        u32 seen = 0;
+        for (i64 i = 0; i < name.len; i++) {
+            int idx = swizzle_index(name.ptr[i]);
+            if (idx < 0 || (u64)idx >= vt.count) goto bad_swizzle;
+            if (seen & (1u << idx)) dup = true;
+            seen |= 1u << idx;
+        }
+        Val v = v_rvalue(name.len == 1 ? vt.elem : type_vector(t, vt.elem, (u32)name.len), base.varying);
+        v.flags = dup ? 0 : lv;
+        v.local = root;
+        if (base.pattern == PAT_LINEAR_X && name.len == 1 && swizzle_index(name.ptr[0]) == 0) v.pattern = PAT_LINEAR;
+        return v;
+    bad_swizzle:
+        error_at(c, n, DIAG_NO_FIELD, "'%.*s' is not a valid swizzle of %s (use x y z w or r g b a)",
+                 (int)name.len, name.ptr, TN(c, bt, x));
+        return v_error(c);
+    }
+    if (k == TY_INT && str_eq(name, STR("bits"))) {
+        Val v = base;
+        v.type = bt;
+        v.flags = (u16)(lv | VF_BITS);
+        v.local = root;
+        v.pattern = PAT_NONE;
+        return v;
+    }
+    error_at(c, n, DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, bt, x), (int)name.len, name.ptr);
+    return v_error(c);
+}
+
+// ---------------------------------------------------------------------------
+// Indexing
+
+static bool is_memory_base(Checker *c, Val base) {
+    TypeKind k = type_kind(&c->types, base.type);
+    return k == TY_SLICE || k == TY_PTR || (base.flags & VF_MEMORY);
+}
+
+static Val require_const_int(Checker *c, u32 n, const char *what) {
+    Val v = check_value(c, n, 0);
+    if (v_err(c, v)) return v;
+    if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT) {
+        error_at(c, n, DIAG_BITS_NOT_CONST, "%s must be a compile-time constant", what);
+        return v_error(c);
+    }
+    return v;
+}
+
+static Val check_index(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    Val base = check_expr(c, ast->a[n], 0);
+    if (v_err(c, base)) return base;
+
+    if (base.flags & VF_BITS) {
+        Val idx = check_value(c, ast->b[n], 0);
+        if (v_err(c, idx)) return idx;
+        if (!ty_is_int_like(t, idx.type)) {
+            error_at(c, ast->b[n], DIAG_TYPE_MISMATCH, "bit index must be an integer, found %s", TN(c, idx.type, x));
+            return v_error(c);
+        }
+        u32 width = ty_bits(t, base.type);
+        if ((idx.flags & VF_CONST) && (idx.cv.i < 0 || (u64)idx.cv.i >= width)) {
+            error_at(c, ast->b[n], DIAG_OUT_OF_RANGE, "bit %lld is out of range for %s (bits 0..%u)",
+                     (long long)idx.cv.i, TN(c, base.type, x), width - 1);
+        }
+        Val v = v_rvalue(t->t_u1, base.varying || idx.varying);
+        v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
+        v.local = base.local;
+        if ((base.flags & VF_CONST) && (idx.flags & VF_CONST)) {
+            v.cv = (ConstVal){ .kind = CV_INT, .i = (i64)(((u64)base.cv.i >> idx.cv.i) & 1) };
+            v.flags |= VF_CONST;
+        }
+        return v;
+    }
+
+    if (!v_is_value(c, base, ast->a[n])) return v_error(c);
+    TypeId bt = base.type;
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u32 root = base.local;
+    if (type_kind(t, bt) == TY_PTR && type_kind(t, type_get(t, bt)->elem) == TY_ARRAY) {
+        const Type pt = *type_get(t, bt);
+        bt = pt.elem;
+        lv = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
+        root = 0;
+    }
+    const Type ty = *type_get(t, bt);
+    TypeId elem;
+    switch ((TypeKind)ty.kind) {
+    case TY_ARRAY:  elem = ty.elem; break;
+    case TY_VECTOR: elem = ty.elem; break;
+    case TY_SLICE:
+        elem = ty.elem;
+        lv = VF_LVALUE | VF_MEMORY | ((ty.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
+        root = 0;
+        break;
+    default:
+        error_at(c, n, DIAG_TYPE_MISMATCH, "%s cannot be indexed", TN(c, bt, x));
+        return v_error(c);
+    }
+
+    Val idx = check_value(c, ast->b[n], 0);
+    if (v_err(c, idx)) return idx;
+    if (!ty_is_int_like(t, idx.type)) {
+        error_at(c, ast->b[n], DIAG_TYPE_MISMATCH, "index must be an integer, found %s", TN(c, idx.type, x));
+        return v_error(c);
+    }
+    if ((ty.kind == TY_ARRAY || ty.kind == TY_VECTOR) && (idx.flags & VF_CONST) &&
+        (idx.cv.i < 0 || (u64)idx.cv.i >= ty.count)) {
+        error_at(c, ast->b[n], DIAG_OUT_OF_RANGE, "index %lld is out of range for %s",
+                 (long long)idx.cv.i, TN(c, bt, x));
+    }
+    Val probe = base;
+    probe.type = bt;
+    probe.flags = lv;
+    if (is_memory_base(c, probe) && ((idx.varying && idx.pattern != PAT_LINEAR) || (base.varying && ty.kind == TY_SLICE))) {
+        error_at(c, n, DIAG_NEEDS_GATHER,
+                 "indexing memory with an arbitrary varying index is a gather; write gather(a, i) to read "
+                 "or scatter(a, i, v) to write (contiguous indices come from foreach or global_id.x)");
+        Val g = v_rvalue(elem, true);
+        g.flags = lv | VF_MUTABLE;   // reported once: an assignment through it is not a second error
+        return g;
+    }
+    Val v = v_rvalue(elem, base.varying || idx.varying);
+    v.flags = lv;
+    v.local = root;
+    return v;
+}
+
+static Val check_slice_expr(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 range = ast->b[n];
+    Val base = check_expr(c, ast->a[n], 0);
+    if (v_err(c, base)) return base;
+
+    if (base.flags & VF_BITS) {
+        if (!ast->a[range] || !ast->b[range]) {
+            error_at(c, n, DIAG_BITS_NOT_CONST, "a bit range needs both bounds: x.bits[lo..hi]");
+            return v_error(c);
+        }
+        Val lo = require_const_int(c, ast->a[range], "the low bound of a bit range");
+        Val hi = require_const_int(c, ast->b[range], "the high bound of a bit range");
+        if (v_err(c, lo) || v_err(c, hi)) return v_error(c);
+        u32 width = ty_bits(t, base.type);
+        if (lo.cv.i < 0 || hi.cv.i > (i64)width || lo.cv.i >= hi.cv.i) {
+            error_at(c, range, DIAG_OUT_OF_RANGE, "bit range %lld..%lld is invalid for %s (bits 0..%u, lo < hi)",
+                     (long long)lo.cv.i, (long long)hi.cv.i, TN(c, base.type, x), width);
+            return v_error(c);
+        }
+        u32 w = (u32)(hi.cv.i - lo.cv.i);
+        Val v = v_rvalue(type_int(t, w, false), base.varying);
+        v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
+        v.local = base.local;
+        if (base.flags & VF_CONST) {
+            u64 mask = w >= 64 ? ~0ull : ((1ull << w) - 1);
+            v.cv = (ConstVal){ .kind = CV_INT, .i = (i64)(((u64)base.cv.i >> lo.cv.i) & mask) };
+            v.flags |= VF_CONST;
+        }
+        return v;
+    }
+
+    if (!v_is_value(c, base, ast->a[n])) return v_error(c);
+    const Type ty = *type_get(t, base.type);
+    TypeId result;
+    if (ty.kind == TY_ARRAY) {
+        if (!(base.flags & VF_LVALUE)) {
+            error_at(c, n, DIAG_NOT_ASSIGNABLE, "only a named array can be sliced");
+            return v_error(c);
+        }
+        bool writable = (base.flags & VF_MUTABLE) != 0;
+        result = type_slice(t, ty.elem, !writable);
+    } else if (ty.kind == TY_SLICE) {
+        result = base.type;
+    } else {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "%s cannot be sliced", TN(c, base.type, x));
+        return v_error(c);
+    }
+    bool varying = base.varying;
+    for (u32 end = 0; end < 2; end++) {
+        u32 e = end ? ast->b[range] : ast->a[range];
+        if (!e) continue;
+        Val b = check_value(c, e, 0);
+        if (v_err(c, b)) continue;
+        if (!ty_is_int_like(t, b.type)) error_at(c, e, DIAG_TYPE_MISMATCH, "slice bounds must be integers");
+        varying |= b.varying;
+    }
+    return v_rvalue(result, varying);
+}
+
+static Val check_part_select(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    Val base = check_expr(c, ast->a[n], 0);
+    if (v_err(c, base)) return base;
+    if (!(base.flags & VF_BITS)) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'+:' selects bits; write x.bits[offset +: width]");
+        return v_error(c);
+    }
+    Val off = check_value(c, ast->b[n], 0);
+    Val w = require_const_int(c, ast->c[n], "the width of a bit selection");
+    if (v_err(c, off) || v_err(c, w)) return v_error(c);
+    if (!ty_is_int_like(t, off.type)) error_at(c, ast->b[n], DIAG_TYPE_MISMATCH, "bit offset must be an integer");
+    u32 width = ty_bits(t, base.type);
+    if (w.cv.i < 1 || w.cv.i > (i64)width) {
+        error_at(c, ast->c[n], DIAG_OUT_OF_RANGE, "bit width %lld is invalid for %s (1..%u)", (long long)w.cv.i,
+                 TN(c, base.type, x), width);
+        return v_error(c);
+    }
+    Val v = v_rvalue(type_int(t, (u32)w.cv.i, false), base.varying || off.varying);
+    v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
+    v.local = base.local;
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Literals of aggregates
+
+static Val check_struct_lit(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    Val tv = check_expr(c, ast->a[n], 0);
+    if (v_err(c, tv)) return tv;
+    TypeKind k = type_kind(t, tv.type);
+    if (!(tv.flags & VF_TYPE) || !(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
+        error_at(c, ast->a[n], DIAG_NOT_A_TYPE, "a struct literal needs a struct type before '{'");
+        return v_error(c);
+    }
+    u32 decl = type_get(t, tv.type)->decl;
+    resolve_symbol(c, decl);
+    Symbol *s = c->syms[decl];
+    bool given[256] = {0};
+    bool varying = false, all_const = false;
+    u32 inits = ast->b[n];
+    u32 count = ast_list_count(ast, inits);
+    for (u32 i = 0; i < count; i++) {
+        u32 fi = ast_list_items(ast, inits)[i];
+        Str fname = node_str(c, fi);
+        i64 f = find_field(s, fname);
+        if (f < 0) {
+            error_at(c, fi, DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, tv.type, x), (int)fname.len, fname.ptr);
+            check_expr(c, ast->a[fi], 0);
+            continue;
+        }
+        if (f < 256 && given[f]) {
+            error_at(c, fi, DIAG_STRUCT_LIT_FIELDS, "field '%.*s' is given twice", (int)fname.len, fname.ptr);
+        }
+        if (f < 256) given[f] = true;
+        Val v = check_value(c, ast->a[fi], s->fields[f].type);
+        v = coerce(c, v, s->fields[f].type, ast->a[fi]);
+        varying |= v.varying;
+    }
+    (void)all_const;
+    char missing[256];
+    StrBuf mb = { missing, sizeof missing, 0 };
+    missing[0] = 0;
+    u32 nmissing = 0;
+    for (u32 f = 0; f < s->field_count && f < 256; f++) {
+        if (given[f]) continue;
+        if (k == TY_PACKED && str_eq(s->fields[f].name, STR("_"))) continue;
+        if (nmissing++) sb_puts(&mb, ", ");
+        sb_put(&mb, s->fields[f].name.ptr, (size_t)s->fields[f].name.len);
+    }
+    if (nmissing) {
+        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "%s literal is missing field%s: %s (every field must be given)",
+                 TN(c, tv.type, x), nmissing > 1 ? "s" : "", missing);
+    }
+    return v_rvalue(tv.type, varying);
+}
+
+static Val check_array_lit(Checker *c, u32 n, TypeId want) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 items = ast->a[n];
+    u32 count = ast_list_count(ast, items);
+    TypeKind wk = want ? type_kind(t, want) : TY_NONE;
+    TypeId elem = (wk == TY_ARRAY || wk == TY_SLICE) ? type_get(t, want)->elem : 0;
+    if (wk == TY_ARRAY && type_get(t, want)->count != count) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "expected %llu elements for %s, found %u",
+                 (unsigned long long)type_get(t, want)->count, TN(c, want, x), count);
+    }
+    bool varying = false;
+    for (u32 i = 0; i < count; i++) {
+        u32 e = ast_list_items(ast, items)[i];
+        Val v = check_value(c, e, elem);
+        if (!elem) {
+            v = default_type(c, v, e);
+            elem = v.type;
+        }
+        v = coerce(c, v, elem, e);
+        varying |= v.varying;
+    }
+    if (!elem) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "cannot infer the element type of an empty array literal");
+        return v_error(c);
+    }
+    if (wk == TY_SLICE) {
+        if (!(type_get(t, want)->flags & TF_CONST)) {
+            error_at(c, n, DIAG_TYPE_MISMATCH, "an array literal is read-only; it converts to []const %s, not %s",
+                     TN(c, elem, x), "a mutable slice");
+        }
+        return v_rvalue(want, varying);
+    }
+    return v_rvalue(type_array(t, elem, count), varying);
+}
+
+static Val check_tuple_lit(Checker *c, u32 n, TypeId want) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    u32 items = ast->a[n];
+    u32 count = ast_list_count(ast, items);
+    bool tuple_want = want && type_kind(t, want) == TY_TUPLE && type_tuple_count(t, want) == count;
+    TypeId elems[32];
+    bool varying = false;
+    for (u32 i = 0; i < count && i < 32; i++) {
+        u32 e = ast_list_items(ast, items)[i];
+        TypeId w = tuple_want ? type_tuple_elem(t, want, i) : 0;
+        Val v = check_value(c, e, w);
+        v = w ? coerce(c, v, w, e) : default_type(c, v, e);
+        elems[i] = v.type;
+        varying |= v.varying;
+    }
+    return v_rvalue(type_tuple(t, elems, count < 32 ? count : 32), varying);
+}
+
+// ---------------------------------------------------------------------------
+// Conversions written as calls: T(x), f32x3(a, b, c)
+
+static Val convert_scalar(Checker *c, Val v, TypeId to, u32 n) {
+    Types *t = &c->types;
+    char a[96], b[96];
+    if (v_err(c, v)) return v_error(c);
+    TypeKind fk = type_kind(t, v.type), tk = type_kind(t, to);
+    Val r = v_rvalue(to, v.varying);
+    if (v.type == to) return v;
+    if (tk == TY_INT && fk == TY_BOOL) {
+        if (ty_bits(t, to) != 1) {
+            error_at(c, n, DIAG_BAD_CONVERSION, "bool converts only to u1; write %s(u1(b))", TN(c, to, b));
+        }
+        if (v.flags & VF_CONST) { r.cv = (ConstVal){ .kind = CV_INT, .i = v.cv.i }; r.flags |= VF_CONST; }
+        return r;
+    }
+    if ((tk == TY_INT || tk == TY_FLOAT) && (fk == TY_INT || fk == TY_FLOAT || fk == TY_UNTYPED_INT || fk == TY_UNTYPED_FLOAT)) {
+        bool int_to_int = (fk == TY_INT || fk == TY_UNTYPED_INT) && tk == TY_INT;
+        if (int_to_int || (fk == TY_UNTYPED_FLOAT && tk == TY_FLOAT)) {
+            Val cv = coerce(c, v, to, n);   // lossless only: narrowing needs trunc/sat
+            cv.pattern = v.pattern;
+            return cv;
+        }
+        if (fk == TY_FLOAT && tk == TY_FLOAT) return r;   // rounds to nearest even
+        return r;                                          // int <-> float
+    }
+    error_at(c, n, DIAG_BAD_CONVERSION, "cannot convert %s to %s with %s(x)%s", TN(c, v.type, a), TN(c, to, b), b,
+             (fk == TY_ENUM || tk == TY_ENUM || fk == TY_PACKED || tk == TY_PACKED) ? "; use bitcast" : "");
+    return v_error(c);
+}
+
+static Val check_conversion(Checker *c, TypeId to, u32 n, u32 args) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 count = ast_list_count(ast, args);
+    const u32 *items = ast_list_items(ast, args);
+    TypeKind tk = type_kind(t, to);
+
+    if (tk == TY_INT || tk == TY_FLOAT || tk == TY_BOOL) {
+        if (count != 1) {
+            error_at(c, n, DIAG_ARG_COUNT, "%s(x) takes one argument", TN(c, to, x));
+            return v_error(c);
+        }
+        return convert_scalar(c, check_value(c, items[0], 0), to, items[0]);
+    }
+    if (tk == TY_VECTOR || tk == TY_MATRIX) {
+        const Type vt = *type_get(t, to);
+        u32 want_n = tk == TY_VECTOR ? (u32)vt.count : (u32)vt.count * vt.bits;
+        TypeId col = tk == TY_MATRIX ? type_vector(t, vt.elem, vt.bits) : 0;
+        u32 have = 0;
+        bool varying = false;
+        for (u32 i = 0; i < count; i++) {
+            Val v = check_value(c, items[i], vt.elem);
+            if (v_err(c, v)) { have = want_n; continue; }
+            varying |= v.varying;
+            TypeKind k = type_kind(t, v.type);
+            if (tk == TY_MATRIX && v.type == col) { have += vt.bits; continue; }
+            if (k == TY_VECTOR) {
+                const Type st = *type_get(t, v.type);
+                if (count == 1 && st.count == vt.count && tk == TY_VECTOR) {   // element-wise conversion
+                    Val e = v_rvalue(st.elem, false);
+                    convert_scalar(c, e, vt.elem, items[i]);
+                    have = want_n;
+                    continue;
+                }
+                if (st.elem != vt.elem) {
+                    error_at(c, items[i], DIAG_TYPE_MISMATCH, "expected %s components, found %s",
+                             TN(c, vt.elem, x), TN(c, v.type, x));
+                }
+                have += (u32)st.count;
+                continue;
+            }
+            coerce(c, v, vt.elem, items[i]);
+            have += 1;
+        }
+        if (count == 1 && have == 1) have = want_n;   // broadcast one scalar
+        if (have != want_n) {
+            error_at(c, n, DIAG_ARG_COUNT, "%s needs %u components, found %u", TN(c, to, x), want_n, have);
+        }
+        return v_rvalue(to, varying);
+    }
+    if (tk == TY_STRUCT || tk == TY_RESOURCES || tk == TY_PACKED) {
+        error_at(c, n, DIAG_NOT_CALLABLE, "build a %s with a struct literal: %s{ field = value, ... }",
+                 TN(c, to, x), x);
+        return v_error(c);
+    }
+    error_at(c, n, DIAG_NOT_CALLABLE, "%s cannot be called or converted to", TN(c, to, x));
+    return v_error(c);
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    resolve_symbol(c, sym);
+    Symbol *s = c->syms[sym];
+    u32 count = ast_list_count(ast, args);
+    const u32 *items = ast_list_items(ast, args);
+
+    if (s->fn_kind == FK_KERNEL) {
+        error_at(c, n, DIAG_NOT_CALLABLE,
+                 "kernel '%.*s' cannot be called directly; start it with cpu.dispatch or gpu.run",
+                 (int)s->name.len, s->name.ptr);
+        return v_error(c);
+    }
+    if (count != s->sig.param_count) {
+        error_at(c, n, DIAG_ARG_COUNT, "'%.*s' takes %u argument%s, found %u", (int)s->name.len, s->name.ptr,
+                 s->sig.param_count, s->sig.param_count == 1 ? "" : "s", count);
+        for (u32 i = 0; i < count; i++) check_expr(c, items[i], 0);
+        return v_error(c);
+    }
+
+    FnSig sig = s->sig;
+    if (s->is_generic) {
+        u32 inst = instantiate(c, sym, n, args);
+        if (!inst) return v_error(c);
+        sig = c->instances[inst - 1]->sig;
+    }
+
+    bool caller_spmd = in_spmd(c);
+    bool callee_spmd = s->fn_kind == FK_SPMD;
+    bool reported_scalar_caller = false;
+    for (u32 i = 0; i < count; i++) {
+        Param *p = &sig.params[i];
+        if (p->comptime) continue;
+        Val v = check_value(c, items[i], p->type);
+        v = coerce(c, v, p->type, items[i]);
+        if (v_err(c, v)) continue;
+        if (!callee_spmd && caller_spmd && v.varying) {
+            error_at(c, items[i], DIAG_VARYING_TO_UNIFORM,
+                     "'%.*s' is a scalar fn, so its arguments must be uniform; declare it 'spmd fn' to call it per lane",
+                     (int)s->name.len, s->name.ptr);
+        } else if (callee_spmd && !p->varying && v.varying) {
+            error_at(c, items[i], DIAG_VARYING_TO_UNIFORM,
+                     "parameter '%.*s' of '%.*s' is uniform, but this argument is varying",
+                     (int)p->name.len, p->name.ptr, (int)s->name.len, s->name.ptr);
+        }
+        if (callee_spmd && !caller_spmd && p->varying && !reported_scalar_caller) {
+            reported_scalar_caller = true;
+            error_at(c, n, DIAG_SPMD_FROM_SCALAR,
+                     "'%.*s' has varying parameters, so only SPMD code can call it; from fn code, start a kernel "
+                     "with cpu.dispatch", (int)s->name.len, s->name.ptr);
+        }
+    }
+    record_call(c, sym);
+    (void)x;
+    if (!sig.ret) return v_rvalue(t->t_void, false);
+    return v_rvalue(sig.ret, callee_spmd ? sig.ret_varying : false);
+}
+
+static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 decl_sym);
+
+static Val check_call(Checker *c, u32 n, TypeId want) {
+    Ast *ast = cur_ast(c);
+    u32 callee = ast->a[n];
+    u32 args = ast->b[n];
+    Val f;
+    if (ast->kind[callee] == N_IDENT) {
+        // Calls look up functions before builtins, so a module may define its own `max`.
+        f = check_ident(c, callee);
+    } else {
+        f = check_expr(c, callee, 0);
+    }
+    if (v_err(c, f)) {
+        u32 count = ast_list_count(ast, args);
+        for (u32 i = 0; i < count; i++) check_expr(c, ast_list_items(ast, args)[i], 0);
+        return f;
+    }
+    if (f.flags & VF_BUILTIN) {
+        if (builtin_info[f.ref].flags & BF_SPMD && !spmd_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
+        if (builtin_info[f.ref].flags & BF_KERNEL && !kernel_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
+        return check_builtin(c, (u16)f.ref, n, args, want, 0);
+    }
+    if (f.flags & VF_TYPE) return check_conversion(c, f.type, n, args);
+    if (f.flags & VF_FN) {
+        Symbol *s = c->syms[f.ref];
+        if (s->builtin) return check_builtin(c, s->builtin, n, args, want, f.ref);
+        return check_user_call(c, f.ref, n, args);
+    }
+    error_at(c, callee, DIAG_NOT_CALLABLE, "this is not a function, so it cannot be called");
+    return v_error(c);
+}
+
+// ---------------------------------------------------------------------------
+// Builtins
+
+static bool arg_count(Checker *c, u32 n, u32 count, u32 lo, u32 hi, const char *name) {
+    if (count >= lo && count <= hi) return true;
+    if (lo == hi) error_at(c, n, DIAG_ARG_COUNT, "%s takes %u argument%s, found %u", name, lo, lo == 1 ? "" : "s", count);
+    else error_at(c, n, DIAG_ARG_COUNT, "%s takes %u to %u arguments, found %u", name, lo, hi, count);
+    return false;
+}
+
+static Val type_arg(Checker *c, u32 n) {
+    Val v = check_expr(c, n, 0);
+    if (v_err(c, v)) return v;
+    if (!(v.flags & VF_TYPE)) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "expected a type here");
+        return v_error(c);
+    }
+    return v;
+}
+
+static Val numeric_arg(Checker *c, u32 n, bool want_float, const char *name) {
+    char x[96];
+    Val v = check_value(c, n, 0);
+    if (v_err(c, v)) return v;
+    bool ok = want_float ? ty_is_float_like(&c->types, v.type) : ty_is_numeric(&c->types, v.type);
+    if (!ok) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "%s needs %s, found %s", name, want_float ? "floats" : "numbers",
+                 TN(c, v.type, x));
+        return v_error(c);
+    }
+    return v;
+}
+
+static Val kernel_args(Checker *c, u32 n, const u32 *items, u32 count, u32 kernel_index, const char *name) {
+    Types *t = &c->types;
+    if (count <= kernel_index) {
+        error_at(c, n, DIAG_ARG_COUNT, "%s needs a kernel argument", name);
+        return v_error(c);
+    }
+    Val k = check_expr(c, items[kernel_index], 0);
+    if (v_err(c, k)) return k;
+    if (!(k.flags & VF_FN) || c->syms[k.ref]->fn_kind != FK_KERNEL) {
+        error_at(c, items[kernel_index], DIAG_TYPE_MISMATCH, "%s expects a kernel here", name);
+        return v_error(c);
+    }
+    Symbol *ks = c->syms[k.ref];
+    resolve_symbol(c, k.ref);
+    u32 rest = count - kernel_index - 1;
+    if (rest != ks->sig.param_count) {
+        error_at(c, n, DIAG_ARG_COUNT, "kernel '%.*s' takes %u argument%s, found %u", (int)ks->name.len,
+                 ks->name.ptr, ks->sig.param_count, ks->sig.param_count == 1 ? "" : "s", rest);
+        return v_rvalue(t->t_void, false);
+    }
+    for (u32 i = 0; i < rest; i++) {
+        u32 a = items[kernel_index + 1 + i];
+        Val v = check_value(c, a, ks->sig.params[i].type);
+        v = coerce(c, v, ks->sig.params[i].type, a);
+        require_uniform(c, v, a, "a kernel argument");
+    }
+    record_call(c, k.ref);
+    return v_rvalue(t->t_void, false);
+}
+
+static TypeId std_type(Checker *c, u32 decl_sym, const char *name) {
+    if (!decl_sym) return c->types.t_error;
+    Module *m = c->modules[c->syms[decl_sym]->module];
+    u32 s = module_lookup(c, m, (Str){ name, (i64)strlen(name) });
+    if (!s || c->syms[s - 1]->kind != SYM_TYPE) return c->types.t_error;
+    return c->syms[s - 1]->type;
+}
+
+static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 decl_sym) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96], y[96];
+    u32 count = ast_list_count(ast, args);
+    const u32 *a = ast_list_items(ast, args);
+    const char *name = builtin_info[b].name;
+    (void)want;
+
+    switch (b) {
+    case B_LEN: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        if (v_err(c, v)) return v;
+        TypeId ty = v.type;
+        if (type_kind(t, ty) == TY_PTR) ty = type_get(t, ty)->elem;
+        TypeKind k = type_kind(t, ty);
+        if (k != TY_ARRAY && k != TY_SLICE) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "len needs an array or slice, found %s", TN(c, v.type, x));
+            return v_error(c);
+        }
+        Val r = v_rvalue(t->t_u64, v.varying);
+        if (k == TY_ARRAY) { r.flags |= VF_CONST; r.cv = (ConstVal){ .kind = CV_INT, .i = (i64)type_get(t, ty)->count }; }
+        return r;
+    }
+    case B_SELECT: {
+        if (!arg_count(c, n, count, 3, 3, name)) return v_error(c);
+        Val m = check_value(c, a[0], 0);
+        Val p = check_value(c, a[1], want);
+        Val q = check_value(c, a[2], want);
+        if (v_err(c, m) || v_err(c, p) || v_err(c, q)) return v_error(c);
+        if (!ty_is_bool_like(t, m.type)) {
+            error_at(c, a[0], DIAG_CONDITION_NOT_BOOL, "select's first argument must be a bool mask, found %s", TN(c, m.type, x));
+            return v_error(c);
+        }
+        TypeId ty = unify(c, &p, &q, n, false);
+        if (ty_is_error(t, ty)) return v_error(c);
+        if (ty_is_untyped(t, ty)) { p = default_type(c, p, a[1]); ty = p.type; }
+        if (type_kind(t, m.type) == TY_VECTOR) {
+            if (type_kind(t, ty) != TY_VECTOR || type_get(t, ty)->count != type_get(t, m.type)->count) {
+                error_at(c, a[0], DIAG_TYPE_MISMATCH, "a %s mask selects between vectors of the same length, found %s",
+                         TN(c, m.type, x), TN(c, ty, y));
+            }
+        }
+        return v_rvalue(ty, m.varying || p.varying || q.varying);
+    }
+    case B_ANY: case B_ALL: case B_NONE: case B_BALLOT: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], t->t_bool);
+        coerce(c, v, t->t_bool, a[0]);
+        return v_rvalue(b == B_BALLOT ? t->t_u64 : t->t_bool, false);
+    }
+    case B_REDUCE_ADD: case B_REDUCE_MIN: case B_REDUCE_MAX: case B_PREFIX_ADD: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = numeric_arg(c, a[0], false, name);
+        if (v_err(c, v)) return v;
+        v = default_type(c, v, a[0]);
+        return v_rvalue(v.type, b == B_PREFIX_ADD);
+    }
+    case B_REDUCE_AND: case B_REDUCE_OR: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        if (v_err(c, v)) return v;
+        if (!ty_is_int_like(t, v.type) && !ty_is_bool_like(t, v.type)) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s needs integers or bools, found %s", name, TN(c, v.type, x));
+        }
+        return v_rvalue(default_type(c, v, a[0]).type, false);
+    }
+    case B_BROADCAST_FIRST: case B_EXTRACT: case B_SHUFFLE: case B_ROTATE: {
+        u32 need = b == B_BROADCAST_FIRST ? 1 : 2;
+        if (!arg_count(c, n, count, need, need, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        if (v_err(c, v)) return v;
+        v = default_type(c, v, a[0]);
+        if (need == 2) {
+            Val i = check_value(c, a[1], t->t_u32);
+            if (!v_err(c, i) && !ty_is_int_like(t, i.type)) error_at(c, a[1], DIAG_TYPE_MISMATCH, "%s needs an integer lane index", name);
+            if (b == B_EXTRACT || b == B_ROTATE) require_uniform(c, i, a[1], b == B_EXTRACT ? "the lane index" : "the rotate amount");
+        }
+        return v_rvalue(v.type, b == B_SHUFFLE || b == B_ROTATE);
+    }
+    case B_ACTIVE_COUNT: case B_FIRST_ACTIVE:
+        if (!arg_count(c, n, count, 0, 0, name)) return v_error(c);
+        return v_rvalue(t->t_u32, false);
+    case B_GATHER: case B_SCATTER: {
+        u32 need = b == B_GATHER ? 2 : 3;
+        if (!arg_count(c, n, count, need, need, name)) return v_error(c);
+        Val m = check_value(c, a[0], 0);
+        Val i = check_value(c, a[1], 0);
+        if (v_err(c, m) || v_err(c, i)) return v_error(c);
+        TypeKind k = type_kind(t, m.type);
+        if (k != TY_SLICE && k != TY_ARRAY) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s needs a slice or array, found %s", name, TN(c, m.type, x));
+            return v_error(c);
+        }
+        if (!ty_is_int_like(t, i.type)) error_at(c, a[1], DIAG_TYPE_MISMATCH, "%s needs an integer index", name);
+        TypeId elem = type_get(t, m.type)->elem;
+        if (b == B_SCATTER) {
+            if (k == TY_SLICE && (type_get(t, m.type)->flags & TF_CONST)) {
+                error_at(c, a[0], DIAG_CONST_MEMORY, "scatter writes through a read-only slice %s", TN(c, m.type, x));
+            }
+            Val v = check_value(c, a[2], elem);
+            coerce(c, v, elem, a[2]);
+            return v_rvalue(t->t_void, false);
+        }
+        return v_rvalue(elem, true);
+    }
+    case B_POPCOUNT: case B_CLZ: case B_CTZ: case B_BIT_REVERSE: case B_BYTE_SWAP: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        if (v_err(c, v)) return v;
+        if (!ty_is_int(t, v.type)) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s needs a sized integer, found %s", name, TN(c, v.type, x));
+            return v_error(c);
+        }
+        bool counts = b == B_POPCOUNT || b == B_CLZ || b == B_CTZ;
+        return v_rvalue(counts ? t->t_u32 : v.type, v.varying);
+    }
+    case B_ROTL: case B_ROTR: {
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        Val s = check_value(c, a[1], t->t_u32);
+        if (v_err(c, v) || v_err(c, s)) return v_error(c);
+        if (!ty_is_int(t, v.type) || !ty_is_int_like(t, s.type)) {
+            error_at(c, n, DIAG_TYPE_MISMATCH, "%s needs a sized integer and a shift amount", name);
+            return v_error(c);
+        }
+        return v_rvalue(v.type, v.varying || s.varying);
+    }
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_DOT: case B_CROSS: {
+        u32 need = (b == B_FMA || b == B_CLAMP) ? 3 : 2;
+        if (!arg_count(c, n, count, need, need, name)) return v_error(c);
+        bool floats = b == B_FMA || b == B_POW || b == B_DOT || b == B_CROSS;
+        Val v[3];
+        bool varying = false;
+        for (u32 i = 0; i < need; i++) {
+            v[i] = numeric_arg(c, a[i], floats, name);
+            if (v_err(c, v[i])) return v_error(c);
+            varying |= v[i].varying;
+        }
+        TypeId ty = unify(c, &v[0], &v[1], n, false);
+        if (need == 3 && !ty_is_error(t, ty)) {
+            Val acc = v_rvalue(ty, false);
+            acc.cv = v[0].cv;
+            ty = unify(c, &acc, &v[2], n, false);
+        }
+        if (ty_is_error(t, ty)) return v_error(c);
+        if (ty_is_untyped(t, ty)) ty = default_type(c, v_rvalue(ty, false), n).type;
+        if (b == B_DOT || b == B_CROSS) {
+            if (type_kind(t, ty) != TY_VECTOR || (b == B_CROSS && type_get(t, ty)->count != 3)) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "%s needs %s, found %s", name,
+                         b == B_CROSS ? "3-component float vectors" : "float vectors", TN(c, ty, x));
+                return v_error(c);
+            }
+            return v_rvalue(b == B_DOT ? type_get(t, ty)->elem : ty, varying);
+        }
+        return v_rvalue(ty, varying);
+    }
+    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_EXP:
+    case B_LOG: case B_LENGTH: case B_NORMALIZE: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = numeric_arg(c, a[0], b != B_ABS, name);
+        if (v_err(c, v)) return v;
+        v = default_type(c, v, a[0]);
+        if (b == B_LENGTH) {
+            if (type_kind(t, v.type) != TY_VECTOR) {
+                error_at(c, a[0], DIAG_TYPE_MISMATCH, "length needs a float vector, found %s", TN(c, v.type, x));
+                return v_error(c);
+            }
+            return v_rvalue(type_get(t, v.type)->elem, v.varying);
+        }
+        return v_rvalue(v.type, v.varying);
+    }
+    case B_TRUNC: case B_SAT: {
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val to = type_arg(c, a[0]);
+        Val v = check_value(c, a[1], 0);
+        if (v_err(c, to) || v_err(c, v)) return v_error(c);
+        if (!ty_is_int(t, to.type)) {
+            error_at(c, a[0], DIAG_BAD_CONVERSION, "%s converts to an integer type, not %s", name, TN(c, to.type, x));
+            return v_error(c);
+        }
+        if (!ty_is_int_like(t, v.type)) {
+            error_at(c, a[1], DIAG_BAD_CONVERSION, "%s needs an integer; for floats use %s(x), which saturates",
+                     name, TN(c, to.type, x));
+            return v_error(c);
+        }
+        if (ty_is_int(t, v.type) && b == B_TRUNC && ty_bits(t, to.type) > ty_bits(t, v.type)) {
+            error_at(c, n, DIAG_BAD_CONVERSION, "trunc to the wider %s does nothing; widening is implicit",
+                     TN(c, to.type, x));
+        }
+        Val r = v_rvalue(to.type, v.varying);
+        if ((v.flags & VF_CONST) && v.cv.kind == CV_INT) {
+            u32 bits = ty_bits(t, to.type);
+            bool sg = ty_is_signed(t, to.type);
+            if (b == B_TRUNC) {
+                r.cv = (ConstVal){ .kind = CV_INT, .i = const_wrap(v.cv.i, bits, sg) };
+            } else {
+                i64 lo = sg ? (bits >= 64 ? INT64_MIN : -(i64)(1ull << (bits - 1))) : 0;
+                i64 hi = sg ? (bits >= 64 ? INT64_MAX : (i64)(1ull << (bits - 1)) - 1)
+                            : (bits >= 63 ? INT64_MAX : (i64)((1ull << bits) - 1));
+                r.cv = (ConstVal){ .kind = CV_INT, .i = v.cv.i < lo ? lo : v.cv.i > hi ? hi : v.cv.i };
+            }
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    case B_BITCAST: {
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val to = type_arg(c, a[0]);
+        Val v = check_value(c, a[1], 0);
+        if (v_err(c, to) || v_err(c, v)) return v_error(c);
+        if (ty_is_untyped(t, v.type)) {
+            error_at(c, a[1], DIAG_BITCAST_WIDTH, "bitcast needs a sized value; give the literal a type, e.g. u32(5)");
+            return v_error(c);
+        }
+        u32 from_w = type_bit_width(c, v.type), to_w = type_bit_width(c, to.type);
+        if (!from_w || !to_w || from_w != to_w) {
+            error_at(c, n, DIAG_BITCAST_WIDTH, "bitcast needs equal widths: %s is %u bits, %s is %u bits",
+                     TN(c, v.type, x), from_w, TN(c, to.type, y), to_w);
+            return v_error(c);
+        }
+        Val r = v_rvalue(to.type, v.varying);
+        if ((v.flags & VF_CONST) && v.cv.kind == CV_INT && ty_is_int(t, to.type)) {
+            r.cv = (ConstVal){ .kind = CV_INT, .i = const_wrap(v.cv.i, to_w, ty_is_signed(t, to.type)) };
+            r.flags |= VF_CONST;
+        }
+        return r;
+    }
+    case B_CONCAT: {
+        if (count < 2) { arg_count(c, n, count, 2, 64, name); return v_error(c); }
+        u32 total = 0;
+        bool varying = false;
+        for (u32 i = 0; i < count; i++) {
+            Val v = check_value(c, a[i], 0);
+            if (v_err(c, v)) return v_error(c);
+            if (!ty_is_int(t, v.type) || ty_is_signed(t, v.type)) {
+                error_at(c, a[i], DIAG_TYPE_MISMATCH,
+                         "concat takes unsigned sized integers, found %s%s", TN(c, v.type, x),
+                         ty_is_untyped(t, v.type) ? " (give literals a width, e.g. u1(0))" : "");
+                return v_error(c);
+            }
+            total += ty_bits(t, v.type);
+            varying |= v.varying;
+        }
+        if (total > 64) {
+            error_at(c, n, DIAG_CONCAT_WIDTH, "concat result would be %u bits; the limit is 64", total);
+            return v_error(c);
+        }
+        return v_rvalue(type_int(t, total, false), varying);
+    }
+    case B_SLICE: {
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val p = check_value(c, a[0], 0);
+        Val len = check_value(c, a[1], t->t_u64);
+        if (v_err(c, p) || v_err(c, len)) return v_error(c);
+        if (type_kind(t, p.type) != TY_PTR) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "slice(p, n) needs a pointer, found %s", TN(c, p.type, x));
+            return v_error(c);
+        }
+        coerce(c, len, t->t_u64, a[1]);
+        const Type pt = *type_get(t, p.type);
+        return v_rvalue(type_slice(t, pt.elem, (pt.flags & TF_CONST) != 0), p.varying || len.varying);
+    }
+    case B_PTR_CAST: {
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val to = type_arg(c, a[0]);
+        Val p = check_value(c, a[1], 0);
+        if (v_err(c, to) || v_err(c, p)) return v_error(c);
+        if (type_kind(t, p.type) != TY_PTR) {
+            error_at(c, a[1], DIAG_TYPE_MISMATCH, "ptr_cast needs a pointer, found %s", TN(c, p.type, x));
+            return v_error(c);
+        }
+        return v_rvalue(type_ptr(t, to.type, (type_get(t, p.type)->flags & TF_CONST) != 0), p.varying);
+    }
+    case B_SIZE_OF: case B_ALIGN_OF: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val to = type_arg(c, a[0]);
+        if (v_err(c, to)) return v_error(c);
+        u64 size, align;
+        type_layout(c, to.type, &size, &align);
+        Val r = v_rvalue(t->t_u64, false);
+        r.flags |= VF_CONST;
+        r.cv = (ConstVal){ .kind = CV_INT, .i = (i64)(b == B_SIZE_OF ? size : align) };
+        return r;
+    }
+    case B_EXPECT: case B_STATIC_ASSERT: {
+        if (!arg_count(c, n, count, 1, b == B_EXPECT ? 1 : 2, name)) return v_error(c);
+        Val v = check_value(c, a[0], t->t_bool);
+        v = coerce(c, v, t->t_bool, a[0]);
+        if (b == B_STATIC_ASSERT && !v_err(c, v)) {
+            if (!(v.flags & VF_CONST)) error_at(c, a[0], DIAG_NOT_CONST, "static_assert needs a compile-time condition");
+            else if (!v.cv.i) {
+                Str msg = count == 2 ? node_str(c, a[1]) : STR("\"condition is false\"");
+                error_at(c, n, DIAG_STATIC_ASSERT, "static assertion failed: %.*s", (int)msg.len, msg.ptr);
+            }
+            if (count == 2) check_value(c, a[1], t->t_string);
+        }
+        return v_rvalue(t->t_void, false);
+    }
+    case B_GROUP_BARRIER:
+        if (!arg_count(c, n, count, 0, 0, name)) return v_error(c);
+        return v_rvalue(t->t_void, false);
+    case B_SAMPLE_LOD: case B_LOAD: case B_STORE: {
+        u32 need = b == B_SAMPLE_LOD ? 4 : b == B_LOAD ? 2 : 3;
+        if (!arg_count(c, n, count, need, need, name)) return v_error(c);
+        Val tex = check_value(c, a[0], 0);
+        if (v_err(c, tex)) return v_error(c);
+        if (type_kind(t, tex.type) != TY_TEXTURE) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s needs a texture, found %s", name, TN(c, tex.type, x));
+            return v_error(c);
+        }
+        const Type tt = *type_get(t, tex.type);
+        u32 dims = tt.bits == TEX_CUBE ? 3 : tt.bits;
+        bool varying = tex.varying;
+        if (b == B_SAMPLE_LOD) {
+            if (tt.flags & TF_RW) error_at(c, a[0], DIAG_TYPE_MISMATCH, "sample_lod needs a sampled texture, not %s", TN(c, tex.type, x));
+            Val s = check_value(c, a[1], 0);
+            if (!v_err(c, s) && s.type != t->t_sampler) error_at(c, a[1], DIAG_TYPE_MISMATCH, "expected a sampler");
+            TypeId coord = dims == 1 ? t->t_f32 : type_vector(t, t->t_f32, dims);
+            Val uv = check_value(c, a[2], coord);
+            coerce(c, uv, coord, a[2]);
+            Val lod = check_value(c, a[3], t->t_f32);
+            coerce(c, lod, t->t_f32, a[3]);
+            varying |= uv.varying || lod.varying || s.varying;
+            return v_rvalue(tt.elem, varying);
+        }
+        if (b == B_STORE && !(tt.flags & TF_RW)) {
+            error_at(c, a[0], DIAG_CONST_MEMORY, "store needs a writable texture (rwtex), found %s", TN(c, tex.type, x));
+        }
+        Val p = check_value(c, a[1], 0);
+        if (!v_err(c, p)) {
+            TypeId sc = ty_scalar(t, p.type);
+            u32 pn = type_kind(t, p.type) == TY_VECTOR ? (u32)type_get(t, p.type)->count : 1;
+            if (!ty_is_int(t, sc) || pn != dims) {
+                error_at(c, a[1], DIAG_TYPE_MISMATCH, "texel coordinates for %s are %u integer component%s, found %s",
+                         TN(c, tex.type, x), dims, dims == 1 ? "" : "s", TN(c, p.type, y));
+            }
+            varying |= p.varying;
+        }
+        if (b == B_STORE) {
+            Val v = check_value(c, a[2], tt.elem);
+            coerce(c, v, tt.elem, a[2]);
+            return v_rvalue(t->t_void, false);
+        }
+        return v_rvalue(tt.elem, varying);
+    }
+    case B_CPU_DISPATCH: case B_GPU_RUN: {
+        // cpu.dispatch(pool, kernel, count, args...)   gpu.run(frame, kernel, groups, args...)
+        if (count < 3) { arg_count(c, n, count, 3, 64, name); return v_error(c); }
+        check_value(c, a[0], 0);
+        Val size = check_value(c, a[2], b == B_GPU_RUN ? t->t_u32x3 : t->t_u32);
+        if (!v_err(c, size)) coerce(c, size, b == B_GPU_RUN ? t->t_u32x3 : t->t_u32, a[2]);
+        u32 reordered[64];
+        u32 m = 0;
+        reordered[m++] = a[1];
+        for (u32 i = 3; i < count && m < 64; i++) reordered[m++] = a[i];
+        return kernel_args(c, n, reordered, m, 0, name);
+    }
+    case B_GPU_COMPUTE_PASS: {
+        // gpu.compute_pass(graph, "name", kernel, accesses...)
+        if (count < 3) { arg_count(c, n, count, 3, 64, name); return v_error(c); }
+        check_value(c, a[0], 0);
+        Val nm = check_value(c, a[1], t->t_string);
+        coerce(c, nm, t->t_string, a[1]);
+        Val k = check_expr(c, a[2], 0);
+        if (!v_err(c, k) && (!(k.flags & VF_FN) || c->syms[k.ref]->fn_kind != FK_KERNEL)) {
+            error_at(c, a[2], DIAG_TYPE_MISMATCH, "%s expects a kernel here", name);
+        }
+        TypeId access = std_type(c, decl_sym, "Access");
+        for (u32 i = 3; i < count; i++) {
+            Val v = check_value(c, a[i], access);
+            coerce(c, v, access, a[i]);
+        }
+        return v_rvalue(t->t_void, false);
+    }
+    case B_GPU_READS: case B_GPU_WRITES: {
+        for (u32 i = 0; i < count; i++) {
+            Val v = check_value(c, a[i], 0);
+            if (v_err(c, v)) continue;
+            TypeKind k = type_kind(t, v.type);
+            if (k != TY_SLICE && k != TY_PTR && k != TY_TEXTURE) {
+                error_at(c, a[i], DIAG_TYPE_MISMATCH, "%s takes buffers (slices or pointers) and textures, found %s",
+                         name, TN(c, v.type, x));
+            }
+        }
+        return v_rvalue(std_type(c, decl_sym, "Access"), false);
+    }
+    default:
+        error_at(c, n, DIAG_NOT_CALLABLE, "builtin '%s' is not implemented yet", name);
+        return v_error(c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    switch ((NodeKind)ast->kind[n]) {
+    case N_ERROR:
+        return v_error(c);
+    case N_IDENT:
+        return check_ident(c, n);
+    case N_INT: {
+        bool overflow;
+        Val v = v_rvalue(t->t_untyped_int, false);
+        v.cv = parse_int_literal(c, n, &overflow);
+        v.flags |= VF_CONST;
+        if (overflow) {
+            error_at(c, n, DIAG_DOES_NOT_FIT, "integer literal does not fit in 64 bits");
+            return v_error(c);
+        }
+        return v;
+    }
+    case N_FLOAT:
+        return v_rvalue(t->t_untyped_float, false);
+    case N_STRING:
+        return v_rvalue(t->t_string, false);
+    case N_BOOL: {
+        Val v = v_rvalue(t->t_bool, false);
+        v.flags |= VF_CONST;
+        v.cv = (ConstVal){ .kind = CV_BOOL, .i = node_str(c, n).ptr[0] == 't' };
+        return v;
+    }
+    case N_UNDEFINED: {
+        if (!want) {
+            error_at(c, n, DIAG_UNDEFINED_VALUE, "'undefined' needs a declared type: var x: T = undefined;");
+            return v_error(c);
+        }
+        Val v = v_rvalue(want, false);
+        v.flags |= VF_UNDEF;
+        return v;
+    }
+    case N_BINARY: {
+        TokenKind op = (TokenKind)cur_unit(c)->toks.kind[ast->token[n]];
+        bool arith = op != TOK_EQ_EQ && op != TOK_NOT_EQ && op != TOK_LT && op != TOK_LT_EQ && op != TOK_GT &&
+                     op != TOK_GT_EQ && op != TOK_AND_AND && op != TOK_OR_OR;
+        Val a = check_value(c, ast->a[n], arith ? want : 0);
+        Val b = check_value(c, ast->b[n], arith && op != TOK_LSHIFT && op != TOK_RSHIFT ? want : 0);
+        return check_binary_vals(c, op, a, b, n, want);
+    }
+    case N_UNARY: {
+        TokenKind op = (TokenKind)cur_unit(c)->toks.kind[ast->token[n]];
+        if (op == TOK_AMP) {
+            Val v = check_expr(c, ast->a[n], 0);
+            if (v_err(c, v)) return v;
+            if (!(v.flags & VF_LVALUE) || (v.flags & (VF_BITS | VF_BITFIELD))) {
+                error_at(c, n, DIAG_NOT_ASSIGNABLE, "'&' needs a variable or memory location");
+                return v_error(c);
+            }
+            Val r = v_rvalue(type_ptr(t, v.type, !(v.flags & VF_MUTABLE)), v.varying);
+            return r;
+        }
+        Val v = check_value(c, ast->a[n], want);
+        if (v_err(c, v)) return v;
+        Val r = v;
+        r.flags &= (u16)~(VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_BITS | VF_CONST_MEM);
+        r.local = 0;
+        r.pattern = PAT_NONE;
+        if (op == TOK_MINUS) {
+            if (!ty_is_numeric(t, v.type)) {
+                error_at(c, n, DIAG_BAD_OPERATOR, "unary '-' needs a number, found %s", TN(c, v.type, x));
+                return v_error(c);
+            }
+            if ((v.flags & VF_CONST) && v.cv.kind == CV_INT) {
+                r.cv.i = ty_is_untyped(t, v.type) ? -v.cv.i
+                       : const_wrap(-v.cv.i, ty_bits(t, v.type), ty_is_signed(t, v.type));
+                r.cv.big = false;
+            }
+        } else if (op == TOK_BANG) {
+            if (!ty_is_bool_like(t, v.type)) {
+                error_at(c, n, DIAG_BAD_OPERATOR, "'!' needs a bool, found %s", TN(c, v.type, x));
+                return v_error(c);
+            }
+            if (v.flags & VF_CONST) r.cv.i = !v.cv.i;
+        } else if (op == TOK_TILDE) {
+            if (!ty_is_int_like(t, v.type)) {
+                error_at(c, n, DIAG_BAD_OPERATOR, "'~' needs an integer, found %s", TN(c, v.type, x));
+                return v_error(c);
+            }
+            if (ty_is_untyped(t, v.type)) r = default_type(c, r, n);
+            if ((r.flags & VF_CONST) && r.cv.kind == CV_INT) {
+                r.cv.i = const_wrap(~r.cv.i, ty_bits(t, r.type), ty_is_signed(t, r.type));
+            }
+        }
+        return r;
+    }
+    case N_CALL:        return check_call(c, n, want);
+    case N_INDEX:       return check_index(c, n);
+    case N_SLICE:       return check_slice_expr(c, n);
+    case N_PART_SELECT: return check_part_select(c, n);
+    case N_FIELD:       return check_field(c, n);
+    case N_STRUCT_LIT:  return check_struct_lit(c, n);
+    case N_ARRAY_LIT:   return check_array_lit(c, n, want);
+    case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
+    case N_RANGE:
+        error_at(c, n, DIAG_TYPE_MISMATCH, "a range can only appear in a loop header or an index");
+        return v_error(c);
+    default:
+        error_at(c, n, DIAG_TYPE_MISMATCH, "expected an expression");
+        return v_error(c);
+    }
+}
+
+static Val check_expr(Checker *c, u32 n, TypeId want) {
+    if (!n) return v_error(c);
+    return check_expr_inner(c, n, want);
+}
+
+// ---------------------------------------------------------------------------
+// Types written in source
+
+static TypeId resolve_type_q(Checker *c, u32 n, u8 *qual) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    if (qual) *qual = 0;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_TYPE_QUAL: {
+        if (!qual) {
+            error_at(c, n, DIAG_NESTED_QUALIFIER, "'%.*s' applies only to a whole parameter, return or variable type",
+                     (int)node_str(c, n).len, node_str(c, n).ptr);
+            return resolve_type(c, ast->a[n]);
+        }
+        *qual = (ast->flags[n] & NF_UNIFORM) ? 1 : 2;
+        return resolve_type_q(c, ast->a[n], NULL);
+    }
+    case N_IDENT: case N_FIELD: {
+        Val v = check_expr(c, n, 0);
+        if (v_err(c, v)) return t->t_error;
+        if (!(v.flags & VF_TYPE)) {
+            Str s = node_str(c, n);
+            error_at(c, n, DIAG_NOT_A_TYPE, "'%.*s' is not a type", (int)s.len, s.ptr);
+            return t->t_error;
+        }
+        return v.type;
+    }
+    case N_TYPE_GENERIC: {
+        Str base = node_str(c, ast->a[n]);
+        static const struct { const char *name; u32 dim; bool rw; } tex[] = {
+            { "tex1d", TEX_1D, false }, { "tex2d", TEX_2D, false }, { "tex3d", TEX_3D, false },
+            { "texcube", TEX_CUBE, false }, { "rwtex1d", TEX_1D, true }, { "rwtex2d", TEX_2D, true },
+            { "rwtex3d", TEX_3D, true },
+        };
+        for (u32 i = 0; i < ARRAY_COUNT(tex); i++) {
+            if (!str_eq(base, (Str){ tex[i].name, (i64)strlen(tex[i].name) })) continue;
+            u32 args = ast->b[n];
+            if (ast_list_count(ast, args) != 1) {
+                error_at(c, n, DIAG_ARG_COUNT, "%s takes one texel type: %s<f32x4>", tex[i].name, tex[i].name);
+                return t->t_error;
+            }
+            TypeId e = resolve_type(c, ast_list_items(ast, args)[0]);
+            if (!ty_is_numeric(t, e)) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "texel type must be a number or numeric vector, found %s", TN(c, e, x));
+                return t->t_error;
+            }
+            return type_texture(t, tex[i].dim, tex[i].rw, e);
+        }
+        error_at(c, ast->a[n], DIAG_NOT_A_TYPE, "'%.*s' does not take type arguments; only textures are generic",
+                 (int)base.len, base.ptr);
+        return t->t_error;
+    }
+    case N_TYPE_ARRAY: {
+        Val len = check_value(c, ast->a[n], 0);
+        TypeId elem = resolve_type(c, ast->b[n]);
+        if (v_err(c, len) || ty_is_error(t, elem)) return t->t_error;
+        if (!(len.flags & VF_CONST) || len.cv.kind != CV_INT) {
+            error_at(c, ast->a[n], DIAG_NOT_CONST, "array length must be a compile-time constant");
+            return t->t_error;
+        }
+        if (len.cv.i < 0) {
+            error_at(c, ast->a[n], DIAG_OUT_OF_RANGE, "array length cannot be negative");
+            return t->t_error;
+        }
+        return type_array(t, elem, (u64)len.cv.i);
+    }
+    case N_TYPE_SLICE:
+        return type_slice(t, resolve_type(c, ast->a[n]), (ast->flags[n] & NF_CONST) != 0);
+    case N_TYPE_PTR:
+        return type_ptr(t, resolve_type(c, ast->a[n]), (ast->flags[n] & NF_CONST) != 0);
+    case N_TYPE_TUPLE: {
+        u32 list = ast->a[n];
+        u32 count = ast_list_count(ast, list);
+        TypeId elems[32];
+        for (u32 i = 0; i < count && i < 32; i++) elems[i] = resolve_type(c, ast_list_items(ast, list)[i]);
+        return type_tuple(t, elems, count < 32 ? count : 32);
+    }
+    case N_TYPE_TYPE:
+        return t->t_type;
+    case N_ERROR:
+        return t->t_error;
+    default:
+        error_at(c, n, DIAG_NOT_A_TYPE, "expected a type");
+        return t->t_error;
+    }
+}
+
+static TypeId resolve_type(Checker *c, u32 n) { return resolve_type_q(c, n, NULL); }

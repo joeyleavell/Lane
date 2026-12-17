@@ -1,0 +1,2 @@
+// expect: L0030
+@builtin("cpu.teleport") pub fn teleport();

@@ -1,0 +1,6 @@
+// expect: L0211
+fn f() -> u32 {
+    let x: u32 = 1;
+    x = 2;
+    return x;
+}

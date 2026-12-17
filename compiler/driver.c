@@ -1,8 +1,7 @@
 // driver.c: the `lane` command line.
-// `check` currently lexes and parses; type checking comes next. `build`,
-// `test`, `explain`, `fmt` and `serve` follow the roadmap.
+// `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.2-bootstrap"
+#define LANE_VERSION "0.0.3-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -12,8 +11,9 @@ static void print_usage(void) {
         "  lane version                        print the version\n"
         "  lane lex <file>                     print the tokens of one file\n"
         "  lane parse <file>                   print the syntax tree of one file\n"
-        "  lane check [--json] <files|dirs>    check files (currently: lex + parse)\n"
-        "  lane check --expect <files|dirs>    compare diagnostics with '// expect: L0012' comments\n",
+        "  lane check [--json] <files|dirs>    type-check modules (a directory of .lane files, or one file)\n"
+        "  lane check --expect <files|dirs>    check each file alone; compare with '// expect: L0012' comments\n"
+        "  lane check --parse-only ...         stop after parsing\n",
         stderr);
 }
 
@@ -153,88 +153,155 @@ static u32 read_expected_codes(Str text, u16 *codes, u32 max) {
     return n;
 }
 
+static bool dir_has_lane_files(const char *path) {
+    char pattern[1024];
+    snprintf(pattern, sizeof pattern, "%s\\*.lane", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return true;
+}
+
+// Module roots under a path: a file is a module of its own; a directory that
+// holds .lane files is a module; subdirectories are searched for more.
+static void collect_module_roots(Arena *arena, const char *path, PathList *out) {
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        path_list_add(arena, out, path);
+        return;
+    }
+    if (dir_has_lane_files(path)) path_list_add(arena, out, path);
+    char pattern[1024];
+    snprintf(pattern, sizeof pattern, "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == '.' || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char child[1024];
+        snprintf(child, sizeof child, "%s\\%s", path, fd.cFileName);
+        collect_module_roots(arena, child, out);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// Checks one test file as a module of its own and compares the diagnostics
+// it produced with its "// expect:" comment.
+static bool expect_one(Arena *arena, Diags *diags, const char *path, bool parse_only) {
+    u32 diag_start = diags->count;
+    Str text = {0};
+    if (parse_only) {
+        u32 file;
+        if (!load_source(arena, diags, path, &file, &text)) return false;
+        Tokens toks;
+        Ast ast;
+        lex_file(arena, diags, file, text, &toks);
+        parse_file(arena, diags, file, text, &toks, &ast);
+    } else {
+        Checker c;
+        checker_init(&c, arena, diags);
+        if (!checker_add_root(&c, path)) { fprintf(stderr, "error: cannot read '%s'\n", path); return false; }
+        check_program(&c);
+        text = c.modules[0]->units[0].text;
+    }
+    u16 want[64], got[64];
+    u32 nwant = read_expected_codes(text, want, 64);
+    u32 ngot = 0;
+    for (u32 d = diag_start; d < diags->count && ngot < 64; d++) got[ngot++] = diags->items[d].code;
+    qsort(want, nwant, sizeof(u16), compare_u16);
+    qsort(got, ngot, sizeof(u16), compare_u16);
+    if (nwant == ngot && memcmp(want, got, sizeof(u16) * ngot) == 0) {
+        printf("PASS %s\n", path);
+        return true;
+    }
+    printf("FAIL %s: expected [", path);
+    for (u32 i = 0; i < nwant; i++) printf("%sL%04u", i ? " " : "", want[i]);
+    printf("], got [");
+    for (u32 i = 0; i < ngot; i++) printf("%sL%04u", i ? " " : "", got[i]);
+    printf("]\n");
+    for (u32 d = diag_start; d < diags->count; d++) {
+        Diag *g = &diags->items[d];
+        u32 line, col;
+        offset_to_line_col(diags->files[g->file].text, g->offset, &line, &col);
+        printf("    %s:%u:%u: L%04u: %s\n", diags->files[g->file].path, line, col, g->code, g->message);
+    }
+    return false;
+}
+
 static int cmd_check(Arena *arena, int argc, char **argv) {
-    bool json = false, expect_mode = false;
-    PathList paths = {0};
+    bool json = false, expect_mode = false, parse_only = false;
+    PathList args = {0};
     for (int a = 0; a < argc; a++) {
         if (strcmp(argv[a], "--json") == 0) { json = true; continue; }
         if (strcmp(argv[a], "--expect") == 0) { expect_mode = true; continue; }
-        collect_lane_files(arena, argv[a], &paths);
+        if (strcmp(argv[a], "--parse-only") == 0) { parse_only = true; continue; }
+        path_list_add(arena, &args, argv[a]);
     }
-    if (paths.count == 0) {
-        fprintf(stderr, "error: no .lane files given\n");
+    if (args.count == 0) {
+        fprintf(stderr, "error: nothing to check\n");
         return 2;
     }
-    qsort(paths.items, paths.count, sizeof(char *), compare_cstr);
 
     Diags diags = { .arena = arena };
-    u64 lines = 0, bytes = 0, tokens = 0, nodes = 0;
-    u64 lex_ns = 0, parse_ns = 0;
-    u32 failed = 0;
-
-    for (u32 f = 0; f < paths.count; f++) {
-        Str text;
-        u32 file;
-        if (!load_source(arena, &diags, paths.items[f], &file, &text)) return 1;
-        u32 diag_start = diags.count;
-
-        Tokens toks;
-        Ast ast;
-        u64 t0 = time_now_ns();
-        lex_file(arena, &diags, file, text, &toks);
-        u64 t1 = time_now_ns();
-        parse_file(arena, &diags, file, text, &toks, &ast);
-        u64 t2 = time_now_ns();
-        lex_ns += t1 - t0;
-        parse_ns += t2 - t1;
-
-        bytes += (u64)text.len;
-        tokens += toks.count;
-        nodes += ast.count;
-        for (i64 i = 0; i < text.len; i++) lines += text.ptr[i] == '\n';
-
-        if (expect_mode) {
-            u16 want[64], got[64];
-            u32 nwant = read_expected_codes(text, want, 64);
-            u32 ngot = 0;
-            for (u32 d = diag_start; d < diags.count && ngot < 64; d++) got[ngot++] = diags.items[d].code;
-            qsort(want, nwant, sizeof(u16), compare_u16);
-            qsort(got, ngot, sizeof(u16), compare_u16);
-            bool ok = nwant == ngot && memcmp(want, got, sizeof(u16) * ngot) == 0;
-            if (ok) {
-                printf("PASS %s\n", paths.items[f]);
-            } else {
-                failed++;
-                printf("FAIL %s: expected [", paths.items[f]);
-                for (u32 i = 0; i < nwant; i++) printf("%sL%04u", i ? " " : "", want[i]);
-                printf("], got [");
-                for (u32 i = 0; i < ngot; i++) printf("%sL%04u", i ? " " : "", got[i]);
-                printf("]\n");
-                for (u32 d = diag_start; d < diags.count; d++) {
-                    Diag *g = &diags.items[d];
-                    u32 line, col;
-                    offset_to_line_col(text, g->offset, &line, &col);
-                    printf("    %u:%u: L%04u: %s\n", line, col, g->code, g->message);
-                }
-            }
-        }
-    }
+    u64 t0 = time_now_ns();
 
     if (expect_mode) {
-        printf("%u passed, %u failed\n", paths.count - failed, failed);
+        PathList files = {0};
+        for (u32 i = 0; i < args.count; i++) collect_lane_files(arena, args.items[i], &files);
+        qsort(files.items, files.count, sizeof(char *), compare_cstr);
+        u32 failed = 0;
+        for (u32 f = 0; f < files.count; f++) {
+            if (!expect_one(arena, &diags, files.items[f], parse_only)) failed++;
+        }
+        printf("%u passed, %u failed\n", files.count - failed, failed);
         return failed ? 1 : 0;
     }
 
+    u32 module_count = 0, file_count = 0;
+    u64 lines = 0;
+    if (parse_only) {
+        PathList files = {0};
+        for (u32 i = 0; i < args.count; i++) collect_lane_files(arena, args.items[i], &files);
+        qsort(files.items, files.count, sizeof(char *), compare_cstr);
+        for (u32 f = 0; f < files.count; f++) {
+            Str text;
+            u32 file;
+            if (!load_source(arena, &diags, files.items[f], &file, &text)) return 1;
+            Tokens toks;
+            Ast ast;
+            lex_file(arena, &diags, file, text, &toks);
+            parse_file(arena, &diags, file, text, &toks, &ast);
+        }
+    } else {
+        PathList roots = {0};
+        for (u32 i = 0; i < args.count; i++) collect_module_roots(arena, args.items[i], &roots);
+        qsort(roots.items, roots.count, sizeof(char *), compare_cstr);
+        Checker c;
+        checker_init(&c, arena, &diags);
+        for (u32 r = 0; r < roots.count; r++) {
+            if (!checker_add_root(&c, roots.items[r])) {
+                fprintf(stderr, "error: no .lane files in '%s'\n", roots.items[r]);
+                return 1;
+            }
+        }
+        check_program(&c);
+        module_count = c.module_count;
+    }
+    for (u32 f = 0; f < diags.file_count; f++) {
+        Str text = diags.files[f].text;
+        for (i64 i = 0; i < text.len; i++) lines += text.ptr[i] == '\n';
+        file_count++;
+    }
+    u64 t1 = time_now_ns();
+
     diags_print(&diags, json);
     if (!json) {
-        double lex_ms = (double)lex_ns / 1e6, parse_ms = (double)parse_ns / 1e6;
-        double total_s = (lex_ms + parse_ms) / 1000.0;
-        fprintf(stderr,
-                "checked %u file(s): %llu lines, %llu bytes, %llu tokens, %llu nodes\n"
-                "  lex %.3f ms + parse %.3f ms (%.0f lines/s), %u error(s)\n",
-                paths.count, (unsigned long long)lines, (unsigned long long)bytes,
-                (unsigned long long)tokens, (unsigned long long)nodes, lex_ms, parse_ms,
-                total_s > 0 ? (double)lines / total_s : 0.0, diags.error_count);
+        double ms = (double)(t1 - t0) / 1e6;
+        fprintf(stderr, "checked %u file(s)", file_count);
+        if (!parse_only) fprintf(stderr, " in %u module(s)", module_count);
+        fprintf(stderr, ", %llu lines in %.3f ms (%.0f lines/s): %u error(s)\n", (unsigned long long)lines, ms,
+                ms > 0 ? (double)lines / (ms / 1000.0) : 0.0, diags.error_count);
     }
     return diags.error_count ? 1 : 0;
 }

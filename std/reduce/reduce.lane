@@ -1,0 +1,25 @@
+// std.reduce: reductions with a fixed order of operations.
+//
+// Floating-point addition is not associative, so the order is part of the
+// result. These functions add in 64-element blocks and combine the blocks
+// left to right, which every target (SSE4, AVX2, AVX-512, the GPU) can match
+// exactly.
+
+const BLOCK: u64 = 64;
+
+// The sum of xs, in 64-element blocks.
+// TODO: an SPMD version that keeps the same block order for any lane_count.
+pub fn sum(xs: []const f32) -> f32 {
+    var total: f32 = 0.0;
+    var i: u64 = 0;
+    while (i < len(xs)) {
+        let end = min(i + BLOCK, len(xs));
+        var block: f32 = 0.0;
+        for (j in i..end) {
+            block += xs[j];
+        }
+        total += block;
+        i += BLOCK;
+    }
+    return total;
+}

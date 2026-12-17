@@ -1,0 +1,42 @@
+// std.build: the project manifest types.
+//
+// project.lane declares `pub const project = build.Project{ ... }`; the
+// compiler evaluates it at compile time. There is no other build language.
+
+pub enum CpuTarget : u8 {
+    sse4,
+    avx2,
+    avx512,
+}
+
+pub const sse4 = CpuTarget.sse4;
+pub const avx2 = CpuTarget.avx2;
+pub const avx512 = CpuTarget.avx512;
+
+pub enum OutputKind : u8 {
+    exe,
+    spirv,
+}
+
+pub struct Output {
+    kind: OutputKind,
+    name: []const u8,
+    root: []const u8,     // the module directory to build, relative to project.lane
+}
+
+pub struct Project {
+    name:           []const u8,
+    outputs:        []const Output,
+    cpu_targets:    []const CpuTarget,
+    gpu_lane_count: u32,  // the subgroup size every GPU kernel is compiled for
+}
+
+// A native executable: host code plus every kernel for each CPU target.
+pub fn exe(name: []const u8, root: []const u8) -> Output {
+    return Output{ kind = OutputKind.exe, name = name, root = root };
+}
+
+// SPIR-V for every kernel in `root`, with reflection data.
+pub fn spirv(name: []const u8, root: []const u8) -> Output {
+    return Output{ kind = OutputKind.spirv, name = name, root = root };
+}

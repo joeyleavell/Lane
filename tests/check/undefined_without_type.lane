@@ -1,0 +1,4 @@
+// expect: L0223
+fn f() {
+    var x = undefined;
+}

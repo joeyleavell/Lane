@@ -1,0 +1,4 @@
+// expect: L0201
+fn f() -> u8 {
+    return 300;
+}

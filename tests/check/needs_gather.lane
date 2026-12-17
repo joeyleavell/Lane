@@ -1,0 +1,4 @@
+// expect: L0301
+spmd fn f(xs: uniform []f32, idx: varying u32) -> varying f32 {
+    return xs[idx];   // arbitrary per-lane address
+}

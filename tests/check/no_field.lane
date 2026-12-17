@@ -1,0 +1,6 @@
+// expect: L0212
+struct P { x: f32, y: f32 }
+
+fn f(p: P) -> f32 {
+    return p.z;
+}

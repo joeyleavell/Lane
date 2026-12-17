@@ -1,0 +1,4 @@
+// expect: L0101
+spmd fn scale(x: f32, k: uniform f32) -> varying f32 {
+    return x * k;
+}

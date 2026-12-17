@@ -1,0 +1,3 @@
+// expect: L0022
+const N: u32 = 1;
+const N: u32 = 2;

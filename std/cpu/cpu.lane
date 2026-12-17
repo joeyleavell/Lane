@@ -1,0 +1,27 @@
+// std.cpu: running kernels on CPU cores.
+//
+// A pool starts its worker threads once. cpu.dispatch splits a kernel's grid
+// into fixed-size chunks and runs each chunk with the widest SIMD target the
+// machine supports (chosen once at load time with CPUID).
+
+import std.mem;
+
+pub struct Pool {
+    handle:  *u8,
+    threads: u32,
+}
+
+pub struct PoolDesc {
+    threads: u32,    // 0: one per core
+}
+
+extern "C" fn lane_pool_create(a: *mem.Arena, threads: u32) -> Pool;
+
+pub fn create_pool(a: *mem.Arena, desc: PoolDesc) -> Pool {
+    return lane_pool_create(a, desc.threads);
+}
+
+// cpu.dispatch(&pool, kernel, count, args...) runs `kernel` over `count`
+// items and returns when every item is done. The arguments after `count` are
+// checked against the kernel's parameters.
+@builtin("cpu.dispatch") pub fn dispatch();

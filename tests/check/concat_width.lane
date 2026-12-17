@@ -1,0 +1,4 @@
+// expect: L0217
+fn f(a: u64, b: u1) -> u64 {
+    return concat(a, b);
+}

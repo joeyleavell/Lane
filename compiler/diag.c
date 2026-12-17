@@ -93,8 +93,23 @@ static void json_write_string(FILE *f, const char *s) {
     fputc('"', f);
 }
 
+// Source order: by file, then offset. Ties keep the order they were reported in.
+static void diags_sort(Diags *d) {
+    for (u32 i = 1; i < d->count; i++) {
+        Diag g = d->items[i];
+        u32 j = i;
+        while (j > 0 && (d->items[j - 1].file > g.file ||
+                         (d->items[j - 1].file == g.file && d->items[j - 1].offset > g.offset))) {
+            d->items[j] = d->items[j - 1];
+            j--;
+        }
+        d->items[j] = g;
+    }
+}
+
 static void diags_print(Diags *d, bool json) {
     FILE *f = json ? stdout : stderr;
+    diags_sort(d);
     if (json) fputs("[", f);
     for (u32 i = 0; i < d->count; i++) {
         Diag *g = &d->items[i];

@@ -897,6 +897,8 @@ static u32 parse_fn(Parser *p, u16 flags, u32 abi) {
         expect(p, TOK_EQ, "before the SPIR-V instruction ('= OpName')");
         fn.binding = parse_spirv_binding(p);
         expect_semi(p, "after the extern declaration");
+    } else if (accept(p, TOK_SEMI)) {
+        // Body-less declaration: only valid with @builtin("..."); the checker enforces that.
     } else {
         fn.body = parse_block(p, "for the function body");
     }

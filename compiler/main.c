@@ -10,4 +10,8 @@
 #include "lex.c"
 #include "ast.c"
 #include "parse.c"
+#include "types.c"
+#include "check.c"
+#include "check_expr.c"
+#include "check_stmt.c"
 #include "driver.c"

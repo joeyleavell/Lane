@@ -1,0 +1,4 @@
+// expect: L0202
+fn f(x: u32, n: u32) -> u32 {
+    return x.bits[0..n];
+}

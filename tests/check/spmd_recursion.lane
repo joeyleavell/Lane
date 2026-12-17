@@ -1,0 +1,5 @@
+// expect: L0302
+spmd fn fib(n: varying u32) -> varying u32 {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}

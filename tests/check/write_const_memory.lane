@@ -1,0 +1,4 @@
+// expect: L0303
+fn f(xs: []const f32) {
+    xs[0] = 1.0;
+}

@@ -1,0 +1,8 @@
+// expect: L0216
+enum Op : u2 {
+    add,
+    sub,
+    mul,
+    div,
+    rem,   // 4 does not fit in u2
+}

@@ -1,0 +1,2 @@
+// expect: L0210
+kernel k(xs: []f32) grid(2) group(64) {}

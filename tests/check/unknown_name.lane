@@ -1,0 +1,4 @@
+// expect: L0020
+fn f() -> u32 {
+    return count;   // never declared
+}

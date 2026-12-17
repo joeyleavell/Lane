@@ -1,0 +1,3 @@
+// expect: L0219
+const A: u32 = B + 1;
+const B: u32 = A + 1;

@@ -1,0 +1,8 @@
+// expect: L0103
+spmd fn f(x: varying f32) -> uniform u32 {
+    var hits: uniform u32 = 0;
+    if (x > 0.0) {
+        hits += 1;   // lanes disagree about whether this runs
+    }
+    return hits;
+}

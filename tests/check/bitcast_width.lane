@@ -1,0 +1,4 @@
+// expect: L0215
+fn f(x: u32) -> f64 {
+    return bitcast(f64, x);
+}

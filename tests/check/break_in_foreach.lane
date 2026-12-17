@@ -1,0 +1,6 @@
+// expect: L0226
+spmd fn f(xs: uniform []f32) {
+    foreach (i in 0..len(xs)) {
+        if (xs[i] < 0.0) { break; }
+    }
+}

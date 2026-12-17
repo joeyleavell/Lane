@@ -1,0 +1,4 @@
+// expect: L0224
+fn f() {
+    var x: u32;
+}

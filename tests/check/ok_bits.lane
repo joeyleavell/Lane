@@ -1,0 +1,59 @@
+// Bits, packed structs, enums and conversions.
+
+enum Op : u3 { add, sub, mul, div }
+
+packed struct Instr : u16 {
+    op:   Op,     // 3 bits
+    dst:  u4,
+    src:  u4,
+    imm:  u5,
+}
+
+fn decode(word: u16) -> Instr {
+    return bitcast(Instr, word);
+}
+
+fn encode(op: Op, dst: u4, src: u4, imm: u5) -> u16 {
+    return concat(imm, src, dst, bitcast(u3, op));
+}
+
+fn field(x: u32, at: u32) -> u8 {
+    let lo = x.bits[0..8];            // u8
+    let hi = x.bits[at +: 8];         // u8, runtime offset
+    return lo ^ hi;
+}
+
+fn set_flag(x: u32) -> u32 {
+    var y = x;
+    y.bits[31] = 1;
+    y.bits[0..4] = 9;
+    return y;
+}
+
+fn narrow(x: u32) -> u8 {
+    return trunc(u8, x) +| sat(u8, x >> 8);
+}
+
+fn widen(x: u8, y: i16) -> i32 {
+    let a: u32 = x;       // implicit widening
+    let b: i32 = y;
+    return b + i32(5) + bitcast(i32, a);
+}
+
+fn apply(i: Instr, a: u32, b: u32) -> u32 {
+    var r: u32 = 0;
+    switch (i.op) {
+        case Op.add: { r = a + b; }
+        case Op.sub: { r = a - b; }
+        case Op.mul: { r = a * b; }
+        case Op.div: { r = a / b; }
+    }
+    return r;
+}
+
+const MASK: u32 = (1 << 12) - 1;
+
+fn layout() {
+    static_assert(size_of(Instr) == 2);
+    static_assert(MASK == 4095, "MASK is 12 bits");
+}

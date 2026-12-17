@@ -51,7 +51,7 @@ fn frame(app: *App, dt: f32, frame_index: u32) {
 
     // In both calls the arguments are type-checked against `kernel update(res: Sim, dt: f32)`.
     if (app.use_gpu) {
-        gpu.run(&app.frame, "simulate", gpu.groups(MAX_PARTICLES, 64), app.gpu_sim, dt);
+        gpu.run(&app.frame, update, gpu.groups(MAX_PARTICLES, 64), app.gpu_sim, dt);
         gpu.submit(&app.frame);
     } else {
         cpu.dispatch(&app.pool, update, MAX_PARTICLES, app.cpu_sim, dt);

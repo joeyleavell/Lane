@@ -1,0 +1,2 @@
+// expect: L0107
+spmd fn f(xs: uniform []varying u32) {}

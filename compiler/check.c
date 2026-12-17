@@ -1,0 +1,762 @@
+// check.c: modules, symbols, scopes and declaration resolution.
+//
+// A module is a directory; every .lane file in it shares one namespace.
+// Checking runs in three phases:
+//   1. load: lex and parse every file of every reachable module, collecting
+//      each top-level declaration into its module's symbol table (imports are
+//      followed as they are found, which also detects import cycles);
+//   2. resolve: give every symbol its type, constant value or signature,
+//      lazily and with cycle detection, so declaration order never matters;
+//   3. check: type-check function bodies (check_stmt.c, check_expr.c).
+// Generic functions are checked once per distinct set of comptime arguments.
+
+// ---------------------------------------------------------------------------
+// Diagnostic codes (spec §14)
+
+enum {
+    DIAG_UNKNOWN_NAME        = 20,
+    DIAG_DUPLICATE_DECL      = 22,
+    DIAG_SHADOWED            = 23,
+    DIAG_MODULE_NOT_FOUND    = 24,
+    DIAG_IMPORT_CYCLE        = 25,
+    DIAG_NOT_A_TYPE          = 26,
+    DIAG_NOT_CALLABLE        = 27,
+    DIAG_ARG_COUNT           = 28,
+    DIAG_NOT_PUBLIC          = 29,
+    DIAG_BAD_BUILTIN         = 30,
+    DIAG_NEEDS_BODY          = 31,
+
+    DIAG_MISSING_QUALIFIER   = 101,
+    DIAG_VARYING_TO_UNIFORM  = 102,
+    DIAG_UNIFORM_UNDER_VCF   = 103,
+    DIAG_VARYING_OUTSIDE     = 104,
+    DIAG_SPMD_FROM_SCALAR    = 105,
+    DIAG_KERNEL_ONLY         = 106,
+    DIAG_NESTED_QUALIFIER    = 107,
+
+    DIAG_TYPE_MISMATCH       = 200,
+    DIAG_DOES_NOT_FIT        = 201,
+    DIAG_BITS_NOT_CONST      = 202,
+    DIAG_PACKED_WIDTH        = 203,
+    DIAG_MIXED_OPERANDS      = 204,
+    DIAG_OUT_OF_RANGE        = 205,
+    DIAG_BAD_OPERATOR        = 206,
+    DIAG_MISSING_RETURN      = 207,
+    DIAG_CONDITION_NOT_BOOL  = 208,
+    DIAG_BAD_CONVERSION      = 209,
+    DIAG_BAD_KERNEL_ATTR     = 210,
+    DIAG_IMMUTABLE           = 211,
+    DIAG_NO_FIELD            = 212,
+    DIAG_STRUCT_LIT_FIELDS   = 213,
+    DIAG_NOT_ASSIGNABLE      = 214,
+    DIAG_BITCAST_WIDTH       = 215,
+    DIAG_ENUM_VALUE          = 216,
+    DIAG_CONCAT_WIDTH        = 217,
+    DIAG_NOT_CONST           = 218,
+    DIAG_RECURSIVE_DEF       = 219,
+    DIAG_SWITCH_EXHAUSTIVE   = 221,
+    DIAG_SWITCH_DUPLICATE    = 222,
+    DIAG_UNDEFINED_VALUE     = 223,
+    DIAG_UNINITIALIZED       = 224,
+    DIAG_UNUSED_RESULT       = 225,
+    DIAG_BREAK_IN_FOREACH    = 226,
+    DIAG_NOT_IN_LOOP         = 227,
+    DIAG_STATIC_ASSERT       = 228,
+
+    DIAG_NEEDS_GATHER        = 301,
+    DIAG_SPMD_RECURSION      = 302,
+    DIAG_CONST_MEMORY        = 303,
+};
+
+// ---------------------------------------------------------------------------
+// Data structures
+
+typedef struct ConstVal {
+    u8   kind;      // CV_NONE, CV_INT, CV_BOOL
+    bool big;       // CV_INT: value is above INT64_MAX (only untyped literals)
+    i64  i;
+} ConstVal;
+enum { CV_NONE, CV_INT, CV_BOOL };
+
+typedef struct Field {
+    Str    name;
+    TypeId type;
+    u32    node;
+    u32    bit_offset;   // packed structs
+} Field;
+
+typedef struct EnumValue {
+    Str name;
+    i64 value;
+} EnumValue;
+
+typedef struct Param {
+    Str    name;
+    TypeId type;
+    u32    node;
+    u8     varying;
+    u8     comptime;
+    u8     is_type;      // comptime T: type
+} Param;
+
+typedef struct FnSig {
+    Param *params;
+    u32    param_count;
+    TypeId ret;
+    u8     ret_varying;
+} FnSig;
+
+typedef enum SymKind { SYM_CONST, SYM_GLOBAL, SYM_FN, SYM_TYPE, SYM_IMPORT, SYM_TEST } SymKind;
+enum { FK_FN, FK_SPMD, FK_KERNEL };
+enum { RES_NONE, RES_ACTIVE, RES_DONE };
+
+typedef struct Symbol {
+    u8       kind, state, is_pub, fn_kind;
+    u8       is_extern, is_generic, layout_state;
+    u16      builtin;          // @builtin("...") id
+    Str      name;
+    u32      module, unit;
+    u32      node;             // the declaration, with any ATTRS wrapper removed
+    u32      attrs;            // attribute list, 0 = none
+    TypeId   type;             // constants and globals: value type; types: the type
+    TypeId   backing;          // packed structs and enums: the backing integer type
+    ConstVal value;
+    u32      import_module;
+    FnSig    sig;
+    u32      grid_dims;
+    Field   *fields;
+    u32      field_count;
+    EnumValue *values;
+    u32      value_count;
+    u64      size, align;
+} Symbol;
+
+typedef struct Unit {
+    const char *path;
+    Str         text;
+    u32         file;          // index in Diags.files
+    Tokens      toks;
+    Ast         ast;
+    u8         *node_varying;  // uniformity inference results, one byte per node
+} Unit;
+
+enum { MOD_NEW, MOD_COLLECTING, MOD_READY };
+
+typedef struct Module {
+    char  *key;                // canonical directory or file path
+    char  *display;            // for messages: std.reduce, or the path
+    Unit  *units;
+    u32    unit_count;
+    u8     state;
+    bool   broken;             // has syntax errors: not collected or checked
+    u32   *table;              // symbol name hash table: symbol index + 1
+    u32    table_cap;
+    u32   *syms;               // every symbol, in declaration order
+    u32    sym_count, sym_cap;
+} Module;
+
+typedef struct Binding {
+    Str      name;
+    bool     is_type;
+    TypeId   type;
+    ConstVal value;
+} Binding;
+
+typedef struct Instance {
+    u32      sym;
+    Binding *bindings;
+    u32      binding_count;
+    FnSig    sig;
+} Instance;
+
+enum { LK_LET, LK_VAR, LK_PARAM, LK_LOOP, LK_TYPE, LK_CONST, LK_SHARED };
+enum { PAT_NONE, PAT_LINEAR, PAT_LINEAR_X };
+
+typedef struct Local {
+    Str      name;
+    TypeId   type;
+    ConstVal value;
+    u32      node;             // declaring node: the key for uniformity inference
+    u8       kind;
+    u8       varying;
+    u8       explicit_q;       // uniformity was written, not inferred
+    u8       mutable_;
+    u8       pattern;
+} Local;
+
+typedef struct FnCtx {
+    u32    sym;
+    u32    instance;           // 0 = not generic, else index + 1
+    u8     kind;               // FK_*
+    bool   is_test;
+    u32    grid_dims;
+    TypeId ret;
+    bool   ret_varying;
+    u32    vcf;                // nesting depth of varying control flow
+    bool   lanes_off;          // a varying return happened earlier in the function
+    u32    loop_depth;
+    bool   loop_lanes_off[64];
+    bool   loop_is_foreach[64];
+    bool   changed;            // uniformity inference changed: check again
+} FnCtx;
+
+typedef struct Job {
+    u32 sym;
+    u32 instance;              // 0 = none, else index + 1
+} Job;
+
+typedef struct Checker {
+    Arena    *arena;
+    Diags    *diags;
+    Types     types;
+
+    Module  **modules;
+    u32       module_count, module_cap;
+    Symbol  **syms;
+    u32       sym_count, sym_cap;
+    Instance **instances;
+    u32       instance_count, instance_cap;
+    Job      *jobs;
+    u32       job_count, job_cap;
+    u32      *edges;           // call graph: (caller, callee) pairs
+    u32       edge_count, edge_cap;
+    Local    *locals;
+    u32       local_count, local_cap;
+
+    char      std_root[1024];
+
+    // Current context.
+    u32       mod, unit;
+    u32       scope_base;      // locals below this belong to an outer function
+    FnCtx    *fn;
+} Checker;
+
+#define GROW(c, arr, count, cap) do { \
+        if ((count) == (cap)) { \
+            u32 nc_ = (cap) ? (cap) * 2 : 16; \
+            void *n_ = arena_push((c)->arena, sizeof(*(arr)) * (u64)nc_, 16); \
+            if (count) memcpy(n_, (arr), sizeof(*(arr)) * (count)); \
+            *(void **)&(arr) = n_; \
+            (cap) = nc_; \
+        } \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// Context helpers
+
+static Module *cur_module(Checker *c) { return c->modules[c->mod]; }
+static Unit *cur_unit(Checker *c) { return &c->modules[c->mod]->units[c->unit]; }
+static Ast *cur_ast(Checker *c) { return &cur_unit(c)->ast; }
+
+static Str tok_str(Unit *u, u32 tok) {
+    return (Str){ u->text.ptr + u->toks.offset[tok], u->toks.length[tok] };
+}
+static Str node_str(Checker *c, u32 node) { return tok_str(cur_unit(c), cur_ast(c)->token[node]); }
+
+typedef struct SavedCtx {
+    u32    mod, unit, scope_base;
+    FnCtx *fn;
+} SavedCtx;
+
+static SavedCtx ctx_enter(Checker *c, u32 mod, u32 unit) {
+    SavedCtx s = { c->mod, c->unit, c->scope_base, c->fn };
+    c->mod = mod;
+    c->unit = unit;
+    c->scope_base = c->local_count;
+    c->fn = NULL;
+    return s;
+}
+
+static void ctx_leave(Checker *c, SavedCtx s) {
+    c->local_count = c->scope_base;
+    c->mod = s.mod;
+    c->unit = s.unit;
+    c->scope_base = s.scope_base;
+    c->fn = s.fn;
+}
+
+static bool in_spmd(Checker *c) { return c->fn && c->fn->kind != FK_FN; }
+static bool in_kernel(Checker *c) { return c->fn && c->fn->kind == FK_KERNEL; }
+static bool in_vcf(Checker *c) {
+    if (!c->fn) return false;
+    FnCtx *f = c->fn;
+    return f->vcf > 0 || f->lanes_off || (f->loop_depth && f->loop_lanes_off[f->loop_depth - 1]);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+static void error_span(Checker *c, u32 offset, u32 length, u16 code, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    diag_emitv(c->diags, DIAG_ERROR, code, cur_unit(c)->file, offset, length, fmt, args);
+    va_end(args);
+}
+
+static void error_at(Checker *c, u32 node, u16 code, const char *fmt, ...) {
+    Unit *u = cur_unit(c);
+    u32 tok = u->ast.token[node];
+    va_list args;
+    va_start(args, fmt);
+    diag_emitv(c->diags, DIAG_ERROR, code, u->file, u->toks.offset[tok], u->toks.length[tok], fmt, args);
+    va_end(args);
+}
+
+#define TN(c, ty, buf) type_name(&(c)->types, (ty), (buf), sizeof(buf))
+
+// ---------------------------------------------------------------------------
+// Symbol tables
+
+static u64 str_hash(Str s) {
+    u64 h = 1469598103934665603ull;
+    for (i64 i = 0; i < s.len; i++) h = hash_mix(h, (u8)s.ptr[i]);
+    return h;
+}
+
+static void module_table_insert(Checker *c, Module *m, u32 sym) {
+    if ((m->sym_count + 1) * 2 > m->table_cap) {
+        u32 cap = m->table_cap ? m->table_cap * 2 : 64;
+        u32 *t = arena_array(c->arena, u32, cap);
+        for (u32 i = 0; i < m->table_cap; i++) {
+            u32 v = m->table[i];
+            if (!v) continue;
+            u32 j = (u32)str_hash(c->syms[v - 1]->name) & (cap - 1);
+            while (t[j]) j = (j + 1) & (cap - 1);
+            t[j] = v;
+        }
+        m->table = t;
+        m->table_cap = cap;
+    }
+    u32 j = (u32)str_hash(c->syms[sym]->name) & (m->table_cap - 1);
+    while (m->table[j]) j = (j + 1) & (m->table_cap - 1);
+    m->table[j] = sym + 1;
+}
+
+// Returns symbol index + 1, or 0.
+static u32 module_lookup(Checker *c, Module *m, Str name) {
+    if (!m->table_cap) return 0;
+    u32 j = (u32)str_hash(name) & (m->table_cap - 1);
+    while (m->table[j]) {
+        u32 v = m->table[j];
+        if (str_eq(c->syms[v - 1]->name, name)) return v;
+        j = (j + 1) & (m->table_cap - 1);
+    }
+    return 0;
+}
+
+static u32 new_symbol(Checker *c, u32 mod, u32 unit, SymKind kind, Str name, u32 node, u32 attrs) {
+    GROW(c, c->syms, c->sym_count, c->sym_cap);
+    Symbol *s = arena_item(c->arena, Symbol);
+    s->kind = (u8)kind;
+    s->name = name;
+    s->module = mod;
+    s->unit = unit;
+    s->node = node;
+    s->attrs = attrs;
+    c->syms[c->sym_count] = s;
+    return c->sym_count++;
+}
+
+// ---------------------------------------------------------------------------
+// Locals
+
+static i64 find_local(Checker *c, Str name) {
+    for (u32 i = c->local_count; i > c->scope_base; i--) {
+        if (str_eq(c->locals[i - 1].name, name)) return (i64)(i - 1);
+    }
+    return -1;
+}
+
+static u32 push_local(Checker *c, Local l, u32 node) {
+    if (find_local(c, l.name) >= 0 && l.name.len && !(l.name.len == 1 && l.name.ptr[0] == '_')) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%.*s", (int)l.name.len, l.name.ptr);
+        error_at(c, node, DIAG_SHADOWED, "'%s' is already declared in this function; pick a different name", buf);
+    }
+    GROW(c, c->locals, c->local_count, c->local_cap);
+    c->locals[c->local_count] = l;
+    return c->local_count++;
+}
+
+// ---------------------------------------------------------------------------
+// Module loading and declaration collection
+
+static void collect_module(Checker *c, u32 mod);
+
+static bool path_is_dir(const char *path) {
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static char *arena_strdup(Arena *a, const char *s) {
+    size_t n = strlen(s);
+    char *d = arena_array(a, char, n + 1);
+    memcpy(d, s, n);
+    return d;
+}
+
+static int compare_names(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// Finds an already-loaded module by path, or loads it: reads, lexes and
+// parses its files. Returns the module index, or UINT32_MAX if it has no files.
+static u32 load_module(Checker *c, const char *raw_path, const char *display) {
+    char path[1024];
+    DWORD plen = GetFullPathNameA(raw_path, sizeof path, path, NULL);
+    if (plen == 0 || plen >= sizeof path) snprintf(path, sizeof path, "%s", raw_path);
+    for (u32 i = 0; i < c->module_count; i++) {
+        if (_stricmp(c->modules[i]->key, path) == 0) return i;
+    }
+
+    char *files[512];
+    u32 nfiles = 0;
+    if (path_is_dir(path)) {
+        char pattern[1024];
+        snprintf(pattern, sizeof pattern, "%s\\*.lane", path);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (nfiles == ARRAY_COUNT(files)) break;
+                char full[1024];
+                snprintf(full, sizeof full, "%s\\%s", path, fd.cFileName);
+                files[nfiles++] = arena_strdup(c->arena, full);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        qsort(files, nfiles, sizeof(char *), compare_names);
+    } else if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        files[nfiles++] = arena_strdup(c->arena, path);
+    }
+    if (nfiles == 0) return UINT32_MAX;
+
+    Module *m = arena_item(c->arena, Module);
+    m->key = arena_strdup(c->arena, path);
+    m->display = arena_strdup(c->arena, display);
+    m->units = arena_array(c->arena, Unit, nfiles);
+    for (u32 i = 0; i < nfiles; i++) {
+        Unit *u = &m->units[m->unit_count];
+        u->path = files[i];
+        if (!read_entire_file(c->arena, files[i], &u->text)) {
+            fprintf(stderr, "error: cannot read '%s'\n", files[i]);
+            m->broken = true;
+            continue;
+        }
+        u->file = diags_add_file(c->diags, files[i], u->text);
+        u32 errs = lex_file(c->arena, c->diags, u->file, u->text, &u->toks);
+        errs += parse_file(c->arena, c->diags, u->file, u->text, &u->toks, &u->ast);
+        if (errs) m->broken = true;
+        m->unit_count++;
+    }
+
+    GROW(c, c->modules, c->module_count, c->module_cap);
+    c->modules[c->module_count] = m;
+    return c->module_count++;
+}
+
+// std.a.b -> <std_root>\a\b; other imports resolve against the project root:
+// the nearest directory above the importing module that holds project.lane,
+// or else the importing module's own directory.
+static void import_path(Checker *c, Module *from, Str dotted, char *out, size_t size, char *display,
+                        size_t dsize) {
+    snprintf(display, dsize, "%.*s", (int)dotted.len, dotted.ptr);
+    const char *rest = dotted.ptr;
+    i64 rest_len = dotted.len;
+    char base[1024];
+    if (dotted.len >= 4 && memcmp(dotted.ptr, "std.", 4) == 0) {
+        snprintf(base, sizeof base, "%s", c->std_root);
+        rest += 4;
+        rest_len -= 4;
+    } else {
+        snprintf(base, sizeof base, "%s", from->key);
+        if (!path_is_dir(base)) {                       // single-file module: its folder
+            char *slash = strrchr(base, '\\');
+            if (slash) *slash = 0;
+        }
+        char probe[1100];
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", base);
+        for (;;) {
+            snprintf(probe, sizeof probe, "%s\\project.lane", dir);
+            if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) { snprintf(base, sizeof base, "%s", dir); break; }
+            char *slash = strrchr(dir, '\\');
+            if (!slash) break;
+            *slash = 0;
+        }
+    }
+    size_t n = (size_t)snprintf(out, size, "%s\\", base);
+    for (i64 i = 0; i < rest_len && n + 1 < size; i++) out[n++] = rest[i] == '.' ? '\\' : rest[i];
+    out[n] = 0;
+}
+
+static Str path_text(Checker *c, u32 node) {
+    // The dotted text of an import path: the source span from the first to the last token.
+    Ast *ast = cur_ast(c);
+    Unit *u = cur_unit(c);
+    u32 last = ast->token[node];
+    u32 first_node = node;
+    while (ast->kind[first_node] == N_FIELD) first_node = ast->a[first_node];
+    u32 first = ast->token[first_node];
+    u32 start = u->toks.offset[first];
+    u32 end = u->toks.offset[last] + u->toks.length[last];
+    return (Str){ u->text.ptr + start, end - start };
+}
+
+static u32 attr_list_find(Checker *c, u32 attrs, const char *name) {
+    if (!attrs) return 0;
+    Ast *ast = cur_ast(c);
+    u32 n = ast_list_count(ast, attrs);
+    const u32 *items = ast_list_items(ast, attrs);
+    for (u32 i = 0; i < n; i++) {
+        if (str_eq(node_str(c, items[i]), (Str){ name, (i64)strlen(name) })) return items[i];
+    }
+    return 0;
+}
+
+static u16 builtin_by_qualified_name(Str name);   // check_expr.c
+
+static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
+    Ast *ast = cur_ast(c);
+    u32 attrs = 0;
+    if (ast->kind[decl] == N_ATTRS) {
+        attrs = ast->a[decl];
+        decl = ast->b[decl];
+    }
+    NodeKind k = (NodeKind)ast->kind[decl];
+    bool is_pub = (ast->flags[decl] & NF_PUB) != 0;
+    SymKind sk;
+    Str name = node_str(c, decl);
+    switch (k) {
+    case N_IMPORT: {
+        Str dotted = path_text(c, ast->a[decl]);
+        name = ast->b[decl] ? node_str(c, ast->b[decl]) : node_str(c, ast->a[decl]);
+        char path[1024], display[256];
+        import_path(c, cur_module(c), dotted, path, sizeof path, display, sizeof display);
+        u32 target = load_module(c, path, display);
+        Module *tm;
+        if (target == UINT32_MAX) {
+            error_at(c, ast->a[decl], DIAG_MODULE_NOT_FOUND, "module '%s' not found (looked in %s)", display, path);
+            // A placeholder keeps uses of the import quiet: one error, not one per use.
+            tm = arena_item(c->arena, Module);
+            tm->key = arena_strdup(c->arena, path);
+            tm->display = arena_strdup(c->arena, display);
+            tm->broken = true;
+            tm->state = MOD_READY;
+            GROW(c, c->modules, c->module_count, c->module_cap);
+            c->modules[c->module_count] = tm;
+            target = c->module_count++;
+        }
+        tm = c->modules[target];
+        if (tm->state == MOD_COLLECTING) {
+            error_at(c, ast->a[decl], DIAG_IMPORT_CYCLE,
+                     "importing '%s' creates an import cycle; imports must form a DAG", display);
+        } else if (tm->state == MOD_NEW) {
+            collect_module(c, target);
+        }
+        u32 s = new_symbol(c, mod, unit, SYM_IMPORT, name, decl, attrs);
+        c->syms[s]->import_module = target;
+        c->syms[s]->state = RES_DONE;
+        sk = SYM_IMPORT;
+        Module *m = c->modules[mod];
+        if (module_lookup(c, m, name)) {
+            error_at(c, decl, DIAG_DUPLICATE_DECL, "'%.*s' is already declared in this module", (int)name.len, name.ptr);
+            return;
+        }
+        GROW(c, m->syms, m->sym_count, m->sym_cap);
+        m->syms[m->sym_count++] = s;
+        module_table_insert(c, m, s);
+        return;
+    }
+    case N_CONST:         sk = SYM_CONST; break;
+    case N_VAR:           sk = SYM_GLOBAL; break;
+    case N_FN:            sk = SYM_FN; break;
+    case N_STRUCT: case N_PACKED_STRUCT: case N_ENUM: case N_RESOURCES:
+        sk = SYM_TYPE; break;
+    case N_TEST: case N_BENCH:
+        sk = SYM_TEST; break;
+    default:
+        return;   // ERROR nodes and the like: the parser already reported them
+    }
+
+    u32 s = new_symbol(c, mod, unit, sk, name, decl, attrs);
+    Symbol *sym = c->syms[s];
+    sym->is_pub = is_pub;
+
+    if (sk == SYM_TYPE) {
+        TypeKind tk = k == N_STRUCT ? TY_STRUCT : k == N_PACKED_STRUCT ? TY_PACKED : k == N_ENUM ? TY_ENUM : TY_RESOURCES;
+        sym->type = type_nominal(&c->types, tk, s, name);
+    }
+    if (sk == SYM_FN) {
+        u16 f = ast->flags[decl];
+        sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & (NF_SPMD | NF_EXTERN_SPIRV)) ? FK_SPMD : FK_FN;
+        sym->is_extern = (f & (NF_EXTERN_C | NF_EXTERN_SPIRV)) != 0;
+        u32 b = attr_list_find(c, attrs, "builtin");
+        if (b) {
+            u32 args = ast->a[b];
+            if (ast_list_count(ast, args) == 1 && ast->kind[ast_list_items(ast, args)[0]] == N_STRING) {
+                Str lit = node_str(c, ast_list_items(ast, args)[0]);
+                Str inner = { lit.ptr + 1, lit.len - 2 };
+                sym->builtin = builtin_by_qualified_name(inner);
+                if (!sym->builtin) {
+                    error_at(c, b, DIAG_BAD_BUILTIN, "unknown builtin \"%.*s\"", (int)inner.len, inner.ptr);
+                }
+            } else {
+                error_at(c, b, DIAG_BAD_BUILTIN, "@builtin takes one string: @builtin(\"name\")");
+            }
+        } else if (!sym->is_extern && !ast_fn(ast, decl).body) {
+            error_at(c, decl, DIAG_NEEDS_BODY, "function '%.*s' needs a body", (int)name.len, name.ptr);
+        }
+    }
+
+    Module *m = c->modules[mod];
+    GROW(c, m->syms, m->sym_count, m->sym_cap);
+    m->syms[m->sym_count++] = s;
+    if (sk == SYM_TEST) return;
+    if (module_lookup(c, m, name)) {
+        error_at(c, decl, DIAG_DUPLICATE_DECL, "'%.*s' is already declared in this module", (int)name.len, name.ptr);
+        return;
+    }
+    module_table_insert(c, m, s);
+}
+
+static void collect_module(Checker *c, u32 mod) {
+    Module *m = c->modules[mod];
+    m->state = MOD_COLLECTING;
+    if (!m->broken) {
+        for (u32 u = 0; u < m->unit_count; u++) {
+            SavedCtx saved = ctx_enter(c, mod, u);
+            Ast *ast = cur_ast(c);
+            u32 decls = ast->a[ast->root];
+            u32 n = ast_list_count(ast, decls);
+            for (u32 i = 0; i < n; i++) collect_decl(c, mod, u, ast_list_items(ast, decls)[i]);
+            ctx_leave(c, saved);
+        }
+    }
+    m->state = MOD_READY;
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+
+static i64 const_wrap(i64 v, u32 bits, bool is_signed) {
+    if (bits >= 64) return v;
+    u64 mask = (1ull << bits) - 1;
+    u64 x = (u64)v & mask;
+    if (is_signed && (x >> (bits - 1)) & 1) x |= ~mask;
+    return (i64)x;
+}
+
+// Does a constant integer fit in an integer type of `bits`/`is_signed`?
+static bool const_fits(ConstVal v, u32 bits, bool is_signed) {
+    if (v.big) return !is_signed && bits == 64;
+    if (is_signed) {
+        if (bits >= 64) return true;
+        i64 lo = -(i64)(1ull << (bits - 1)), hi = (i64)(1ull << (bits - 1)) - 1;
+        return v.i >= lo && v.i <= hi;
+    }
+    if (v.i < 0) return false;
+    return bits >= 64 || (u64)v.i < (1ull << bits);
+}
+
+static void const_print(ConstVal v, char *buf, size_t size) {
+    if (v.kind == CV_BOOL) snprintf(buf, size, "%s", v.i ? "true" : "false");
+    else if (v.big) snprintf(buf, size, "%llu", (unsigned long long)v.i);
+    else snprintf(buf, size, "%lld", (long long)v.i);
+}
+
+// ---------------------------------------------------------------------------
+// Layout (scalar block layout: natural alignment, identical on CPU and GPU)
+
+static void resolve_symbol(Checker *c, u32 sym);
+
+static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
+    Types *t = &c->types;
+    const Type ty = *type_get(t, id);
+    switch ((TypeKind)ty.kind) {
+    case TY_BOOL: *size = 1; *align = 1; return;
+    case TY_INT: {
+        u64 bytes = ty.bits <= 8 ? 1 : ty.bits <= 16 ? 2 : ty.bits <= 32 ? 4 : 8;
+        *size = bytes; *align = bytes; return;
+    }
+    case TY_FLOAT: *size = ty.bits / 8; *align = ty.bits / 8; return;
+    case TY_VECTOR: case TY_MATRIX: {
+        u64 es, ea;
+        type_layout(c, ty.elem, &es, &ea);
+        u64 n = ty.kind == TY_MATRIX ? ty.count * ty.bits : ty.count;
+        *size = es * n; *align = ea; return;
+    }
+    case TY_ARRAY: {
+        u64 es, ea;
+        type_layout(c, ty.elem, &es, &ea);
+        *size = es * ty.count; *align = ea; return;
+    }
+    case TY_SLICE: *size = 16; *align = 8; return;
+    case TY_PTR: *size = 8; *align = 8; return;
+    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: *size = 4; *align = 4; return;   // heap indices
+    case TY_TUPLE: {
+        u64 off = 0, al = 1;
+        u32 n = type_tuple_count(t, id);
+        for (u32 i = 0; i < n; i++) {
+            u64 s, a;
+            type_layout(c, type_tuple_elem(t, id, i), &s, &a);
+            off = (off + a - 1) & ~(a - 1);
+            off += s;
+            if (a > al) al = a;
+        }
+        *size = (off + al - 1) & ~(al - 1); *align = al; return;
+    }
+    case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES: {
+        Symbol *s = c->syms[ty.decl];
+        resolve_symbol(c, ty.decl);
+        if (s->layout_state == RES_DONE) { *size = s->size; *align = s->align; return; }
+        if (s->layout_state == RES_ACTIVE) {
+            SavedCtx saved = ctx_enter(c, s->module, s->unit);
+            error_at(c, s->node, DIAG_RECURSIVE_DEF,
+                     "'%.*s' contains itself by value, so its size is infinite; use a pointer",
+                     (int)s->name.len, s->name.ptr);
+            ctx_leave(c, saved);
+            s->layout_state = RES_DONE;
+            s->size = 0; s->align = 1;
+            *size = 0; *align = 1;
+            return;
+        }
+        s->layout_state = RES_ACTIVE;
+        u64 sz = 0, al = 1;
+        if (ty.kind == TY_PACKED || ty.kind == TY_ENUM) {
+            type_layout(c, s->backing, &sz, &al);
+        } else {
+            for (u32 i = 0; i < s->field_count; i++) {
+                u64 fs, fa;
+                type_layout(c, s->fields[i].type, &fs, &fa);
+                sz = (sz + fa - 1) & ~(fa - 1);
+                sz += fs;
+                if (fa > al) al = fa;
+            }
+            sz = (sz + al - 1) & ~(al - 1);
+        }
+        s->size = sz; s->align = al; s->layout_state = RES_DONE;
+        *size = sz; *align = al;
+        return;
+    }
+    default:
+        *size = 0; *align = 1;
+        return;
+    }
+}
+
+// Width in bits for bitcast: scalars, vectors, enums and packed structs.
+static u32 type_bit_width(Checker *c, TypeId id) {
+    Types *t = &c->types;
+    const Type ty = *type_get(t, id);
+    switch ((TypeKind)ty.kind) {
+    case TY_INT: case TY_FLOAT: return ty.bits;
+    case TY_BOOL: return 1;
+    case TY_VECTOR: return type_bit_width(c, ty.elem) * (u32)ty.count;
+    case TY_ENUM: case TY_PACKED:
+        resolve_symbol(c, ty.decl);
+        return type_bit_width(c, c->syms[ty.decl]->backing);
+    default: return 0;
+    }
+}

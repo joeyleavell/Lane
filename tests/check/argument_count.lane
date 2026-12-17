@@ -1,0 +1,6 @@
+// expect: L0028
+fn add(a: u32, b: u32) -> u32 { return a + b; }
+
+fn f() -> u32 {
+    return add(1);
+}
