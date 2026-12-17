@@ -187,7 +187,8 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - `lane explain <dir> [fn]`: shows each source line's uniformity (`U`/`V`), IR op count, masking (`m`), memory patterns (contiguous, gather, scatter), and control-flow cost (predicated `if`, `any()` branch, loops that cost the slowest lane). Use it when asked about performance, and before claiming code is vectorized well. `--json` is the same data for tools.
 - `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
-- `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and prints the build plan. It does not generate code yet.
+- `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and writes SPIR-V for `build.spirv` outputs (`build.exe` comes later).
+- `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's `group(...)` must be a multiple of the lane count (L0602). Not supported there yet: textures, local arrays, module variables (L0601).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane build`, `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

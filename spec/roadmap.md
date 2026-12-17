@@ -32,8 +32,12 @@ Milestones are ordered so that each one produces something that runs.
 - [x] `lane explain`: per line uniformity, IR ops, masking, memory patterns, cross-lane ops, control-flow notes; `--json`; `--expect` tests
 
 ## M3: SPIR-V backend + C runtime
-- Generates SPIR-V directly (structured control flow, no regalloc); `spirv-val` in tests
-- Reflection JSON and generated C headers
+- [x] Generates SPIR-V directly (structured control flow recorded by lowering, no regalloc); `lane spirv`;
+      `lane build` writes `build.spirv` outputs; every test kernel passes `spirv-val` at lane counts 4, 32, 64
+- [x] Reflection JSON (push-constant layout, workgroup size, lane count)
+- Textures, samplers and the descriptor heap; local arrays in GPU code; GPU bounds checks in debug builds
+- Running the SPIR-V on a GPU and comparing with the interpreter (needs `runtime/gpu`)
+- Generated C headers
 - `runtime/gpu`: Vulkan 1.3, bindless, a few large memory blocks, static frame graph, timeline semaphores
 - `tools/vkgen`: bindings generated from vk.xml
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU

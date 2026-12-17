@@ -1,0 +1,905 @@
+// spirv_gen.c: IR instructions, functions and modules to SPIR-V (spirv.c has
+// the module builder, types, constants and subgroup helpers).
+
+// Float to integer, saturating; NaN gives 0.
+static u32 float_to_int(SpvGen *G, TypeId from, TypeId to, u32 x) {
+    TypeId fs = scalar_of_t(G, from);
+    u32 fbits = type_get(G->t, fs)->bits;
+    IntT it = int_t(G, to);
+    double lo = it.sg ? -ldexp(1.0, (int)it.bits - 1) : 0.0;
+    double hi = it.sg ? ldexp(1.0, (int)it.bits - 1) - 1.0 : ldexp(1.0, (int)it.bits) - 1.0;
+    // The clamp limits, rounded toward zero so they convert without overflow.
+    u64 lo_bits, hi_bits;
+    if (fbits == 64) {
+        double h = hi;
+        while (h > hi) h = nextafter(h, 0.0);
+        memcpy(&lo_bits, &lo, 8);
+        memcpy(&hi_bits, &h, 8);
+    } else {
+        float h = (float)hi;
+        while ((double)h > hi) h = nextafterf(h, 0.0f);
+        float l = (float)lo;
+        u32 a, b;
+        memcpy(&a, &l, 4);
+        memcpy(&b, &h, 4);
+        lo_bits = a;
+        hi_bits = b;
+    }
+    u32 fty = vt(G, from, 0);
+    u32 nan = op1(G, SpvOpIsNan, vt(G, bool_like_t(G, from), 0), x);
+    u32 zero = spv_const_of(G, from, 0);
+    u32 clamped = ext3(G, fty, GLSL_FClamp, x, spv_const_of(G, from, lo_bits), spv_const_of(G, from, hi_bits));
+    u32 safe = op3(G, SpvOpSelect, fty, nan, zero, clamped);
+    return op1(G, it.sg ? SpvOpConvertFToS : SpvOpConvertFToU, vt(G, to, 0), safe);
+}
+
+static u32 convert(SpvGen *G, TypeId from, TypeId to, u32 x, u32 mode, u32 node) {
+    TypeKind fk = type_kind(G->t, scalar_of_t(G, from)), tk_ = type_kind(G->t, scalar_of_t(G, to));
+    u32 tty = vt(G, to, node);
+    if (fk == TY_BOOL) return op3(G, SpvOpSelect, tty, x, spv_const_of(G, to, 1), spv_const_of(G, to, 0));
+    if (tk_ == TY_BOOL) return op2(G, SpvOpINotEqual, tty, x, spv_const_of(G, from, 0));
+    if (fk == TY_FLOAT && tk_ == TY_FLOAT) {
+        return type_get(G->t, scalar_of_t(G, from))->bits == type_get(G->t, scalar_of_t(G, to))->bits ? x
+             : op1(G, SpvOpFConvert, tty, x);
+    }
+    if (tk_ == TY_FLOAT) return op1(G, int_t(G, from).sg ? SpvOpConvertSToF : SpvOpConvertUToF, tty, x);
+    if (fk == TY_FLOAT) return float_to_int(G, from, to, x);
+    IntT fi = int_t(G, from), ti = int_t(G, to);
+    if (mode == CONV_SAT) {
+        // Clamp in the source type first: every limit of the target that the
+        // source can exceed is written in the source type.
+        u32 fty = vt(G, from, node);
+        u32 bty = vt(G, bool_like_t(G, from), node);
+        u64 hi = ti.sg ? (1ull << (ti.bits - 1)) - 1 : (ti.bits >= 64 ? ~0ull : (1ull << ti.bits) - 1);
+        if (fi.sg) {
+            i64 lo = ti.sg ? -(i64)(1ull << (ti.bits - 1)) : 0;
+            bool lo_reachable = !ti.sg || fi.bits > ti.bits;
+            bool hi_reachable = ti.sg ? fi.bits > ti.bits : fi.bits - 1 > ti.bits;
+            if (lo_reachable) {
+                u32 below = op2(G, SpvOpSLessThan, bty, x, c_int(G, from, (u64)lo));
+                x = op3(G, SpvOpSelect, fty, below, c_int(G, from, (u64)lo), x);
+            }
+            if (hi_reachable) {
+                u32 above = op2(G, SpvOpSGreaterThan, bty, x, c_int(G, from, hi));
+                x = op3(G, SpvOpSelect, fty, above, c_int(G, from, hi), x);
+            }
+        } else if (fi.bits > ti.bits || (ti.sg && fi.bits >= ti.bits)) {
+            u32 above = op2(G, SpvOpUGreaterThan, bty, x, c_int(G, from, hi));
+            x = op3(G, SpvOpSelect, fty, above, c_int(G, from, hi), x);
+        }
+    }
+    if (fi.cbits != ti.cbits) x = op1(G, (fi.sg && ti.cbits > fi.cbits) ? SpvOpSConvert : SpvOpUConvert, tty, x);
+    if (!fi.sg && ti.sg && ti.bits > fi.bits) return x;   // zero-extended: already a valid value
+    return normalize(G, to, x);
+}
+
+static u32 int_binary(SpvGen *G, IrInst *in, u32 a, u32 b) {
+    TypeId type = in->type;
+    u32 ty = vt(G, type, in->node);
+    IntT it = int_t(G, type);
+    u32 bty = vt(G, bool_like_t(G, type), in->node);
+    switch (in->op) {
+    case IR_ADD: return normalize(G, type, op2(G, SpvOpIAdd, ty, a, b));
+    case IR_SUB: return normalize(G, type, op2(G, SpvOpISub, ty, a, b));
+    case IR_MUL: return normalize(G, type, op2(G, SpvOpIMul, ty, a, b));
+    case IR_AND: return op2(G, SpvOpBitwiseAnd, ty, a, b);
+    case IR_OR:  return op2(G, SpvOpBitwiseOr, ty, a, b);
+    case IR_XOR: return op2(G, SpvOpBitwiseXor, ty, a, b);
+    case IR_DIV: case IR_REM: {
+        // x / 0 == 0, x % 0 == x, and MIN / -1 wraps: never divide by them.
+        u32 zero = c_int(G, type, 0), one = c_int(G, type, 1);
+        u32 by_zero = op2(G, SpvOpIEqual, bty, b, zero);
+        if (it.sg) {
+            u32 minus_one = c_int(G, type, ~0ull);
+            u64 minv = it.cbits >= 64 ? (1ull << 63) : (~0ull << (it.cbits - 1));
+            u32 overflow = op2(G, SpvOpLogicalAnd, bty, op2(G, SpvOpIEqual, bty, b, minus_one),
+                               op2(G, SpvOpIEqual, bty, a, c_int(G, type, minv)));
+            u32 bad = op2(G, SpvOpLogicalOr, bty, by_zero, overflow);
+            u32 safe_b = op3(G, SpvOpSelect, ty, bad, one, b);
+            if (in->op == IR_REM) {
+                u32 r = op2(G, SpvOpSRem, ty, a, safe_b);
+                r = op3(G, SpvOpSelect, ty, op2(G, SpvOpIEqual, bty, b, minus_one), zero, r);
+                return op3(G, SpvOpSelect, ty, by_zero, a, r);
+            }
+            u32 r = op2(G, SpvOpSDiv, ty, a, safe_b);   // MIN / 1 == MIN, the wrapped answer
+            return normalize(G, type, op3(G, SpvOpSelect, ty, by_zero, zero, r));
+        }
+        u32 safe_b = op3(G, SpvOpSelect, ty, by_zero, one, b);
+        u32 r = op2(G, in->op == IR_DIV ? SpvOpUDiv : SpvOpUMod, ty, a, safe_b);
+        return op3(G, SpvOpSelect, ty, by_zero, in->op == IR_DIV ? zero : a, r);
+    }
+    case IR_SHL: case IR_SHR: {
+        TypeId st = G->f->insts[in->b].type;
+        IntT si = int_t(G, st);
+        u32 sbty = vt(G, bool_like_t(G, st), in->node);
+        u32 big = op2(G, SpvOpUGreaterThanEqual, sbty, b, c_int(G, st, it.bits));
+        if (si.sg) big = op2(G, SpvOpLogicalOr, sbty, big, op2(G, SpvOpSLessThan, sbty, b, c_int(G, st, 0)));
+        u32 safe = op3(G, SpvOpSelect, vt(G, st, in->node), big, c_int(G, st, 0), b);
+        if (in->op == IR_SHL) {
+            u32 r = normalize(G, type, op2(G, SpvOpShiftLeftLogical, ty, a, safe));
+            return op3(G, SpvOpSelect, ty, big, c_int(G, type, 0), r);
+        }
+        if (it.sg) {
+            u32 fill = op2(G, SpvOpShiftRightArithmetic, ty, a, c_int(G, type, it.cbits - 1));
+            return op3(G, SpvOpSelect, ty, big, fill, op2(G, SpvOpShiftRightArithmetic, ty, a, safe));
+        }
+        return op3(G, SpvOpSelect, ty, big, c_int(G, type, 0), op2(G, SpvOpShiftRightLogical, ty, a, safe));
+    }
+    case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: {
+        if (it.cbits == 64) { spv_fail(G, in->node, "saturating 64-bit arithmetic"); return a; }
+        // Exact in a type twice as wide, clamped, then narrowed.
+        TypeId wide = type_int(G->t, it.cbits * 2, it.sg);
+        if (type_kind(G->t, type) == TY_VECTOR) wide = type_vector(G->t, wide, (u32)type_get(G->t, type)->count);
+        u32 wty = vt(G, wide, in->node);
+        u16 ext = it.sg ? SpvOpSConvert : SpvOpUConvert;
+        u32 wa = op1(G, ext, wty, a), wb = op1(G, ext, wty, b);
+        u16 o = in->op == IR_SAT_ADD ? SpvOpIAdd : in->op == IR_SAT_SUB ? SpvOpISub : SpvOpIMul;
+        u32 r = op2(G, o, wty, wa, wb);
+        u64 hi = it.sg ? (1ull << (it.bits - 1)) - 1 : (1ull << it.bits) - 1;
+        u64 lo = it.sg ? (u64)(-(i64)(1ull << (it.bits - 1))) : 0;
+        r = ext3(G, wty, it.sg ? GLSL_SClamp : GLSL_UClamp, r, c_int(G, wide, lo), c_int(G, wide, hi));
+        return normalize(G, type, op1(G, SpvOpUConvert, ty, r));
+    }
+    }
+    return a;
+}
+
+static u32 compare(SpvGen *G, IrInst *in, u32 a, u32 b) {
+    TypeId ot = G->f->insts[in->a].type;
+    u32 ty = vt(G, in->type, in->node);
+    if (is_float_t(G, ot)) {
+        static const u16 fops[] = { SpvOpFOrdEqual, SpvOpFUnordNotEqual, SpvOpFOrdLessThan, SpvOpFOrdLessThanEqual,
+                                    SpvOpFOrdGreaterThan, SpvOpFOrdGreaterThanEqual };
+        return op2(G, fops[in->op - IR_EQ], ty, a, b);
+    }
+    if (is_bool_t(G, ot)) return op2(G, in->op == IR_EQ ? SpvOpLogicalEqual : SpvOpLogicalNotEqual, ty, a, b);
+    static const u16 sops[] = { SpvOpIEqual, SpvOpINotEqual, SpvOpSLessThan, SpvOpSLessThanEqual, SpvOpSGreaterThan, SpvOpSGreaterThanEqual };
+    static const u16 uops[] = { SpvOpIEqual, SpvOpINotEqual, SpvOpULessThan, SpvOpULessThanEqual, SpvOpUGreaterThan, SpvOpUGreaterThanEqual };
+    return op2(G, (int_t(G, ot).sg ? sops : uops)[in->op - IR_EQ], ty, a, b);
+}
+
+static u32 gen_math(SpvGen *G, IrInst *in) {
+    TypeId type = in->type;
+    u32 ty = vt(G, type, in->node);
+    u32 a = val(G, in->a), b = in->b ? val(G, in->b) : 0, c = in->c ? val(G, in->c) : 0;
+    TypeId at = G->f->insts[in->a].type;
+    bool fl = is_float_t(G, at);
+    IntT it = fl ? (IntT){ 0, 0, false } : int_t(G, at);
+    switch (in->imm) {
+    case MATH_ABS:   return fl ? ext1(G, ty, GLSL_FAbs, a) : it.sg ? normalize(G, type, ext1(G, ty, GLSL_SAbs, a)) : a;
+    case MATH_SQRT:  return ext1(G, ty, GLSL_Sqrt, a);
+    case MATH_FLOOR: return ext1(G, ty, GLSL_Floor, a);
+    case MATH_CEIL:  return ext1(G, ty, GLSL_Ceil, a);
+    case MATH_ROUND: return ext1(G, ty, GLSL_RoundEven, a);
+    case MATH_SIN:   return ext1(G, ty, GLSL_Sin, a);
+    case MATH_COS:   return ext1(G, ty, GLSL_Cos, a);
+    case MATH_EXP:   return ext1(G, ty, GLSL_Exp, a);
+    case MATH_LOG:   return ext1(G, ty, GLSL_Log, a);
+    case MATH_POW:   return ext2(G, ty, GLSL_Pow, a, b);
+    case MATH_MIN:   return ext2(G, ty, fl ? GLSL_FMin : it.sg ? GLSL_SMin : GLSL_UMin, a, b);
+    case MATH_MAX:   return ext2(G, ty, fl ? GLSL_FMax : it.sg ? GLSL_SMax : GLSL_UMax, a, b);
+    case MATH_CLAMP: return ext3(G, ty, fl ? GLSL_FClamp : it.sg ? GLSL_SClamp : GLSL_UClamp, a, b, c);
+    case MATH_FMA:   return ext3(G, ty, GLSL_Fma, a, b, c);
+    case MATH_DOT:   return op2(G, SpvOpDot, ty, a, b);
+    case MATH_CROSS: return ext2(G, ty, GLSL_Cross, a, b);
+    case MATH_LENGTH: return ext1(G, ty, GLSL_Length, a);
+    case MATH_NORMALIZE: return ext1(G, ty, GLSL_Normalize, a);
+    case MATH_POPCOUNT: case MATH_CLZ: case MATH_CTZ: case MATH_BIT_REVERSE: {
+        if (it.cbits == 64) {
+            // In two 32-bit halves.
+            if (type_kind(G->t, at) == TY_VECTOR) { spv_fail(G, in->node, "%s on vectors of 64-bit integers", ir_math_names[in->imm]); return a; }
+            u32 u32ty = spv_int(G, 32), u64ty = spv_int(G, 64);
+            u32 lo = op1(G, SpvOpUConvert, u32ty, a);
+            u32 hi = op1(G, SpvOpUConvert, u32ty, op2(G, SpvOpShiftRightLogical, u64ty, a, spv_const_u32(G, 32)));
+            u32 bt = spv_bool(G), zero = spv_const_u32(G, 0);
+            switch (in->imm) {
+            case MATH_POPCOUNT:
+                return op2(G, SpvOpIAdd, u32ty, op1(G, SpvOpBitCount, u32ty, lo), op1(G, SpvOpBitCount, u32ty, hi));
+            case MATH_CLZ: {
+                u32 hz = op2(G, SpvOpISub, u32ty, spv_const_u32(G, 31), ext1(G, u32ty, GLSL_FindUMsb, hi));
+                u32 lz = op2(G, SpvOpISub, u32ty, spv_const_u32(G, 63), ext1(G, u32ty, GLSL_FindUMsb, lo));   // 64 when zero
+                return op3(G, SpvOpSelect, u32ty, op2(G, SpvOpINotEqual, bt, hi, zero), hz, lz);
+            }
+            case MATH_CTZ: {
+                u32 lt = ext1(G, u32ty, GLSL_FindILsb, lo);
+                u32 ht = op2(G, SpvOpIAdd, u32ty, spv_const_u32(G, 32), ext1(G, u32ty, GLSL_FindILsb, hi));
+                u32 r = op3(G, SpvOpSelect, u32ty, op2(G, SpvOpINotEqual, bt, lo, zero), lt, ht);
+                u32 all_zero = op2(G, SpvOpLogicalAnd, bt, op2(G, SpvOpIEqual, bt, lo, zero), op2(G, SpvOpIEqual, bt, hi, zero));
+                return op3(G, SpvOpSelect, u32ty, all_zero, spv_const_u32(G, 64), r);
+            }
+            default: {
+                u32 rl = op1(G, SpvOpUConvert, u64ty, op1(G, SpvOpBitReverse, u32ty, lo));
+                u32 rh = op1(G, SpvOpUConvert, u64ty, op1(G, SpvOpBitReverse, u32ty, hi));
+                u32 r = op2(G, SpvOpBitwiseOr, u64ty, op2(G, SpvOpShiftLeftLogical, u64ty, rl, spv_const_u32(G, 32)), rh);
+                return normalize(G, type, r);
+            }
+            }
+        }
+        // In 32 bits, with any sign bits above the width cleared.
+        TypeId u32t = G->t->t_u32;
+        if (type_kind(G->t, at) == TY_VECTOR) u32t = type_vector(G->t, u32t, (u32)type_get(G->t, at)->count);
+        u32 u32ty = vt(G, u32t, in->node);
+        u32 x = it.cbits == 32 ? a : op1(G, SpvOpUConvert, u32ty, a);
+        if (it.bits < 32) x = op2(G, SpvOpBitwiseAnd, u32ty, x, c_int(G, u32t, (1ull << it.bits) - 1));
+        if (in->imm == MATH_POPCOUNT) return op1(G, SpvOpBitCount, u32ty, x);
+        if (in->imm == MATH_CLZ) {
+            u32 msb = ext1(G, u32ty, GLSL_FindUMsb, x);   // -1 for zero, giving `bits`
+            return op2(G, SpvOpISub, u32ty, c_int(G, u32t, it.bits - 1), msb);
+        }
+        if (in->imm == MATH_CTZ) {
+            u32 lsb = ext1(G, u32ty, GLSL_FindILsb, x);
+            u32 bty = vt(G, bool_like_t(G, u32t), in->node);
+            return op3(G, SpvOpSelect, u32ty, op2(G, SpvOpIEqual, bty, x, c_int(G, u32t, 0)), c_int(G, u32t, it.bits), lsb);
+        }
+        u32 r = op2(G, SpvOpShiftRightLogical, u32ty, op1(G, SpvOpBitReverse, u32ty, x), c_int(G, u32t, 32 - it.bits));
+        if (it.cbits != 32) r = op1(G, SpvOpUConvert, ty, r);
+        return normalize(G, type, r);
+    }
+    case MATH_ROTL: case MATH_ROTR: {
+        TypeId st = G->f->insts[in->b].type;
+        u32 sty = vt(G, st, in->node);
+        u32 k = op2(G, SpvOpUMod, sty, b, c_int(G, st, it.bits));
+        u32 back = op2(G, SpvOpISub, sty, c_int(G, st, it.bits), k);
+        u32 x = it.sg ? op2(G, SpvOpBitwiseAnd, ty, a, c_int(G, type, it.bits >= 64 ? ~0ull : (1ull << it.bits) - 1)) : a;
+        u32 l = op2(G, SpvOpShiftLeftLogical, ty, x, in->imm == MATH_ROTL ? k : back);
+        u32 r = op2(G, SpvOpShiftRightLogical, ty, x, in->imm == MATH_ROTL ? back : k);
+        u32 both = normalize(G, type, op2(G, SpvOpBitwiseOr, ty, l, r));
+        u32 bty = vt(G, bool_like_t(G, st), in->node);
+        return op3(G, SpvOpSelect, ty, op2(G, SpvOpIEqual, bty, k, c_int(G, st, 0)), a, both);
+    }
+    default:
+        spv_fail(G, in->node, "%s", ir_math_names[in->imm]);
+        return a;
+    }
+}
+
+static void note_narrow_access(SpvGen *G, TypeId type, bool push) {
+    TypeKind k = type_kind(G->t, scalar_of_t(G, type));
+    u32 bits = k == TY_BOOL ? 8 : (k == TY_INT || k == TY_ENUM || k == TY_PACKED) ? int_t(G, type).cbits : 32;
+    if (bits == 8) spv_cap(G, push ? SpvCapStoragePushConstant8 : SpvCapStorageBuffer8BitAccess);
+    if (bits == 16) spv_cap(G, push ? SpvCapStoragePushConstant16 : SpvCapStorageBuffer16BitAccess);
+}
+
+static void gen_store(SpvGen *G, IrInst *in) {
+    TypeId vty = G->f->insts[in->b].type;
+    u32 v = val(G, in->b);
+    u32 after = 0;
+    if (needs_guard(G, in->c)) begin_guard(G, val(G, in->c), &after);
+    if (G->logical[in->a]) {
+        SPV(G, &G->code, SpvOpStore, val(G, in->a), v);
+    } else {
+        u32 mty = mt(G, vty, in->node);
+        u32 p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
+        u64 size, align;
+        type_layout(G->c, vty, &size, &align);
+        SPV(G, &G->code, SpvOpStore, p, to_mem(G, vty, v), 2, (u32)(align ? align : 1));
+        note_narrow_access(G, vty, false);
+    }
+    if (after) end_guard(G, after);
+}
+
+static u32 gen_load(SpvGen *G, IrInst *in) {
+    u32 ty = vt(G, in->type, in->node);
+    u32 after = 0, before = G->cur_label;
+    if (needs_guard(G, in->c)) begin_guard(G, val(G, in->c), &after);
+    u32 r;
+    if (G->logical[in->a]) {
+        r = op1(G, SpvOpLoad, ty, val(G, in->a));
+    } else {
+        u32 mty = mt(G, in->type, in->node);
+        u32 p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
+        u64 size, align;
+        type_layout(G->c, in->type, &size, &align);
+        r = spv_id(G);
+        SPV(G, &G->code, SpvOpLoad, mty, r, p, 2, (u32)(align ? align : 1));
+        r = from_mem(G, in->type, r);
+        note_narrow_access(G, in->type, false);
+    }
+    if (!after) return r;
+    // Lanes that do not load get an undefined value: the IR never uses it.
+    u32 inner = G->cur_label;
+    end_guard(G, after);
+    u32 undef = spv_id(G);
+    SPV(G, &G->globals, SpvOpUndef, ty, undef);
+    u32 phi = spv_id(G);
+    SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
+    return phi;
+}
+
+static bool member_in_memory(SpvGen *G, TypeId agg) {
+    TypeKind k = type_kind(G->t, agg);
+    return k == TY_STRUCT || k == TY_RESOURCES || k == TY_TUPLE || k == TY_ARRAY;
+}
+
+// Generates one IR instruction and returns its SPIR-V value (0 for none).
+static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
+    IrFunc *f = G->f;
+    u32 node = in->node;
+    bool has_value = in->type && in->type != G->t->t_void && in->op != IR_STORE && in->op != IR_SHARED_ADDR;
+    u32 ty = has_value ? vt(G, in->type, node) : 0;
+    if (has_value && !ty) return 0;
+    switch ((IrOp)in->op) {
+    case IR_NOP: case IR_BOUNDS: case IR_EXPECT: case IR_PHI: return 0;
+    case IR_CONST:
+        if (type_kind(G->t, in->type) == TY_BOOL) return spv_const_bool(G, f->consts[in->imm] != 0);
+        return spv_const_of(G, in->type, f->consts[in->imm]);
+    case IR_UNDEF: {
+        u32 id = spv_id(G);
+        SPV(G, &G->globals, SpvOpUndef, ty, id);
+        return id;
+    }
+    case IR_PARAM: {
+        u32 mty = mt(G, in->type, node);
+        u32 p = op2(G, SpvOpAccessChain, spv_ptr(G, SpvStoragePushConstant, mty), G->push_var, spv_const_u32(G, in->imm));
+        note_narrow_access(G, in->type, true);
+        return from_mem(G, in->type, op1(G, SpvOpLoad, mty, p));
+    }
+    case IR_ENTRY_MASK:
+        if (f->kind == FK_KERNEL) { G->known_true[v] = 1; return spv_const_bool(G, true); }
+        return G->mask_param;
+    case IR_LANE_ID:      return load_builtin(G, BV_SPV_LANE_ID);
+    case IR_LANE_COUNT:   return spv_const_u32(G, G->lanes);
+    case IR_GLOBAL_ID:    return load_builtin(G, BV_SPV_GLOBAL_ID);
+    case IR_LOCAL_ID:     return load_builtin(G, BV_SPV_LOCAL_ID);
+    case IR_GROUP_ID:     return load_builtin(G, BV_SPV_GROUP_ID);
+    case IR_GROUP_COUNT:  return load_builtin(G, BV_SPV_GROUP_COUNT);
+    case IR_SUBGROUP_ID:  return load_builtin(G, BV_SPV_SUBGROUP_ID);
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_AND: case IR_OR: case IR_XOR:
+    case IR_SHL: case IR_SHR: case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: {
+        u32 a = val(G, in->a), b = val(G, in->b);
+        if (is_float_t(G, in->type)) {
+            if (type_kind(G->t, in->type) == TY_MATRIX) { spv_fail(G, node, "element-wise matrix arithmetic"); return 0; }
+            u16 o = in->op == IR_ADD ? SpvOpFAdd : in->op == IR_SUB ? SpvOpFSub : in->op == IR_MUL ? SpvOpFMul
+                  : in->op == IR_DIV ? SpvOpFDiv : SpvOpFRem;
+            return op2(G, o, ty, a, b);
+        }
+        if (is_bool_t(G, in->type)) {
+            u16 o = in->op == IR_AND ? SpvOpLogicalAnd : in->op == IR_OR ? SpvOpLogicalOr : SpvOpLogicalNotEqual;
+            return op2(G, o, ty, a, b);
+        }
+        return int_binary(G, in, a, b);
+    }
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+        return compare(G, in, val(G, in->a), val(G, in->b));
+    case IR_NEG:
+        if (is_float_t(G, in->type)) return op1(G, SpvOpFNegate, ty, val(G, in->a));
+        return normalize(G, in->type, op1(G, SpvOpSNegate, ty, val(G, in->a)));
+    case IR_NOT:
+        if (is_bool_t(G, in->type)) return op1(G, SpvOpLogicalNot, ty, val(G, in->a));
+        return normalize(G, in->type, op1(G, SpvOpNot, ty, val(G, in->a)));
+    case IR_MATMUL: {
+        TypeKind ka = type_kind(G->t, f->insts[in->a].type), kb = type_kind(G->t, f->insts[in->b].type);
+        u16 o = ka == TY_MATRIX && kb == TY_MATRIX ? SpvOpMatrixTimesMatrix
+              : ka == TY_MATRIX ? SpvOpMatrixTimesVector : SpvOpVectorTimesMatrix;
+        return op2(G, o, ty, val(G, in->a), val(G, in->b));
+    }
+    case IR_CONVERT:
+        return convert(G, f->insts[in->a].type, in->type, val(G, in->a), in->imm, node);
+    case IR_BITCAST: {
+        TypeId from = f->insts[in->a].type;
+        u32 a = val(G, in->a);
+        if (G->logical[in->a]) { spv_fail(G, node, "casting a group_shared address"); return 0; }
+        TypeKind fk = type_kind(G->t, from), tk_ = type_kind(G->t, in->type);
+        if (fk == TY_PTR && tk_ == TY_PTR) return a;
+        if (fk == TY_BOOL || tk_ == TY_BOOL) return convert(G, from, in->type, a, CONV_EXACT, node);
+        if (vt(G, from, node) == ty) return normalize(G, in->type, a);   // same container: re-wrap the sign
+        return normalize(G, in->type, op1(G, SpvOpBitcast, ty, a));
+    }
+    case IR_SPLAT: {
+        const Type *tt = type_get(G->t, in->type);
+        if (tt->kind == TY_MATRIX) { spv_fail(G, node, "splatting into a matrix"); return 0; }
+        u32 a = val(G, in->a);
+        u32 id = spv_id(G);
+        u32 words[18] = { ty, id };
+        for (u32 i = 0; i < tt->count; i++) words[2 + i] = a;
+        spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + (u32)tt->count);
+        return id;
+    }
+    case IR_BITS_GET: case IR_BITS_SET: {
+        bool get = in->op == IR_BITS_GET;
+        TypeId bt = f->insts[in->a].type;
+        IrValue offv = get ? in->b : in->c;
+        TypeId ot = f->insts[offv].type;
+        IntT bi = int_t(G, bt), oi = int_t(G, ot);
+        u32 bty = vt(G, bt, node);
+        u64 wmask = in->imm >= 64 ? ~0ull : (1ull << in->imm) - 1;
+        u32 base = val(G, in->a);
+        if (bi.sg) base = op2(G, SpvOpBitwiseAnd, bty, base, c_int(G, bt, bi.bits >= 64 ? ~0ull : (1ull << bi.bits) - 1));
+        TypeId offt = type_int(G->t, bi.cbits, false);
+        u32 off = val(G, offv);
+        if (oi.cbits != bi.cbits) off = op1(G, SpvOpUConvert, vt(G, offt, node), off);
+        else offt = ot;
+        u32 big = op2(G, SpvOpUGreaterThanEqual, spv_bool(G), off, c_int(G, offt, bi.bits));
+        u32 safe = op3(G, SpvOpSelect, vt(G, offt, node), big, c_int(G, offt, 0), off);
+        if (get) {
+            u32 r = op2(G, SpvOpBitwiseAnd, bty, op2(G, SpvOpShiftRightLogical, bty, base, safe), c_int(G, bt, wmask));
+            r = op3(G, SpvOpSelect, bty, big, c_int(G, bt, 0), r);   // bits past the width read as 0
+            if (int_t(G, in->type).cbits != bi.cbits) r = op1(G, SpvOpUConvert, ty, r);
+            return r;
+        }
+        TypeId xt = f->insts[in->b].type;
+        u32 x = val(G, in->b);
+        if (int_t(G, xt).cbits != bi.cbits) x = op1(G, SpvOpUConvert, bty, x);
+        x = op2(G, SpvOpBitwiseAnd, bty, x, c_int(G, bt, wmask));
+        u32 m = op2(G, SpvOpShiftLeftLogical, bty, c_int(G, bt, wmask), safe);
+        u32 cleared = op2(G, SpvOpBitwiseAnd, bty, val(G, in->a), op1(G, SpvOpNot, bty, m));
+        u32 r = normalize(G, bt, op2(G, SpvOpBitwiseOr, bty, cleared, op2(G, SpvOpShiftLeftLogical, bty, x, safe)));
+        return op3(G, SpvOpSelect, bty, big, val(G, in->a), r);
+    }
+    case IR_CONCAT: {
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        IntT ri = int_t(G, in->type);
+        u32 r = c_int(G, in->type, 0);
+        for (u32 i = 0; i < n; i++) {
+            TypeId pt = f->insts[items[i]].type;
+            IntT pi = int_t(G, pt);
+            u32 x = val(G, items[i]);
+            if (pi.sg) x = op2(G, SpvOpBitwiseAnd, vt(G, pt, node), x, c_int(G, pt, (1ull << pi.bits) - 1));
+            if (pi.cbits != ri.cbits) x = op1(G, SpvOpUConvert, ty, x);
+            r = op2(G, SpvOpBitwiseOr, ty, op2(G, SpvOpShiftLeftLogical, ty, r, spv_const_u32(G, pi.bits)), x);
+        }
+        return r;
+    }
+    case IR_EXTRACT: {
+        bool mem = member_in_memory(G, f->insts[in->a].type);
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, mem ? mt(G, in->type, node) : ty, id, val(G, in->a), in->imm);
+        return mem ? from_mem(G, in->type, id) : id;
+    }
+    case IR_INSERT: {
+        u32 x = val(G, in->b);
+        if (member_in_memory(G, in->type)) x = to_mem(G, f->insts[in->b].type, x);
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeInsert, ty, id, x, val(G, in->a), in->imm);
+        return id;
+    }
+    case IR_EXTRACT_DYN: case IR_INSERT_DYN:
+        if (type_kind(G->t, f->insts[in->a].type) != TY_VECTOR) { spv_fail(G, node, "indexing an array value at run time"); return 0; }
+        if (in->op == IR_EXTRACT_DYN) return op2(G, SpvOpVectorExtractDynamic, ty, val(G, in->a), val(G, in->b));
+        return op3(G, SpvOpVectorInsertDynamic, ty, val(G, in->a), val(G, in->c), val(G, in->b));
+    case IR_MAKE: {
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        if (n > 64) { spv_fail(G, node, "aggregates with more than 64 members"); return 0; }
+        bool mem = member_in_memory(G, in->type);
+        u32 id = spv_id(G);
+        u32 words[70] = { ty, id };
+        for (u32 i = 0; i < n; i++) {
+            u32 x = val(G, items[i]);
+            words[2 + i] = mem ? to_mem(G, f->insts[items[i]].type, x) : x;
+        }
+        spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + n);
+        return id;
+    }
+    case IR_SWIZZLE: {
+        u32 count = in->imm & 15;
+        u32 a = val(G, in->a);
+        u32 id = spv_id(G);
+        u32 words[8] = { ty, id, a, a };
+        for (u32 i = 0; i < count; i++) words[4 + i] = (in->imm >> (4 + 2 * i)) & 3;
+        spv_emitv(G, &G->code, SpvOpVectorShuffle, words, 4 + count);
+        return id;
+    }
+    case IR_SELECT:
+        return op3(G, SpvOpSelect, ty, val(G, in->a), val(G, in->b), val(G, in->c));
+    case IR_SLICE_MAKE: {
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeConstruct, ty, id, val(G, in->a), val(G, in->b));
+        return id;
+    }
+    case IR_SLICE_PTR: case IR_SLICE_LEN: {
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, spv_int(G, 64), id, val(G, in->a), in->op == IR_SLICE_LEN ? 1u : 0u);
+        return id;
+    }
+    case IR_ELEM_ADDR: {
+        TypeId it = f->insts[in->b].type;
+        u32 idx = val(G, in->b);
+        if (G->logical[in->a]) {
+            TypeId elem = type_get(G->t, in->type)->elem;
+            G->logical[v] = 1;
+            return op2(G, SpvOpAccessChain, spv_ptr(G, SpvStorageWorkgroup, plain_type(G, elem, node)), val(G, in->a), idx);
+        }
+        u32 u64t = spv_int(G, 64);
+        IntT ii = int_t(G, it);
+        if (ii.cbits != 64) idx = op1(G, ii.sg ? SpvOpSConvert : SpvOpUConvert, u64t, idx);
+        u64 es = type_size(G->c, type_get(G->t, in->type)->elem);
+        return op2(G, SpvOpIAdd, u64t, val(G, in->a), op2(G, SpvOpIMul, u64t, idx, spv_const(G, u64t, es, 2)));
+    }
+    case IR_FIELD_ADDR: {
+        if (G->logical[in->a]) { spv_fail(G, node, "fields of group_shared structs"); return 0; }
+        u32 u64t = spv_int(G, 64);
+        return op2(G, SpvOpIAdd, u64t, val(G, in->a), spv_const(G, u64t, in->imm, 2));
+    }
+    case IR_LOAD:  return gen_load(G, in);
+    case IR_STORE: gen_store(G, in); return 0;
+    case IR_SHARED_ADDR:
+        G->logical[v] = 1;
+        return shared_var(G, in);
+    case IR_ALLOCA:      spv_fail(G, node, "local arrays, or locals whose address is taken, in GPU code"); return 0;
+    case IR_GLOBAL_ADDR: spv_fail(G, node, "module variables, or constants that are not numbers, in GPU code"); return 0;
+    case IR_DATA_ADDR:   spv_fail(G, node, "string and array constants in GPU code"); return 0;
+    case IR_MATH: return gen_math(G, in);
+    case IR_ANY: case IR_ALL: case IR_NONE: {
+        spv_cap(G, SpvCapGroupNonUniformVote);
+        u32 a = val(G, in->a), m = mask_or_true(G, in->c);
+        u32 bt = spv_bool(G);
+        u32 pred = in->op == IR_ALL ? op2(G, SpvOpLogicalOr, bt, op1(G, SpvOpLogicalNot, bt, m), a)
+                                    : op2(G, SpvOpLogicalAnd, bt, a, m);
+        u32 id = spv_id(G);
+        SPV(G, &G->code, in->op == IR_ALL ? SpvOpGroupNonUniformAll : SpvOpGroupNonUniformAny, bt, id,
+            spv_const_u32(G, SpvScopeSubgroup), pred);
+        return in->op == IR_NONE ? op1(G, SpvOpLogicalNot, bt, id) : id;
+    }
+    case IR_BALLOT:
+        return ballot_u64(G, op2(G, SpvOpLogicalAnd, spv_bool(G), val(G, in->a), mask_or_true(G, in->c)));
+    case IR_REDUCE: {
+        // A butterfly: after the step with distance s, every lane holds the
+        // combination of its aligned block of 2s lanes, the lower half on the
+        // left, which is the interpreter's tree.
+        u32 x = op3(G, SpvOpSelect, ty, mask_or_true(G, in->c), val(G, in->a), identity(G, in->imm, in->type));
+        for (u32 s = 1; s < G->lanes; s *= 2) {
+            u32 other = shuffle(G, in->type, x, spv_const_u32(G, s), true);
+            u32 lane = load_builtin(G, BV_SPV_LANE_ID);
+            u32 upper = op2(G, SpvOpINotEqual, spv_bool(G),
+                            op2(G, SpvOpBitwiseAnd, spv_int(G, 32), lane, spv_const_u32(G, s)), spv_const_u32(G, 0));
+            u32 left = op3(G, SpvOpSelect, ty, upper, other, x), right = op3(G, SpvOpSelect, ty, upper, x, other);
+            x = combine(G, in->imm, in->type, left, right);
+        }
+        return x;
+    }
+    case IR_PREFIX_ADD: {
+        u32 x = op3(G, SpvOpSelect, ty, mask_or_true(G, in->c), val(G, in->a), identity(G, RED_ADD, in->type));
+        if (!is_float_t(G, in->type)) {
+            spv_cap(G, SpvCapGroupNonUniformArithmetic);
+            u32 id = spv_id(G);
+            SPV(G, &G->code, SpvOpGroupNonUniformIAdd, ty, id, spv_const_u32(G, SpvScopeSubgroup), 2, x);   // ExclusiveScan
+            return normalize(G, in->type, id);
+        }
+        // Floats: add lane by lane in lane order, like the interpreter.
+        u32 lane = load_builtin(G, BV_SPV_LANE_ID);
+        u32 acc = identity(G, RED_ADD, in->type);
+        for (u32 k = 0; k + 1 < G->lanes; k++) {
+            u32 from = shuffle(G, in->type, x, spv_const_u32(G, k), false);
+            u32 sum = op2(G, SpvOpFAdd, ty, acc, from);
+            acc = op3(G, SpvOpSelect, ty, op2(G, SpvOpUGreaterThan, spv_bool(G), lane, spv_const_u32(G, k)), sum, acc);
+        }
+        return acc;
+    }
+    case IR_BROADCAST_FIRST: {
+        u32 b = ballot_raw(G, mask_or_true(G, in->c));
+        u32 first = spv_id(G);
+        SPV(G, &G->code, SpvOpGroupNonUniformBallotFindLSB, spv_int(G, 32), first, spv_const_u32(G, SpvScopeSubgroup), b);
+        spv_cap(G, SpvCapGroupNonUniformVote);
+        u32 any = spv_id(G);
+        SPV(G, &G->code, SpvOpGroupNonUniformAny, spv_bool(G), any, spv_const_u32(G, SpvScopeSubgroup), mask_or_true(G, in->c));
+        u32 lane = op3(G, SpvOpSelect, spv_int(G, 32), any, first, spv_const_u32(G, 0));
+        return shuffle(G, in->type, val(G, in->a), lane, false);
+    }
+    case IR_EXTRACT_LANE: case IR_SHUFFLE: case IR_ROTATE: {
+        u32 idx = val(G, in->b);
+        if (int_t(G, f->insts[in->b].type).cbits != 32) idx = op1(G, SpvOpUConvert, spv_int(G, 32), idx);
+        if (in->op == IR_ROTATE) idx = op2(G, SpvOpIAdd, spv_int(G, 32), load_builtin(G, BV_SPV_LANE_ID), idx);
+        idx = op2(G, SpvOpBitwiseAnd, spv_int(G, 32), idx, spv_const_u32(G, G->lanes - 1));
+        return shuffle(G, in->type, val(G, in->a), idx, false);
+    }
+    case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {
+        u32 b = ballot_raw(G, mask_or_true(G, in->c));
+        u32 id = spv_id(G);
+        if (in->op == IR_ACTIVE_COUNT) {
+            SPV(G, &G->code, SpvOpGroupNonUniformBallotBitCount, spv_int(G, 32), id, spv_const_u32(G, SpvScopeSubgroup), 0, b);
+            return id;
+        }
+        SPV(G, &G->code, SpvOpGroupNonUniformBallotFindLSB, spv_int(G, 32), id, spv_const_u32(G, SpvScopeSubgroup), b);
+        spv_cap(G, SpvCapGroupNonUniformVote);
+        u32 any = spv_id(G);
+        SPV(G, &G->code, SpvOpGroupNonUniformAny, spv_bool(G), any, spv_const_u32(G, SpvScopeSubgroup), mask_or_true(G, in->c));
+        return op3(G, SpvOpSelect, spv_int(G, 32), any, id, spv_const_u32(G, G->lanes));
+    }
+    case IR_CALL: {
+        IrFunc *g = G->m->fns[in->imm];
+        if (g->kind == FK_KERNEL) { spv_fail(G, node, "calling a kernel"); return 0; }
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        u32 words[70] = { ty ? ty : spv_void(G), spv_id(G), fn_id_for(G, in->imm) };
+        u32 nw = 3;
+        for (u32 i = 0; i < n && nw < 68; i++) words[nw++] = val(G, items[i]);
+        if (g->kind == FK_SPMD) words[nw++] = in->c ? val(G, in->c) : spv_const_bool(G, true);
+        spv_emitv(G, &G->code, SpvOpFunctionCall, words, nw);
+        return ty ? words[1] : 0;
+    }
+    case IR_BARRIER:
+        SPV(G, &G->code, SpvOpControlBarrier, spv_const_u32(G, SpvScopeWorkgroup), spv_const_u32(G, SpvScopeWorkgroup),
+            spv_const_u32(G, 0x8 | 0x100));   // AcquireRelease | WorkgroupMemory
+        return 0;
+    case IR_CALL_EXTERN: spv_fail(G, node, "extern functions in GPU code"); return 0;
+    case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
+    case IR_INTRINSIC:   spv_fail(G, node, "%s", builtin_info[in->imm].name); return 0;
+    case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
+        return 0;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+
+static u32 block_successors(IrFunc *f, u32 b, u32 succ[2]) {
+    IrBlock *bl = &f->blocks[b];
+    if (!bl->count) return 0;
+    IrInst *t = &f->insts[bl->insts[bl->count - 1]];
+    if (t->op == IR_JUMP) { succ[0] = t->imm; return 1; }
+    if (t->op == IR_BRANCH) { succ[0] = t->imm; succ[1] = t->imm2; return 2; }
+    return 0;
+}
+
+// The reachable blocks in reverse postorder, which puts every block after
+// its dominators, as SPIR-V requires. Returns how many there are.
+static u32 spv_block_order(IrFunc *f, u8 *seen, u32 *order) {
+    u32 n = f->block_count;
+    u32 *stack = calloc(n + 1, sizeof(u32)), *next = calloc(n + 1, sizeof(u32)), *post = calloc(n + 1, sizeof(u32));
+    u32 sp = 0, np = 0;
+    stack[sp++] = 0;
+    seen[0] = 1;
+    while (sp) {
+        u32 b = stack[sp - 1];
+        u32 succ[2];
+        u32 ns = block_successors(f, b, succ);
+        if (next[b] < ns) {
+            // Visit the second successor first, so the first (a then-branch, a
+            // loop body) comes first in the final order.
+            u32 s = succ[ns - 1 - next[b]++];
+            if (!seen[s]) { seen[s] = 1; stack[sp++] = s; }
+            continue;
+        }
+        post[np++] = b;
+        sp--;
+    }
+    for (u32 i = 0; i < np; i++) order[i] = post[np - 1 - i];
+    free(stack);
+    free(next);
+    free(post);
+    return np;
+}
+
+static void gen_function(SpvGen *G, u32 fi) {
+    IrFunc *f = G->m->fns[fi];
+    G->f = f;
+    G->fi = fi;
+    G->vid = arena_array(G->arena, u32, f->inst_count + 1);
+    G->logical = arena_array(G->arena, u8, f->inst_count + 1);
+    G->known_true = arena_array(G->arena, u8, f->inst_count + 1);
+    G->labels = arena_array(G->arena, u32, f->block_count + 1);
+    G->last_labels = arena_array(G->arena, u32, f->block_count + 1);
+    G->emitted = arena_array(G->arena, u8, f->block_count + 1);
+    G->patch_count = 0;
+    bool kernel = f->kind == FK_KERNEL;
+    if (!f->built || f->broken) { spv_fail(G, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr); return; }
+
+    u32 ret = (kernel || !f->ret || f->ret == G->t->t_void) ? spv_void(G) : vt(G, f->ret, 0);
+    u32 params[64], np = 0;
+    if (!kernel) {
+        for (u32 i = 0; i < f->param_count && np < 63; i++) params[np++] = vt(G, f->param_types[i], 0);
+        if (f->kind == FK_SPMD) params[np++] = spv_bool(G);
+    }
+    if (G->failed) return;
+    u32 fty = spv_fn_type(G, ret, params, np);
+    u32 fid = fn_id_for(G, fi);
+    SPV(G, &G->code, SpvOpFunction, ret, fid, 0, fty);
+    spv_name(G, fid, f->name);
+    u32 param_ids[64];
+    for (u32 i = 0; i < np; i++) {
+        param_ids[i] = spv_id(G);
+        SPV(G, &G->code, SpvOpFunctionParameter, params[i], param_ids[i]);
+    }
+    G->mask_param = f->kind == FK_SPMD ? param_ids[np - 1] : 0;
+
+    // The blocks: those reachable, plus the merge and continue targets they
+    // name, which structured control flow needs even when nothing reaches them.
+    u8 *reach = arena_array(G->arena, u8, f->block_count + 1);
+    u32 *order = arena_array(G->arena, u32, f->block_count + 1);
+    u32 norder = spv_block_order(f, reach, order);
+    u32 *loop_of = arena_array(G->arena, u32, f->block_count + 1);
+    for (u32 b = 0; b < f->block_count; b++) {
+        if (!reach[b]) continue;
+        G->emitted[b] = 1;
+        IrBlock *bl = &f->blocks[b];
+        if (bl->merge) G->emitted[bl->merge - 1] = 1;
+        if (bl->cont) { G->emitted[bl->cont - 1] = 1; loop_of[bl->cont - 1] = b + 1; }
+    }
+    for (u32 b = 0; b < f->block_count; b++) if (G->emitted[b]) G->labels[b] = spv_id(G);
+
+    // Reachable blocks in reverse postorder, then the merge and continue
+    // targets nothing reaches.
+    for (u32 b = 0; b < f->block_count; b++) if (G->emitted[b] && !reach[b]) order[norder++] = b;
+    for (u32 oi = 0; oi < norder && !G->failed; oi++) {
+        u32 b = order[oi];
+        IrBlock *bl = &f->blocks[b];
+        SPV(G, &G->code, SpvOpLabel, G->labels[b]);
+        G->cur_label = G->labels[b];
+        if (!reach[b]) {
+            // Nothing reaches it: a continue target still branches back to
+            // its header; a merge block is unreachable.
+            if (loop_of[b]) SPV(G, &G->code, SpvOpBranch, G->labels[loop_of[b] - 1]);
+            else SPV0(G, &G->code, SpvOpUnreachable);
+            G->last_labels[b] = G->cur_label;
+            continue;
+        }
+        for (u32 i = 0; i < bl->phi_count; i++) {
+            IrValue v = bl->insts[i];
+            IrInst *in = &f->insts[v];
+            u32 ty = vt(G, in->type, in->node);
+            u32 *ops = ir_list_items(f, in->list);
+            u32 words[2 + 2 * 64];
+            u32 nw = 0;
+            words[nw++] = ty;
+            words[nw++] = val(G, v);
+            u32 start = G->code.n + 1;   // where words[0] will land
+            for (u32 k = 0; k < bl->pred_count && nw + 2 <= ARRAY_COUNT(words); k++) {
+                u32 p = bl->preds[k];
+                if (!G->emitted[p]) continue;
+                u32 value;
+                if (reach[p]) {
+                    value = val(G, ops[k]);
+                } else {
+                    value = spv_id(G);
+                    SPV(G, &G->globals, SpvOpUndef, ty, value);
+                }
+                words[nw++] = value;
+                if (G->patch_count < ARRAY_COUNT(G->patch_at)) {
+                    G->patch_at[G->patch_count] = start + nw;   // filled with the predecessor's last label
+                    G->patch_block[G->patch_count++] = p;
+                }
+                words[nw++] = 0;
+            }
+            spv_emitv(G, &G->code, SpvOpPhi, words, nw);
+        }
+        for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
+            IrValue v = bl->insts[i];
+            IrInst *in = &f->insts[v];
+            switch (in->op) {
+            case IR_JUMP:
+                if (bl->construct == CONSTRUCT_LOOP) {
+                    SPV(G, &G->code, SpvOpLoopMerge, G->labels[bl->merge - 1], G->labels[bl->cont - 1], 0);
+                }
+                SPV(G, &G->code, SpvOpBranch, G->labels[in->imm]);
+                break;
+            case IR_BRANCH:
+                if (bl->construct == CONSTRUCT_LOOP) {
+                    SPV(G, &G->code, SpvOpLoopMerge, G->labels[bl->merge - 1], G->labels[bl->cont - 1], 0);
+                } else if (bl->construct == CONSTRUCT_SELECTION) {
+                    SPV(G, &G->code, SpvOpSelectionMerge, G->labels[bl->merge - 1], 0);
+                }
+                SPV(G, &G->code, SpvOpBranchConditional, val(G, in->a), G->labels[in->imm], G->labels[in->imm2]);
+                break;
+            case IR_RETURN:
+                if (in->a && !kernel) SPV(G, &G->code, SpvOpReturnValue, val(G, in->a));
+                else SPV0(G, &G->code, SpvOpReturn);
+                break;
+            case IR_UNREACHABLE:
+                SPV0(G, &G->code, SpvOpUnreachable);
+                break;
+            default: {
+                u32 r;
+                if (in->op == IR_PARAM && !kernel) r = param_ids[in->imm];
+                else r = gen_inst(G, v, in);
+                if (r && in->op != IR_STORE) define(G, v, r, vt(G, in->type, in->node));
+            } break;
+            }
+        }
+        G->last_labels[b] = G->cur_label;
+    }
+    for (u32 i = 0; i < G->patch_count; i++) G->code.w[G->patch_at[i]] = G->last_labels[G->patch_block[i]];
+    SPV0(G, &G->code, SpvOpFunctionEnd);
+}
+
+// ---------------------------------------------------------------------------
+// Modules
+
+typedef struct SpvParam {
+    Str    name;
+    TypeId type;
+    u32    offset, size;
+} SpvParam;
+
+typedef struct SpvResult {
+    u32     *words;
+    u32      count;
+    SpvParam params[32];
+    u32      param_count;
+    u32      push_size;
+} SpvResult;
+
+// Generates a module holding one kernel and the spmd fns it calls.
+static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvResult *out) {
+    SpvGen *G = arena_item(c->arena, SpvGen);
+    G->c = c;
+    G->m = m;
+    G->t = &c->types;
+    G->arena = c->arena;
+    G->lanes = lanes;
+    G->bound = 1;
+    G->fn_ids = arena_array(c->arena, u32, m->fn_count + 1);
+    IrFunc *k = m->fns[kernel_fi];
+    Symbol *ks = c->syms[k->sym];
+    memset(out, 0, sizeof *out);
+    SavedCtx saved = ctx_enter(c, k->module, k->unit);
+    G->f = k;
+
+    u32 group = k->group[0] * k->group[1] * k->group[2];
+    if (group % lanes) {
+        Unit *u = &c->modules[k->module]->units[k->unit];
+        u32 tok = u->ast.token[ks->node];
+        diag_emit(c->diags, DIAG_ERROR, 602, u->file, u->toks.offset[tok], u->toks.length[tok],
+                  "kernel '%.*s' has a workgroup of %u invocations, which is not a whole number of gangs of %u "
+                  "lanes; make group(...) a multiple of the GPU lane count", (int)k->name.len, k->name.ptr, group, lanes);
+        ctx_leave(c, saved);
+        return false;
+    }
+    G->glsl = spv_id(G);
+    spv_string_op(G, &G->imports, SpvOpExtInstImport, &G->glsl, 1, "GLSL.std.450", 12, NULL, 0);
+
+    // Kernel parameters: one push-constant block in scalar layout, the CPU's.
+    u32 members[32];
+    u32 off = 0;
+    for (u32 i = 0; i < k->param_count && i < 32; i++) {
+        u64 size, align;
+        type_layout(c, k->param_types[i], &size, &align);
+        off = (u32)((off + align - 1) & ~(align - 1));
+        members[i] = mt(G, k->param_types[i], ks->node);
+        out->params[i] = (SpvParam){ ks->sig.params[i].name, k->param_types[i], off, (u32)size };
+        off += (u32)size;
+    }
+    out->param_count = k->param_count;
+    out->push_size = off;
+    if (!G->failed && k->param_count) {
+        G->push_struct = spv_id(G);
+        u32 words[34] = { G->push_struct };
+        memcpy(&words[1], members, sizeof(u32) * k->param_count);
+        spv_emitv(G, &G->globals, SpvOpTypeStruct, words, 1 + k->param_count);
+        SPV(G, &G->annot, SpvOpDecorate, G->push_struct, SpvDecBlock);
+        for (u32 i = 0; i < k->param_count; i++) {
+            SPV(G, &G->annot, SpvOpMemberDecorate, G->push_struct, i, SpvDecOffset, out->params[i].offset);
+            u32 pre[2] = { G->push_struct, i };
+            spv_string_op(G, &G->names, SpvOpMemberName, pre, 2, out->params[i].name.ptr, (u32)out->params[i].name.len, NULL, 0);
+        }
+        G->push_var = spv_id(G);
+        SPV(G, &G->globals, SpvOpVariable, spv_ptr(G, SpvStoragePushConstant, G->push_struct), G->push_var,
+            SpvStoragePushConstant);
+        G->interface[G->interface_count++] = G->push_var;
+    }
+
+    u32 entry = fn_id_for(G, kernel_fi);
+    for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
+        IrFunc *f = m->fns[G->queue[q]];
+        SavedCtx inner = ctx_enter(c, f->module, f->unit);
+        gen_function(G, G->queue[q]);
+        ctx_leave(c, inner);
+    }
+    ctx_leave(c, saved);
+    if (G->failed) return false;
+
+    // The header, now that every capability and variable is known.
+    spv_cap(G, SpvCapShader);
+    spv_cap(G, SpvCapPhysicalStorageBufferAddresses);
+    spv_cap(G, SpvCapInt64);
+    if (G->uses_f32) spv_cap(G, SpvCapDenormFlushToZero);
+    for (u32 i = 0; i < G->cap_count; i++) SPV(G, &G->caps, SpvOpCapability, G->cap_list[i]);
+    SPV(G, &G->header, SpvOpMemoryModel, 5348, 1);   // PhysicalStorageBuffer64, GLSL450
+    u32 pre[2] = { 5, entry };                        // GLCompute
+    spv_string_op(G, &G->header, SpvOpEntryPoint, pre, 2, k->name.ptr, (u32)k->name.len, G->interface, G->interface_count);
+    SPV(G, &G->header, SpvOpExecutionMode, entry, 17, k->group[0], k->group[1], k->group[2]);   // LocalSize
+    if (G->uses_f32) SPV(G, &G->header, SpvOpExecutionMode, entry, 4460, 32);   // DenormFlushToZero
+
+    SpvBuf all = {0};
+    u32 head[5] = { 0x07230203, 0x00010600, 0, G->bound, 0 };   // SPIR-V 1.6, as Vulkan 1.3 accepts
+    for (u32 i = 0; i < 5; i++) spv_word(G, &all, head[i]);
+    SpvBuf *sections[] = { &G->caps, &G->imports, &G->header, &G->names, &G->annot, &G->globals, &G->code };
+    for (u32 s = 0; s < ARRAY_COUNT(sections); s++) {
+        for (u32 i = 0; i < sections[s]->n; i++) spv_word(G, &all, sections[s]->w[i]);
+    }
+    out->words = all.w;
+    out->count = all.n;
+    return true;
+}

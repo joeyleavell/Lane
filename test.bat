@@ -7,6 +7,8 @@ rem   3. test blocks in tests\run\ and examples\ must pass in the interpreter at
 rem      lane counts 4, 8, 16 and 64
 rem   4. the particles project's manifest (project.lane) must evaluate and check
 rem   5. "// explain:" comments in tests\explain\ must match what lane explain finds
+rem   6. every kernel in tests\spirv\ and the examples must compile to SPIR-V at lane counts
+rem      4, 32 and 64, and pass spirv-val (when the Vulkan SDK is on PATH)
 setlocal
 set "ROOT=%~dp0"
 
@@ -18,4 +20,16 @@ call "%ROOT%build.bat" %1 || exit /b 1
 "%ROOT%bin\lane.exe" test "%ROOT%tests\run" "%ROOT%examples" || exit /b 1
 "%ROOT%bin\lane.exe" build "%ROOT%examples\particles" || exit /b 1
 "%ROOT%bin\lane.exe" explain --expect "%ROOT%tests\explain" || exit /b 1
+
+set "SPV=%ROOT%lane-out\test-spirv"
+where spirv-val >nul 2>nul
+set "HAVE_SPIRV_VAL=%ERRORLEVEL%"
+for %%L in (4 32 64) do (
+    if exist "%SPV%" rmdir /s /q "%SPV%"
+    "%ROOT%bin\lane.exe" spirv --lanes %%L -o "%SPV%" "%ROOT%tests\spirv" "%ROOT%examples\saxpy" "%ROOT%examples\decode" "%ROOT%examples\reduce" "%ROOT%examples\particles" >nul || exit /b 1
+    if "%HAVE_SPIRV_VAL%"=="0" (
+        for %%F in ("%SPV%\*.spv") do spirv-val --target-env vulkan1.3 --scalar-block-layout "%%F" || exit /b 1
+    )
+)
+if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
 echo all tests passed

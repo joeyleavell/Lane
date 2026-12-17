@@ -200,6 +200,14 @@ static void branch(Lower *L, IrValue cond, u32 yes, u32 no) {
 
 static bool terminated(Lower *L) { return ir_terminated(L->f, L->block); }
 
+// Marks the current block as the header of a structured construct.
+static void structured(Lower *L, u8 construct, u32 merge, u32 cont) {
+    IrBlock *b = &L->f->blocks[L->block];
+    b->construct = construct;
+    b->merge = merge + 1;
+    b->cont = construct == CONSTRUCT_LOOP ? cont + 1 : 0;
+}
+
 // Begins a block. A block nothing jumps to holds dead code: it is marked
 // unreachable so the statements after it are skipped.
 static void begin(Lower *L, u32 block) {
@@ -661,6 +669,7 @@ static IrValue lower_logical(Lower *L, u32 n, bool is_and) {
     u32 tmp = ir_new_var(L->m, L->f, L->t->t_bool, L->info[n].varying);
     write_var(L, tmp, a);
     u32 rhs = new_block(L), merge = new_block(L);
+    structured(L, CONSTRUCT_SELECTION, merge, 0);
     if (is_and) branch(L, a, rhs, merge);
     else branch(L, a, merge, rhs);
     ir_seal(L->m, L->f, rhs);
@@ -1229,6 +1238,13 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     u32 header = new_block(L), body_b = new_block(L), latch = new_block(L), exit = new_block(L);
     jump(L, header);
     begin(L, header);
+    // The header holds only phis: the condition may need blocks of its own
+    // (a short-circuit &&), and a loop header must end with the loop's branch.
+    structured(L, CONSTRUCT_LOOP, exit, latch);
+    u32 cond_b = new_block(L);
+    jump(L, cond_b);
+    ir_seal(L->m, L->f, cond_b);
+    begin(L, cond_b);
     IrValue cond;
     if (cond_node) cond = lv_to(L, cond_node, L->t->t_bool);
     else cond = e_op(L, IR_LT, L->t->t_bool, read_var(L, range_var), hi, 0);
@@ -1307,6 +1323,7 @@ static void lower_foreach(Lower *L, u32 n) {
     u32 header = new_block(L), body_b = new_block(L), latch = new_block(L), exit = new_block(L);
     jump(L, header);
     begin(L, header);
+    structured(L, CONSTRUCT_LOOP, exit, latch);
     branch(L, e_op(L, IR_LT, t->t_bool, read_var(L, base), total, 0), body_b, exit);
     ir_seal(L->m, L->f, body_b);
     begin(L, body_b);
@@ -1350,6 +1367,7 @@ static void lower_if(Lower *L, u32 n) {
         u8 op = L->f->insts[cond].op;
         note(L, (op == IR_ANY || op == IR_ALL || op == IR_NONE) ? NOTE_BRANCH_ANY : NOTE_BRANCH);
         u32 then_b = new_block(L), else_b = ast->c[n] ? new_block(L) : 0, merge = new_block(L);
+        structured(L, CONSTRUCT_SELECTION, merge, 0);
         branch(L, cond, then_b, else_b ? else_b : merge);
         ir_seal(L->m, L->f, then_b);
         begin(L, then_b);
@@ -1396,18 +1414,23 @@ static void lower_switch(Lower *L, u32 n) {
     bool varying = L->spmd && vary(L, v);
     u32 default_case = 0;
     if (!varying) {
-        u32 merge = new_block(L);
+        // Nested selections: if (case 0) {...} else { if (case 1) {...} else {...} },
+        // so every branch has a merge block of its own, as structured control flow needs.
+        u32 merges[256];
+        u32 nm = 0;
         for (u32 i = 0; i < count; i++) {
             u32 cs = ast_list_items(ast, cases)[i];
             u32 vals = ast->a[cs];
             u32 nv = ast_list_count(ast, vals);
             if (!nv) { default_case = cs; continue; }
+            if (nm == ARRAY_COUNT(merges)) { lower_fail(L, "a switch with this many cases"); return; }
             IrValue match = 0;
             for (u32 j = 0; j < nv; j++) {
                 IrValue eq = e_op(L, IR_EQ, t->t_bool, v, lv_to(L, ast_list_items(ast, vals)[j], vt), 0);
                 match = match ? e_op(L, IR_OR, t->t_bool, match, eq, 0) : eq;
             }
-            u32 body = new_block(L), next = new_block(L);
+            u32 body = new_block(L), next = new_block(L), merge = new_block(L);
+            structured(L, CONSTRUCT_SELECTION, merge, 0);
             branch(L, match, body, next);
             ir_seal(L->m, L->f, body);
             begin(L, body);
@@ -1415,11 +1438,14 @@ static void lower_switch(Lower *L, u32 n) {
             if (!terminated(L)) jump(L, merge);
             ir_seal(L->m, L->f, next);
             begin(L, next);
+            merges[nm++] = merge;
         }
         if (default_case) lower_block(L, ast->b[default_case]);
-        if (!terminated(L)) jump(L, merge);
-        ir_seal(L->m, L->f, merge);
-        begin(L, merge);
+        for (u32 i = nm; i > 0; i--) {
+            if (!terminated(L)) jump(L, merges[i - 1]);
+            ir_seal(L->m, L->f, merges[i - 1]);
+            begin(L, merges[i - 1]);
+        }
         return;
     }
     note(L, NOTE_VARYING_SWITCH);

@@ -405,6 +405,27 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
 - **Classic bindings:** writing `@binding(set, n)` on a field turns that resource into a classic descriptor. This is for interop with existing pipelines.
 - **Outputs:** the compiler emits SPIR-V, a reflection JSON file, and a C header with matching structs and a push-constant layout for C and C++ hosts.
 
+### 9.1 Kernels on the GPU
+
+`lane spirv <dir>` writes one SPIR-V 1.6 module per kernel, and `lane build` writes the kernels of every `build.spirv` output. Each module comes with a reflection JSON file giving the entry point, the workgroup size, the lane count, and the push-constant layout.
+
+How a kernel runs on the GPU:
+
+- **Lanes and gangs:** one lane is one invocation, and a gang is one subgroup. The subgroup size is the project's `gpu_lane_count` (`--lanes`), fixed at pipeline creation with `requiredSubgroupSize` and full subgroups. A workgroup must be a whole number of gangs (L0602).
+- **Parameters:** they are one push-constant block in scalar block layout, the CPU layout. A slice is `{ u64 address, u64 length }` and a pointer is a `u64` device address, read and written through `PhysicalStorageBuffer` pointers. Devices need `bufferDeviceAddress` and `scalarBlockLayout`, plus 8- and 16-bit storage when those types are used.
+- **Masks:** a varying `if` is straight-line code, so every invocation stays active. A masked load or store becomes a small branch around that one access.
+- **Cross-lane operations:** these are subgroup operations. Reductions use a butterfly of shuffles in the same tree order as the CPU, so float results match bit for bit. A float `prefix_add` adds in lane order.
+- **Defined behaviour:** division by zero, `MIN / -1`, oversized shifts, and float-to-int conversions are guarded, so they give the same results as on the CPU. Integers of other widths are wrapped after every operation.
+- **Floats:** float arithmetic is decorated `NoContraction`, and f32 denormals flush to zero (`DenormFlushToZero`).
+- **Not supported yet (L0601):**
+  - textures and samplers;
+  - local arrays, and locals whose address is taken;
+  - module variables, and string and array constants;
+  - matrices in memory, and vectors of more than 4 elements;
+  - `bf16`, and saturating 64-bit arithmetic.
+
+  Bounds checks are not performed on the GPU yet.
+
 ---
 
 ## 10. SPIR-V and atomics
@@ -502,9 +523,9 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - evaluates `project`;
   - checks the manifest: every output root is a module, output names are unique, an exe has CPU targets, and `gpu_lane_count` is a power of two from 4 to 64;
   - checks every output's module;
-  - prints the build plan.
+  - writes each `build.spirv` output to `lane-out/<name>/` (§9.1).
 
-  Code generation comes with milestones M3 and M4. Manifest errors are L05xx.
+  `build.exe` outputs come with milestone M4. Manifest errors are L05xx.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
@@ -590,6 +611,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
+  | L0601 | not supported by the SPIR-V backend yet |
+  | L0602 | a kernel's workgroup is not a whole number of gangs at the GPU lane count |
   | L0501 | no `project.lane` found (`lane build`) |
   | L0502 | `project` is not a `pub const` of type `build.Project` |
   | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |

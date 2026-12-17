@@ -1,0 +1,79 @@
+// Cross-lane operations and varying control flow.
+
+struct Flags {
+    on:    bool,
+    count: u16,
+}
+
+spmd fn steps(n0: varying u32) -> varying u32 {
+    var n = n0;
+    var s: u32 = 0;
+    while (n > 1) {
+        if (n == 7) { break; }
+        if (n % 3 == 0) { n = n / 3; continue; }
+        n = n - 1;
+        s += 1;
+    }
+    return s;
+}
+
+spmd fn sign(x: varying f32) -> varying f32 {
+    if (x < 0.0) { return -1.0; }
+    if (x == 0.0) { return 0.0; }
+    return 1.0;
+}
+
+kernel cross_lane(xs: []f32, ns: []u32, flags: []Flags, out: []f32) grid(1) group(64) {
+    let i = global_id.x;
+    let inside = i < len(xs);
+    var x: f32 = 0.0;
+    var n: u32 = 0;
+    if (inside) { x = xs[i]; n = ns[i]; }
+    let total = reduce_add(x) + reduce_min(x) + reduce_max(x);
+    let bits = reduce_and(n) | reduce_or(n) | reduce_add(n) | reduce_max(n) | reduce_min(n);
+    let some = any(x > 1.0) && all(x < 100.0) && !none(x != 0.0) && reduce_and(x >= 0.0);
+    let scan = prefix_add(x) + f32(prefix_add(n));
+    let first = broadcast_first(x) + extract(x, 3) + shuffle(x, lane_id ^ 1) + rotate(x, 2);
+    let counts = f32(active_count() + first_active() + popcount(ballot(x > 0.5)));
+    var f = gather(flags, i % 4);
+    f.on = !f.on && some;
+    f.count = f.count +| trunc(u16, steps(n));
+    if (inside) {
+        scatter(flags, i % 4, f);
+        out[i] = total + f32(bits) + scan + first + counts + sign(x) + f32(lane_count);
+    }
+}
+
+kernel vectors(ps: []f32x4, out: []f32x3) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(ps)) {
+        let p = ps[i];
+        let v = p.xyz * p.w + f32x3(1.0, 2.0, 3.0);
+        let m = f32x3x3(f32x3(1.0, 0.0, 0.0), f32x3(0.0, 2.0, 0.0), f32x3(0.0, 0.0, 3.0));
+        let mv = m * v;
+        let mask = v > f32x3(0.5);
+        let picked = select(mask, mv, -mv);
+        var w = normalize(cross(picked, v)) * length(v) + f32x3(dot(v, v));
+        w.y = clamp(w.y, 0.0, 1.0);
+        w.xz = max(w.zx, f32x2(0.0));
+        out[i] = w;
+    }
+}
+
+kernel group_sum(xs: []const f32, sums: []f32) grid(1) group(128) {
+    group_shared var partial: [32]f32;
+    let i = global_id.x;
+    var v: f32 = 0.0;
+    if (i < len(xs)) { v = xs[i]; }
+    let s = reduce_add(v);
+    if (lane_id == 0) { partial[subgroup_id] = s; }
+    group_barrier();
+    if (subgroup_id == 0) {
+        var acc: f32 = 0.0;
+        foreach (j in 0..u32(128) / lane_count) {
+            acc += partial[j];
+        }
+        let t = reduce_add(acc);
+        if (lane_id == 0) { sums[group_id.x] = t; }
+    }
+}

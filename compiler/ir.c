@@ -171,7 +171,14 @@ typedef struct IrBlock {
     u32 *inc_vars, *inc_phis;   // phis waiting for the block to be sealed
     u32  inc_count, inc_cap;
     bool sealed;
+    // Structured control flow, recorded by lowering for SPIR-V: a block that
+    // branches is a selection header (with its merge block) or a loop header
+    // (with its merge and continue blocks). Blocks are stored + 1; 0 = none.
+    u8   construct;
+    u32  merge, cont;
 } IrBlock;
+
+enum { CONSTRUCT_NONE, CONSTRUCT_SELECTION, CONSTRUCT_LOOP };
 
 typedef struct IrVar {
     TypeId type;
@@ -615,6 +622,8 @@ static void ir_print_func(FILE *out, Checker *c, IrModule *m, IrFunc *f) {
         IrBlock *b = &f->blocks[bi];
         if (bi && !b->pred_count) continue;   // unreachable
         fprintf(out, "b%u:", bi);
+        if (b->construct == CONSTRUCT_SELECTION) fprintf(out, "   ; selection, merge b%u", b->merge - 1);
+        if (b->construct == CONSTRUCT_LOOP) fprintf(out, "   ; loop, merge b%u, continue b%u", b->merge - 1, b->cont - 1);
         if (b->pred_count) {
             fputs("   ; preds", out);
             for (u32 i = 0; i < b->pred_count; i++) fprintf(out, " b%u", b->preds[i]);

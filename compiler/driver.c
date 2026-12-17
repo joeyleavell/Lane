@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.6-bootstrap"
+#define LANE_VERSION "0.0.7-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -19,7 +19,8 @@ static void print_usage(void) {
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
-        "  lane build [dir]                    evaluate project.lane, check the outputs, print the build plan\n",
+        "  lane build [dir]                    evaluate project.lane, check the outputs, print the build plan\n"
+        "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
 }
 
@@ -491,6 +492,51 @@ static const char *enum_value_name(Checker *c, TypeId type, i64 v) {
     return "?";
 }
 
+static void make_dirs(const char *path) {
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf; *p; p++) {
+        if ((*p == '\\' || *p == '/') && p > buf && p[-1] != ':') {
+            char ch = *p;
+            *p = 0;
+            CreateDirectoryA(buf, NULL);
+            *p = ch;
+        }
+    }
+    CreateDirectoryA(buf, NULL);
+}
+
+// Writes <out_dir>\<kernel>.spv and its reflection <kernel>.json.
+static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, const char *out_dir) {
+    IrFunc *f = ir->fns[fi];
+    SpvResult r;
+    if (!spirv_kernel(c, ir, fi, lanes, &r)) return false;
+    char path[1200];
+    snprintf(path, sizeof path, "%s\\%.*s.spv", out_dir, (int)f->name.len, f->name.ptr);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
+    fwrite(r.words, 4, r.count, fp);
+    fclose(fp);
+    snprintf(path, sizeof path, "%s\\%.*s.json", out_dir, (int)f->name.len, f->name.ptr);
+    fp = fopen(path, "wb");
+    if (!fp) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
+    char tn[128];
+    fprintf(fp, "{\n  \"kernel\": \"%.*s\",\n  \"entry_point\": \"%.*s\",\n  \"lane_count\": %u,\n"
+                "  \"workgroup_size\": [%u, %u, %u],\n  \"push_constants\": {\n    \"size\": %u,\n    \"params\": [",
+            (int)f->name.len, f->name.ptr, (int)f->name.len, f->name.ptr, lanes, f->group[0], f->group[1], f->group[2],
+            r.push_size);
+    for (u32 p = 0; p < r.param_count; p++) {
+        fprintf(fp, "%s\n      {\"name\": \"%.*s\", \"type\": \"%s\", \"offset\": %u, \"size\": %u}", p ? "," : "",
+                (int)r.params[p].name.len, r.params[p].name.ptr, TN(c, r.params[p].type, tn), r.params[p].offset,
+                r.params[p].size);
+    }
+    fprintf(fp, "\n    ]\n  }\n}\n");
+    fclose(fp);
+    printf("  %-24.*s %6u bytes  workgroup %ux%ux%u  push constants %u bytes\n", (int)f->name.len, f->name.ptr,
+           r.count * 4, f->group[0], f->group[1], f->group[2], r.push_size);
+    return true;
+}
+
 // lane build [dir]: evaluates project.lane, checks the manifest and every
 // output's module, and prints the build plan. Code generation comes with M3/M4.
 static int cmd_build(Arena *arena, int argc, char **argv) {
@@ -607,14 +653,41 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         printf("\n");
     }
 
-    // Check every output's module on its own.
+    // Check and lower every output's module, then write the outputs that can be built.
     Diags out_diags = { .arena = arena };
     Checker oc;
-    bool outputs_ok = check_paths(arena, &out_diags, &oc, &out_roots, true);
-    if (!outputs_ok) return 1;
-    printf("the manifest and %u module(s) check; code generation is not implemented yet (roadmap M3, M4), "
-           "so nothing was written\n", oc.module_count);
-    return 0;
+    IrModule oir;
+    if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
+    u32 written = 0, failed = 0, skipped = 0;
+    for (u64 i = 0; i < out_count; i++) {
+        const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
+        TypeId kt;
+        const u8 *kb = field_bytes(&c, out_type, o, "kind", &kt);
+        const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
+        Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
+        Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
+        if (strcmp(kname, "spirv") != 0) { skipped++; continue; }
+        char dir[1200], full[1200], out_dir[1400];
+        snprintf(dir, sizeof dir, "%s\\%.*s", proj, (int)root.len, root.ptr);
+        for (char *p = dir; *p; p++) if (*p == '/') *p = '\\';
+        if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);
+        snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
+        make_dirs(out_dir);
+        printf("%.*s -> %s\n", (int)oname.len, oname.ptr, out_dir);
+        for (u32 fi = 0; fi < oir.fn_count; fi++) {
+            IrFunc *f = oir.fns[fi];
+            if (!f->built || f->broken || f->kind != FK_KERNEL) continue;
+            if (_stricmp(oc.modules[f->module]->key, full) != 0) continue;
+            if (write_kernel_spirv(&oc, &oir, fi, lane_count, out_dir)) written++;
+            else failed++;
+        }
+    }
+    if (out_diags.count) diags_print(&out_diags, false);
+    printf("%u kernel(s) written", written);
+    if (failed) printf(", %u failed", failed);
+    if (skipped) printf("; %u exe output(s) skipped: CPU code generation comes with roadmap M4", skipped);
+    printf("\n");
+    return failed ? 1 : 0;
     #undef MANIFEST_ERROR
 }
 
@@ -690,6 +763,46 @@ static int cmd_explain(Arena *arena, int argc, char **argv) {
     return 0;
 }
 
+// lane spirv [-o dir] [--lanes N] <file|dir> ...: one SPIR-V module per kernel,
+// with a reflection file describing its push constants.
+static int cmd_spirv(Arena *arena, int argc, char **argv) {
+    PathList paths = {0};
+    const char *out_dir = "lane-out\\spirv";
+    u32 lanes = 32;
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "-o") == 0 && a + 1 < argc) { out_dir = argv[++a]; continue; }
+        if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) { lanes = (u32)strtoul(argv[++a], NULL, 10); continue; }
+        path_list_add(arena, &paths, argv[a]);
+    }
+    if (!paths.count) { fprintf(stderr, "usage: lane spirv [-o dir] [--lanes 32] <file|dir> ...\n"); return 2; }
+    if (lanes < 4 || lanes > 64 || (lanes & (lanes - 1))) {
+        fprintf(stderr, "error: --lanes must be a power of two from 4 to 64\n");
+        return 2;
+    }
+    Diags diags = { .arena = arena };
+    Checker c;
+    IrModule ir;
+    if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    make_dirs(out_dir);
+    u32 written = 0, failed = 0;
+    for (u32 i = 0; i < ir.fn_count; i++) {
+        IrFunc *f = ir.fns[i];
+        if (!f->built || f->broken || f->kind != FK_KERNEL || !c.modules[f->module]->root) continue;
+        u32 errors_before = diags.error_count;
+        if (!write_kernel_spirv(&c, &ir, i, lanes, out_dir)) {
+            failed++;
+            if (diags.error_count == errors_before) diags.error_count++;
+            continue;
+        }
+        written++;
+    }
+    if (diags.count) diags_print(&diags, false);
+    printf("%u kernel(s) written to %s", written, out_dir);
+    if (failed) printf(", %u failed", failed);
+    printf("\n");
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
@@ -704,6 +817,8 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "spirv") == 0) {
+        rc = cmd_spirv(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "explain") == 0) {
         rc = cmd_explain(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "eval") == 0) {

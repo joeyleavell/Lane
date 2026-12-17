@@ -1,0 +1,70 @@
+// Integer and float semantics that need guards on the GPU.
+
+struct Ints {
+    a8:  u8,
+    b8:  i8,
+    a16: u16,
+    b16: i16,
+    a32: u32,
+    b32: i32,
+    a64: u64,
+    b64: i64,
+}
+
+kernel int_ops(xs: []Ints, ys: []Ints) grid(1) group(64) {
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let x = xs[i];
+    let y = ys[i];
+    var r = x;
+    r.a8 = x.a8 / y.a8 + x.a8 % y.a8 + (x.a8 +| y.a8) + (x.a8 -| y.a8) + (x.a8 *| y.a8);
+    r.b8 = x.b8 / y.b8 + x.b8 % y.b8 + (x.b8 +| y.b8) + (x.b8 -| y.b8) + (x.b8 *| y.b8);
+    r.a16 = (x.a16 << y.a16) | (x.a16 >> y.a16);
+    r.b16 = (x.b16 << y.b16) ^ (x.b16 >> y.b16);
+    r.a32 = rotl(x.a32, y.a32) + rotr(x.a32, 3) + popcount(x.a32) + clz(y.a32) + ctz(x.a32) + bit_reverse(y.a32);
+    r.b32 = abs(x.b32) + min(x.b32, y.b32) + max(x.b32, y.b32) + clamp(x.b32, -5, 5) + -x.b32 + ~y.b32;
+    r.a64 = x.a64 / y.a64 + x.a64 % y.a64 + (x.a64 << 3);
+    r.b64 = x.b64 / y.b64 + x.b64 % y.b64 + (x.b64 >> 60);
+    xs[i] = r;
+}
+
+kernel conversions(fs: []f32, ints: []i32, bytes: []u8, halves: []u16) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(fs)) {
+        let f = fs[i];
+        ints[i] = i32(f) + i32(u8(f)) + i32(sat(i8, ints[i])) + i32(trunc(u8, ints[i]));
+        bytes[i] = sat(u8, ints[i]) +| u8(f);
+        halves[i] = u16(bytes[i]) * 3;
+        fs[i] = f32(ints[i]) + f32(bytes[i]) + floor(f) + ceil(f) + round(f) + sqrt(abs(f)) + pow(f, 2.0)
+              + sin(f) + cos(f) + exp(f) + log(abs(f) + 1.0) + fma(f, f, f);
+    }
+}
+
+packed struct Word : u32 {
+    opcode: u7,
+    rd:     u5,
+    rest:   u20,
+}
+
+enum Kind : u2 { a, b, c, d }
+
+kernel bit_ops(words: []u32, out: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(words)) {
+        let w = words[i];
+        var p = bitcast(Word, w);
+        p.rd = p.opcode.bits[0..5];
+        let k = bitcast(Kind, w.bits[5..7]);
+        var x = w;
+        x.bits[3..9] = w.bits[i % 32 +: 6];
+        x.bits[31] = 1;
+        let joined = concat(w.bits[0..4], u1(1), w.bits[28..32]);
+        var r: u32 = bitcast(u32, p) + x + joined;
+        switch (k) {
+            case Kind.a: { r += 1; }
+            case Kind.b, Kind.c: { r += 2; }
+            case Kind.d: { r += 3; }
+        }
+        out[i] = r;
+    }
+}

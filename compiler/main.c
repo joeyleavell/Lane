@@ -19,4 +19,6 @@
 #include "interp.c"
 #include "comptime.c"
 #include "explain.c"
+#include "spirv.c"
+#include "spirv_gen.c"
 #include "driver.c"

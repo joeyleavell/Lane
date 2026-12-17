@@ -60,6 +60,16 @@ b2:
 - Packed struct fields and bit ranges become `bits_get` / `bits_set` on the
   backing integer.
 
+## Structured control flow
+
+Lowering records the structure that SPIR-V needs, instead of the backend recovering it:
+
+- A block that branches on a uniform condition is a selection header, with its merge block.
+- A loop header names its merge (exit) and continue (latch) blocks, and holds only phis. The condition gets a block of its own, because a short-circuit `&&` may need blocks.
+- A uniform `switch` lowers to nested selections.
+
+The printer shows these as `; selection, merge bN` and `; loop, merge bN, continue bM`. The SPIR-V backend (`compiler/spirv.c`, `spirv_gen.c`) emits blocks in reverse postorder.
+
 ## What explain reads
 
 - Each instruction records its source node.
