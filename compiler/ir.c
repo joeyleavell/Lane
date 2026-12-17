@@ -183,7 +183,25 @@ enum { CONSTRUCT_NONE, CONSTRUCT_SELECTION, CONSTRUCT_LOOP };
 typedef struct IrVar {
     TypeId type;
     u8     varying;
+    u8     is_param;
+    u32    decl;     // a named local: its declaring node (its token is the name); 0 for lowering's own
 } IrVar;
+
+// Debug info: an assignment to a named variable. It takes effect after
+// instruction `after` of `block` (0: at the start of the block).
+typedef struct IrVarWrite {
+    u32     var;
+    IrValue value;
+    u32     block;
+    IrValue after;
+} IrVarWrite;
+
+// Debug info: a local kept in memory (an array, or one whose address is taken).
+typedef struct IrResident {
+    u32     decl;    // the declaring node
+    IrValue addr;    // its alloca
+    u8      is_param;
+} IrResident;
 
 // What lowering decided about a statement, for lane explain.
 enum {
@@ -235,6 +253,10 @@ typedef struct IrFunc {
     u64     *def_keys;       // SSA construction: (block, var) -> value
     u32     *def_vals;
     u32      def_count, def_cap;
+    IrVarWrite *var_writes;  // debug info: assignments to named locals, in order
+    u32      var_write_count, var_write_cap;
+    IrResident *residents;   // debug info: named locals in memory
+    u32      resident_count, resident_cap;
 } IrFunc;
 
 typedef struct IrGlobal {
@@ -351,7 +373,7 @@ static u32 ir_new_block(IrModule *m, IrFunc *f) {
 
 static u32 ir_new_var(IrModule *m, IrFunc *f, TypeId type, bool varying) {
     IR_GROW(m->arena, f->vars, f->var_count, f->var_cap, 1);
-    f->vars[f->var_count] = (IrVar){ type, varying };
+    f->vars[f->var_count] = (IrVar){ type, varying, 0, 0 };
     return f->var_count++;
 }
 
@@ -462,6 +484,15 @@ static IrValue ir_lookup_var(IrFunc *f, u32 var, u32 block) {
 
 static IrValue ir_read_var(IrModule *m, IrFunc *f, u32 var, u32 block);
 
+// Records an assignment to a named local for debug info (SSA construction's
+// own writes, for phis, are not assignments and are not recorded).
+static void ir_record_var_write(IrModule *m, IrFunc *f, u32 var, u32 block, IrValue v) {
+    if (!f->vars[var].decl) return;
+    IR_GROW(m->arena, f->var_writes, f->var_write_count, f->var_write_cap, 1);
+    IrBlock *b = &f->blocks[block];
+    f->var_writes[f->var_write_count++] = (IrVarWrite){ var, v, block, b->count ? b->insts[b->count - 1] : 0 };
+}
+
 static IrValue ir_undef(IrModule *m, IrFunc *f, TypeId type) {
     return ir_add_entry(m, f, (IrInst){ .op = IR_UNDEF, .type = type });
 }
@@ -568,6 +599,11 @@ static void ir_finish(IrModule *m, IrFunc *f) {
             u32 *items = ir_list_items(f, in->list);
             for (u32 k = 0; k < n; k++) while (fwd[items[k]]) items[k] = fwd[items[k]];
         }
+    }
+    for (u32 i = 0; i < f->var_write_count; i++) {
+        IrVarWrite *w = &f->var_writes[i];
+        while (w->value && fwd[w->value]) w->value = fwd[w->value];
+        if (w->after && f->insts[w->after].removed) w->after = 0;   // after the phis: the start of the block
     }
     for (u32 bi = 0; bi < f->block_count; bi++) {
         IrBlock *b = &f->blocks[bi];

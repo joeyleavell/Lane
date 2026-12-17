@@ -561,7 +561,11 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - **Executables.** A `build.exe` output's module must have `pub fn main() -> i32` (its result is the exit code). `main` and every function and kernel it reaches compile to AVX2 code (lane count 8, so `cpu_targets` must include `build.avx2`) in a COFF object file, linked by `lld-link` with the CPU runtime (`runtime/cpu`).
   - The runtime checks for AVX2 at startup, runs `cpu.dispatch` on the pool's threads (one physical core each; the gangs of a workgroup that calls `group_barrier` run as fibers), and provides `std.mem`, `std.io` and `std.time`.
   - When kernels fail in several workgroups, the failure reported is the lowest workgroup's, as in `lane run`, however the threads were scheduled.
-  - Debug info: each object carries CodeView (a symbol and a line table per function, named `module.function`), and `lane-out/<name>/<name>.pdb` is linked next to the executable. Debuggers (Visual Studio, WinDbg, lldb) set breakpoints on Lane lines, step, and show call stacks; local variables are not described yet.
+  - Debug info: each object carries CodeView (a symbol, a type and a line table per function, named `module.function`), and `lane-out/<name>/<name>.pdb` is linked next to the executable. Debuggers (Visual Studio, WinDbg, lldb) set breakpoints on Lane lines, step, show call stacks, and show locals and parameters:
+    - where each local's current value lives over the code: a register (until the value's last use), or its frame slot;
+    - a varying local shows as its 8 lanes (`n: u32[8]`; a vector as `x`, `y`, ... of 8 lanes each), a uniform one as itself, a local in memory (an array) with its type;
+    - a value only in a vector register is described with the CodeView ymm registers, which LLVM's tools (lldb) do not read: `lane build --debug` also keeps every value of a named local in its slot, so any debugger shows it (about 3% slower on a Mandelbrot loop);
+    - a local after its last use, or a uniform value assigned to a varying local, shows as not available.
   - A crash (a stack overflow from runaway recursion, or a fault) prints the Lane frames of the crashed thread with their lines, from the PDB, and exits with 101.
   - A module variable starts with the value its initializer has at build time: the compiler runs the initializer in the interpreter (L0703 if it cannot, or if the value holds a pointer known only at run time).
   - A failed bounds check, `expect` or `unreachable` prints the same message as `lane run` and exits with code 101.

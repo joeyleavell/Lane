@@ -21,7 +21,8 @@ static void print_usage(void) {
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
-        "  lane build [dir]                    build project.lane's outputs: executables (AVX2) and SPIR-V kernels\n"
+        "  lane build [--debug] [dir]          build project.lane's outputs: executables (AVX2) and SPIR-V kernels;\n"
+        "                                      --debug keeps every local visible in a debugger (a little slower)\n"
         "  lane run [dir]                      run the module's main in the interpreter\n"
         "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
@@ -628,6 +629,13 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
 // lane build [dir]: evaluates project.lane, checks the manifest and every
 // output's module, and prints the build plan. Code generation comes with M3/M4.
 static int cmd_build(Arena *arena, int argc, char **argv) {
+    bool debug = false;   // --debug: locals always visible in a debugger
+    int kept = 0;
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--debug") == 0) debug = true;
+        else argv[kept++] = argv[a];
+    }
+    argc = kept;
     const char *start = argc > 0 ? argv[0] : ".";
     char proj[1024];
     if (!find_project_dir(start, proj, sizeof proj)) {
@@ -787,7 +795,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
-            if (native_build_obj(&oc, &oir, fi, obj, &skip) && native_link(&oc, obj, exe)) {
+            if (native_build_obj(&oc, &oir, fi, obj, debug, &skip) && native_link(&oc, obj, exe)) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
                 exes++;
             } else if (skip) {

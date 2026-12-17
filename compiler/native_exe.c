@@ -185,6 +185,275 @@ static void cv_sub_end(CoffBuf *b, u32 data_at) {
     cb_pad4(b);
 }
 
+// ---------------------------------------------------------------------------
+// CodeView types (.debug$T). Indices from 0x1000; scalars are predefined.
+// Two layouts of a Lane type: memory (resident locals, pointees) and slot
+// (an SSA value in the frame or registers: one member per leaf, a varying
+// leaf as its 8 lanes).
+
+enum { LF_POINTER = 0x1002, LF_FIELDLIST = 0x1203, LF_ARRAY = 0x1503, LF_STRUCTURE = 0x1505, LF_MEMBER = 0x150D };
+enum { T_BOOL08 = 0x30, T_BOOL32 = 0x32, T_REAL32 = 0x40, T_REAL64 = 0x41, T_REAL16 = 0x46, T_INT1 = 0x68, T_UINT1 = 0x69,
+       T_INT2 = 0x72, T_UINT2 = 0x73, T_INT4 = 0x74, T_UINT4 = 0x75, T_INT8 = 0x76, T_UINT8 = 0x77, T_64PVOID = 0x603 };
+
+typedef struct CvTypes {
+    NGen   *G;
+    CoffBuf b;
+    u32     next;
+    u32    *mem, *slot_u, *slot_v;   // per TypeId: index, or 0 when not made yet
+    u32     cap;
+} CvTypes;
+
+static void cvt_numeric(CoffBuf *b, u64 v) {
+    if (v < 0x8000) cb_u16(b, (u16)v);
+    else if (v <= 0xFFFFFFFFull) { cb_u16(b, 0x8004); cb_u32(b, (u32)v); }   // LF_ULONG
+    else { cb_u16(b, 0x800A); cb_bytes(b, &v, 8); }                          // LF_UQUADWORD
+}
+
+static u32 cvt_begin(CvTypes *T, u16 kind) { cb_u16(&T->b, 0); cb_u16(&T->b, kind); return (u32)T->b.n; }
+static u32 cvt_end(CvTypes *T, u32 at) {
+    while (T->b.n & 3) cb_u8(&T->b, (u8)(0xF0 | (4 - (T->b.n & 3))));   // LF_PAD3, LF_PAD2, LF_PAD1
+    u16 len = (u16)(T->b.n - at + 2);
+    memcpy(T->b.p + at - 4, &len, 2);
+    return T->next++;
+}
+
+static u32 cvt_pointer(CvTypes *T, u32 to) {
+    u32 r = cvt_begin(T, LF_POINTER);
+    cb_u32(&T->b, to);
+    cb_u32(&T->b, 0x0C | 8u << 13);   // 64-bit pointer, 8 bytes
+    return cvt_end(T, r);
+}
+
+static u32 cvt_array(CvTypes *T, u32 elem, u64 size) {
+    u32 r = cvt_begin(T, LF_ARRAY);
+    cb_u32(&T->b, elem);
+    cb_u32(&T->b, T_UINT8);
+    cvt_numeric(&T->b, size);
+    cb_u8(&T->b, 0);
+    return cvt_end(T, r);
+}
+
+typedef struct CvMember {
+    const char *name;
+    u32         type;
+    u64         offset;
+} CvMember;
+
+// A structure (fields first, then the record). `name` must be unique per layout.
+static u32 cvt_struct(CvTypes *T, const char *name, CvMember *m, u32 n, u64 size) {
+    u32 r = cvt_begin(T, LF_FIELDLIST);
+    for (u32 i = 0; i < n; i++) {
+        cb_u16(&T->b, LF_MEMBER);
+        cb_u16(&T->b, 3);   // public
+        cb_u32(&T->b, m[i].type);
+        cvt_numeric(&T->b, m[i].offset);
+        cb_bytes(&T->b, m[i].name, strlen(m[i].name) + 1);
+        while (T->b.n & 3) cb_u8(&T->b, (u8)(0xF0 | (4 - (T->b.n & 3))));
+    }
+    u32 fields = cvt_end(T, r);
+    r = cvt_begin(T, LF_STRUCTURE);
+    cb_u16(&T->b, (u16)n);
+    cb_u16(&T->b, 0);         // properties
+    cb_u32(&T->b, fields);
+    cb_u32(&T->b, 0);         // derived
+    cb_u32(&T->b, 0);         // vshape
+    cvt_numeric(&T->b, size);
+    cb_bytes(&T->b, name, strlen(name) + 1);
+    return cvt_end(T, r);
+}
+
+static u32 cvt_int(u32 bytes, bool sg) {
+    if (bytes <= 1) return sg ? T_INT1 : T_UINT1;
+    if (bytes <= 2) return sg ? T_INT2 : T_UINT2;
+    if (bytes <= 4) return sg ? T_INT4 : T_UINT4;
+    return sg ? T_INT8 : T_UINT8;
+}
+
+static void cvt_grow(CvTypes *T) {
+    u32 need = T->G->t->count + 1;
+    if (need <= T->cap) return;
+    u32 cap = need + 256;
+    u32 *a = arena_array(T->G->arena, u32, cap), *b = arena_array(T->G->arena, u32, cap), *c = arena_array(T->G->arena, u32, cap);
+    if (T->cap) { memcpy(a, T->mem, 4 * T->cap); memcpy(b, T->slot_u, 4 * T->cap); memcpy(c, T->slot_v, 4 * T->cap); }
+    T->mem = a; T->slot_u = b; T->slot_v = c; T->cap = cap;
+}
+
+static const char *const cvt_comp[] = { "x", "y", "z", "w" };
+
+// The memory layout of a Lane type.
+static u32 cvt_mem(CvTypes *T, TypeId id) {
+    NGen *G = T->G;
+    cvt_grow(T);
+    if (T->mem[id]) return T->mem[id];
+    const Type ty = *type_get(G->t, id);
+    char tn[256], name[300];
+    u32 r = 0;
+    switch ((TypeKind)ty.kind) {
+    case TY_BOOL: r = T_BOOL08; break;
+    case TY_INT: r = cvt_int((ty.bits + 7) / 8, (ty.flags & TF_SIGNED) != 0); break;
+    case TY_FLOAT: r = ty.bits == 64 ? T_REAL64 : ty.bits == 32 ? T_REAL32 : T_REAL16; break;
+    case TY_ENUM: case TY_PACKED: {
+        const Type *b = type_get(G->t, G->c->syms[ty.decl]->backing);
+        r = cvt_int((b->bits + 7) / 8, (b->flags & TF_SIGNED) != 0);
+    } break;
+    case TY_TEXTURE: case TY_SAMPLER: r = T_UINT4; break;
+    case TY_PTR: {
+        T->mem[id] = T_64PVOID;   // while the pointee is made (a pointer back to its own struct)
+        u32 to = cvt_mem(T, ty.elem);
+        r = cvt_pointer(T, to ? to : T_64PVOID);
+    } break;
+    case TY_ARRAY: r = cvt_array(T, cvt_mem(T, ty.elem), type_size(G->c, id)); break;
+    case TY_SLICE: {
+        T->mem[id] = T_64PVOID;
+        CvMember m[2] = { { "ptr", cvt_pointer(T, cvt_mem(T, ty.elem)), 0 }, { "len", T_UINT8, 8 } };
+        snprintf(name, sizeof name, "%s", TN(G->c, id, tn));
+        r = cvt_struct(T, name, m, 2, 16);
+    } break;
+    case TY_VECTOR: case TY_MATRIX: {
+        if (ty.kind == TY_MATRIX) {   // columns
+            TypeId col = type_vector(G->t, ty.elem, ty.bits);
+            r = cvt_array(T, cvt_mem(T, col), type_size(G->c, id));
+            break;
+        }
+        CvMember m[16];
+        u32 n = (u32)ty.count < 16 ? (u32)ty.count : 16;
+        u64 es = type_size(G->c, ty.elem);
+        char *names = arena_array(G->arena, char, 16 * 8);
+        for (u32 i = 0; i < n; i++) {
+            if (n <= 4) m[i].name = cvt_comp[i];
+            else { snprintf(names + 8 * i, 8, "[%u]", i); m[i].name = names + 8 * i; }
+            m[i].type = cvt_mem(T, ty.elem);
+            m[i].offset = es * i;
+        }
+        snprintf(name, sizeof name, "%s", TN(G->c, id, tn));
+        r = cvt_struct(T, name, m, n, type_size(G->c, id));
+    } break;
+    case TY_STRUCT: case TY_RESOURCES: {
+        T->mem[id] = T_64PVOID;
+        Symbol *s = G->c->syms[ty.decl];
+        type_size(G->c, id);
+        CvMember *m = arena_array(G->arena, CvMember, s->field_count + 1);
+        for (u32 i = 0; i < s->field_count; i++) {
+            char *fn = arena_array(G->arena, char, (u64)s->fields[i].name.len + 1);
+            memcpy(fn, s->fields[i].name.ptr, (size_t)s->fields[i].name.len);
+            m[i] = (CvMember){ fn, cvt_mem(T, s->fields[i].type), s->fields[i].offset };
+        }
+        snprintf(name, sizeof name, "%s", TN(G->c, id, tn));
+        r = cvt_struct(T, name, m, s->field_count, type_size(G->c, id));
+    } break;
+    case TY_TUPLE: {
+        u32 n = type_tuple_count(G->t, id);
+        CvMember *m = arena_array(G->arena, CvMember, n + 1);
+        for (u32 i = 0; i < n; i++) {
+            char *fn = arena_array(G->arena, char, 12);
+            snprintf(fn, 12, "_%u", i);
+            m[i] = (CvMember){ fn, cvt_mem(T, type_tuple_elem(G->t, id, i)), tuple_offset(G->c, id, i) };
+        }
+        snprintf(name, sizeof name, "%s", TN(G->c, id, tn));
+        r = cvt_struct(T, name, m, n, type_size(G->c, id));
+    } break;
+    default: r = T_UINT1; break;
+    }
+    T->mem[id] = r;
+    return r;
+}
+
+// The leaves of a type in slot order, with their path names and scalar types.
+static void cvt_leaf_paths(NGen *G, TypeId id, const char *prefix, char (*names)[64], TypeId *types, u32 *n, u32 cap) {
+    const Type ty = *type_get(G->t, id);
+    char p[64];
+    switch ((TypeKind)ty.kind) {
+    case TY_VECTOR: case TY_MATRIX: case TY_ARRAY: {
+        u32 count = ty.kind == TY_MATRIX ? (u32)ty.count * ty.bits : (u32)ty.count;
+        for (u32 i = 0; i < count && *n < cap; i++) {
+            if (ty.kind == TY_VECTOR && count <= 4) snprintf(p, sizeof p, "%s%s%s", prefix, *prefix ? "." : "", cvt_comp[i]);
+            else if (ty.kind == TY_MATRIX) snprintf(p, sizeof p, "%s[%u][%u]", prefix, i / ty.bits, i % ty.bits);
+            else snprintf(p, sizeof p, "%s[%u]", prefix, i);
+            cvt_leaf_paths(G, ty.elem, p, names, types, n, cap);
+        }
+        return;
+    }
+    case TY_SLICE:
+        if (*n + 2 > cap) return;
+        snprintf(names[*n], 64, "%s%sptr", prefix, *prefix ? "." : "");
+        types[(*n)++] = type_ptr(G->t, ty.elem, false);
+        snprintf(names[*n], 64, "%s%slen", prefix, *prefix ? "." : "");
+        types[(*n)++] = G->t->t_u64;
+        return;
+    case TY_STRUCT: case TY_RESOURCES: {
+        Symbol *s = G->c->syms[ty.decl];
+        for (u32 i = 0; i < s->field_count; i++) {
+            snprintf(p, sizeof p, "%s%s%.*s", prefix, *prefix ? "." : "", (int)s->fields[i].name.len, s->fields[i].name.ptr);
+            cvt_leaf_paths(G, s->fields[i].type, p, names, types, n, cap);
+        }
+        return;
+    }
+    case TY_TUPLE:
+        for (u32 i = 0; i < type_tuple_count(G->t, id); i++) {
+            snprintf(p, sizeof p, "%s%s_%u", prefix, *prefix ? "." : "", i);
+            cvt_leaf_paths(G, type_tuple_elem(G->t, id, i), p, names, types, n, cap);
+        }
+        return;
+    default:
+        if (*n == cap) return;
+        snprintf(names[*n], 64, "%s", *prefix ? prefix : "value");
+        types[(*n)++] = id;
+        return;
+    }
+}
+
+// The slot layout of a value: a scalar (or its 8 lanes), or a structure of leaves.
+static u32 cvt_slot(CvTypes *T, TypeId id, bool varying) {
+    NGen *G = T->G;
+    cvt_grow(T);
+    u32 *cache = varying ? T->slot_v : T->slot_u;
+    if (cache[id]) return cache[id];
+    NLeaves *ls = leaves(G, id);
+    if (!ls->ok || !ls->n) return T_UINT1;
+    char (*names)[64] = (char (*)[64])arena_push(G->arena, (u64)64 * (ls->n + 1), 1);
+    TypeId *types = arena_array(G->arena, TypeId, ls->n + 1);
+    u32 n = 0;
+    cvt_leaf_paths(G, id, "", names, types, &n, ls->n);
+    CvMember *m = arena_array(G->arena, CvMember, ls->n + 1);
+    for (u32 i = 0; i < ls->n; i++) {
+        NLeaf *l = &ls->l[i];
+        u32 t;
+        if (l->kind == LF_BOOL) t = T_BOOL32;
+        else if (l->kind == LF_FLOAT) t = l->bits == 64 ? T_REAL64 : T_REAL32;
+        else if (i < n && type_kind(G->t, types[i]) == TY_PTR) t = cvt_mem(T, types[i]);
+        else t = cvt_int(l->size, l->sg);
+        if (varying) t = cvt_array(T, t, (u64)l->size * NL);
+        m[i] = (CvMember){ i < n ? names[i] : "?", t, leaf_offset(G, id, i, varying) };
+    }
+    u32 r;
+    if (ls->n == 1) r = m[0].type;
+    else {
+        char tn[256], name[320];
+        snprintf(name, sizeof name, "%s (%s)", TN(G->c, id, tn), varying ? "lanes" : "leaves");
+        r = cvt_struct(T, name, m, ls->n, slot_size(G, id, varying));
+    }
+    cache[id] = r;
+    return r;
+}
+
+// A function's type: LF_ARGLIST of its parameters' slot types, LF_PROCEDURE.
+static u32 cvt_procedure(CvTypes *T, IrFunc *f) {
+    u32 *args = arena_array(T->G->arena, u32, f->param_count + 1);
+    for (u32 i = 0; i < f->param_count; i++) args[i] = cvt_slot(T, f->param_types[i], f->kind != FK_FN && f->param_varying[i]);
+    u32 ret = f->ret && f->ret != T->G->t->t_void ? cvt_slot(T, f->ret, f->kind != FK_FN && f->ret_varying) : 0x0003;   // T_VOID
+    u32 r = cvt_begin(T, 0x1201);   // LF_ARGLIST
+    cb_u32(&T->b, f->param_count);
+    for (u32 i = 0; i < f->param_count; i++) cb_u32(&T->b, args[i]);
+    u32 list = cvt_end(T, r);
+    r = cvt_begin(T, 0x1008);       // LF_PROCEDURE
+    cb_u32(&T->b, ret);
+    cb_u8(&T->b, 0);                // near C calling convention
+    cb_u8(&T->b, 0);
+    cb_u16(&T->b, (u16)f->param_count);
+    cb_u32(&T->b, list);
+    return cvt_end(T, r);
+}
+
 // A function's name in debug info: module.function, std modules by their
 // name, the program's by its directory.
 static void cv_name(NGen *G, IrFunc *f, char *out, u32 cap) {
@@ -193,12 +462,90 @@ static void cv_name(NGen *G, IrFunc *f, char *out, u32 cap) {
     snprintf(out, cap, "%s.%.*s", mod, (int)f->name.len, f->name.ptr);
 }
 
+// CodeView register numbers (CV_AMD64_*) of the backend's registers.
+static u16 cv_reg(u8 r) {
+    static const u16 gpr[16] = { 328, 330, 331, 329, 335, 334, 332, 333, 336, 337, 338, 339, 340, 341, 342, 343 };
+    return r >= 16 ? (u16)(252 + (r - 16)) : gpr[r];   // ymm0 is 252
+}
+
+typedef struct CvRelocs {
+    CoffReloc *r;
+    u32        n, cap;
+    Arena     *arena;
+} CvRelocs;
+
+static void cv_reloc(CvRelocs *R, u32 at, u32 sym, u16 type) {
+    if (R->n == R->cap) {
+        u32 cap = R->cap ? R->cap * 2 : 1024;
+        CoffReloc *nr = arena_array(R->arena, CoffReloc, cap);
+        if (R->n) memcpy(nr, R->r, sizeof(CoffReloc) * R->n);
+        R->r = nr;
+        R->cap = cap;
+    }
+    R->r[R->n++] = (CoffReloc){ at, sym, type };
+}
+
+// CV_LVAR_ADDR_RANGE: start (a .text offset, relocated), section, length.
+static void cv_addr_range(CoffBuf *b, CvRelocs *R, u32 text_sym, u32 start, u16 len) {
+    cv_reloc(R, (u32)b->n, text_sym, REL_SECREL);
+    cb_u32(b, start);
+    cv_reloc(R, (u32)b->n, text_sym, REL_SECTION);
+    cb_u16(b, 0);
+    cb_u16(b, len);
+}
+
+// S_LOCAL and its S_DEFRANGE_* records for each named local of function i.
+static void cv_locals(NGen *G, CvTypes *T, u32 i, CoffBuf *b, CvRelocs *R, u32 text_sym) {
+    IrFunc *f = G->m->fns[G->funcs[i].fi];
+    Unit *u = &G->c->modules[f->module]->units[f->unit];
+    for (u32 vi = 0; vi < G->var_count; vi++) {
+        NVar *nv = &G->vars[vi];
+        if (nv->func != i || !nv->loc_count) continue;
+        u32 type;
+        if (nv->memory) {
+            type = cvt_mem(T, nv->type);
+            if (nv->varying) type = cvt_array(T, type, type_size(G->c, nv->type) * NL);
+        } else {
+            type = cvt_slot(T, nv->type, nv->varying);
+        }
+        Str name = tok_str(u, u->ast.token[nv->decl]);
+        u32 r = cv_record_begin(b, 0x113E);   // S_LOCAL
+        cb_u32(b, type);
+        cb_u16(b, nv->is_param ? 1 : 0);      // fIsParam
+        cb_bytes(b, name.ptr, (u64)name.len);
+        cb_u8(b, 0);
+        cv_record_end(b, r);
+        for (u32 k = 0; k < nv->loc_count; k++) {
+            NLoc *l = &G->locs[nv->loc_first + k];
+            for (u32 at = l->start; at < l->end; at += 0xFFFF) {   // a range is at most 64 KB
+                u16 len = (u16)(l->end - at < 0xFFFF ? l->end - at : 0xFFFF);
+                if (l->kind == NLOC_RSP) {
+                    r = cv_record_begin(b, 0x1145);   // S_DEFRANGE_REGISTER_REL
+                    cb_u16(b, 335);                   // rsp
+                    cb_u16(b, 0);
+                    cb_u32(b, (u32)l->off);
+                } else if (l->kind == NLOC_REG) {
+                    r = cv_record_begin(b, 0x1141);   // S_DEFRANGE_REGISTER
+                    cb_u16(b, cv_reg(l->reg));
+                    cb_u16(b, 0);
+                } else {
+                    r = cv_record_begin(b, 0x1143);   // S_DEFRANGE_SUBFIELD_REGISTER
+                    cb_u16(b, cv_reg(l->reg));
+                    cb_u16(b, 0);
+                    cb_u32(b, (u32)l->off & 0xFFF);
+                }
+                cv_addr_range(b, R, text_sym, at, len);
+                cv_record_end(b, r);
+            }
+        }
+    }
+}
+
 // Writes the .debug$S section into b and its relocations into rel (against
 // symbol `text_sym`, which is .text at offset 0).
-static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, CoffReloc **rel, u32 *nrel) {
+static void cv_debug(NGen *G, CvTypes *T, const char *obj_path, u32 text_sym, CoffBuf *b, CoffReloc **rel, u32 *nrel) {
     Checker *c = G->c;
-    *nrel = 0;
-    *rel = arena_array(c->arena, CoffReloc, 4 * G->func_count + 4);
+    CvRelocs R = { NULL, 0, 0, c->arena };
     cb_u32(b, 4);   // CV_SIGNATURE_C13
     // Files: the string table and the checksum entries (no checksums).
     CoffBuf strs = { 0 }, files = { 0 };
@@ -247,10 +594,10 @@ static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, Co
         cb_u32(b, len);
         cb_u32(b, nf->prolog_end - nf->start);        // debug start: after the prologue
         cb_u32(b, len - 1);                           // debug end
-        cb_u32(b, 0);                                 // no type
-        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECREL };
+        cb_u32(b, cvt_procedure(T, f));
+        cv_reloc(&R, (u32)b->n, text_sym, REL_SECREL);
         cb_u32(b, nf->start);                         // the addend: the function's offset in .text
-        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECTION };
+        cv_reloc(&R, (u32)b->n, text_sym, REL_SECTION);
         cb_u16(b, 0);
         cb_u8(b, 0);                                  // flags
         cb_bytes(b, name, strlen(name) + 1);
@@ -262,6 +609,7 @@ static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, Co
         cb_u32(b, 0); cb_u16(b, 0);                   // no exception handler
         cb_u32(b, 1u << 14 | 1u << 16);               // locals and parameters relative to rsp
         cv_record_end(b, r);
+        cv_locals(G, T, i, b, &R, text_sym);
         r = cv_record_begin(b, S_END);
         cv_record_end(b, r);
     }
@@ -272,9 +620,9 @@ static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, Co
         NFunc *nf = &G->funcs[i];
         if (!nf->line_count) continue;
         sub = cv_sub_begin(b, CV_LINES);
-        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECREL };
+        cv_reloc(&R, (u32)b->n, text_sym, REL_SECREL);
         cb_u32(b, nf->start);
-        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECTION };
+        cv_reloc(&R, (u32)b->n, text_sym, REL_SECTION);
         cb_u16(b, 0);
         cb_u16(b, 0);                                 // flags: no columns
         cb_u32(b, nf->end - nf->start);
@@ -296,6 +644,8 @@ static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, Co
     cv_sub_end(b, sub);
     free(strs.p);
     free(files.p);
+    *rel = R.r;
+    *nrel = R.n;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +713,7 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
 // Compiles main (and everything it calls and dispatches) into an object
 // file. Diagnostics go to c->diags; `where` is the node they point at when
 // a problem is not in code (a module variable's value).
-static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, bool *skipped) {
+static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, bool debug, bool *skipped) {
     *skipped = false;
     NGen *G = arena_item(c->arena, NGen);
     G->c = c;
@@ -373,6 +723,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     G->x.arena = c->arena;
     G->obj = true;
     G->entry_fi = main_fi;
+    G->debug_locals = debug;
     G->fn_labels = arena_array(c->arena, u32, m->fn_count + 1);
     G->global_table = arena_array(c->arena, u8 *, m->global_count + 1);
     G->global_used = arena_array(c->arena, u8, m->global_count + 1);
@@ -517,17 +868,21 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     CoffBuf dbg = { 0 };
     CoffReloc *drel_dbg;
     u32 ndrel_dbg;
-    cv_debug(G, obj_path, sym_text, &dbg, &drel_dbg, &ndrel_dbg);
-    CoffSection secs[6] = {
+    CvTypes types = { G, { 0 }, 0x1000, NULL, NULL, NULL, 0 };
+    cb_u32(&types.b, 4);   // CV_SIGNATURE_C13
+    cv_debug(G, &types, obj_path, sym_text, &dbg, &drel_dbg, &ndrel_dbg);
+    CoffSection secs[7] = {
         { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60500020u, 0, 0 },    // code, execute, read, align 16
         { ".data", data, data_total, drel, ndrel, 0xC0500040u, 0, 0 },                // data, read, write, align 16
         { ".rdata", (const u8 *)G->strings, G->strings_n, NULL, 0, 0x40500040u, 0, 0 },   // data, read, align 16
         { ".xdata", xdata, xdata_size, NULL, 0, 0x40300040u, 0, 0 },                     // data, read, align 4
         { ".pdata", (const u8 *)pdata, 12 * G->func_count, prel, 3 * G->func_count, 0x40300040u, 0, 0 },
         { ".debug$S", dbg.p, (u32)dbg.n, drel_dbg, ndrel_dbg, 0x42100040u, 0, 0 },          // discardable, read, align 1
+        { ".debug$T", types.b.p, (u32)types.b.n, NULL, 0, 0x42100040u, 0, 0 },
     };
-    bool ok = coff_write(obj_path, secs, 6, syms, nsym);
+    bool ok = coff_write(obj_path, secs, 7, syms, nsym);
     free(dbg.p);
+    free(types.b.p);
     free(data);
     if (!ok) diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", obj_path);
     return ok;

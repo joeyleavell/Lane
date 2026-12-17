@@ -64,7 +64,9 @@ Milestones are ordered so that each one produces something that runs.
 - Textures and the GPU host API in executables; user extern libraries; extern calls with more than 4 parameters
 - [x] Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info (functions, lines) and a PDB per executable;
       crash reports with a Lane backtrace
-- Local variables in debug info (locations over register and slot ranges); types
+- [x] Local variables in debug info: types (memory and slot layouts, varying as lanes), locations over register and
+      slot ranges from a dataflow over named locals' assignments; `lane build --debug` keeps them all in slots
+- Lexical scopes (S_BLOCK32) for shadowed locals; module variables in the debug info
 - Instruction selection: SSE4.2 and AVX-512/AVX10 after AVX2
 - [x] Linear-scan register allocation (ymm8-15 for varying 32-bit leaves, callee-saved GPRs for uniform integers)
       and AVX2 paths for f32 math, conversions and mask queries: a Mandelbrot loop runs 5.7x faster than with slots only

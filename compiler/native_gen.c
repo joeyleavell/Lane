@@ -1243,6 +1243,13 @@ static void ng_regalloc(NGen *G) {
     }
     #undef BIT_SET
     #undef BIT_GET
+    // The instruction at the end of each value's interval (debug info clips
+    // register locations there: the register may hold something else after).
+    if (G->hi_inst) {
+        IrValue *at = arena_array(G->arena, IrValue, p / 2 + 2);
+        for (IrValue v = 1; v < nv; v++) if (pos[v]) at[pos[v] / 2] = v;
+        for (IrValue v = 1; v < nv; v++) G->hi_inst[v] = pos[v] ? at[hi[v] / 2] : 0;
+    }
 
     // Units: varying 4-byte leaves (ymm; not live across a call, which
     // clobbers ymm) and uniform non-float leaves (callee-saved GPRs).
@@ -1358,11 +1365,12 @@ static void ng_body(NGen *G, u32 fi) {
     for (u32 b = 0; b < f->block_count && !G->failed; b++) {
         IrBlock *bl = &f->blocks[b];
         x_place(x, G->block_labels[b]);
-        if (b && !bl->pred_count) { x_jmp(x, G->exit_label); continue; }
+        if (b && !bl->pred_count) { x_jmp(x, G->exit_label); if (G->block_end) G->block_end[b] = x->n; continue; }
         for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
             ng_mark_line(G, in->node);
+            if (G->inst_start && G->regs_on) G->inst_start[v] = x->n;
             switch (in->op) {
             case IR_JUMP:
                 phi_copies(G, b, in->imm);
@@ -1396,7 +1404,9 @@ static void ng_body(NGen *G, u32 fi) {
                 ng_inst(G, v, in);
                 break;
             }
+            if (G->inst_end && G->regs_on) G->inst_end[v] = x->n;
         }
+        if (G->block_end) G->block_end[b] = x->n;
     }
     x_place(x, G->exit_label);
     for (u32 i = 0; i < ARRAY_COUNT(ng_gprs); i++) {
@@ -1467,6 +1477,133 @@ static u32 ng_unwind(NGen *G, u8 *out, u32 *unwind_at) {
     return n;
 }
 
+// ---------------------------------------------------------------------------
+// Variables for the debug info: which value each named local holds where
+// (a forward dataflow over the blocks: a phi of the variable, or the value
+// every predecessor agrees on, then the assignments in order), and where
+// that value lives: its slot, its register (until its interval ends), or a
+// register per leaf.
+
+static void ng_loc(NGen *G, NVar *nv, NLoc loc) {
+    if (loc.start >= loc.end) return;
+    if (nv->loc_count) {   // extend the previous range when nothing changed
+        NLoc *last = &G->locs[G->loc_count - 1];
+        if (last->kind == loc.kind && last->reg == loc.reg && last->off == loc.off && last->end == loc.start) { last->end = loc.end; return; }
+    }
+    if (G->loc_count == G->loc_cap) {
+        u32 cap = G->loc_cap ? G->loc_cap * 2 : 1024;
+        NLoc *l = arena_array(G->arena, NLoc, cap);
+        if (G->loc_count) memcpy(l, G->locs, sizeof(NLoc) * G->loc_count);
+        G->locs = l;
+        G->loc_cap = cap;
+    }
+    G->locs[G->loc_count++] = loc;
+    nv->loc_count++;
+}
+
+// Where value v is from `a` to `b` (code offsets).
+static void ng_value_loc(NGen *G, NVar *nv, IrValue v, u32 a, u32 b) {
+    IrFunc *f = G->f;
+    if (!v || a >= b || !G->voff[v] || f->insts[v].op == IR_UNDEF) return;
+    if (vy(G, v) != nv->varying) return;   // a uniform value in a varying local: not 8 lanes anywhere
+    NLeaves *ls = leaves(G, vt_(G, v));
+    if (!ls->ok || !ls->n) return;
+    u32 in_regs = 0;
+    for (u32 li = 0; li < ls->n; li++) in_regs += G->unit_base[v] && G->ureg[G->unit_base[v] - 1 + li] >= 0;
+    if (!in_regs || slot_kept(G, v)) {   // the slot: never reused, so good to the end
+        ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP, 0, (i32)G->voff[v] });
+        return;
+    }
+    if (in_regs != ls->n) return;   // some leaves only in registers, some only in the slot: not described
+    IrValue h = G->hi_inst ? G->hi_inst[v] : 0;
+    if (h && G->inst_end[h] && G->inst_end[h] < b) b = G->inst_end[h];
+    if (a >= b) return;
+    for (u32 li = 0; li < ls->n; li++) {
+        int r = G->ureg[G->unit_base[v] - 1 + li];
+        if (ls->n == 1) ng_loc(G, nv, (NLoc){ a, b, NLOC_REG, (u8)r, 0 });
+        else ng_loc(G, nv, (NLoc){ a, b, NLOC_PIECE, (u8)r, (i32)leaf_offset(G, vt_(G, v), li, vy(G, v)) });
+    }
+}
+
+static NVar *ng_new_var(NGen *G, u32 decl, TypeId type, bool varying, bool param, bool memory) {
+    if (G->var_count == G->var_cap) {
+        u32 cap = G->var_cap ? G->var_cap * 2 : 256;
+        NVar *nv = arena_array(G->arena, NVar, cap);
+        if (G->var_count) memcpy(nv, G->vars, sizeof(NVar) * G->var_count);
+        G->vars = nv;
+        G->var_cap = cap;
+    }
+    NVar *nv = &G->vars[G->var_count++];
+    *nv = (NVar){ G->func_count - 1, decl, type, varying, param, memory, G->loc_count, 0 };
+    return nv;
+}
+
+static void ng_debug_vars(NGen *G) {
+    IrFunc *f = G->f;
+    u32 nb = f->block_count;
+    u32 *bstart = arena_array(G->arena, u32, nb + 1);
+    bool *live = arena_array(G->arena, bool, nb + 1);
+    for (u32 b = 0; b < nb; b++) { bstart[b] = G->x.labels[G->block_labels[b]]; live[b] = !b || f->blocks[b].pred_count; }
+    IrValue *in = arena_array(G->arena, IrValue, nb + 1), *out = arena_array(G->arena, IrValue, nb + 1);
+    IrValue *phi_of = arena_array(G->arena, IrValue, nb + 1), *last = arena_array(G->arena, IrValue, nb + 1);
+    const IrValue TOP = UINT32_MAX;   // not known yet (optimistic, for loops)
+    for (u32 var = 0; var < f->var_count; var++) {
+        IrVar *iv = &f->vars[var];
+        if (!iv->decl) continue;
+        for (u32 b = 0; b < nb; b++) {
+            phi_of[b] = 0;
+            last[b] = TOP;
+            out[b] = TOP;
+            IrBlock *bl = &f->blocks[b];
+            for (u32 i = 0; i < bl->phi_count; i++) if (f->insts[bl->insts[i]].imm == var) phi_of[b] = bl->insts[i];
+        }
+        for (u32 i = 0; i < f->var_write_count; i++) if (f->var_writes[i].var == var) last[f->var_writes[i].block] = f->var_writes[i].value;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 b = 0; b < nb; b++) {
+                if (!live[b]) continue;
+                IrValue v = phi_of[b];
+                if (!v && b) {
+                    v = TOP;
+                    IrBlock *bl = &f->blocks[b];
+                    for (u32 k = 0; k < bl->pred_count; k++) {
+                        IrValue o = live[bl->preds[k]] ? out[bl->preds[k]] : TOP;
+                        if (o == TOP) continue;
+                        if (v == TOP) v = o;
+                        else if (v != o) v = 0;   // the predecessors disagree (and no phi): not known here
+                    }
+                }
+                in[b] = v;
+                IrValue o = last[b] != TOP ? last[b] : v;
+                if (o != out[b]) { out[b] = o; changed = true; }
+            }
+        }
+        NVar *nv = ng_new_var(G, iv->decl, iv->type, iv->varying, iv->is_param, false);
+        for (u32 b = 0; b < nb; b++) {
+            if (!live[b]) continue;
+            IrValue cur = in[b] == TOP ? 0 : in[b];
+            u32 at0 = bstart[b];
+            for (u32 i = 0; i < f->var_write_count; i++) {
+                IrVarWrite *w = &f->var_writes[i];
+                if (w->var != var || w->block != b) continue;
+                u32 at = w->after && f->insts[w->after].op != IR_PHI && G->inst_end[w->after] ? G->inst_end[w->after] : bstart[b];
+                ng_value_loc(G, nv, cur, at0, at);
+                cur = w->value;
+                at0 = at;
+            }
+            ng_value_loc(G, nv, cur, at0, G->block_end[b]);
+        }
+    }
+    // Locals in memory: their alloca's memory, from the prologue to the end.
+    for (u32 i = 0; i < f->resident_count; i++) {
+        IrResident *r = &f->residents[i];
+        IrInst *a = &f->insts[r->addr];
+        NVar *nv = ng_new_var(G, r->decl, type_get(G->t, a->type)->elem, a->varying, r->is_param, true);
+        ng_loc(G, nv, (NLoc){ G->inst_end[r->addr] ? G->inst_end[r->addr] : bstart[0], G->x.labels[G->exit_label], NLOC_RSP, 0,
+                              (i32)G->alloca_mem[r->addr] });
+    }
+}
+
 static void ng_function(NGen *G, u32 fi) {
     IrFunc *f = G->m->fns[fi];
     X86 *x = &G->x;
@@ -1528,6 +1665,12 @@ static void ng_function(NGen *G, u32 fi) {
     G->unit_base = arena_array(G->arena, u32, f->inst_count + 1);
     G->elided = arena_array(G->arena, u8, f->inst_count + 1);
     find_elided(G);
+    if (G->obj) {   // variables in the debug info
+        G->inst_start = arena_array(G->arena, u32, f->inst_count + 1);
+        G->inst_end = arena_array(G->arena, u32, f->inst_count + 1);
+        G->block_end = arena_array(G->arena, u32, f->block_count + 1);
+        G->hi_inst = arena_array(G->arena, IrValue, f->inst_count + 1);
+    }
     G->used_gprs = 0;
     G->used_ymm = 0;
     u32 n0 = x->n, fix0 = x->fixup_count, rel0 = x->reloc_count, str0 = G->strings_n;
@@ -1539,8 +1682,16 @@ static void ng_function(NGen *G, u32 fi) {
     x->reloc_count = rel0;
     G->strings_n = str0;
     if (!getenv("LANE_NO_REGALLOC")) ng_regalloc(G);
+    if (G->debug_locals) {   // --debug: every value a named local takes is also written to its slot
+        for (u32 i = 0; i < f->var_write_count; i++) if (f->var_writes[i].value) G->needs_mem[f->var_writes[i].value] = 1;
+        for (IrValue v = 1; v < f->inst_count; v++) {
+            IrInst *in = &f->insts[v];
+            if (in->op == IR_PHI && !in->removed && in->imm < f->var_count && f->vars[in->imm].decl) G->needs_mem[v] = 1;
+        }
+    }
     G->regs_on = true;
     ng_body(G, fi);
+    if (G->obj && !G->failed) ng_debug_vars(G);
     G->regs_on = false;
 }
 

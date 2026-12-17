@@ -173,7 +173,10 @@ static IrValue e_alloca(Lower *L, TypeId type, bool varying) {
 static IrValue mask_now(Lower *L) { return L->spmd ? ir_read_var(L->m, L->f, L->v_mask, L->block) : 0; }
 static void mask_set(Lower *L, IrValue m) { ir_write_var(L->m, L->f, L->v_mask, L->block, m); }
 static IrValue read_var(Lower *L, u32 var) { return ir_read_var(L->m, L->f, var, L->block); }
-static void write_var(Lower *L, u32 var, IrValue v) { ir_write_var(L->m, L->f, var, L->block, v); }
+static void write_var(Lower *L, u32 var, IrValue v) {
+    ir_write_var(L->m, L->f, var, L->block, v);
+    ir_record_var_write(L->m, L->f, var, L->block, v);
+}
 
 // Assigns a variable. A varying variable assigned under a partial mask keeps
 // its old value in the inactive lanes.
@@ -295,9 +298,12 @@ static void declare(Lower *L, u32 node, TypeId type, bool varying, IrValue init)
         s->resident = 1;
         s->addr = e_alloca(L, type, varying);
         if (init) e_op(L, IR_STORE, 0, s->addr, init, 0);
+        IR_GROW(L->m->arena, L->f->residents, L->f->resident_count, L->f->resident_cap, 1);
+        L->f->residents[L->f->resident_count++] = (IrResident){ node, s->addr, 0 };
         return;
     }
     s->var = ir_new_var(L->m, L->f, type, varying) + 1;
+    L->f->vars[s->var - 1].decl = node;
     write_var(L, s->var - 1, init ? init : ir_undef(L->m, L->f, type));
 }
 
@@ -1290,6 +1296,7 @@ static void lower_for(Lower *L, u32 n) {
     bool varying = L->spmd && (vary(L, lo) || vary(L, hi) || vary(L, step));
     LocalSlot *s = slot_find(L, n, true);
     s->var = ir_new_var(L->m, L->f, T, varying) + 1;
+    L->f->vars[s->var - 1].decl = n;
     write_var(L, s->var - 1, lo);
     lower_loop(L, 0, s->var - 1, hi, ast->b[n], 0, step);
 }
@@ -1679,6 +1686,9 @@ static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig
             IrValue v = ir_add(m, f, L.block, (IrInst){ .op = IR_PARAM, .type = p->type, .imm = pi,
                                                         .varying = L.spmd && p->varying, .node = p->node });
             declare(&L, p->node, p->type, L.spmd && p->varying, v);
+            LocalSlot *ps = slot_find(&L, p->node, false);
+            if (ps && ps->var) f->vars[ps->var - 1].is_param = 1;
+            if (ps && ps->resident && f->resident_count) f->residents[f->resident_count - 1].is_param = 1;
             pi++;
         }
     }

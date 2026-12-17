@@ -46,6 +46,10 @@ for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe
     call :exe_check "%%~P" || exit /b 1
 )
 call :crash_check || exit /b 1
+set "PDBUTIL="
+where llvm-pdbutil >nul 2>nul && set "PDBUTIL=llvm-pdbutil"
+if not defined PDBUTIL if exist "%ProgramFiles%\LLVM\bin\llvm-pdbutil.exe" set "PDBUTIL=%ProgramFiles%\LLVM\bin\llvm-pdbutil.exe"
+if defined PDBUTIL (call :pdb_check || exit /b 1) else (echo debug info: llvm-pdbutil not found, PDB not checked)
 "%ROOT%bin\lane.exe" gpu >nul 2>nul
 if errorlevel 1 (
     echo GPU: no Vulkan GPU, skipping lane test --gpu
@@ -84,4 +88,15 @@ findstr /c:"error: stack overflow" "%P%\lane-out\exe.txt" >nul || (echo overflow
 findstr /r /c:"at overflow\.descend (.*main\.lane:13)" "%P%\lane-out\exe.txt" >nul || (echo overflow: no Lane frame with its line & exit /b 1)
 findstr /r /c:"at overflow\.main (.*main\.lane:18)" "%P%\lane-out\exe.txt" >nul || (echo overflow: main is not at the bottom of the backtrace & exit /b 1)
 echo exe: overflow reports a stack overflow with a Lane backtrace
+exit /b 0
+
+rem The features executable's PDB names fib and describes its parameter n.
+:pdb_check
+set "D=%ROOT%tests\exe\features\lane-out"
+"%PDBUTIL%" dump -symbols "%D%\features\features.pdb" > "%D%\pdb.txt"
+if errorlevel 1 (echo debug info: llvm-pdbutil could not read features.pdb & exit /b 1)
+findstr /c:"`features.fib`" "%D%\pdb.txt" >nul || (echo debug info: no symbol for features.fib & exit /b 1)
+findstr /c:"S_LOCAL [size = 12] `n`" "%D%\pdb.txt" >nul || (echo debug info: no local n & exit /b 1)
+findstr /c:"S_DEFRANGE_REGISTER" "%D%\pdb.txt" >nul || (echo debug info: no variable locations & exit /b 1)
+echo debug info: features.pdb has functions, lines and locals
 exit /b 0

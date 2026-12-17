@@ -104,7 +104,33 @@ typedef struct NGen {
     u32       last_line;
     const void *lines_unit;  // the unit line_starts belongs to
     u32      *line_starts, line_start_count;
+    // Variables (debug info): code offsets of the kept pass, per instruction
+    // and block; the instruction ending each value's live interval.
+    u32      *inst_start, *inst_end, *block_end;
+    IrValue  *hi_inst;
+    struct NVar *vars;
+    u32       var_count, var_cap;
+    struct NLoc *locs;
+    u32       loc_count, loc_cap;
+    bool      debug_locals;  // lane build --debug: named locals' values also kept in their slots
 } NGen;
+
+// A named local of a generated function and where it lives over its code.
+typedef struct NVar {
+    u32    func;             // index in NGen.funcs
+    u32    decl;             // declaring node (in the function's unit)
+    TypeId type;
+    u8     varying, is_param, memory;   // memory: a resident local (memory layout), else slot layout
+    u32    loc_first, loc_count;
+} NVar;
+
+enum { NLOC_RSP, NLOC_REG, NLOC_PIECE };
+typedef struct NLoc {
+    u32 start, end;          // code offsets
+    u8  kind;                // NLOC_RSP: at [rsp + off]; NLOC_REG: in reg; NLOC_PIECE: bytes at off of the value in reg
+    u8  reg;                 // GPR number, or 16 + ymm number
+    i32 off;
+} NLoc;
 
 typedef struct NLine {
     u32 offset;   // in the code
