@@ -154,6 +154,7 @@ typedef struct IrInst {
     u8      varying;
     u8      flags;
     u8      removed;    // a trivial phi that was replaced
+    u8      masked;     // runs under a partial mask: varying control flow, or after some lanes returned
     TypeId  type;       // result type; void when the instruction defines no value
     IrValue a, b, c;
     u32     imm, imm2;
@@ -176,6 +177,24 @@ typedef struct IrVar {
     TypeId type;
     u8     varying;
 } IrVar;
+
+// What lowering decided about a statement, for lane explain.
+enum {
+    NOTE_VARYING_IF = 1,   // both sides run, each under its own mask
+    NOTE_BRANCH,           // a uniform condition in SPMD code: a real branch
+    NOTE_BRANCH_ANY,       // a real branch on any()/all()/none()
+    NOTE_VARYING_LOOP,     // runs until every lane has finished
+    NOTE_FOREACH,          // iterations split across lanes, tail masked
+    NOTE_VARYING_RETURN,   // turns the returning lanes off
+    NOTE_VARYING_BREAK,
+    NOTE_VARYING_CONTINUE,
+    NOTE_VARYING_SWITCH,   // every case runs under its own mask
+};
+
+typedef struct IrNote {
+    u32 node;
+    u8  kind;
+} IrNote;
 
 typedef struct IrFunc {
     Str      name;
@@ -204,6 +223,8 @@ typedef struct IrFunc {
     u32      var_count, var_cap;
 
     u32      prologue;       // instructions at the start of block 0 (undefs, allocas)
+    IrNote  *notes;
+    u32      note_count, note_cap;
     u64     *def_keys;       // SSA construction: (block, var) -> value
     u32     *def_vals;
     u32      def_count, def_cap;

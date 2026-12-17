@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.5-bootstrap"
+#define LANE_VERSION "0.0.6-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -17,6 +17,8 @@ static void print_usage(void) {
         "  lane ir [--all] <files|dirs>        print the IR of the given modules (--all: and their imports)\n"
         "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n"
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
+        "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
+        "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
         "  lane build [dir]                    evaluate project.lane, check the outputs, print the build plan\n",
         stderr);
 }
@@ -616,6 +618,78 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     #undef MANIFEST_ERROR
 }
 
+// lane explain [--json] [--all] <file|dir> [name ...]: per source line, uniform or
+// varying, IR operations, masking, memory access patterns and control-flow cost.
+// Names pick functions; without names, every spmd fn and kernel is explained
+// (--all: every function).
+static int cmd_explain(Arena *arena, int argc, char **argv) {
+    PathList paths = {0}, names = {0};
+    bool json = false, all = false, expect = false;
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--json") == 0) { json = true; continue; }
+        if (strcmp(argv[a], "--expect") == 0) { expect = true; continue; }
+        if (strcmp(argv[a], "--all") == 0) { all = true; continue; }
+        if (GetFileAttributesA(argv[a]) != INVALID_FILE_ATTRIBUTES) path_list_add(arena, &paths, argv[a]);
+        else path_list_add(arena, &names, argv[a]);
+    }
+    if (!paths.count) { fprintf(stderr, "usage: lane explain [--json] [--all] <file|dir> [function ...]\n"); return 2; }
+    if (expect) {
+        // Each file is a module of its own; every function's explain comments must hold.
+        PathList files = {0};
+        for (u32 i = 0; i < paths.count; i++) collect_lane_files(arena, paths.items[i], &files);
+        qsort(files.items, files.count, sizeof(char *), compare_cstr);
+        u32 failed = 0;
+        for (u32 fidx = 0; fidx < files.count; fidx++) {
+            PathList one = {0};
+            path_list_add(arena, &one, files.items[fidx]);
+            Diags d1 = { .arena = arena };
+            Checker c1;
+            IrModule ir1;
+            if (!load_program(arena, &d1, &c1, &ir1, &one)) { printf("FAIL %s: does not check\n", files.items[fidx]); failed++; continue; }
+            u32 bad = 0;
+            for (u32 i = 0; i < ir1.fn_count; i++) {
+                IrFunc *f = ir1.fns[i];
+                if (!f->built || f->broken || f->is_init || f->sym == UINT32_MAX || !c1.modules[f->module]->root) continue;
+                bad += explain_expect(&c1, &ir1, i);
+            }
+            printf("%s %s\n", bad ? "FAIL" : "PASS", files.items[fidx]);
+            failed += bad != 0;
+        }
+        printf("%u passed, %u failed\n", files.count - failed, failed);
+        return failed ? 1 : 0;
+    }
+    Diags diags = { .arena = arena };
+    Checker c;
+    IrModule ir;
+    if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    if (json) printf("{\"functions\": [");
+    u32 shown = 0;
+    for (u32 i = 0; i < ir.fn_count; i++) {
+        IrFunc *f = ir.fns[i];
+        if (!f->built || f->broken || f->is_init || f->sym == UINT32_MAX || !c.modules[f->module]->root) continue;
+        bool wanted;
+        if (names.count) {
+            wanted = false;
+            for (u32 n = 0; n < names.count; n++) {
+                Str base = c.syms[f->sym]->name;
+                if (str_eq(f->name, (Str){ names.items[n], (i64)strlen(names.items[n]) }) ||
+                    str_eq(base, (Str){ names.items[n], (i64)strlen(names.items[n]) })) wanted = true;
+            }
+        } else {
+            wanted = !f->is_test && (all || f->kind != FK_FN);
+        }
+        if (!wanted) continue;
+        explain_function(stdout, &c, &ir, i, json, shown == 0);
+        shown++;
+    }
+    if (json) printf("\n]}\n");
+    if (!shown) {
+        fprintf(stderr, names.count ? "error: no function with that name\n" : "no spmd fn or kernel to explain (--all shows fn code too)\n");
+        return names.count ? 1 : 0;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
@@ -630,6 +704,8 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "explain") == 0) {
+        rc = cmd_explain(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "eval") == 0) {
         rc = cmd_eval(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "build") == 0) {

@@ -99,7 +99,14 @@ static TypeId vtype(Lower *L, IrValue v) { return L->f->insts[v].type; }
 
 static IrValue emit(Lower *L, IrInst in) {
     if (!in.node) in.node = L->node;
+    in.masked = L->spmd && (L->vcf > 0 || L->varying_return);
     return ir_add(L->m, L->f, L->block, in);
+}
+
+static void note(Lower *L, u8 kind) {
+    if (!L->spmd) return;
+    IR_GROW(L->m->arena, L->f->notes, L->f->note_count, L->f->note_cap, 1);
+    L->f->notes[L->f->note_count++] = (IrNote){ L->node, kind };
 }
 
 static IrValue e_op(Lower *L, IrOp op, TypeId type, IrValue a, IrValue b, IrValue c) {
@@ -259,7 +266,8 @@ static void scan_resident(Lower *L, u32 n) {
     if (k == N_SLICE && L->info[n].kind == NK_SLICE) mark_root_resident(L, ast->a[n]);
     if (k == N_CALL && L->info[n].kind == NK_CALL_BUILTIN &&
         (L->info[n].ref == B_GATHER || L->info[n].ref == B_SCATTER) && ast_list_count(ast, ast->b[n])) {
-        mark_root_resident(L, ast_list_items(ast, ast->b[n])[0]);
+        u32 base = ast_list_items(ast, ast->b[n])[0];
+        if (tk(L, L->info[base].type) == TY_ARRAY) mark_root_resident(L, base);   // slices already point at memory
     }
     u32 slots[3] = { ast->a[n], ast->b[n], ast->c[n] };
     for (u32 i = 0; i < 3; i++) {
@@ -1226,6 +1234,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     else cond = e_op(L, IR_LT, L->t->t_bool, read_var(L, range_var), hi, 0);
     bool varying = L->spmd && vary(L, cond);
     IrValue inside = 0;
+    if (varying) note(L, NOTE_VARYING_LOOP);
     if (varying) {
         inside = e_op(L, IR_AND, L->t->t_bool, mask_now(L), cond, 0);
         branch(L, emit(L, (IrInst){ .op = IR_ANY, .type = L->t->t_bool, .a = inside }), body_b, exit);
@@ -1289,6 +1298,7 @@ static void lower_foreach(Lower *L, u32 n) {
         count[i] = e_imm(L, IR_CONVERT, t->t_u64, diff, 0, CONV_EXACT);
         total = total ? e_op(L, IR_MUL, t->t_u64, total, count[i], 0) : count[i];
     }
+    note(L, NOTE_FOREACH);
     IrValue before = mask_now(L);
     u32 base = ir_new_var(L->m, L->f, t->t_u64, false);
     write_var(L, base, e_int(L, t->t_u64, 0));
@@ -1337,6 +1347,8 @@ static void lower_if(Lower *L, u32 n) {
     Ast *ast = L->ast;
     IrValue cond = lv_to(L, ast->a[n], L->t->t_bool);
     if (!L->spmd || !vary(L, cond)) {
+        u8 op = L->f->insts[cond].op;
+        note(L, (op == IR_ANY || op == IR_ALL || op == IR_NONE) ? NOTE_BRANCH_ANY : NOTE_BRANCH);
         u32 then_b = new_block(L), else_b = ast->c[n] ? new_block(L) : 0, merge = new_block(L);
         branch(L, cond, then_b, else_b ? else_b : merge);
         ir_seal(L->m, L->f, then_b);
@@ -1354,6 +1366,7 @@ static void lower_if(Lower *L, u32 n) {
         return;
     }
     // Varying: both sides run, each under its own mask.
+    note(L, NOTE_VARYING_IF);
     Types *t = L->t;
     IrValue m0 = mask_now(L);
     IrValue not_cond = e_op(L, IR_NOT, t->t_bool, cond, 0, 0);
@@ -1409,6 +1422,7 @@ static void lower_switch(Lower *L, u32 n) {
         begin(L, merge);
         return;
     }
+    note(L, NOTE_VARYING_SWITCH);
     IrValue m0 = mask_now(L);
     IrValue matched = e_bool(L, false);
     IrValue ends = 0;
@@ -1446,6 +1460,7 @@ static void lower_return(Lower *L, u32 n) {
     IrValue v = ast->a[n] ? lv_to(L, ast->a[n], f->ret) : 0;
     if (L->spmd && L->vcf > 0) {
         // Under varying control flow, the current lanes return; the others go on.
+        note(L, NOTE_VARYING_RETURN);
         IrValue m = mask_now(L);
         if (v) write_var(L, L->v_ret_val, e_op(L, IR_SELECT, f->ret, m, v, read_var(L, L->v_ret_val)));
         write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
@@ -1469,6 +1484,7 @@ static void lower_break_continue(Lower *L, u32 n, bool is_break) {
         return;
     }
     (void)n;
+    note(L, is_break ? NOTE_VARYING_BREAK : NOTE_VARYING_CONTINUE);
     // Under varying control flow, the current lanes leave the loop (break) or
     // this iteration (continue); they rejoin after the loop or at the latch.
     if (!is_break) write_var(L, L->v_cont, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_cont), mask_now(L), 0));
@@ -1641,6 +1657,7 @@ static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig
         }
     }
     lower_block(&L, body);
+    L.node = 0;   // the implicit return belongs to no source line
     if (!terminated(&L)) {
         if (L.varying_return && f->ret != c->types.t_void) emit(&L, (IrInst){ .op = IR_RETURN, .a = read_var(&L, L.v_ret_val) });
         else if (f->ret == c->types.t_void) emit(&L, (IrInst){ .op = IR_RETURN });

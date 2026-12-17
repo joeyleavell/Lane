@@ -1,0 +1,72 @@
+// lane explain --expect checks the "// explain:" comments: what explain must
+// find on each line (U/V uniformity, m for a partial mask, memory patterns,
+// control-flow notes, cross-lane operations; ! negates).
+
+spmd fn scale(xs: uniform []f32, k: uniform f32) {
+    foreach (i in 0..len(xs)) {              // explain: foreach V
+        xs[i] = xs[i] * k;                   // explain: contiguous-load contiguous-store !gather !scatter !m
+    }
+}
+
+spmd fn lookup(table: uniform []const f32, idx: varying u32) -> varying f32 {
+    return gather(table, idx);               // explain: gather bounds !contiguous-load
+}
+
+spmd fn clamp_negative(x: varying f32) -> varying f32 {
+    var r = x;
+    if (x < 0.0) {                           // explain: varying-if !branch
+        r = 0.0;                             // explain: m V
+    }
+    return r;
+}
+
+spmd fn count_steps(n0: varying u32) -> varying u32 {
+    var n = n0;
+    var steps: u32 = 0;
+    while (n > 1) {                          // explain: varying-loop V
+        n = n / 2;                           // explain: m
+        steps += 1;
+    }
+    return steps;
+}
+
+spmd fn skip_empty(x: varying f32) -> varying f32 {
+    var r: f32 = 1.0;
+    if (any(x > 10.0)) {                     // explain: branch-any any !varying-if
+        r = sqrt(x);
+    }
+    return r;
+}
+
+spmd fn early_out(x: varying i32) -> varying i32 {
+    if (x < 0) {
+        return 0;                            // explain: varying-return
+    }
+    return x * 2;                            // explain: m
+}
+
+spmd fn total(xs: uniform []const f32) -> uniform f32 {
+    var acc: f32 = 0.0;
+    foreach (i in 0..len(xs)) {
+        acc += xs[i];
+    }
+    return reduce_add(acc);                  // explain: reduce_add U
+}
+
+spmd fn first_index(n: uniform u32) -> uniform u32 {
+    let base = n * 4;                        // explain: U !m
+    return base + extract(lane_id, 0);       // explain: extract
+}
+
+kernel copy(src: []const u32, dst: []u32) grid(1) group(64) {
+    let i = global_id.x;                     // explain: V
+    if (i < len(src)) {                      // explain: varying-if
+        dst[i] = src[i];                     // explain: contiguous-load contiguous-store m
+    }
+}
+
+kernel scatter_by_key(keys: []const u32, out: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    let k = gather(keys, i * 3);             // explain: gather
+    scatter(out, k, i);                      // explain: scatter !scalar-load !scalar-store
+}

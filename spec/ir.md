@@ -60,6 +60,14 @@ b2:
 - Packed struct fields and bit ranges become `bits_get` / `bits_set` on the
   backing integer.
 
+## What explain reads
+
+- Each instruction records its source node.
+- Each instruction records whether it runs under a partial mask (`masked`).
+- Each function keeps notes on statements whose cost depends on the data: a varying `if` or `switch`, a varying loop, a branch on `any()`, a varying `return`, `break` or `continue`, and `foreach`.
+
+`lane explain` (`compiler/explain.c`) charges every instruction and note to its source line.
+
 ## Construction
 
 SSA is built during lowering with Braun et al.'s algorithm ("Simple and

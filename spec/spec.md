@@ -599,7 +599,16 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - `lane check --expect <files|dirs>` checks each file as a module of its own and compares its diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. `--parse-only` stops after parsing. The compiler's own tests in `tests/parse` and `tests/check` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
 - `lane test <dirs>` runs every `test` block in the interpreter, once each at lane counts 4, 8, 16 and 64, so a test also shows its code does not depend on `lane_count`. `--lanes 8` picks one. `lane ir <dirs>` prints the IR (`spec/ir.md`). `lane eval <dir> <const>` prints a constant's value in Lane syntax.
-- `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
+- `lane explain <dir> [fn ...]` prints each `spmd fn` and kernel (or the functions named; `--all` adds `fn` code) with every source line annotated:
+  - uniform (`U`) or varying (`V`) values;
+  - IR operations: a static count, not cycles;
+  - `m` when the line runs under a partial mask (varying control flow, or after some lanes returned);
+  - memory accesses by pattern: scalar, contiguous, gather, scatter, and bounds checks;
+  - cross-lane operations and calls;
+  - what lowering did with control flow: a predicated `if`, a real branch on `any`, a loop that costs its slowest lane.
+
+  `--json` gives the same data for tools. Machine instruction counts and spills come with the backends.
+- `lane explain --expect <files>` checks `// explain: V contiguous-load !gather` comments, which state what explain must find on a line. The compiler's tests in `tests/explain` use this.
 - `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
 
 ---

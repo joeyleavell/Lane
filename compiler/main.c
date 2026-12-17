@@ -18,4 +18,5 @@
 #include "lower.c"
 #include "interp.c"
 #include "comptime.c"
+#include "explain.c"
 #include "driver.c"

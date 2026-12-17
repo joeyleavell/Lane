@@ -29,7 +29,7 @@ Milestones are ordered so that each one produces something that runs.
       enum/case values, static_assert; callees lowered on demand; fuel limit; lane-count independence check
 - [x] `project.lane`: `lane build` evaluates and validates the manifest and checks the outputs; `lane eval` prints constants
 - Workgroups with more than one gang (`group_barrier` needs gangs to run as coroutines)
-- `lane explain`, first version: uniformity and access patterns (the IR records both)
+- [x] `lane explain`: per line uniformity, IR ops, masking, memory patterns, cross-lane ops, control-flow notes; `--json`; `--expect` tests
 
 ## M3: SPIR-V backend + C runtime
 - Generates SPIR-V directly (structured control flow, no regalloc); `spirv-val` in tests
