@@ -42,7 +42,7 @@ for %%L in (4 32 64) do (
     )
 )
 if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
-for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%examples\stats") do (
+for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
 call :args_check || exit /b 1

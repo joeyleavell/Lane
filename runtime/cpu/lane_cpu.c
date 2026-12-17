@@ -143,7 +143,25 @@ uint64_t lane_time_ns(void) {
     return (uint64_t)((double)t.QuadPart * 1e9 / (double)freq.QuadPart);
 }
 
-void lane_print_f64(double v) { NH_DEFAULT_CSR(printf("%.9g", v)); }   // DAZ would print a denormal as 0
+void lane_print_f64(double v) {   // under the default MXCSR: DAZ would print a denormal as 0
+    char buf[64];
+    u64 n;
+    NH_DEFAULT_CSR(n = lane_os_fmt_f64(buf, sizeof buf, v, 0, 9));
+    fwrite(buf, 1, (size_t)n, stdout);
+}
+
+// std.str
+u64 lane_fmt_f64(LaneSlice *buf, double v, u32 mode, u32 precision) {
+    u64 n;
+    NH_DEFAULT_CSR(n = lane_os_fmt_f64((char *)buf->ptr, buf->len, v, mode, precision));
+    return n;
+}
+
+u32 lane_parse_f64(LaneSlice *text, double *out) {
+    int ok;
+    NH_DEFAULT_CSR(ok = lane_os_parse_f64((const char *)text->ptr, text->len, out));
+    return (u32)ok;
+}
 
 // ---------------------------------------------------------------------------
 // Fibers: the gangs of one workgroup on one thread

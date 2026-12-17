@@ -1,0 +1,130 @@
+// std.str: building, formatting, parsing and picking text apart.
+
+import std.mem;
+import std.str;
+
+fn fmt_float(a: *mem.Arena, v: f64) -> []const u8 {
+    var b = str.builder(a, 4);
+    str.append_float(&b, v);
+    return str.text(&b);
+}
+
+fn fmt_fixed(a: *mem.Arena, v: f64, decimals: u32) -> []const u8 {
+    var b = str.builder(a, 4);
+    str.append_fixed(&b, v, decimals);
+    return str.text(&b);
+}
+
+fn fmt_int(a: *mem.Arena, v: i64) -> []const u8 {
+    var b = str.builder(a, 1);
+    str.append_int(&b, v);
+    return str.text(&b);
+}
+
+test "a builder grows in its arena" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var b = str.builder(&arena, 4);
+    for (i in 0..u32(100)) {
+        str.append(&b, "ab");
+        str.append_uint(&b, u64(i));
+        str.append_byte(&b, str.SPACE);
+    }
+    let t = str.text(&b);
+    expect(str.starts_with(t, "ab0 ab1 ab2 "));
+    expect(str.ends_with(t, "ab98 ab99 "));
+    expect(len(t) == 100 * 3 + 10 * 1 + 90 * 2);   // "ab" and a space each time, then the digits
+    str.clear(&b);
+    str.append(&b, "x");
+    expect(str.equal(str.text(&b), "x"));
+}
+
+test "integers to text" {
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    expect(str.equal(fmt_int(&arena, 0), "0"));
+    expect(str.equal(fmt_int(&arena, -45), "-45"));
+    expect(str.equal(fmt_int(&arena, 9223372036854775807), "9223372036854775807"));
+    expect(str.equal(fmt_int(&arena, -9223372036854775807 - 1), "-9223372036854775808"));
+    var b = str.builder(&arena, 1);
+    str.append_uint(&b, 18446744073709551615);
+    expect(str.equal(str.text(&b), "18446744073709551615"));
+}
+
+test "floats to text" {
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    expect(str.equal(fmt_float(&arena, 0.5), "0.5"));
+    expect(str.equal(fmt_float(&arena, -2.0), "-2"));
+    expect(str.equal(fmt_float(&arena, 1.0 / 3.0), "0.333333333"));
+    expect(str.equal(fmt_float(&arena, 1.0e20), "1e+20"));
+    expect(str.equal(fmt_float(&arena, 0.0 / 0.0), "nan"));
+    expect(str.equal(fmt_float(&arena, 1.0 / 0.0), "inf"));
+    expect(str.equal(fmt_float(&arena, -1.0 / 0.0), "-inf"));
+    expect(str.equal(fmt_float(&arena, bitcast(f64, u64(1))), "4.94065646e-324"));   // f64 keeps denormals
+    expect(str.equal(fmt_fixed(&arena, 3.14159, 2), "3.14"));
+    expect(str.equal(fmt_fixed(&arena, 2.5, 0), "2"));          // ties to even
+    expect(str.equal(fmt_fixed(&arena, -0.004, 2), "-0.00"));
+    expect(str.equal(fmt_fixed(&arena, 1.0, 3), "1.000"));
+}
+
+test "parsing numbers" {
+    let (a, ok_a) = str.parse_uint("12345");
+    expect(ok_a && a == 12345);
+    let (b, ok_b) = str.parse_uint("18446744073709551615");
+    expect(ok_b && b == 18446744073709551615);
+    let (_, ok_c) = str.parse_uint("18446744073709551616");   // one past u64
+    expect(!ok_c);
+    let (_, ok_d) = str.parse_uint("12x");
+    expect(!ok_d);
+    let (_, ok_e) = str.parse_uint("");
+    expect(!ok_e);
+    let (f, ok_f) = str.parse_int("-9223372036854775808");
+    expect(ok_f && f == -9223372036854775807 - 1);
+    let (_, ok_g) = str.parse_int("9223372036854775808");
+    expect(!ok_g);
+    let (h, ok_h) = str.parse_int("+17");
+    expect(ok_h && h == 17);
+    let (_, ok_i) = str.parse_int("-");
+    expect(!ok_i);
+    let (x, ok_x) = str.parse_float("0.1");
+    expect(ok_x && x == 0.1);                                 // the nearest double, exactly
+    let (y, ok_y) = str.parse_float("-2.5e-3");
+    expect(ok_y && y == -0.0025);
+    let (z, ok_z) = str.parse_float("7.");
+    expect(ok_z && z == 7.0);
+    let (w, ok_w) = str.parse_float(".5");
+    expect(ok_w && w == 0.5);
+    let (_, ok_1) = str.parse_float("1e999");                 // too large for f64
+    expect(!ok_1);
+    let (_, ok_2) = str.parse_float("inf");
+    expect(!ok_2);
+    let (_, ok_3) = str.parse_float("1e");
+    expect(!ok_3);
+    let (_, ok_4) = str.parse_float("0x10");
+    expect(!ok_4);
+    let (_, ok_5) = str.parse_float(" 1");
+    expect(!ok_5);
+}
+
+test "finding and picking apart" {
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    let (at, found) = str.find("hello world", "o w");
+    expect(found && at == 4);
+    let (_, missing) = str.find("hello", "hello!");
+    expect(!missing);
+    let (b_at, b_found) = str.find_byte("a=b", "="[0]);
+    expect(b_found && b_at == 1);
+    expect(str.equal(str.trim("  \t padded \r\n"), "padded"));
+    expect(len(str.trim(" \n ")) == 0);
+    let parts = str.split(&arena, "a,,b,", ","[0]);
+    expect(len(parts) == 4 && str.equal(parts[0], "a") && len(parts[1]) == 0 && str.equal(parts[2], "b") && len(parts[3]) == 0);
+    let ls = str.lines(&arena, "one\r\ntwo\nthree\n");
+    expect(len(ls) == 3 && str.equal(ls[0], "one") && str.equal(ls[1], "two") && str.equal(ls[2], "three"));
+    expect(len(str.lines(&arena, "")) == 0);
+    let ws = str.words(&arena, "  sphere 0 1.5\t-2  ");
+    expect(len(ws) == 4 && str.equal(ws[0], "sphere") && str.equal(ws[3], "-2"));
+    let (v, ok) = str.parse_float(ws[2]);
+    expect(ok && v == 1.5);
+}

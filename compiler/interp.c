@@ -775,7 +775,12 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         memcpy(&v, lane_ptr(vref(fr, args[0]), 0), 8);
         if (s->name.ptr[11] == 'i') printf("%lld", (long long)v);
         else if (s->name.ptr[11] == 'u') printf("%llu", (unsigned long long)v);
-        else { double d; memcpy(&d, &v, 8); printf("%.9g", d); }
+        else {
+            double d;
+            memcpy(&d, &v, 8);
+            char buf[64];
+            fwrite(buf, 1, (size_t)lane_os_fmt_f64(buf, sizeof buf, d, 0, 9), stdout);
+        }
         return;
     }
     if (str_eq(s->name, STR("lane_time_ns")) && n == 0) {
@@ -784,6 +789,29 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         QueryPerformanceCounter(&t);
         u64 ns = (u64)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
         memcpy(out, &ns, 8);
+        return;
+    }
+    // std.str: floats as text and back (runtime/cpu/lane_os.h).
+    if (str_eq(s->name, STR("lane_fmt_f64")) && n == 4) {
+        u64 buf[2];
+        double v;
+        u32 mode, precision;
+        memcpy(buf, lane_ptr(vref(fr, args[0]), 0), 16);
+        memcpy(&v, lane_ptr(vref(fr, args[1]), 0), 8);
+        memcpy(&mode, lane_ptr(vref(fr, args[2]), 0), 4);
+        memcpy(&precision, lane_ptr(vref(fr, args[3]), 0), 4);
+        u64 len = lane_os_fmt_f64((char *)(uintptr_t)buf[0], buf[1], v, mode, precision);
+        memcpy(out, &len, 8);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_parse_f64")) && n == 2) {
+        u64 text[2], dst;
+        memcpy(text, lane_ptr(vref(fr, args[0]), 0), 16);
+        memcpy(&dst, lane_ptr(vref(fr, args[1]), 0), 8);
+        double v = 0;
+        u32 ok = (u32)lane_os_parse_f64((const char *)(uintptr_t)text[0], text[1], &v);
+        if (ok) memcpy((void *)(uintptr_t)dst, &v, 8);
+        memcpy(out, &ok, 4);
         return;
     }
     if (str_eq(s->name, STR("lane_pool_create")) && n == 2) {

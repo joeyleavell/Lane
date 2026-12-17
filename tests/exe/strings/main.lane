@@ -1,0 +1,37 @@
+// std.str in an executable: test.bat checks it prints what lane run prints.
+
+import std.mem;
+import std.io;
+import std.str;
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var b = str.builder(&arena, 8);
+    let floats: [9]f64 = [0.5, -2.0, 1.0 / 3.0, 1.0e20, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 4.9e-324, 123456.789];
+    for (i in 0..u64(9)) {
+        str.append_float(&b, floats[i]);
+        str.append(&b, " | ");
+        str.append_fixed(&b, floats[i], 3);
+        str.append_byte(&b, str.NEWLINE);
+    }
+    str.append_int(&b, -9223372036854775807 - 1);
+    str.append_byte(&b, str.SPACE);
+    str.append_uint(&b, 18446744073709551615);
+    str.append_byte(&b, str.NEWLINE);
+    let text = "  camera 0 1.4 -5\n# a comment\r\nsphere 0 0.8 0  0.8  1e-2 x\n";
+    let ls = str.lines(&arena, text);
+    for (i in 0..len(ls)) {
+        let ws = str.words(&arena, ls[i]);
+        str.append_uint(&b, len(ws));
+        str.append(&b, " words:");
+        for (k in 0..len(ws)) {
+            let (v, ok) = str.parse_float(ws[k]);
+            str.append_byte(&b, str.SPACE);
+            if (ok) { str.append_float(&b, v); } else { str.append(&b, str.trim(ws[k])); }
+        }
+        str.append_byte(&b, str.NEWLINE);
+    }
+    io.print(str.text(&b));
+    return 0;
+}

@@ -72,6 +72,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 - Pointer arithmetic is not allowed; index a slice instead.
 - A slice can be made from a pointer and a length: `slice(p, n)`. It can also be taken from an array or another slice: `a[lo..hi]`, `a[lo..]`, `a[..]`.
 - `len(s)` gives the length of a slice or array as `u64`.
+- A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
 

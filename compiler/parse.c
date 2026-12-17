@@ -382,10 +382,29 @@ static u32 parse_primary(Parser *p) {
         return e;
     }
     case TOK_LBRACKET: {
+        // A type where an expression goes (a type argument: mem.alloc(a, []const u8, n)):
+        // `[]` then a type, or `[N]` then a type name or `*`. Anything else is an
+        // array literal.
+        u32 close = t + 1, depth = 1, commas = 0;
+        while (close < p->toks->count && p->toks->kind[close] != TOK_EOF) {
+            TokenKind k = (TokenKind)p->toks->kind[close];
+            if (k == TOK_LBRACKET || k == TOK_LPAREN || k == TOK_LBRACE) depth++;
+            if (k == TOK_RBRACKET || k == TOK_RPAREN || k == TOK_RBRACE) { if (--depth == 0) break; }
+            if (k == TOK_COMMA && depth == 1) commas++;
+            close++;
+        }
+        TokenKind after = close + 1 < p->toks->count ? (TokenKind)p->toks->kind[close + 1] : TOK_EOF;
+        bool empty = close == t + 1;
+        if ((empty && (after == TOK_IDENT || after == TOK_KW_CONST || after == TOK_STAR || after == TOK_LBRACKET)) ||
+            (!empty && !commas && (after == TOK_IDENT || after == TOK_STAR))) {
+            return parse_type(p);
+        }
         advance(p);
         u32 items = parse_expr_list(p, TOK_RBRACKET, "to close the array literal");
         return node(p, N_ARRAY_LIT, t, items, 0, 0);
     }
+    case TOK_STAR:   // *T: there is no prefix * in expressions, so this is a pointer type
+        return parse_type(p);
     default: {
         char buf[64];
         const char *found = describe_current(p, buf, sizeof buf);

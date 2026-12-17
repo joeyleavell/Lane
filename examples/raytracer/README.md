@@ -38,12 +38,13 @@ executable rendered correctly the first time. What got in the way:
    an integer one.
 2. **No character literals.** `const HASH: u8 = "#"[0];` works (it is
    evaluated at compile time), but a literal like `'#'` would read better.
-3. **No string building or number formatting.** The PPM header needed
-   hand-written `put` and `put_uint` into a byte buffer, and one status line
-   takes 15 `io.print` calls. Wanted: a small `std.str` (an arena-backed
-   builder, `append_uint`, `append_float`, equality, `split`, `trim`).
-4. **No number parsing.** `parse_number` (decimal floats with exponents) and
-   `parse_count` are hand-written in `scene.lane`; they belong in `std.str`.
+3. **No string building or number formatting**, and
+4. **no number parsing:** the first version hand-wrote `put`/`put_uint` for
+   the PPM header, a float parser for scene files, and 15 `io.print` calls
+   for one status line. Now there is `std.str` (a builder, formatting,
+   parsing, `lines`/`words`), and the ray tracer shrank from 559 to 447
+   lines. Writing `std.str` turned up one more gap, now fixed: a slice type
+   could not be a type argument (`mem.alloc(a, []const u8, n)`).
 5. **Testing on the GPU wants float outputs.** The first kernel wrote packed
    bytes; GPU results within 1e-3 of the CPU can still round a byte
    differently, so the kernel was split into `shade` (compared within the

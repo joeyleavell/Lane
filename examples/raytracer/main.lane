@@ -12,43 +12,17 @@ import std.io;
 import std.fs;
 import std.os;
 import std.time;
-
-const NL: u8 = "\n"[0];
-const SP: u8 = " "[0];
+import std.str;
 
 fn usage() -> i32 {
     io.print("usage: raytracer <scene file> <output .ppm> [width height samples]\n");
     return 2;
 }
 
+// A positive count that fits a u32.
 fn parse_count(w: []const u8) -> (u32, bool) {
-    if (len(w) == 0 || len(w) > 9) { return (0, false); }
-    var v: u32 = 0;
-    for (i in 0..len(w)) {
-        if (w[i] < "0"[0] || w[i] > "9"[0]) { return (0, false); }
-        v = v * 10 + u32(w[i] - "0"[0]);
-    }
-    return (v, true);
-}
-
-// Writes text at buf[at..]; returns the new end.
-fn put(buf: []u8, at: u64, text: []const u8) -> u64 {
-    for (i in 0..len(text)) { buf[at + i] = text[i]; }
-    return at + len(text);
-}
-
-fn put_uint(buf: []u8, at: u64, v: u64) -> u64 {
-    var digits: [20]u8 = undefined;
-    var n: u64 = 0;
-    var rest = v;
-    while (true) {
-        digits[n] = trunc(u8, rest % 10) + "0"[0];
-        n += 1;
-        rest /= 10;
-        if (rest == 0) { break; }
-    }
-    for (i in 0..n) { buf[at + i] = digits[n - 1 - i]; }
-    return at + n;
+    let (v, ok) = str.parse_uint(w);
+    return (trunc(u32, v), ok && v > 0 && v <= 0xFFFFFFFF);
 }
 
 pub fn main() -> i32 {
@@ -61,27 +35,30 @@ pub fn main() -> i32 {
         let (w, ok_w) = parse_count(args[2]);
         let (h, ok_h) = parse_count(args[3]);
         let (s, ok_s) = parse_count(args[4]);
-        if (!ok_w || !ok_h || !ok_s || w == 0 || h == 0 || s == 0) { return usage(); }
+        if (!ok_w || !ok_h || !ok_s) { return usage(); }
         view = View{ width = w, height = h, samples = s };
     }
 
     let (text, err) = fs.read_file(&arena, args[0]);
+    var msg = str.builder(&arena, 256);
     if (err != fs.Error.ok) {
-        io.print("cannot read ");
-        io.print(args[0]);
-        io.print(": ");
-        io.print(fs.describe(err));
-        io.print("\n");
+        str.append(&msg, "cannot read ");
+        str.append(&msg, args[0]);
+        str.append(&msg, ": ");
+        str.append(&msg, fs.describe(err));
+        str.append(&msg, "\n");
+        io.print(str.text(&msg));
         return 1;
     }
     let (scene, problem) = parse_scene(&arena, text);
     if (problem.line != 0) {
-        io.print(args[0]);
-        io.print(":");
-        io.print_uint(u64(problem.line));
-        io.print(": ");
-        io.print(problem.message);
-        io.print("\n");
+        str.append(&msg, args[0]);
+        str.append(&msg, ":");
+        str.append_uint(&msg, u64(problem.line));
+        str.append(&msg, ": ");
+        str.append(&msg, problem.message);
+        str.append(&msg, "\n");
+        io.print(str.text(&msg));
         return 1;
     }
 
@@ -95,39 +72,40 @@ pub fn main() -> i32 {
     let ms = f64(time.now_ns() - t0) / 1.0e6;
 
     // A binary PPM: "P6\n<width> <height>\n255\n", then RGB bytes.
-    let file = mem.alloc(&arena, u8, 64 + count * 3);
-    var at = put(file, 0, "P6\n");
-    at = put_uint(file, at, u64(view.width));
-    at = put(file, at, " ");
-    at = put_uint(file, at, u64(view.height));
-    at = put(file, at, "\n255\n");
+    var ppm = str.builder(&arena, 32 + count * 3);
+    str.append(&ppm, "P6\n");
+    str.append_uint(&ppm, u64(view.width));
+    str.append(&ppm, " ");
+    str.append_uint(&ppm, u64(view.height));
+    str.append(&ppm, "\n255\n");
     for (i in 0..count) {
         let p = pixels[i];
-        file[at] = trunc(u8, p);
-        file[at + 1] = trunc(u8, p >> 8);
-        file[at + 2] = trunc(u8, p >> 16);
-        at += 3;
+        str.append_byte(&ppm, trunc(u8, p));
+        str.append_byte(&ppm, trunc(u8, p >> 8));
+        str.append_byte(&ppm, trunc(u8, p >> 16));
     }
-    let werr = fs.write_file(args[1], file[0..at]);
+    let werr = fs.write_file(args[1], str.text(&ppm));
     if (werr != fs.Error.ok) {
-        io.print("cannot write ");
-        io.print(args[1]);
-        io.print(": ");
-        io.print(fs.describe(werr));
-        io.print("\n");
+        str.append(&msg, "cannot write ");
+        str.append(&msg, args[1]);
+        str.append(&msg, ": ");
+        str.append(&msg, fs.describe(werr));
+        str.append(&msg, "\n");
+        io.print(str.text(&msg));
         return 1;
     }
-    io.print_uint(u64(view.width));
-    io.print("x");
-    io.print_uint(u64(view.height));
-    io.print(", ");
-    io.print_uint(u64(view.samples));
-    io.print(" samples, ");
-    io.print_uint(len(scene.spheres));
-    io.print(" spheres: ");
-    io.print_float(ms);
-    io.print(" ms -> ");
-    io.print(args[1]);
-    io.print("\n");
+    str.append_uint(&msg, u64(view.width));
+    str.append(&msg, "x");
+    str.append_uint(&msg, u64(view.height));
+    str.append(&msg, ", ");
+    str.append_uint(&msg, u64(view.samples));
+    str.append(&msg, " samples, ");
+    str.append_uint(&msg, len(scene.spheres));
+    str.append(&msg, " spheres: ");
+    str.append_fixed(&msg, ms, 1);
+    str.append(&msg, " ms -> ");
+    str.append(&msg, args[1]);
+    str.append(&msg, "\n");
+    io.print(str.text(&msg));
     return 0;
 }

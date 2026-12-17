@@ -83,7 +83,9 @@ Milestones are ordered so that each one produces something that runs.
 
 ## From the first real program (examples/raytracer)
 - [x] Float constants lowered as immediates (they were module-variable loads, and failed on the GPU)
-- `std.str`: an arena-backed string builder, number formatting and parsing, equality, `split`, `trim`
+- [x] `std.str`: an arena-backed builder, number formatting (C's %g/%f, nan/inf spelled out) and parsing (strtod,
+      correctly rounded, whole-text only), `equal`, `find`, `trim`, `split`, `lines`, `words`; the ray tracer uses it
+- [x] Slice, array and pointer types as arguments (`mem.alloc(a, []const u8, n)` did not parse)
 - Character literals
 
 ## M5: Tooling

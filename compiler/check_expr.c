@@ -1847,7 +1847,7 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
     case N_STRUCT_LIT:  return check_struct_lit(c, n);
     case N_ARRAY_LIT:   return check_array_lit(c, n, want);
     case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
-    case N_TYPE_GENERIC: {
+    case N_TYPE_GENERIC: case N_TYPE_SLICE: case N_TYPE_ARRAY: case N_TYPE_PTR: {   // a type argument
         Val v = v_rvalue(resolve_type(c, n), false);
         if (v_err(c, v)) return v;
         v.flags |= VF_TYPE;

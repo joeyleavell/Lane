@@ -9,7 +9,10 @@
 #ifndef LANE_OS_H
 #define LANE_OS_H
 
+#include <errno.h>
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -139,6 +142,38 @@ LANE_HELPER int lane_os_args_from(wchar_t **argv, int argc, LaneAlloc alloc, voi
     }
     *out = list;
     *count = n;
+    return 1;
+}
+
+// std.str and io.print_float: a double as text, C's %.*g (mode 0) or %.*f
+// (mode 1), with nan, inf and -inf spelled that way. At most cap bytes;
+// returns how many. The caller runs it with the default MXCSR.
+LANE_HELPER uint64_t lane_os_fmt_f64(char *out, uint64_t cap, double v, uint32_t mode, uint32_t precision) {
+    char tmp[512];
+    int n;
+    if (v != v) n = snprintf(tmp, sizeof tmp, "nan");
+    else if (v == INFINITY) n = snprintf(tmp, sizeof tmp, "inf");
+    else if (v == -INFINITY) n = snprintf(tmp, sizeof tmp, "-inf");
+    else n = snprintf(tmp, sizeof tmp, mode ? "%.*f" : "%.*g", (int)(precision > 100 ? 100 : precision), v);
+    if (n < 0) n = 0;
+    if ((uint64_t)n > cap) n = (int)cap;
+    memcpy(out, tmp, (size_t)n);
+    return (uint64_t)n;
+}
+
+// Decimal text to a double, correctly rounded (strtod); 0 when it is not a
+// number of that form throughout, or too large for a double.
+LANE_HELPER int lane_os_parse_f64(const char *s, uint64_t n, double *out) {
+    char tmp[512];
+    if (n == 0 || n >= sizeof tmp) return 0;
+    memcpy(tmp, s, (size_t)n);
+    tmp[n] = 0;
+    char *end;
+    errno = 0;
+    double v = strtod(tmp, &end);
+    if (end != tmp + n) return 0;
+    if (errno == ERANGE && (v == HUGE_VAL || v == -HUGE_VAL)) return 0;
+    *out = v;
     return 1;
 }
 
