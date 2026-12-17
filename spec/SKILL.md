@@ -201,6 +201,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
 - `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and writes SPIR-V for `build.spirv` outputs (`build.exe` comes later).
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
+- `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: f64 arithmetic, module variables, `cpu.dispatch` inside a kernel (L0701).
 - `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane build`, `lane bench` (planned).

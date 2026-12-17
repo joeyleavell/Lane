@@ -644,6 +644,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0303 | write through `[]const` or `*const` |
   | L0601 | not supported by the SPIR-V backend yet |
   | L0602 | a kernel's workgroup x size is not a multiple of the GPU lane count |
+  | L0701 | not supported by the x86 backend yet |
   | L0501 | no `project.lane` found (`lane build`) |
   | L0502 | `project` is not a `pub const` of type `build.Project` |
   | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |
@@ -659,6 +660,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - Kernels that divide floats, or use `sqrt` or transcendental functions, are compared within a relative 1e-3.
   - In this mode `std.mem` arenas allocate from the GPU heap, so slices have device addresses.
   - `lane gpu` shows the device it would use.
+- `lane test --native <dirs>` does the same with native x86-64 code: each dispatch runs in the interpreter at lane count 8 and as AVX2 code compiled in process, from the same memory, and every buffer and texture must match bit for bit. Native f32 code flushes denormals like the interpreter. Operations the x86 backend cannot compile yet are L0701.
+- A workgroup of several gangs that calls `group_barrier` runs its gangs as fibers on one thread, in the interpreter and in native code: at a barrier, every gang runs up to it before any continues.
 - `lane explain <dir> [fn ...]` prints each `spmd fn` and kernel (or the functions named; `--all` adds `fn` code) with every source line annotated:
   - uniform (`U`) or varying (`V`) values;
   - IR operations: a static count, not cycles;

@@ -41,6 +41,7 @@ typedef struct Interp {
     bool      used_spmd;      // the result may depend on lane_count
     bool      callee_errors;  // a function it called has errors (already reported)
     struct GpuRunner *gpu;    // lane test --gpu: dispatches also run on the GPU and must agree
+    struct NativeRunner *native;   // lane test --native: dispatches also run as native code
     bool      barrier_unsupported;
     bool      failed;
     char      message[1024];
@@ -49,6 +50,7 @@ typedef struct Interp {
 static bool ensure_lowered(Checker *c, IrModule *m, u32 fi);   // comptime.c
 typedef struct Frame Frame;
 static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in);    // gpu_run.c
+static void native_dispatch(Interp *I, Frame *fr, IrInst *in); // native_run.c
 static void *gpu_heap_alloc(Interp *I, u64 size, u64 align);  // gpu_run.c
 
 struct Frame {
@@ -743,6 +745,110 @@ static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
     return I->global_mem[g];
 }
 
+// ---------------------------------------------------------------------------
+// Gangs as fibers: group_barrier on the CPU.
+//
+// The gangs of a workgroup that uses group_barrier run on fibers. At a
+// barrier a gang yields to the scheduler, which runs every other gang up to
+// its barrier before any continues: the GPU's semantics, on one thread.
+// Shared by the interpreter and native code.
+
+typedef struct GangFiber {
+    void *fiber;
+    bool  done;
+    u32   gang;
+    void (*body)(void *arg, u32 gang);
+    void *arg;
+} GangFiber;
+
+typedef struct GangScheduler {
+    void     *main;
+    GangFiber gangs[64];
+} GangScheduler;
+
+static GangScheduler *g_gangs;   // while a workgroup with barriers runs
+
+static void gang_yield(void) { if (g_gangs) SwitchToFiber(g_gangs->main); }
+
+static void WINAPI gang_fiber_main(void *p) {
+    GangFiber *g = p;
+    g->body(g->arg, g->gang);
+    g->done = true;
+    SwitchToFiber(g_gangs->main);
+}
+
+// Runs body(arg, g) for gangs 0..count-1. `before(arg, g)` and
+// `after(arg, g)` swap in and out whatever state is per gang.
+static void run_gangs(u32 count, void (*body)(void *, u32), void (*before)(void *, u32), void (*after)(void *, u32), void *arg) {
+    GangScheduler sched;
+    memset(&sched, 0, sizeof sched);
+    bool converted = false;
+    if (IsThreadAFiber()) sched.main = GetCurrentFiber();
+    else { sched.main = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH); converted = true; }
+    GangScheduler *saved = g_gangs;
+    g_gangs = &sched;
+    for (u32 g = 0; g < count && g < 64; g++) {
+        sched.gangs[g] = (GangFiber){ NULL, false, g, body, arg };
+        sched.gangs[g].fiber = CreateFiberEx(64 * 1024, 4 << 20, FIBER_FLAG_FLOAT_SWITCH, gang_fiber_main, &sched.gangs[g]);
+    }
+    u32 remaining = count;
+    while (remaining) {
+        // One round: every gang runs to its next barrier (or its end).
+        for (u32 g = 0; g < count; g++) {
+            if (sched.gangs[g].done) continue;
+            before(arg, g);
+            SwitchToFiber(sched.gangs[g].fiber);
+            after(arg, g);
+            if (sched.gangs[g].done) remaining--;
+        }
+    }
+    for (u32 g = 0; g < count; g++) DeleteFiber(sched.gangs[g].fiber);
+    g_gangs = saved;
+    if (converted) ConvertFiberToThread();
+}
+
+static bool kernel_uses_barrier(IrFunc *k) {
+    for (IrValue v = 1; v < k->inst_count; v++) if (k->insts[v].op == IR_BARRIER) return true;
+    return false;
+}
+
+// Per-gang interpreter state for run_gangs.
+typedef struct InterpGangs {
+    Interp     *I;
+    u32         fi;
+    VRef       *vals;
+    KernelCtx  *ctx;
+    u32         group_lanes;
+    u8         *stacks[64];
+    u64         tops[64];
+    u32         depths[64];
+    u8          masks[64][64];
+    u8         *main_stack;
+    u64         main_top;
+} InterpGangs;
+
+static void interp_gang_body(void *p, u32 g) {
+    InterpGangs *G = p;
+    VRef m = { G->masks[g], 1 };
+    interp_call(G->I, G->fi, G->vals, m, NULL);
+}
+
+static void interp_gang_before(void *p, u32 g) {
+    InterpGangs *G = p;
+    G->I->stack = G->stacks[g];
+    G->I->stack_top = G->tops[g];
+    G->I->depth = G->depths[g];
+    G->ctx->subgroup = g;
+}
+
+static void interp_gang_after(void *p, u32 g) {
+    InterpGangs *G = p;
+    G->tops[g] = G->I->stack_top;
+    G->depths[g] = G->I->depth;
+    G->I->stack = G->main_stack;
+    G->I->stack_top = G->main_top;
+}
+
 static void exec_dispatch_cpu(Interp *I, Frame *fr, IrInst *in) {
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
@@ -766,17 +872,46 @@ static void exec_dispatch_cpu(Interp *I, Frame *fr, IrInst *in) {
     I->kernel = &ctx;
     u8 mask[64];
     u32 total_groups = ctx.group_count[0] * ctx.group_count[1] * ctx.group_count[2];
+    bool fibers = ctx.gangs > 1 && kernel_uses_barrier(k);
+    if (fibers && ctx.gangs > 64) { interp_fail_at(I, fr->f, in->node, "a workgroup of more than 64 gangs with group_barrier"); fibers = false; }
+    InterpGangs *gs = NULL;
+    if (fibers) {
+        // Each gang gets a stack of its own: their frames live at the same time.
+        gs = calloc(1, sizeof *gs);
+        gs->I = I;
+        gs->fi = in->imm;
+        gs->vals = vals;
+        gs->ctx = &ctx;
+        gs->main_stack = I->stack;
+        gs->main_top = I->stack_top;
+        for (u32 g = 0; g < ctx.gangs; g++) {
+            gs->stacks[g] = VirtualAlloc(NULL, 4 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            for (u32 l = 0; l < I->lanes; l++) gs->masks[g][l] = g * I->lanes + l < group_lanes;
+        }
+    }
     for (u32 gi = 0; gi < total_groups && !I->failed; gi++) {
         ctx.group_id[0] = gi % ctx.group_count[0];
         ctx.group_id[1] = (gi / ctx.group_count[0]) % ctx.group_count[1];
         ctx.group_id[2] = gi / (ctx.group_count[0] * ctx.group_count[1]);
         if (ctx.shared) memset(ctx.shared, 0, k->shared_size);
+        if (fibers) {
+            u64 saved_stack_size = I->stack_size;
+            I->stack_size = 4 << 20;
+            for (u32 g = 0; g < ctx.gangs; g++) { gs->tops[g] = 0; gs->depths[g] = I->depth; }
+            run_gangs(ctx.gangs, interp_gang_body, interp_gang_before, interp_gang_after, gs);
+            I->stack_size = saved_stack_size;
+            continue;
+        }
         for (u32 g = 0; g < ctx.gangs && !I->failed; g++) {
             ctx.subgroup = g;
             for (u32 l = 0; l < I->lanes; l++) mask[l] = g * I->lanes + l < group_lanes;
             VRef m = { mask, 1 };
             interp_call(I, in->imm, vals, m, NULL);
         }
+    }
+    if (gs) {
+        for (u32 g = 0; g < ctx.gangs; g++) VirtualFree(gs->stacks[g], 0, MEM_RELEASE);
+        free(gs);
     }
     I->kernel = saved;
     free(ctx.shared);
@@ -881,6 +1016,37 @@ static i64 wrap_coord(i64 i, i64 n, u8 wrap) {
     return m < n ? m : 2 * n - 1 - m;
 }
 
+// Filters texture t at normalized coordinates u with sampler s, writing a
+// texel (memory layout) to out. Shared by the interpreter and native code.
+static void sample_texture(Interp *I, LaneTexture *t, LaneSampler *s, const double *u, u8 *out) {
+    TypeId es = type_kind(I->t, t->texel) == TY_VECTOR ? type_get(I->t, t->texel)->elem : t->texel;
+    Sc ts = scalar_of(I, es);
+    u32 comps = t->texel_size / 4;
+    double acc[4] = { 0, 0, 0, 0 };
+    // Nearest: the texel containing the point. Linear: the 2^dims texels
+    // around it, weighted (texel centres at +0.5).
+    i64 base[3] = { 0, 0, 0 };
+    double frac[3] = { 0, 0, 0 };
+    for (u32 d = 0; d < t->dims; d++) {
+        double x = u[d] * t->size[d];
+        if (s->filter == 0) { base[d] = (i64)floor(x); }
+        else { x -= 0.5; base[d] = (i64)floor(x); frac[d] = x - floor(x); }
+    }
+    u32 taps = s->filter == 0 ? 1 : 1u << t->dims;
+    for (u32 tap = 0; tap < taps; tap++) {
+        i64 p[3] = { 0, 0, 0 };
+        double w = 1.0;
+        for (u32 d = 0; d < t->dims; d++) {
+            u32 hi = (tap >> d) & 1;
+            p[d] = wrap_coord(base[d] + hi, t->size[d], s->wrap);
+            if (s->filter) w *= hi ? frac[d] : 1.0 - frac[d];
+        }
+        u8 *texel = texel_at(t, p);
+        for (u32 c2 = 0; c2 < comps && texel; c2++) acc[c2] += w * rd_float(texel + 4 * c2, ts);
+    }
+    for (u32 c2 = 0; c2 < comps; c2++) wr_float(out + 4 * c2, ts, acc[c2]);
+}
+
 static LaneTexture *texture_of(Interp *I, Frame *fr, IrInst *in, IrValue v, u32 lane) {
     u32 index;
     memcpy(&index, lane_ptr(vref(fr, v), lane), 4);
@@ -961,32 +1127,7 @@ static bool exec_texture(Interp *I, Frame *fr, IrInst *in, u8 *out) {
             const u8 *cp = lane_ptr(vref(fr, args[2]), k);
             double u[3] = { 0, 0, 0 };
             for (u32 d = 0; d < cn && d < 3; d++) u[d] = rd_float(cp + d * cs.size, cs);
-            TypeId es = type_kind(I->t, t->texel) == TY_VECTOR ? type_get(I->t, t->texel)->elem : t->texel;
-            Sc ts = scalar_of(I, es);
-            u32 comps = t->texel_size / 4;
-            double acc[4] = { 0, 0, 0, 0 };
-            // Nearest: the texel containing the point. Linear: the 2^dims
-            // texels around it, weighted (texel centres at +0.5).
-            i64 base[3] = { 0, 0, 0 };
-            double frac[3] = { 0, 0, 0 };
-            for (u32 d = 0; d < t->dims; d++) {
-                double x = u[d] * t->size[d];
-                if (s->filter == 0) { base[d] = (i64)floor(x); }
-                else { x -= 0.5; base[d] = (i64)floor(x); frac[d] = x - floor(x); }
-            }
-            u32 taps = s->filter == 0 ? 1 : 1u << t->dims;
-            for (u32 tap = 0; tap < taps; tap++) {
-                i64 p[3] = { 0, 0, 0 };
-                double w = 1.0;
-                for (u32 d = 0; d < t->dims; d++) {
-                    u32 hi = (tap >> d) & 1;
-                    p[d] = wrap_coord(base[d] + hi, t->size[d], s->wrap);
-                    if (s->filter) w *= hi ? frac[d] : 1.0 - frac[d];
-                }
-                u8 *texel = texel_at(t, p);
-                for (u32 c2 = 0; c2 < comps && texel; c2++) acc[c2] += w * rd_float(texel + 4 * c2, ts);
-            }
-            for (u32 c2 = 0; c2 < comps; c2++) wr_float(out + (u64)t->texel_size * k + 4 * c2, ts, acc[c2]);
+            sample_texture(I, t, s, u, out + (u64)t->texel_size * k);
         }
         return true;
     }
@@ -1016,11 +1157,7 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
             u32 nl = lanes_of(I, in);
             switch ((IrOp)in->op) {
             case IR_NOP: case IR_UNDEF: case IR_PHI: case IR_BARRIER:
-                if (in->op == IR_BARRIER && I->kernel && I->kernel->gangs > 1) {
-                    I->barrier_unsupported = true;
-                    interp_fail_at(I, f, in->node, "group_barrier with more than one gang per workgroup is not "
-                                   "supported by the interpreter yet (lane_count %u)", I->lanes);
-                }
+                if (in->op == IR_BARRIER) gang_yield();   // the other gangs catch up (a no-op for one gang)
                 break;
             case IR_CONST:
                 for (u32 k = 0; k < nl; k++) memcpy(out + (u64)size * k, &f->consts[in->imm], size);
@@ -1400,6 +1537,7 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                 break;
             case IR_DISPATCH:
                 if (I->gpu) gpu_dispatch(I, fr, in);
+                else if (I->native) native_dispatch(I, fr, in);
                 else exec_dispatch_cpu(I, fr, in);
                 break;
             case IR_INTRINSIC:

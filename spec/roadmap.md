@@ -42,18 +42,24 @@ Milestones are ordered so that each one produces something that runs.
       pipelines with a required subgroup size, synchronous dispatch
 - [x] `lane test --gpu`: every dispatch runs in the interpreter and on the GPU and must match (exact, or 1e-3 for
       float division/sqrt/transcendentals); tests/spirv and the examples pass on an RX 7900 XTX at 32 and 64 lanes
-- A correctly rounded f32 division on the GPU; a GPU path for `group_barrier` comparisons (the interpreter needs
-      multi-gang workgroups)
+- [x] `group_barrier` with several gangs per workgroup in the interpreter (gangs run as fibers), so barrier
+      kernels are compared on the GPU too
+- A correctly rounded f32 division on the GPU
 - Generated C headers
 - `runtime/gpu`: Vulkan 1.3, bindless, a few large memory blocks, static frame graph, timeline semaphores
 - `tools/vkgen`: bindings generated from vk.xml
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU
 
 ## M4: x86-64 backend
+- [x] First AVX2 code generator (`compiler/x86.c`, `native*.c`): lane count 8, every value in a frame slot, AVX2 for
+      32-bit element-wise operations and per-lane scalar code for the rest; JIT into executable memory
+- [x] `lane test --native`: every dispatch runs in the interpreter and as native code and must match bit for bit;
+      tests/run, tests/spirv and the examples pass (about 10x the interpreter's speed so far)
+- f64 arithmetic, module variables, local arrays indexed per lane, `cpu.dispatch` from native code (L0701)
 - Instruction selection: AVX2 first, then SSE4.2 and AVX-512/AVX10
 - Linear-scan register allocation, COFF `.obj` output, linked with `lld-link`
 - Multiple ISAs per binary with CPUID patching at load
-- CPU `dispatch` thread pool; emulation of `group_shared` and barriers
+- CPU `dispatch` thread pool ([x] `group_shared` and barriers: gangs as fibers, one thread)
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 
 ## M5: Tooling

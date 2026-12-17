@@ -1,7 +1,7 @@
 # Lane IR
 
 The compiler lowers checked code to one IR. Every backend starts from it: the
-interpreter today, then SPIR-V and the x86 SIMD targets. `lane ir <dir>` prints
+interpreter, SPIR-V (`spirv_gen.c`) and x86-64 AVX2 (`native_gen.c`). `lane ir <dir>` prints
 it. The code is in `compiler/ir.c`, `compiler/lower.c` and `compiler/interp.c`.
 
 ## Shape
@@ -107,3 +107,23 @@ For tests:
 - Kernels run one workgroup at a time, one gang after another.
 - Not yet supported: textures, the GPU frame graph, and `group_barrier` when a
   workgroup holds more than one gang.
+
+## The x86 backend
+
+`compiler/native.c` and `native_gen.c` turn IR into x86-64 code (encoder:
+`compiler/x86.c`); `native_run.c` runs it under `lane test --native`.
+
+- Lane count 8 (AVX2). Every value has a slot in the function's frame; there is
+  no register allocation yet. A value of aggregate type is split into leaves
+  (one per scalar), each stored as 8 lanes of 4 bytes (8 bytes for 64-bit
+  types). Bools are 0 or -1 in every lane.
+- 32-bit element-wise operations use AVX2 when every operand is 32-bit; the
+  rest runs lane by lane in scalar code. Masks guard memory accesses, bounds
+  checks and `expect` per lane.
+- Functions take `(args, ret, ctx, mask)` in the Windows x64 registers:
+  argument block, result slot, the dispatch context (ids, shared memory,
+  failure record) and the entry mask. A failure records its kind, function,
+  node and lane in the context and returns; every caller checks after a call.
+- f32 code runs with MXCSR FTZ and DAZ, like the interpreter. Helpers in C
+  (`sinf`, `fmaf`, sampling, …) run under the default MXCSR and their results
+  are flushed.

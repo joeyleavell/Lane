@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.9-bootstrap"
+#define LANE_VERSION "0.0.10-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -18,6 +18,7 @@ static void print_usage(void) {
         "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n"
         "  lane test --gpu <files|dirs>        also run every dispatch on the GPU; results must match bit for bit\n"
         "  lane gpu                            show the GPU lane test --gpu uses\n"
+        "  lane test --native <files|dirs>     also run every dispatch as native AVX2 code; results must match\n"
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
@@ -362,9 +363,10 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     PathList paths = {0};
     u32 lane_counts[8] = { 4, 8, 16, 64 };
     u32 nlanes = 4;
-    bool use_gpu = false, lanes_given = false;
+    bool use_gpu = false, lanes_given = false, use_native = false;
     for (int a = 0; a < argc; a++) {
         if (strcmp(argv[a], "--gpu") == 0) { use_gpu = true; continue; }
+        if (strcmp(argv[a], "--native") == 0) { use_native = true; continue; }
         if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) {
             nlanes = 0;
             for (char *p = argv[++a]; *p && nlanes < 8;) {
@@ -405,6 +407,13 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         nlanes = kept;
         printf("GPU: %s\n", gi->device_name);
     }
+    NativeRunner *native = NULL;
+    if (use_native) {
+        if (use_gpu) { fprintf(stderr, "error: --native and --gpu cannot be combined yet\n"); return 2; }
+        native = native_runner_create(&c);
+        lane_counts[0] = NL;   // the AVX2 backend's lane count
+        nlanes = 1;
+    }
     u32 passed = 0, failed = 0;
     u64 t0 = time_now_ns();
     for (u32 i = 0; i < ir.fn_count; i++) {
@@ -420,6 +429,7 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
             Interp I;
             interp_init(&I, &c, &ir, lane_counts[l], false);
             textures_reset();
+            I.native = native;
             if (runner) {
                 I.gpu = runner;
                 lane_gpu_reset_heap(runner->gpu);
@@ -438,6 +448,10 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     printf("%u passed, %u failed (lane counts", passed, failed);
     for (u32 l = 0; l < nlanes; l++) printf(" %u", lane_counts[l]);
     printf("; %.1f ms)\n", ms);
+    if (native) {
+        printf("native: %u dispatch(es) compared with the interpreter bit for bit (native %.2f ms, interpreter %.2f ms)\n",
+               native->compared, native->native_ns / 1e6, native->interp_ns / 1e6);
+    }
     if (runner) {
         printf("GPU: %u dispatch(es), %u compared with the interpreter bit for bit", runner->dispatches, runner->compared);
         if (runner->approximate) printf(", %u within 1e-3 (they divide floats, or use sqrt or transcendental functions)", runner->approximate);
