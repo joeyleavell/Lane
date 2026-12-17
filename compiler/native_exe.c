@@ -29,6 +29,7 @@ static bool native_runtime_has(Str name) {
 typedef struct CoffReloc {
     u32 at;
     u32 sym;
+    u16 type;   // 0: IMAGE_REL_AMD64_ADDR64; else the COFF type (3: ADDR32NB)
 } CoffReloc;
 
 typedef struct CoffBuf {
@@ -114,7 +115,7 @@ static bool coff_write(const char *path, CoffSection *secs, u32 nsec, CoffSymbol
         for (u32 r = 0; r < secs[i].reloc_count; r++) {
             cb_u32(&b, secs[i].relocs[r].at);
             cb_u32(&b, secs[i].relocs[r].sym);
-            cb_u16(&b, 1);           // IMAGE_REL_AMD64_ADDR64
+            cb_u16(&b, secs[i].relocs[r].type ? secs[i].relocs[r].type : 1);   // default IMAGE_REL_AMD64_ADDR64
         }
     }
     for (u32 i = 0; i < nsym; i++) {
@@ -177,7 +178,7 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
         i64 addend;
         if (!native_translate_ptr(G, I, p, &sym, &addend) || *nrel == cap) return false;
         memcpy(bytes + off, &addend, 8);
-        relocs[(*nrel)++] = (CoffReloc){ globals_base + off, sym };
+        relocs[(*nrel)++] = (CoffReloc){ globals_base + off, sym, 0 };
         return true;
     }
     case TY_STRUCT: case TY_RESOURCES: {
@@ -312,8 +313,27 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     }
     if (G->failed) { free(data); return false; }
 
-    // Symbols: the backend's (data blocks and called functions), then lane_main.
-    u32 nsym = G->sym_count + 1;
+    // Unwind data: .xdata holds each function's UNWIND_INFO, .pdata its
+    // RUNTIME_FUNCTION (start, end, info), relative to the image (ADDR32NB).
+    u32 xdata_size = ng_unwind(G, NULL, NULL);
+    u8 *xdata = arena_array(c->arena, u8, xdata_size + 4);
+    u32 *unwind_at = arena_array(c->arena, u32, G->func_count + 1);
+    ng_unwind(G, xdata, unwind_at);
+    u32 *pdata = arena_array(c->arena, u32, 3 * G->func_count + 1);
+    CoffReloc *prel = arena_array(c->arena, CoffReloc, 3 * G->func_count + 1);
+    u32 sym_text = G->sym_count + 1, sym_xdata = G->sym_count + 2;
+    for (u32 i = 0; i < G->func_count; i++) {
+        pdata[3 * i] = G->funcs[i].start;
+        pdata[3 * i + 1] = G->funcs[i].end;
+        pdata[3 * i + 2] = unwind_at[i];
+        prel[3 * i] = (CoffReloc){ 12 * i, sym_text, 3 };
+        prel[3 * i + 1] = (CoffReloc){ 12 * i + 4, sym_text, 3 };
+        prel[3 * i + 2] = (CoffReloc){ 12 * i + 8, sym_xdata, 3 };
+    }
+
+    // Symbols: the backend's (data blocks and called functions), then
+    // lane_main and the section starts the unwind data refers to.
+    u32 nsym = G->sym_count + 3;
     CoffSymbol *syms = arena_array(c->arena, CoffSymbol, nsym);
     for (u32 i = 0; i < G->sym_count; i++) {
         const char *n = G->syms[i].name;
@@ -323,15 +343,19 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
         else syms[i] = (CoffSymbol){ n, 0, 0, 1, 1 };
     }
     syms[G->sym_count] = (CoffSymbol){ "lane_main", G->x.labels[entry], 1, 1, 1 };
+    syms[sym_text] = (CoffSymbol){ "__lane_text", 0, 1, 0, 0 };
+    syms[sym_xdata] = (CoffSymbol){ "__lane_xdata", 0, 4, 0, 0 };
 
     CoffReloc *trel = arena_array(c->arena, CoffReloc, G->x.reloc_count + 1);
-    for (u32 i = 0; i < G->x.reloc_count; i++) trel[i] = (CoffReloc){ G->x.relocs[i].at, G->x.relocs[i].sym };
-    CoffSection secs[3] = {
+    for (u32 i = 0; i < G->x.reloc_count; i++) trel[i] = (CoffReloc){ G->x.relocs[i].at, G->x.relocs[i].sym, 0 };
+    CoffSection secs[5] = {
         { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60500020u, 0, 0 },    // code, execute, read, align 16
         { ".data", data, data_total, drel, ndrel, 0xC0500040u, 0, 0 },                // data, read, write, align 16
         { ".rdata", (const u8 *)G->strings, G->strings_n, NULL, 0, 0x40500040u, 0, 0 },   // data, read, align 16
+        { ".xdata", xdata, xdata_size, NULL, 0, 0x40300040u, 0, 0 },                     // data, read, align 4
+        { ".pdata", (const u8 *)pdata, 12 * G->func_count, prel, 3 * G->func_count, 0x40300040u, 0, 0 },
     };
-    bool ok = coff_write(obj_path, secs, 3, syms, nsym);
+    bool ok = coff_write(obj_path, secs, 5, syms, nsym);
     free(data);
     if (!ok) diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", obj_path);
     return ok;

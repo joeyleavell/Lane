@@ -130,6 +130,18 @@ For tests:
   address: lowering marks an index linear only when every active lane's
   address is lane 0's plus `k` elements, and lanes that are off are not
   touched. An `elem_addr` only such accesses use is not generated.
+- Other varying loads of one 4- or 8-byte leaf are two AVX2 gathers
+  (`vpgatherqd`/`vpgatherqq` on the eight 64-bit lane addresses); lanes that
+  are off are not read. Stores through varying addresses go lane by lane
+  (AVX2 has no scatter) in lane order, so the highest lane's write wins, as
+  in the interpreter, with the values from one vector spill. Varying
+  `elem_addr` and `field_addr` are 64-bit vector arithmetic (a shift for a
+  power-of-two element size, `vpmuludq` for an unsigned 32-bit index).
+- Every generated function has Windows x64 unwind data (`UNWIND_INFO`: the
+  pushed rbp, the frame, the saved GPRs and xmm registers). The JIT registers
+  it with `RtlAddFunctionTable`; executables carry it in `.xdata`/`.pdata`.
+  So a fault in native code unwinds to the dispatch's handler (`lane test
+  --native` reports "native code crashed") or reaches the runtime's report.
 - A bounds check of a varying 32-bit index against a uniform length is one
   vector compare; only a failure (or a length of 2^31 or more) runs the
   per-lane code, which reports the lane.

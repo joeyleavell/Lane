@@ -96,7 +96,16 @@ typedef struct NGen {
     u32       used_ymm;      // bit per ymm register allocation assigned (8-15)
     u32       entry_fi;      // the function C code calls, besides kernels (main), or UINT32_MAX
     u8       *elided;        // per value: an elem_addr only contiguous vector accesses use (not generated)
+    struct NFunc *funcs;     // every generated function, for unwind data
+    u32       func_count, func_cap;
 } NGen;
+
+// A generated function's layout, for its Windows x64 unwind data.
+typedef struct NFunc {
+    u32 start, prolog_end, end;   // code offsets
+    u32 frame, save_area;
+    u32 gprs, xmms;               // registers saved: bits by number
+} NFunc;
 
 // The data blocks of an object file.
 static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals", NSYM_STRINGS[] = "__lane_strings";
@@ -922,6 +931,110 @@ static bool vec_convert_int(NGen *G, IrValue v, IrInst *in) {
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Varying addresses, gathers and scatters
+
+static void lane_bits(NGen *G, IrValue a, IrValue mask);
+
+// elem_addr / field_addr with a varying result: qword arithmetic, two halves.
+static bool vec_addr(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (!in->varying) return false;
+    if (in->op == IR_FIELD_ADDR) {
+        ld_yq(G, 0, 1, in->a, 0);
+        x_mov_imm64(x, RAX, in->imm);
+        x_vmovq_xr(x, 2, RAX);
+        x_vpbroadcastq_rr(x, 2, 2);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xD4, 0, 0, 2);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xD4, 1, 1, 2);
+        st_yq(G, v, 0, 0, 1);
+        return true;
+    }
+    u64 es = type_size(G->c, type_get(G->t, in->type)->elem);
+    int shift = -1;
+    for (int s = 0; s < 40; s++) if (es == 1ull << s) shift = s;
+    NLeaves *il = leaves(G, vt_(G, in->b));
+    if (!il->ok || il->n != 1 || il->l[0].kind != LF_INT) return false;
+    NLeaf *l = &il->l[0];
+    // The interpreter: base + (index, sign-extended if signed) * size, wrapping.
+    if (shift < 0 && (l->size == 8 || l->sg || es > 0xFFFFFFFFull)) return false;
+    if (l->size == 4) {
+        ld_y(G, 2, in->b, 0);
+        x_vextracti128(x, 3, 2, 1);
+        if (l->sg) { x_vpmovsxdq(x, 0, 2); x_vpmovsxdq(x, 1, 3); }
+        else { x_vpmovzxdq(x, 0, 2); x_vpmovzxdq(x, 1, 3); }
+    } else {
+        ld_yq(G, 0, 1, in->b, 0);
+    }
+    if (shift > 0) { x_vpsllq_imm(x, 0, (u8)shift); x_vpsllq_imm(x, 1, (u8)shift); }
+    else if (shift < 0) {   // unsigned 32-bit index: 32 x 32 -> 64-bit products are exact
+        y_const(G, 2, (u32)es);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xF4, 0, 0, 2);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xF4, 1, 1, 2);
+    }
+    ld_yq(G, 2, 3, in->a, 0);
+    x_vop_rrr(x, VEX_0F, VEX_66, 0xD4, 0, 0, 2);
+    x_vop_rrr(x, VEX_0F, VEX_66, 0xD4, 1, 1, 3);
+    st_yq(G, v, 0, 0, 1);
+    return true;
+}
+
+// A value one 4- or 8-byte leaf wide, laid out in memory as in its slot.
+static bool one_plain_leaf(NGen *G, TypeId t) {
+    NLeaves *ls = leaves(G, t);
+    if (!ls->ok || ls->n != 1) return false;
+    NLeaf *l = &ls->l[0];
+    return l->kind != LF_BOOL && l->mem_size == l->size && type_size(G->c, t) == l->size;
+}
+
+// A varying load through varying addresses: two AVX2 gathers. Lanes that are
+// off are not read.
+static void gen_gather(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    u32 size = L_(G, v, 0)->size;
+    if (in->c) ld_y(G, 1, in->c, 0); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1);
+    ld_yq(G, 2, 3, in->a, 0);                 // the addresses of lanes 0-3 and 4-7
+    x_vextracti128(x, 5, 1, 1);               // the mask of lanes 4-7
+    if (size == 4) {
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 0);
+        x_vgatherq(x, false, 0, 1, 2);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 4, 4, 4);
+        x_vgatherq(x, false, 4, 5, 3);
+        x_vinserti128(x, 0, 0, 4, 1);
+        st_y(G, v, 0, 0);
+        return;
+    }
+    x_vpmovsxdq(x, 4, 1);
+    x_vpmovsxdq(x, 5, 5);
+    x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 0);
+    x_vgatherq(x, true, 0, 4, 2);
+    x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 1, 1, 1);
+    x_vgatherq(x, true, 1, 5, 3);
+    st_yq(G, v, 0, 0, 1);
+}
+
+// A store through varying addresses: AVX2 has no scatter, so lane by lane in
+// order (the highest lane's write wins, as in the interpreter), skipping
+// lanes that are off, with the values from one vector spill.
+static void gen_scatter(NGen *G, IrInst *in) {
+    X86 *x = &G->x;
+    u32 size = L_(G, in->b, 0)->size;
+    lane_bits(G, 0, in->c);
+    x_mov_rr(x, R8, RAX);
+    if (size == 4) { ld_y(G, 0, in->b, 0); x_vmovdqu_store(x, xm(RSP, F_SCRATCH), 0); }
+    else { ld_yq(G, 0, 1, in->b, 0); x_vmovdqu_store(x, xm(RSP, F_SCRATCH), 0); x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), 1); }
+    // Unrolled: a test of the lane's mask bit (predictable when every lane is on).
+    for (u32 k = 0; k < NL; k++) {
+        u32 skip = x_label(x);
+        x_bt_imm(x, R8, (u8)k);
+        x_jcc(x, CC_AE, skip);   // carry clear: the lane is off
+        x_mov_load64(x, R10, S(G, in->a, 0, k));
+        if (size == 4) { x_mov_load32(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k))); x_mov_store32(x, xm(R10, 0), RAX); }
+        else { x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + (i32)(8 * k))); x_mov_store64(x, xm(R10, 0), RAX); }
+        x_place(x, skip);
+    }
 }
 
 // ---------------------------------------------------------------------------

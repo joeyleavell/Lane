@@ -151,6 +151,15 @@ static void x_mov_store16(X86 *x, XMem m, int r) { x_op_mem(x, false, 0x89, r, m
 static void x_mov_rr(X86 *x, int dst, int src) { x_op_reg(x, true, 0x89, src, dst, 0); }
 static void x_lea(X86 *x, int r, XMem m) { x_op_mem(x, true, 0x8D, r, m, 0); }
 
+// bt r64, imm8: the bit into CF.
+static void x_bt_imm(X86 *x, int r, u8 bit) {
+    x_rex(x, true, 0, -1, r, false);
+    x_byte(x, 0x0F);
+    x_byte(x, 0xBA);
+    x_modrm_reg(x, 4, r);
+    x_byte(x, bit);
+}
+
 // lea r, [rip + label]
 static void x_lea_label(X86 *x, int r, u32 label) {
     x_rex(x, true, r, -1, 0, false);
@@ -362,6 +371,17 @@ static void x_vmovq_xr(X86 *x, int xr, int r) { x_vex(x, VEX_0F, VEX_66, true, f
 static void x_vmovd_rx(X86 *x, int r, int xr) { x_vex(x, VEX_0F, VEX_66, false, false, xr, 0, -1, r); x_byte(x, 0x7E); x_modrm_reg(x, xr, r); }
 static void x_vpbroadcastq_rr(X86 *x, int y, int xr) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x59, y, 0, xr); }
 static void x_vpbroadcastq(X86 *x, int y, XMem m) { x_vop_rrm(x, VEX_0F38, VEX_66, 0x59, y, 0, m); }
+// vpgatherqd xmm dst, [ymm idx * 1], xmm mask (q = vpgatherqq: ymm dst and mask).
+// The indices are absolute addresses: a VSIB operand with no base, disp32 0.
+static void x_vgatherq(X86 *x, bool q, int dst, int mask, int idx) {
+    x_vex(x, VEX_0F38, VEX_66, q, true, dst, mask, idx, 0);
+    x_byte(x, 0x91);
+    x_byte(x, (u8)(0x00 | (dst & 7) << 3 | 4));
+    x_byte(x, (u8)(0 << 6 | (idx & 7) << 3 | 5));
+    x_u32(x, 0);
+}
+static void x_vinserti128(X86 *x, int dst, int a, int b, u8 imm) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x38, dst, a, b); x_byte(x, imm); }
+static void x_vpsllq_imm(X86 *x, int y, u8 imm) { x_vex(x, VEX_0F, VEX_66, false, true, 6, y, -1, y); x_byte(x, 0x73); x_modrm_reg(x, 6, y); x_byte(x, imm); }
 static void x_vzeroupper(X86 *x) { x_byte(x, 0xC5); x_byte(x, 0xF8); x_byte(x, 0x77); }
 // vmovdqu xmm (VEX.128): no legacy SSE next to 256-bit code.
 static void x_movdqu_load128(X86 *x, int xr, XMem m) { x_vex(x, VEX_0F, VEX_F3, false, false, xr, 0, m.index, m.base); x_byte(x, 0x6F); x_modrm_mem(x, xr, m); }

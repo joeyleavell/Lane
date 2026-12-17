@@ -537,6 +537,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     case IR_ELEM_ADDR: case IR_FIELD_ADDR: {
         if (G->elided[v]) return;   // its contiguous loads and stores compute lane 0's address themselves
+        if (vec_addr(G, v, in)) return;
         u64 es = in->op == IR_ELEM_ADDR ? type_size(G->c, type_get(G->t, in->type)->elem) : 0;
         for (u32 k = 0; k < nl; k++) {
             ld_int(G, R10, in->a, 0, vy(G, in->a) ? k : 0);
@@ -554,6 +555,8 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     }
     case IR_LOAD: case IR_STORE: {
         if (contig_vec_ok(G, in)) { gen_contiguous(G, v, in); return; }
+        if (in->op == IR_LOAD && in->varying && vy(G, in->a) && one_plain_leaf(G, in->type)) { gen_gather(G, v, in); return; }
+        if (in->op == IR_STORE && vy(G, in->a) && one_plain_leaf(G, vt_(G, in->b))) { gen_scatter(G, in); return; }
         bool load = in->op == IR_LOAD;
         IrValue val = load ? v : in->b;
         bool per_lane = vy(G, in->a) || (!load && vy(G, in->b)) || (load && in->varying);
@@ -1313,6 +1316,7 @@ static void ng_body(NGen *G, u32 fi) {
     X86 *x = &G->x;
     bool entry = f->kind == FK_KERNEL || fi == G->entry_fi;   // called from C
     x_place(x, native_fn_label(G, fi));
+    u32 fn_start = x->n;
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
     // Windows commits the stack a page at a time, behind a guard page: a
@@ -1329,6 +1333,7 @@ static void ng_body(NGen *G, u32 fi) {
     } else {
         x_alu_imm(x, ALU_SUB, RSP, (i32)G->frame);
     }
+    u32 prolog_end = x->n;
     x_mov_store64(x, xm(RSP, F_ARGS), RCX);
     x_mov_store64(x, xm(RSP, F_RET), RDX);
     x_mov_store64(x, xm(RSP, F_CTX), R8);
@@ -1397,6 +1402,61 @@ static void ng_body(NGen *G, u32 fi) {
     x_mov_rr(x, RSP, RBP);
     x_pop(x, RBP);
     x_ret(x);
+    if (G->regs_on) {   // the code that is kept: record it for its unwind data
+        if (G->func_count == G->func_cap) {
+            u32 cap = G->func_cap ? G->func_cap * 2 : 64;
+            NFunc *nf = arena_array(G->arena, NFunc, cap);
+            if (G->func_count) memcpy(nf, G->funcs, sizeof(NFunc) * G->func_count);
+            G->funcs = nf;
+            G->func_cap = cap;
+        }
+        u32 xmms = 0;
+        if (entry) for (int r = 6; r < 16; r++) if (G->used_ymm >> r & 1) xmms |= 1u << r;
+        G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms };
+    }
+}
+
+// Windows x64 unwind data (UNWIND_INFO) for every generated function into
+// `out` (4-byte aligned; NULL: only the size). unwind_at[i] receives the
+// offset of function i's info. The prologue is push rbp; mov rbp, rsp; sub
+// rsp, frame; then the callee-saved registers are stored at fixed offsets
+// from rsp, which does not move in the body: so no frame register is
+// described, and the saves count as part of the prologue.
+static u32 ng_unwind(NGen *G, u8 *out, u32 *unwind_at) {
+    u32 n = 0;
+    for (u32 i = 0; i < G->func_count; i++) {
+        NFunc *f = &G->funcs[i];
+        u16 codes[64];
+        u32 nc = 0;
+        u8 end = (u8)(f->prolog_end - f->start);
+        #define UW(off, op, info) ((u16)((off) | ((op) | (info) << 4) << 8))
+        for (int r = 15; r >= 6; r--) {
+            if (!(f->xmms >> r & 1)) continue;
+            codes[nc++] = UW(end, 8, r);   // UWOP_SAVE_XMM128, offset / 16
+            codes[nc++] = (u16)((f->save_area + 64 + 16 * (r - 6)) / 16);
+        }
+        for (int i2 = ARRAY_COUNT(ng_gprs) - 1; i2 >= 0; i2--) {
+            if (!(f->gprs >> ng_gprs[i2] & 1)) continue;
+            codes[nc++] = UW(end, 4, ng_gprs[i2]);   // UWOP_SAVE_NONVOL, offset / 8
+            codes[nc++] = (u16)((f->save_area + 8 * (u32)i2) / 8);
+        }
+        if (f->frame / 8 < 0x10000) { codes[nc++] = UW(end, 1, 0); codes[nc++] = (u16)(f->frame / 8); }   // UWOP_ALLOC_LARGE
+        else { codes[nc++] = UW(end, 1, 1); codes[nc++] = (u16)f->frame; codes[nc++] = (u16)(f->frame >> 16); }
+        codes[nc++] = UW(1, 0, RBP);   // UWOP_PUSH_NONVOL rbp, after the 1-byte push
+        #undef UW
+        u32 size = 4 + 2 * ((nc + 1) & ~1u);
+        if (out) {
+            unwind_at[i] = n;
+            out[n] = 1;                // version 1, no flags
+            out[n + 1] = end;          // size of the prologue
+            out[n + 2] = (u8)nc;
+            out[n + 3] = 0;            // no frame register
+            memset(out + n + 4, 0, size - 4);
+            memcpy(out + n + 4, codes, 2 * nc);
+        }
+        n += size;
+    }
+    return n;
 }
 
 static void ng_function(NGen *G, u32 fi) {
@@ -1510,11 +1570,26 @@ static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel 
     }
     if (G->failed) return false;
     if (!x_finish(&G->x)) { diag_emit(c->diags, DIAG_ERROR, 701, 0, 0, 0, "internal: a native label was never placed"); return false; }
-    u8 *code = VirtualAlloc(NULL, G->x.n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    // Code, then unwind data and the function table (offsets from the code's
+    // base), so a fault in native code unwinds to the dispatch's handler.
+    u32 xdata_at = (G->x.n + 7) & ~7u;
+    u32 xdata_size = ng_unwind(G, NULL, NULL);
+    u32 pdata_at = (xdata_at + xdata_size + 7) & ~7u;
+    u32 total = pdata_at + G->func_count * (u32)sizeof(RUNTIME_FUNCTION);
+    u8 *code = VirtualAlloc(NULL, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     memcpy(code, G->x.code, G->x.n);
+    u32 *unwind_at = arena_array(c->arena, u32, G->func_count + 1);
+    ng_unwind(G, code + xdata_at, unwind_at);
+    RUNTIME_FUNCTION *rf = (RUNTIME_FUNCTION *)(code + pdata_at);
+    for (u32 i = 0; i < G->func_count; i++) {
+        rf[i].BeginAddress = G->funcs[i].start;
+        rf[i].EndAddress = G->funcs[i].end;
+        rf[i].UnwindData = xdata_at + unwind_at[i];
+    }
     DWORD old;
-    VirtualProtect(code, G->x.n, PAGE_EXECUTE_READ, &old);
+    VirtualProtect(code, total, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), code, G->x.n);
+    RtlAddFunctionTable(rf, G->func_count, (DWORD64)(uintptr_t)code);
     out->code = code;
     out->code_size = G->x.n;
     out->fn = (NativeFn)(void *)(code + G->x.labels[entry]);

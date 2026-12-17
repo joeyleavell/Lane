@@ -68,7 +68,9 @@ Milestones are ordered so that each one produces something that runs.
       and AVX2 paths for f32 math, conversions and mask queries: a Mandelbrot loop runs 5.7x faster than with slots only
 - [x] Contiguous loads and stores as masked vector moves, vector bounds checks, VEX-only encoding, runtime gang
       setup with 32-byte stores: a single-threaded axpy over 4M elements went from 75 ms to 7 ms per dispatch
-- Gathers and scatters (`vpgatherdd`); loads of 1- and 2-byte elements and bools; uniform floats in xmm registers
+- [x] Gathers (`vpgatherqd`/`vpgatherqq`), scatters lane by lane from a vector spill, varying address arithmetic
+      in vectors; unwind data for every native function (JIT and executables), so faults are reported
+- Loads of 1- and 2-byte elements and bools; gathers of multi-leaf values; uniform floats in xmm registers
 - Multiple ISAs per binary with CPUID patching at load
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 

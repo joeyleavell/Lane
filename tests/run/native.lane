@@ -117,3 +117,63 @@ test "module variables and constants in kernels" {
     expect(xs[2] == 6.0 + 1e-310 && xs[5] == 15.0 - 1.25 && ys[1].z == 4.0);
     expect(dispatches == 2);   // grid 70 is two workgroups of 64
 }
+
+// Gathers and scatters: 4- and 8-byte elements through a permutation, masked
+// and conflicting scatters, struct elements of a size that is not a power of
+// two, and fields through varying pointers.
+
+struct Item {
+    weight: f32,
+    id:     u32,
+    big:    u64,
+    val:    f64,
+    pad:    [3]u8,
+}
+
+spmd fn weight_of(p: varying *const Item) -> varying f32 { return p.weight + f32(p.id); }
+
+kernel permute(perm: []const u32, src: []const u32, fs: []const f32, wide: []const u64, dbl: []const f64,
+               items: []const Item, out: []u32, fout: []f32, wout: []u64, dout: []f64, last: []u32, picked: []f32)
+    grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(perm)) {
+        let j = perm[i];
+        out[i] = gather(src, j) * 3 + gather(src, bitcast(i32, j));
+        fout[i] = gather(fs, j) * 2.0;
+        dout[i] = gather(dbl, j) + 0.5;
+        scatter(wout, j, gather(wide, j) ^ (u64(i) << 33));
+        if (i % 3 != 0) { scatter(last, i % 7, i); }        // conflicts: the highest lane's write wins here
+        let it = gather(items, j);
+        picked[i] = it.weight + f32(it.id) + f32(it.big % 1000) + f32(it.val);
+        picked[i] += weight_of(select(j % 2 == 0, &items[1], &items[2]));   // a varying pointer
+    }
+}
+
+test "gathers and scatters" {
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let n: u32 = 203;
+    let perm = mem.alloc(&arena, u32, n);
+    let src = mem.alloc(&arena, u32, n);
+    let fs = mem.alloc(&arena, f32, n);
+    let wide = mem.alloc(&arena, u64, n);
+    let dbl = mem.alloc(&arena, f64, n);
+    let items = mem.alloc(&arena, Item, n);
+    let out = mem.alloc(&arena, u32, n);
+    let fout = mem.alloc(&arena, f32, n);
+    let wout = mem.alloc(&arena, u64, n);
+    let dout = mem.alloc(&arena, f64, n);
+    let last = mem.alloc(&arena, u32, 7);
+    let picked = mem.alloc(&arena, f32, n);
+    for (i in 0..n) {
+        perm[i] = (i * 37 + 11) % n;   // a permutation: 37 and 203 are coprime
+        src[i] = mix(i);
+        fs[i] = f32(mix(i + 1) % 1000) * 0.25;
+        wide[i] = u64(mix(i + 2)) << 20;
+        dbl[i] = f64(mix(i + 3)) * 1e-3;
+        items[i] = Item{ weight = f32(i) * 0.5, id = i * 3, big = u64(mix(i)) * 977, val = f64(i) / 7.0, pad = [1, 2, 3] };
+    }
+    cpu.dispatch(&pool, permute, n, perm, src, fs, wide, dbl, items, out, fout, wout, dout, last, picked);
+    expect(out[0] == src[11] * 4);
+}
