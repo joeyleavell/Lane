@@ -698,6 +698,21 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         memset(a, 0, sizeof *a);
         return;
     }
+    // std.io: the same output an executable gives (runtime/cpu/lane_cpu.c).
+    if (str_eq(s->name, STR("lane_print")) && n == 1) {
+        u64 sl[2];
+        memcpy(sl, lane_ptr(vref(fr, args[0]), 0), 16);
+        if (sl[1]) fwrite((const void *)(uintptr_t)sl[0], 1, (size_t)sl[1], stdout);
+        return;
+    }
+    if ((str_eq(s->name, STR("lane_print_i64")) || str_eq(s->name, STR("lane_print_u64")) || str_eq(s->name, STR("lane_print_f64"))) && n == 1) {
+        u64 v;
+        memcpy(&v, lane_ptr(vref(fr, args[0]), 0), 8);
+        if (s->name.ptr[11] == 'i') printf("%lld", (long long)v);
+        else if (s->name.ptr[11] == 'u') printf("%llu", (unsigned long long)v);
+        else { double d; memcpy(&d, &v, 8); printf("%.9g", d); }
+        return;
+    }
     if (str_eq(s->name, STR("lane_pool_create")) && n == 2) {
         memset(out, 0, tsize(I, in->type));   // the interpreter runs dispatches on the calling thread
         return;

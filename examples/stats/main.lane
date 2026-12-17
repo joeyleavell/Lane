@@ -1,0 +1,106 @@
+// Kernels over arena buffers, dispatched from main. `lane build` compiles
+// main, the kernels and the functions they call to AVX2 code and links an
+// executable; `lane run .` runs the same main in the interpreter. Both
+// print exactly the same.
+
+import std.mem;
+import std.cpu;
+import std.io;
+
+const N: u32 = 1 << 18;
+const GROUP: u32 = 256;
+
+spmd fn hash(i: varying u32) -> varying u32 {
+    var h = i * 0x9E3779B1 + 0x7F4A7C15;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    h = (h ^ (h >> 13)) * 0xC2B2AE3D;
+    return h ^ (h >> 16);
+}
+
+// Values in [0, 1).
+kernel generate(xs: []f32, seed: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(xs)) {
+        xs[i] = f32(hash(i ^ seed) >> 8) / 16777216.0;
+    }
+}
+
+// Per workgroup of 256: the sum (in f64) and how many values are above 0.5.
+// Each gang reduces its lanes; gang 0 adds the gangs' results from
+// group_shared memory after the barrier.
+kernel block_stats(xs: []const f32, sums: []f64, above: []u32) grid(1) group(256) {
+    group_shared var partial: [64]f64;
+    group_shared var counts: [64]u32;
+    let i = global_id.x;
+    var v: f32 = 0.0;
+    if (i < len(xs)) { v = xs[i]; }
+    let s = reduce_add(f64(v));
+    let c = reduce_add(u32(u1(v > 0.5)));
+    if (lane_id == 0) {
+        partial[subgroup_id] = s;
+        counts[subgroup_id] = c;
+    }
+    group_barrier();
+    if (subgroup_id == 0) {
+        var acc: f64 = 0.0;
+        var n: u32 = 0;
+        for (j in 0..GROUP / lane_count) {
+            acc += partial[j];
+            n += counts[j];
+        }
+        if (lane_id == 0) {
+            sums[group_id.x] = acc;
+            above[group_id.x] = n;
+        }
+    }
+}
+
+// A transform with float math: each value through sqrt, sin and exp.
+kernel shape(xs: []f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(xs)) {
+        let x = xs[i];
+        xs[i] = sqrt(x) * sin(x * 6.2831853) + exp(-x);
+    }
+}
+
+fn print_line(label: []const u8, v: f64) {
+    io.print(label);
+    io.print_float(v);
+    io.print("\n");
+}
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let xs = mem.alloc(&arena, f32, N);
+    let blocks = N / GROUP;
+    let sums = mem.alloc(&arena, f64, blocks);
+    let above = mem.alloc(&arena, u32, blocks);
+
+    cpu.dispatch(&pool, generate, N, xs, 12345);
+    cpu.dispatch(&pool, block_stats, N, xs, sums, above);
+    var total: f64 = 0.0;
+    var count: u64 = 0;
+    for (b in 0..blocks) {
+        total += sums[b];
+        count += u64(above[b]);
+    }
+    io.print("values:    ");
+    io.print_uint(u64(N));
+    io.print("\n");
+    print_line("mean:      ", total / f64(N));
+    io.print("above 0.5: ");
+    io.print_uint(count);
+    io.print("\n");
+
+    cpu.dispatch(&pool, shape, N, xs);
+    cpu.dispatch(&pool, block_stats, N, xs, sums, above);
+    var shaped: f64 = 0.0;
+    for (b in 0..blocks) { shaped += sums[b]; }
+    print_line("shaped:    ", shaped / f64(N));
+
+    if (abs(total / f64(N) - 0.5) > 0.01) { return 1; }
+    return 0;
+}

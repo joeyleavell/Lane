@@ -1,0 +1,14 @@
+// std.io: printing to standard output.
+//
+// Text is written as given: no formatting language. Numbers print in
+// decimal; floats with up to 9 significant digits.
+
+extern "C" fn lane_print(s: []const u8);
+extern "C" fn lane_print_i64(v: i64);
+extern "C" fn lane_print_u64(v: u64);
+extern "C" fn lane_print_f64(v: f64);
+
+pub fn print(s: []const u8) { lane_print(s); }
+pub fn print_int(v: i64) { lane_print_i64(v); }
+pub fn print_uint(v: u64) { lane_print_u64(v); }
+pub fn print_float(v: f64) { lane_print_f64(v); }

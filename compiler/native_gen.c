@@ -40,6 +40,73 @@ static bool computes_f64(NGen *G, IrInst *in) {
 }
 
 static void ng_inst_body(NGen *G, IrValue v, IrInst *in);
+static u32 native_fn_label(NGen *G, u32 fi);
+
+// Whether a type is passed in a register by the Windows x64 ABI: 1, 2, 4 or 8 bytes.
+static bool win64_in_reg(NGen *G, TypeId t) {
+    u64 s = type_size(G->c, t);
+    return s == 1 || s == 2 || s == 4 || s == 8;
+}
+
+static bool is_float_scalar(NGen *G, TypeId t) { return type_kind(G->t, t) == TY_FLOAT; }
+
+// An extern "C" call with the Windows x64 calling convention: values of 1,
+// 2, 4 or 8 bytes in registers (floats in xmm), larger ones by pointer to a
+// copy; a large result through a hidden first argument.
+static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    IrFunc *f = G->f;
+    Symbol *s = G->c->syms[in->imm];
+    u32 *items = ir_list_items(f, in->list);
+    u32 n = ir_list_count(f, in->list);
+    if (!G->obj) { ng_fail(G, in->node, "extern function '%.*s' in a kernel", (int)s->name.len, s->name.ptr); return; }
+    if (in->varying) { ng_fail(G, in->node, "extern calls with varying values"); return; }
+    for (u32 i = 0; i < n; i++) if (vy(G, items[i])) { ng_fail(G, in->node, "extern calls with varying values"); return; }
+    bool has_ret = in->type && in->type != G->t->t_void;
+    bool big_ret = has_ret && !is_float_scalar(G, in->type) && !win64_in_reg(G, in->type);
+    if (n + big_ret > 4) { ng_fail(G, in->node, "extern functions with more than 4 parameters"); return; }
+    // Copies in memory layout: register-sized values at scratch + 16*i, larger
+    // ones after them; the result at scratch + 256.
+    enum { RET = F_SCRATCH + 256 };
+    u32 big_off = F_SCRATCH + 64;
+    i32 at[4];
+    for (u32 i = 0; i < n; i++) {
+        TypeId t = vt_(G, items[i]);
+        if (is_float_scalar(G, t)) { at[i] = 0; continue; }
+        u64 size = type_size(G->c, t);
+        if (win64_in_reg(G, t)) at[i] = F_SCRATCH + (i32)(16 * i);
+        else {
+            if (big_off + size > F_SCRATCH + 256) { ng_fail(G, in->node, "extern arguments this large"); return; }
+            at[i] = (i32)big_off;
+            big_off += (u32)((size + 15) & ~15ull);
+        }
+        x_alu_rr(x, ALU_XOR, RAX, RAX);
+        x_mov_store64(x, xm(RSP, at[i]), RAX);
+        lane_to_mem(G, items[i], 0, RSP, at[i]);
+    }
+    static const int gpr[4] = { RCX, RDX, R8, R9 };
+    if (big_ret) x_lea(x, RCX, xm(RSP, RET));
+    for (u32 i = 0; i < n; i++) {
+        u32 pos = i + big_ret;
+        TypeId t = vt_(G, items[i]);
+        if (is_float_scalar(G, t)) ld_f(G, (int)pos, items[i], 0, 0);
+        else if (win64_in_reg(G, t)) x_mov_load64(x, gpr[pos], xm(RSP, at[i]));
+        else x_lea(x, gpr[pos], xm(RSP, at[i]));
+    }
+    char *name = arena_array(G->arena, char, (u64)s->name.len + 1);
+    memcpy(name, s->name.ptr, (size_t)s->name.len);
+    ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
+    x_call_reg(x, RAX);
+    if (G->extern_count < ARRAY_COUNT(G->externs)) {
+        bool seen = false;
+        for (u32 i = 0; i < G->extern_count; i++) seen |= G->externs[i] == in->imm;
+        if (!seen) G->externs[G->extern_count++] = in->imm;
+    }
+    if (!has_ret) return;
+    if (is_float_scalar(G, in->type)) { st_f(G, v, 0, 0, 0); return; }
+    if (!big_ret) x_mov_store64(x, xm(RSP, RET), RAX);
+    mem_to_lane(G, v, 0, RSP, RET);
+}
 
 static void ng_inst(NGen *G, IrValue v, IrInst *in) {
     bool f64 = computes_f64(G, in);
@@ -404,7 +471,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_mov_store64(x, S(G, v, 0, 0), RAX);
         return;
     case IR_DATA_ADDR:
-        x_mov_imm64(x, RAX, (u64)(uintptr_t)(G->m->data + in->imm));
+        ng_addr(G, RAX, ng_sym(G, NSYM_DATA, G->m->data), (i64)in->imm);
         x_mov_store64(x, S(G, v, 0, 0), RAX);
         return;
     case IR_BOUNDS:
@@ -554,7 +621,8 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
                     x_mov_rr(x, R8, RCX);   // amount (rotations)
                     x_mov_rr(x, RCX, RAX);
                     x_mov_rr(x, RDX, R8);
-                    x_mov_imm64(x, R8, kind << 8 | l->bits);
+                    x_mov_imm64(x, R8, (kind == MATH_BIT_REVERSE ? LANE_BITOP_REVERSE : kind == MATH_BYTE_SWAP ? LANE_BITOP_BYTE_SWAP
+                                        : kind == MATH_ROTL ? LANE_BITOP_ROTL : LANE_BITOP_ROTR) << 8 | l->bits);
                     call_c(G, (const void *)nh_bitop);
                     break;
                 default: ng_fail(G, node, "%s on integers", ir_math_names[kind]); return;
@@ -693,18 +761,85 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     }
     case IR_GLOBAL_ADDR:
-        // Module variables live in the interpreter's memory; the dispatch
-        // fills the kernel's table with their addresses.
         G->global_used[in->imm] = 1;
+        if (G->obj) {
+            // Executables: every module variable has a place in the globals block.
+            if (!G->global_off[in->imm]) {
+                u64 size = type_size(G->c, G->m->globals[in->imm].type);
+                G->global_off[in->imm] = G->globals_size + 1;
+                G->globals_size += (u32)((size + 15) & ~15ull);
+            }
+            ng_addr(G, RAX, ng_sym(G, NSYM_GLOBALS, NULL), G->global_off[in->imm] - 1);
+            x_mov_store64(x, S(G, v, 0, 0), RAX);
+            return;
+        }
+        // The JIT: module variables live in the interpreter's memory; the
+        // dispatch fills the kernel's table with their addresses.
         x_mov_imm64(x, RAX, (u64)(uintptr_t)&G->global_table[in->imm]);
         x_mov_load64(x, RAX, xm(RAX, 0));
         x_mov_store64(x, S(G, v, 0, 0), RAX);
         return;
-    case IR_CALL_EXTERN:  ng_fail(G, node, "extern functions"); return;
-    case IR_DISPATCH:     ng_fail(G, node, "cpu.dispatch inside native code"); return;
+    case IR_CALL_EXTERN: ng_call_extern(G, v, in); return;
+    case IR_DISPATCH: {
+        if (!G->obj) { ng_fail(G, node, "cpu.dispatch inside a kernel"); return; }
+        if (in->varying) { ng_fail(G, node, "cpu.dispatch from SPMD code"); return; }
+        IrFunc *k = G->m->fns[in->imm];
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        // The kernel's arguments in its slot layout, in the call area.
+        u32 off = 0;
+        for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
+            bool pv = k->param_varying[i];
+            copy_layout(G, k->param_types[i], RSP, (i32)(G->call_area + off), pv, RSP, (i32)G->voff[items[i + 1]], vy(G, items[i + 1]));
+            off += slot_size(G, k->param_types[i], pv);
+        }
+        // The LaneDispatch descriptor at the start of the scratch area.
+        enum { D = F_SCRATCH };
+        x_lea_label(x, RAX, native_fn_label(G, in->imm));
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, fn)), RAX);
+        x_lea(x, RAX, xm(RSP, (i32)G->call_area));
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, args)), RAX);
+        u32 count_dims = nleaves(G, items[0]);
+        for (u32 d = 0; d < 3; d++) {
+            if (d < count_dims) x_mov_load32(x, RAX, S(G, items[0], d, 0)); else x_mov_imm64(x, RAX, 1);
+            x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, count) + (i32)(4 * d)), RAX);
+            x_mov_imm64(x, RAX, k->group[d] ? k->group[d] : 1);
+            x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, group) + (i32)(4 * d)), RAX);
+        }
+        x_mov_imm64(x, RAX, k->shared_size);
+        x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, shared_size)), RAX);
+        x_mov_imm64(x, RAX, kernel_uses_barrier(k));
+        x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, barrier)), RAX);
+        x_mov_load64(x, RCX, xm(RSP, F_CTX));
+        x_lea(x, RDX, xm(RSP, D));
+        ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);
+        x_call_reg(x, RAX);
+        // A failed kernel fails the caller.
+        ctx_reg(G, R10);
+        x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
+        x_jcc(x, CC_NE, G->exit_label);
+        return;
+    }
     case IR_INTRINSIC: {
         u32 *args = ir_list_items(f, in->list);
         u16 b = (u16)in->imm;
+        if (G->obj) {
+            if (strncmp(builtin_info[b].name, "gpu.", 4) == 0 && b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) {
+                // The GPU host API: reported once, as a skipped output.
+                if (!G->gpu_host) {
+                    Unit *u = &G->c->modules[f->module]->units[f->unit];
+                    u32 tok = u->ast.token[node];
+                    diag_emit(G->c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
+                              "not built: %s is part of the std.gpu host API, which executables get with roadmap M3",
+                              builtin_info[b].name);
+                }
+                G->gpu_host = true;
+                G->failed = true;
+                return;
+            }
+            ng_fail(G, node, "%s in executables", builtin_info[b].name);
+            return;
+        }
         if (b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) { ng_fail(G, node, "%s in native code", builtin_info[b].name); return; }
         // Scratch: coordinates (24 bytes) at +0, the texel (16 bytes) at +32.
         IrValue coord = b == B_SAMPLE_LOD ? args[2] : args[1];
@@ -791,7 +926,7 @@ static void ng_function(NGen *G, u32 fi) {
     }
     for (IrValue v = 1; v < f->inst_count; v++) {
         IrInst *in = &f->insts[v];
-        if (in->op != IR_CALL) continue;
+        if (in->op != IR_CALL && in->op != IR_DISPATCH) continue;
         IrFunc *g = G->m->fns[in->imm];
         u32 s = NL * 4;
         for (u32 i = 0; i < g->param_count; i++) s += slot_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
@@ -819,7 +954,20 @@ static void ng_function(NGen *G, u32 fi) {
     x_place(x, native_fn_label(G, fi));
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
-    x_alu_imm(x, ALU_SUB, RSP, (i32)G->frame);
+    // Windows commits the stack a page at a time, behind a guard page: a
+    // frame of a page or more touches each page in order.
+    if (G->frame >= 4096) {
+        u32 probe = x_label(x);
+        x_mov_imm64(x, RAX, G->frame / 4096);
+        x_place(x, probe);
+        x_alu_imm(x, ALU_SUB, RSP, 4096);
+        x_mov_store64(x, xm(RSP, 0), RAX);
+        x_alu_imm(x, ALU_SUB, RAX, 1);
+        x_jcc(x, CC_NE, probe);
+        if (G->frame % 4096) x_alu_imm(x, ALU_SUB, RSP, (i32)(G->frame % 4096));
+    } else {
+        x_alu_imm(x, ALU_SUB, RSP, (i32)G->frame);
+    }
     x_mov_store64(x, xm(RSP, F_ARGS), RCX);
     x_mov_store64(x, xm(RSP, F_RET), RDX);
     x_mov_store64(x, xm(RSP, F_CTX), R8);
@@ -924,7 +1072,6 @@ static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel 
     out->global_table = G->global_table;
     out->globals = arena_array(c->arena, u32, m->global_count + 1);
     for (u32 g = 0; g < m->global_count; g++) if (G->global_used[g]) out->globals[out->global_count++] = g;
-    (void)nh_saved_csr;
     return true;
 }
 

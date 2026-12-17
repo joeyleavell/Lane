@@ -130,6 +130,12 @@ For tests:
   MXCSR (from the context) and back: the interpreter never flushes f64.
   Conversions between f32 and f64 stay in FTZ/DAZ mode, which flushes the f32
   side as the interpreter does.
+- Executables (`native_exe.c`): the same code generator with every absolute
+  address (helpers, constant data, module variables, failure messages) as an
+  ADDR64 relocation in a COFF object; `cpu.dispatch` calls the runtime's
+  `lane_dispatch` with a descriptor (kernel, arguments in slot layout, grid,
+  workgroup size, shared memory, barrier); extern "C" calls follow the Windows
+  x64 convention. Frames of a page or more are probed page by page.
 - Module variables and constants that are not numbers live in the
   interpreter's memory; a kernel reads their addresses from a table the
   dispatch fills, and `lane test --native` compares them like buffers.

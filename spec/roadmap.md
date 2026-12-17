@@ -57,10 +57,15 @@ Milestones are ordered so that each one produces something that runs.
       tests/run, tests/spirv and the examples pass (about 10x the interpreter's speed so far)
 - [x] f64 in native code (default MXCSR around f64 instructions; f32 keeps FTZ/DAZ), module variables and constants
 - Extern functions and `cpu.dispatch` inside native code (L0701)
-- Instruction selection: AVX2 first, then SSE4.2 and AVX-512/AVX10
-- Linear-scan register allocation, COFF `.obj` output, linked with `lld-link`
+- [x] Executables: `lane build` compiles `main` and what it reaches to a COFF `.obj`, linked by `lld-link` with
+      `runtime/cpu` (entry, arenas, `std.io`, helpers); module variables start with build-time values; failures print
+      what `lane run` prints; tests/exe and examples/stats print exactly what `lane run` prints
+- [x] CPU `dispatch` thread pool; `group_shared` and barriers with gangs as fibers
+- Textures and the GPU host API in executables; user extern libraries; extern calls with more than 4 parameters
+- Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info
+- Instruction selection: SSE4.2 and AVX-512/AVX10 after AVX2
+- Linear-scan register allocation
 - Multiple ISAs per binary with CPUID patching at load
-- CPU `dispatch` thread pool ([x] `group_shared` and barriers: gangs as fibers, one thread)
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 
 ## M5: Tooling

@@ -20,7 +20,7 @@ It is built around one execution model, SPMD (single program, multiple data). A 
 | Target | Status |
 |---|---|
 | SPIR-V (Vulkan 1.3) | kernels run on the GPU (`lane test --gpu`) |
-| Windows x86-64: AVX2 | first code generator, run in process (`lane test --native`) |
+| Windows x86-64: AVX2 | executables (`lane build`), and in process (`lane test --native`) |
 | Windows x86-64: SSE4.2, AVX-512, AVX10 | planned |
 | Other CPUs and OSes | later |
 

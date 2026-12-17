@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.11-bootstrap"
+#define LANE_VERSION "0.0.12-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -22,7 +22,8 @@ static void print_usage(void) {
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
-        "  lane build [dir]                    evaluate project.lane, check the outputs, print the build plan\n"
+        "  lane build [dir]                    build project.lane's outputs: executables (AVX2) and SPIR-V kernels\n"
+        "  lane run [dir]                      run the module's main in the interpreter\n"
         "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
 }
@@ -336,6 +337,42 @@ static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, P
     check_program(c);
     if (diags->count) diags_print(diags, false);
     return diags->error_count == 0;
+}
+
+// The IR function of `main` in the module at `module_dir` (a full path), or UINT32_MAX.
+static u32 find_main(Checker *c, IrModule *ir, const char *module_dir) {
+    for (u32 fi = 0; fi < ir->fn_count; fi++) {
+        IrFunc *f = ir->fns[fi];
+        if (f->kind != FK_FN || f->is_comptime || !str_eq(f->name, STR("main"))) continue;
+        if (_stricmp(c->modules[f->module]->key, module_dir) == 0) return fi;
+    }
+    return UINT32_MAX;
+}
+
+// lane run <dir>: runs the module's main in the interpreter; its result is the exit code.
+static int cmd_run(Arena *arena, int argc, char **argv) {
+    const char *dir = argc > 0 ? argv[0] : ".";
+    char full[1200];
+    if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);
+    size_t fl = strlen(full);
+    if (fl > 1 && (full[fl - 1] == '\\' || full[fl - 1] == '/')) full[fl - 1] = 0;
+    PathList paths = {0};
+    path_list_add(arena, &paths, full);
+    Diags diags = { .arena = arena };
+    Checker c;
+    IrModule ir;
+    if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    u32 fi = find_main(&c, &ir, full);
+    if (fi == UINT32_MAX) { fprintf(stderr, "error: no 'fn main' in %s\n", full); return 1; }
+    IrFunc *f = ir.fns[fi];
+    if (!f->built || f->broken) { fprintf(stderr, "error: main cannot run in the interpreter yet\n"); return 1; }
+    Interp *I = calloc(1, sizeof *I);
+    interp_init(I, &c, &ir, 8, false);
+    i32 ret = 0;
+    bool ok = interp_run(I, fi, (u8 *)&ret);
+    fflush(stdout);
+    if (!ok) { fprintf(stderr, "error: %s\n", I->message); return 101; }
+    return ret;
 }
 
 static int cmd_ir(Arena *arena, int argc, char **argv) {
@@ -710,7 +747,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     Checker oc;
     IrModule oir;
     if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
-    u32 written = 0, failed = 0, skipped = 0;
+    u32 written = 0, failed = 0, skipped = 0, exes = 0;
     for (u64 i = 0; i < out_count; i++) {
         const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
         TypeId kt;
@@ -718,12 +755,51 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
         Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
         Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
-        if (strcmp(kname, "spirv") != 0) { skipped++; continue; }
         char dir[1200], full[1200], out_dir[1400];
         snprintf(dir, sizeof dir, "%s\\%.*s", proj, (int)root.len, root.ptr);
         for (char *p = dir; *p; p++) if (*p == '/') *p = '\\';
         if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);
+        size_t fl = strlen(full);
+        if (fl > 1 && full[fl - 1] == '\\') full[fl - 1] = 0;
         snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
+        if (strcmp(kname, "exe") == 0) {
+            // main and everything it reaches, as AVX2 code linked with the CPU runtime.
+            // Executables are AVX2 code for now: the project must allow it.
+            bool avx2 = false;
+            for (u64 j = 0; j < tgt_count; j++) {
+                const u8 *tb = (const u8 *)(uintptr_t)tgt_ptr + type_size(&c, target_type) * j;
+                avx2 |= strcmp(enum_value_name(&c, target_type, const_from_bytes(t, c.syms, target_type, tb)), "avx2") == 0;
+            }
+            if (!avx2) {
+                fprintf(stderr, "error L%04u: output \"%.*s\": executables are AVX2 code for now; add build.avx2 to cpu_targets\n",
+                        DIAG_BAD_MANIFEST, (int)oname.len, oname.ptr);
+                failed++;
+                continue;
+            }
+            u32 fi = find_main(&oc, &oir, full);
+            if (fi == UINT32_MAX) {
+                fprintf(stderr, "error: output \"%.*s\": no 'fn main' in %s\n", (int)oname.len, oname.ptr, full);
+                failed++;
+                continue;
+            }
+            make_dirs(out_dir);
+            char obj[1600], exe[1600];
+            snprintf(obj, sizeof obj, "%s\\%.*s.obj", out_dir, (int)oname.len, oname.ptr);
+            snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
+            u64 t0 = time_now_ns();
+            bool skip = false;
+            if (native_build_obj(&oc, &oir, fi, obj, &skip) && native_link(&oc, obj, exe)) {
+                printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
+                exes++;
+            } else if (skip) {
+                printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);
+                skipped++;
+            } else {
+                failed++;
+            }
+            continue;
+        }
+        if (strcmp(kname, "spirv") != 0) { skipped++; continue; }
         make_dirs(out_dir);
         printf("%.*s -> %s\n", (int)oname.len, oname.ptr, out_dir);
         for (u32 fi = 0; fi < oir.fn_count; fi++) {
@@ -735,9 +811,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         }
     }
     if (out_diags.count) diags_print(&out_diags, false);
-    printf("%u kernel(s) written", written);
+    printf("%u kernel(s) and %u executable(s) written", written, exes);
     if (failed) printf(", %u failed", failed);
-    if (skipped) printf("; %u exe output(s) skipped: CPU code generation comes with roadmap M4", skipped);
+    if (skipped) printf(", %u output(s) skipped", skipped);
     printf("\n");
     return failed ? 1 : 0;
     #undef MANIFEST_ERROR
@@ -889,6 +965,8 @@ int main(int argc, char **argv) {
         rc = cmd_explain(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "eval") == 0) {
         rc = cmd_eval(&arena, argc - 2, argv + 2);
+    } else if (strcmp(cmd, "run") == 0) {
+        return cmd_run(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "build") == 0) {
         rc = cmd_build(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "test") == 0 && argc >= 3) {

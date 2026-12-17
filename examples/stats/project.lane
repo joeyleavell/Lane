@@ -1,0 +1,10 @@
+// A CPU program: `lane build` writes lane-out\stats\stats.exe.
+
+import std.build;
+
+pub const project = build.Project{
+    name = "stats",
+    outputs = [build.exe("stats", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

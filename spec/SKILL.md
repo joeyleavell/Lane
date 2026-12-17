@@ -199,10 +199,11 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 - `lane explain <dir> [fn]`: shows each source line's uniformity (`U`/`V`), IR op count, masking (`m`), memory patterns (contiguous, gather, scatter), and control-flow cost (predicated `if`, `any()` branch, loops that cost the slowest lane). Use it when asked about performance, and before claiming code is vectorized well. `--json` is the same data for tools.
 - `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
-- `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and writes SPIR-V for `build.spirv` outputs (`build.exe` comes later).
+- `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, writes SPIR-V for `build.spirv` outputs and an AVX2 executable for each `build.exe` output (`lane-out/<name>/<name>.exe`; needs `pub fn main() -> i32` and `build.avx2` in `cpu_targets`). Print with `std.io` (`io.print`, `io.print_int`, `io.print_uint`, `io.print_float`).
+- `lane run [dir]`: runs the module's `main` in the interpreter. The executable prints exactly the same.
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
 - `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: extern functions, `cpu.dispatch` inside a kernel (L0701).
 - `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
-- `lane build`, `lane bench` (planned).
+- `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

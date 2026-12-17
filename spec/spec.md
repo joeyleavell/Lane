@@ -554,9 +554,16 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - evaluates `project`;
   - checks the manifest: every output root is a module, output names are unique, an exe has CPU targets, and `gpu_lane_count` is a power of two from 4 to 64;
   - checks every output's module;
-  - writes each `build.spirv` output to `lane-out/<name>/` (§9.1).
+  - writes each `build.spirv` output to `lane-out/<name>/` (§9.1);
+  - compiles each `build.exe` output to `lane-out/<name>/<name>.exe`.
 
-  `build.exe` outputs come with milestone M4. Manifest errors are L05xx.
+  Manifest errors are L05xx.
+- **Executables.** A `build.exe` output's module must have `pub fn main() -> i32` (its result is the exit code). `main` and every function and kernel it reaches compile to AVX2 code (lane count 8, so `cpu_targets` must include `build.avx2`) in a COFF object file, linked by `lld-link` with the CPU runtime (`runtime/cpu`).
+  - The runtime checks for AVX2 at startup, runs `cpu.dispatch` on the pool's threads (the gangs of a workgroup that calls `group_barrier` run as fibers), and provides `std.mem` and `std.io`.
+  - A module variable starts with the value its initializer has at build time: the compiler runs the initializer in the interpreter (L0703 if it cannot, or if the value holds a pointer known only at run time).
+  - A failed bounds check, `expect` or `unreachable` prints the same message as `lane run` and exits with code 101.
+  - `lane run <dir>` runs `main` in the interpreter: an executable prints exactly what `lane run` prints, and `test.bat` checks this.
+  - Not in executables yet: textures and the `std.gpu` host API (an output that uses them is skipped with warning L0705), extern functions other than the runtime's (L0702), extern calls with more than four parameters.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
@@ -645,6 +652,10 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0601 | not supported by the SPIR-V backend yet |
   | L0602 | a kernel's workgroup x size is not a multiple of the GPU lane count |
   | L0701 | not supported by the x86 backend yet |
+  | L0702 | an extern function the CPU runtime does not provide |
+  | L0703 | a module variable's initial value cannot be computed at build time |
+  | L0704 | the object file could not be written or linked (`lld-link` missing, a link error) |
+  | L0705 | warning: an exe output was skipped because it uses the `std.gpu` host API |
   | L0501 | no `project.lane` found (`lane build`) |
   | L0502 | `project` is not a `pub const` of type `build.Project` |
   | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |

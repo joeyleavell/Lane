@@ -14,7 +14,7 @@
 // Native code runs in-process (`lane test --native`), where every dispatch is
 // checked bit for bit against the interpreter.
 
-enum { NL = 8 };   // lanes for AVX2
+enum { NL = LANE_CPU_LANES };   // lanes for AVX2
 
 enum { LF_INT, LF_FLOAT, LF_BOOL };
 
@@ -33,24 +33,18 @@ typedef struct NLeaves {
     bool   ok;
 } NLeaves;
 
-// What native code and the dispatch loop share.
-typedef struct NativeCtx {
-    u32 global_id[3][NL];
-    u32 local_id[3][NL];
-    u32 group_id[3];
-    u32 group_count[3];
-    u32 subgroup;
-    u32 failed;          // 1 bounds, 2 unreachable, 3 expect
-    u32 fail_fn, fail_node, fail_lane;
-    u64 fail_a, fail_b;
-    u8 *shared;
-    u32 csr_ftz;         // MXCSR for f32 code: FTZ and DAZ, as the interpreter flushes f32
-    u32 csr_default;     // MXCSR for f64 code: no flushing
-} NativeCtx;
+// What native code and the dispatch loop share: runtime/cpu/lane_cpu.h.
+typedef LaneCtx NativeCtx;
+typedef LaneFn NativeFn;
 
 #define CTX_OFF(field) ((i32)offsetof(NativeCtx, field))
 
-typedef void (*NativeFn)(u8 *args, u8 *ret, NativeCtx *ctx, u8 *mask);
+// A symbol native code refers to by absolute address: a C function or a data
+// block. The JIT uses `jit`; an object file gets a relocation to `name`.
+typedef struct NSym {
+    const char *name;
+    const void *jit;
+} NSym;
 
 typedef struct NGen {
     Checker  *c;
@@ -74,7 +68,20 @@ typedef struct NGen {
     u32       scratch, phi_stage, call_area;
     u8      **global_table;  // per module variable: its address, filled before each dispatch
     u8       *global_used;   // per module variable: whether this kernel reaches it
+    // Object files (lane build): absolute addresses become relocations.
+    bool      obj;
+    NSym     *syms;
+    u32       sym_count, sym_cap;
+    u32      *global_off;    // per module variable: offset in the globals block + 1
+    u32       globals_size;
+    char     *strings;       // failure messages ("file:line:col: ..."), NUL-terminated
+    u32       strings_n, strings_cap;
+    u32       externs[256], extern_count;   // extern "C" functions called
+    bool      gpu_host;      // the program uses the std.gpu host API (not in the CPU runtime yet)
 } NGen;
+
+// The data blocks of an object file.
+static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals", NSYM_STRINGS[] = "__lane_strings";
 
 enum { F_ARGS = 32, F_RET = 40, F_CTX = 48, F_MASK = 56, F_SCRATCH = 64, SCRATCH_SIZE = 512 };
 
@@ -93,6 +100,58 @@ static void ng_fail(NGen *G, u32 node, const char *fmt, ...) {
         diag_emit(G->c->diags, DIAG_ERROR, 701, 0, 0, 0, "not supported by the x86 backend yet: %s", msg);
     }
     G->failed = true;
+}
+
+static u32 ng_sym(NGen *G, const char *name, const void *jit) {
+    for (u32 i = 0; i < G->sym_count; i++) if (strcmp(G->syms[i].name, name) == 0) return i;
+    if (G->sym_count == G->sym_cap) {
+        u32 cap = G->sym_cap ? G->sym_cap * 2 : 64;
+        NSym *s = arena_array(G->arena, NSym, cap);
+        if (G->sym_count) memcpy(s, G->syms, sizeof(NSym) * G->sym_count);
+        G->syms = s;
+        G->sym_cap = cap;
+    }
+    G->syms[G->sym_count] = (NSym){ name, jit };
+    return G->sym_count++;
+}
+
+// r = the address of symbol + addend.
+static void ng_addr(NGen *G, int r, u32 sym, i64 addend) {
+    if (G->obj) x_mov_imm64_sym(&G->x, r, sym, addend);
+    else x_mov_imm64(&G->x, r, (u64)(uintptr_t)G->syms[sym].jit + (u64)addend);
+}
+
+// Adds "file:line:col: what" to the strings block; returns its offset.
+static u32 ng_where(NGen *G, u32 node, const char *what) {
+    char buf[1024];
+    u32 n = 0;
+    if (G->f && node) {
+        Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
+        u32 tok = u->ast.token[node], line, col;
+        offset_to_line_col(u->text, u->toks.offset[tok], &line, &col);
+        char path[600];
+        u32 pn = 0;
+        for (const char *c = u->path; *c && pn + 2 < sizeof path; c++) {   // the message is a printf format
+            if (*c == '%') path[pn++] = '%';
+            path[pn++] = *c;
+        }
+        path[pn] = 0;
+        n = (u32)snprintf(buf, sizeof buf, "%s:%u:%u: %s", path, line, col, what);
+    } else {
+        n = (u32)snprintf(buf, sizeof buf, "%s", what);
+    }
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    if (G->strings_n + n + 1 > G->strings_cap) {
+        u32 cap = (G->strings_cap + n + 1) * 2;
+        char *s = arena_array(G->arena, char, cap);
+        if (G->strings_n) memcpy(s, G->strings, G->strings_n);
+        G->strings = s;
+        G->strings_cap = cap;
+    }
+    u32 at = G->strings_n;
+    memcpy(G->strings + at, buf, n + 1);
+    G->strings_n += n + 1;
+    return at;
 }
 
 // ---------------------------------------------------------------------------
@@ -295,16 +354,45 @@ static u32 any_guard(NGen *G, IrValue mask) {
     return skip;
 }
 
-// Calls a C function: arguments already in rcx/rdx/r8/r9 or xmm0..3.
-static void call_c(NGen *G, const void *fn) {
-    x_mov_imm64(&G->x, RAX, (u64)(uintptr_t)fn);
-    x_call_reg(&G->x, RAX);
-}
-
 static void ctx_reg(NGen *G, int r) { x_mov_load64(&G->x, r, xm(RSP, F_CTX)); }
 
 // Records a failure in the context and leaves the function.
 static void fail_exit(NGen *G, u32 kind, u32 node, u32 lane) {
+    if (G->obj) {
+        // The interpreter's message, as a printf format the runtime fills
+        // with the index, the length and the lane (runtime/cpu/lane_cpu.c).
+        bool spmd = G->f->kind != FK_FN;
+        char what[600];
+        u32 at_node = node;
+        if (kind == LANE_FAIL_BOUNDS) {
+            snprintf(what, sizeof what, "index %%llu is out of range for length %%llu%s", spmd ? " (lane %u)" : "");
+        } else if (kind == LANE_FAIL_EXPECT) {
+            Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
+            Ast *ast = &u->ast;
+            at_node = ast->a[node];
+            u32 t0 = ast->token[at_node], t = t0, depth = 0;   // the call's text, as the interpreter reports it
+            for (; t < u->toks.count; t++) {
+                if (u->toks.kind[t] == TOK_LPAREN) depth++;
+                if (u->toks.kind[t] == TOK_RPAREN && --depth == 0) break;
+            }
+            if (t >= u->toks.count) t = t0;
+            u32 start = u->toks.offset[t0];
+            u32 len = u->toks.offset[t] + u->toks.length[t] - start;
+            if (len > 400) len = 400;
+            u32 n = 0;
+            for (u32 i = 0; i < len; i++) {   // '%' in the source must print as itself
+                if (u->text.ptr[start + i] == '%') what[n++] = '%';
+                what[n++] = u->text.ptr[start + i];
+            }
+            snprintf(what + n, sizeof what - n, " failed%s", spmd ? " in lane %u" : "");
+        } else {
+            snprintf(what, sizeof what, "reached code that should be unreachable");
+        }
+        u32 at = ng_where(G, at_node, what);
+        ng_addr(G, RAX, ng_sym(G, NSYM_STRINGS, NULL), at);
+        ctx_reg(G, R11);
+        x_mov_store64(&G->x, xm(R11, CTX_OFF(fail_where)), RAX);
+    }
     ctx_reg(G, R11);
     x_mov_imm64(&G->x, RAX, kind);
     x_mov_store32(&G->x, xm(R11, CTX_OFF(failed)), RAX);
@@ -334,37 +422,7 @@ static void csr_set(NGen *G, bool ftz) {
 // ---------------------------------------------------------------------------
 // Helpers in C, called from native code. Each matches the interpreter.
 
-static u32 nh_saved_csr(void) { return _mm_getcsr(); }
-#define NH_DEFAULT_CSR(body) do { u32 csr_ = _mm_getcsr(); _mm_setcsr(csr_ & ~0x8040u); body; _mm_setcsr(csr_); } while (0)
-static float nh_sinf(float x) { float r; NH_DEFAULT_CSR(r = sinf(x)); return r; }
-static float nh_cosf(float x) { float r; NH_DEFAULT_CSR(r = cosf(x)); return r; }
-static float nh_expf(float x) { float r; NH_DEFAULT_CSR(r = expf(x)); return r; }
-static float nh_logf(float x) { float r; NH_DEFAULT_CSR(r = logf(x)); return r; }
-static float nh_powf(float x, float y) { float r; NH_DEFAULT_CSR(r = powf(x, y)); return r; }
-static float nh_fmaf(float x, float y, float z) { float r; NH_DEFAULT_CSR(r = fmaf(x, y, z)); return r; }
-static float nh_fmodf(float x, float y) { float r; NH_DEFAULT_CSR(r = (float)fmod((double)x, (double)y)); return r; }
-// f64 helpers run under the default MXCSR already (see csr_set).
-static double nh_sin(double x) { return sin(x); }
-static double nh_cos(double x) { return cos(x); }
-static double nh_exp(double x) { return exp(x); }
-static double nh_log(double x) { return log(x); }
-static double nh_pow(double x, double y) { return pow(x, y); }
-static double nh_fma(double x, double y, double z) { return fma(x, y, z); }
-static double nh_fmod(double x, double y) { return fmod(x, y); }
-static double nh_u64_to_f64(u64 v) { return (double)v; }
-static float nh_u64_to_f32(u64 v) { float r; NH_DEFAULT_CSR(r = (float)(double)v); return r; }
-static float nh_i64_to_f32(i64 v) { float r; NH_DEFAULT_CSR(r = (float)(double)v); return r; }
-
-// Float to integer, saturating, NaN gives 0 (convert_scalar_value).
-static u64 nh_f2i(double d, u32 bits, u32 sg) {
-    if (d != d) return 0;
-    double lo = sg ? -ldexp(1.0, (int)bits - 1) : 0.0;
-    double hi = sg ? ldexp(1.0, (int)bits - 1) - 1.0 : ldexp(1.0, (int)bits) - 1.0;
-    if (bits >= 64) hi = sg ? (double)INT64_MAX : (double)UINT64_MAX;
-    if (d <= lo) return sg ? (u64)(bits >= 64 ? INT64_MIN : -(i64)(1ull << (bits - 1))) : 0;
-    if (d >= hi) return sg ? (bits >= 64 ? (u64)INT64_MAX : (1ull << (bits - 1)) - 1) : (bits >= 64 ? UINT64_MAX : (1ull << bits) - 1);
-    return sg ? (u64)(i64)d : (u64)d;
-}
+// The helpers shared with the CPU runtime are in runtime/cpu/lane_cpu_helpers.h.
 
 // Textures: the interpreter's table, so native code and the interpreter read
 // and write the same texels (coordinates: i64[3]; texels: memory layout).
@@ -390,10 +448,26 @@ static void nh_tex_sample(u32 index, u32 sampler, const float *uv, u8 *out) {
     NH_DEFAULT_CSR(sample_texture(g_native_interp, &g_textures[index], &g_samplers[sampler], u, out));
 }
 
-static u64 nh_bitop(u64 x, u64 amount, u32 kind_bits) {
-    u32 kind = kind_bits >> 8, bits = kind_bits & 0xFF;
-    Sc s = { SC_INT, 0, 0, 8, (u16)bits };
-    return (u64)bitop(kind, (i64)x, s, (u32)amount);
+// Every C function native code calls, by name: in an executable the runtime
+// defines each (runtime/cpu), in the JIT the compiler's own copy is called.
+static const struct { const char *name; const void *fn; } nh_table[] = {
+    { "nh_sinf", (const void *)nh_sinf }, { "nh_cosf", (const void *)nh_cosf }, { "nh_expf", (const void *)nh_expf },
+    { "nh_logf", (const void *)nh_logf }, { "nh_powf", (const void *)nh_powf }, { "nh_fmaf", (const void *)nh_fmaf },
+    { "nh_fmodf", (const void *)nh_fmodf }, { "nh_u64_to_f32", (const void *)nh_u64_to_f32 },
+    { "nh_i64_to_f32", (const void *)nh_i64_to_f32 }, { "nh_sin", (const void *)nh_sin }, { "nh_cos", (const void *)nh_cos },
+    { "nh_exp", (const void *)nh_exp }, { "nh_log", (const void *)nh_log }, { "nh_pow", (const void *)nh_pow },
+    { "nh_fma", (const void *)nh_fma }, { "nh_fmod", (const void *)nh_fmod }, { "nh_u64_to_f64", (const void *)nh_u64_to_f64 },
+    { "nh_f2i", (const void *)nh_f2i }, { "nh_bitop", (const void *)nh_bitop },
+    { "nh_tex_load", (const void *)nh_tex_load }, { "nh_tex_store", (const void *)nh_tex_store },
+    { "nh_tex_sample", (const void *)nh_tex_sample }, { "lane_gang_yield", (const void *)gang_yield },
+};
+
+static void call_c(NGen *G, const void *fn) {
+    const char *name = NULL;
+    for (u32 i = 0; i < ARRAY_COUNT(nh_table); i++) if (nh_table[i].fn == fn) name = nh_table[i].name;
+    if (!name) { ng_fail(G, 0, "internal: a helper with no name"); return; }
+    ng_addr(G, RAX, ng_sym(G, name, fn), 0);
+    x_call_reg(&G->x, RAX);
 }
 
 // ---------------------------------------------------------------------------

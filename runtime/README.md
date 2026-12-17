@@ -1,6 +1,17 @@
 # runtime
 
-The C runtime that Lane programs link against. It is written in C first so GPU kernels can run from a C host before the x86 backend exists (roadmap M3). It may be ported into Lane later.
+The C runtime that Lane programs link against. It is written in C first; it may be ported into Lane later.
+
+## cpu/ today
+
+`lane_cpu.c`, built by `build.bat` into `bin\lane_cpu.obj` (static CRT), is linked into every executable `lane build` writes:
+
+- `main`: checks for AVX2, sets MXCSR (FTZ and DAZ: Lane flushes f32 denormals), runs the program's `lane_main`, and prints a failure (a bounds check, an `expect`, unreachable code) as `lane run` would, exiting with 101.
+- `std.mem` arenas on `VirtualAlloc` reserve and commit; `std.io` printing.
+- Pools: worker threads started once. `cpu.dispatch` hands out workgroups through an atomic counter; the calling thread works too. The gangs of a workgroup that calls `group_barrier` run as fibers (reused across workgroups): every gang runs to the barrier before any continues.
+- The helpers native code calls (`lane_cpu_helpers.h`, shared with the compiler's JIT): f32 math under the default MXCSR, saturating float-to-integer conversion, bit operations.
+
+`lane_cpu.h` is the ABI shared with the compiler: the context every native function gets (`LaneCtx`) and the dispatch descriptor.
 
 ## gpu/ today
 
@@ -24,5 +35,4 @@ Planned modules:
   - Timeline semaphores, with explicit async compute and transfer queues.
   - Presentation with a fallback when `VK_KHR_present_wait` is missing (the AMD driver lacks it).
   - Hot reload: swap pipelines at a frame boundary when the build daemon delivers new SPIR-V.
-- **cpu/**: the thread pool behind `cpu.dispatch`; emulation of workgroups, `group_shared` and barriers; FTZ/DAZ set on worker threads.
-- **mem/**: arenas built on `VirtualAlloc` reserve and commit.
+- **cpu/**: a kernel variant per CPU target chosen by CPUID; unwind data for native frames; work stealing for uneven grids.

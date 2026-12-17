@@ -12,8 +12,18 @@ typedef struct X86Fixup {
     u32 label;
 } X86Fixup;
 
+// An absolute 64-bit address in the code, resolved by the linker (object
+// files) or the loader: symbol `sym` (the backend's numbering) + addend.
+typedef struct X86Reloc {
+    u32 at;
+    u32 sym;
+    i64 addend;
+} X86Reloc;
+
 typedef struct X86 {
     Arena    *arena;
+    X86Reloc *relocs;
+    u32       reloc_count, reloc_cap;
     u8       *code;
     u32       n, cap;
     u32      *labels;      // label -> code offset (UINT32_MAX: not placed yet)
@@ -141,6 +151,14 @@ static void x_mov_store16(X86 *x, XMem m, int r) { x_op_mem(x, false, 0x89, r, m
 static void x_mov_rr(X86 *x, int dst, int src) { x_op_reg(x, true, 0x89, src, dst, 0); }
 static void x_lea(X86 *x, int r, XMem m) { x_op_mem(x, true, 0x8D, r, m, 0); }
 
+// lea r, [rip + label]
+static void x_lea_label(X86 *x, int r, u32 label) {
+    x_rex(x, true, r, -1, 0, false);
+    x_byte(x, 0x8D);
+    x_byte(x, (u8)(0x00 | (r & 7) << 3 | 5));
+    x_rel32(x, label);
+}
+
 static void x_mov_imm64(X86 *x, int r, u64 v) {
     if (v <= 0xFFFFFFFFull) {   // mov r32, imm32 zero-extends
         x_rex(x, false, 0, -1, r, false);
@@ -151,6 +169,22 @@ static void x_mov_imm64(X86 *x, int r, u64 v) {
     x_rex(x, true, 0, -1, r, false);
     x_byte(x, (u8)(0xB8 + (r & 7)));
     x_u64(x, v);
+}
+
+// mov r, imm64 holding symbol + addend: always the 10-byte form, with a
+// relocation at the immediate (its addend stored there, as COFF wants).
+static void x_mov_imm64_sym(X86 *x, int r, u32 sym, i64 addend) {
+    x_rex(x, true, 0, -1, r, false);
+    x_byte(x, (u8)(0xB8 + (r & 7)));
+    if (x->reloc_count == x->reloc_cap) {
+        u32 cap = x->reloc_cap ? x->reloc_cap * 2 : 256;
+        X86Reloc *rl = arena_array(x->arena, X86Reloc, cap);
+        if (x->reloc_count) memcpy(rl, x->relocs, sizeof(X86Reloc) * x->reloc_count);
+        x->relocs = rl;
+        x->reloc_cap = cap;
+    }
+    x->relocs[x->reloc_count++] = (X86Reloc){ x->n, sym, addend };
+    x_u64(x, (u64)addend);
 }
 
 // add/or/adc/sbb/and/sub/xor/cmp r64, r64: opcode 01 09 11 19 21 29 31 39

@@ -1,0 +1,87 @@
+// Host code in an executable: test.bat checks that it prints exactly what
+// `lane run` prints in the interpreter.
+
+import std.mem;
+import std.cpu;
+import std.io;
+
+struct Point {
+    x: f64,
+    y: f64,
+    tag: u8,
+}
+
+var counter: u32 = 40;
+var origin: Point = Point{ x = 1.5, y = -2.25, tag = 7 };
+const PRIMES: []const u32 = [2, 3, 5, 7, 11, 13];
+const GREETING = "hello from lane";
+
+fn bump(by: u32) -> u32 {
+    counter += by;
+    return counter;
+}
+
+fn fib(n: u32) -> u64 {
+    if (n < 2) { return u64(n); }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn sum_big() -> u64 {
+    var big: [20000]u32 = undefined;   // 80 KB on the stack: probed page by page
+    for (i in 0..u32(20000)) { big[i] = i * 3; }
+    var s: u64 = 0;
+    for (i in 0..u32(20000)) { s += u64(big[i]); }
+    return s;
+}
+
+fn line(label: []const u8, v: u64) {
+    io.print(label);
+    io.print_uint(v);
+    io.print("\n");
+}
+
+kernel squares(xs: []u32, offset: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(xs)) { xs[i] = i * i + offset + gather(PRIMES, i % 6); }
+}
+
+kernel grid2(out: []f32, w: u32) grid(2) group(64, 1) {
+    let p = global_id.xy;
+    if (p.x < w && p.y < 3) { scatter(out, p.y * w + p.x, f32(p.x) * 0.5 + f32(p.y) * 100.0); }
+}
+
+pub fn main() -> i32 {
+    io.print(GREETING);
+    io.print("\n");
+    line("bump:   ", u64(bump(2)));
+    line("bump:   ", u64(bump(3)));
+    line("fib 25: ", fib(25));
+    line("big:    ", sum_big());
+    origin.tag += 1;
+    io.print("origin: ");
+    io.print_float(origin.x + origin.y);
+    io.print(" ");
+    io.print_uint(u64(origin.tag));
+    io.print("\n");
+    io.print_int(-12345);
+    io.print(" ");
+    io.print_float(1.0 / 3.0);
+    io.print(" ");
+    io.print_float(bitcast(f64, u64(1)));
+    io.print("\n");
+
+    var arena = mem.arena_reserve(1 << 24);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 3 });
+    let xs = mem.alloc(&arena, u32, 1000);
+    cpu.dispatch(&pool, squares, 1000, xs, counter);
+    var s: u64 = 0;
+    for (i in 0..u32(1000)) { s += u64(xs[i]); }
+    line("squares:", s);
+    let img = mem.alloc(&arena, f32, 100 * 3);
+    cpu.dispatch(&pool, grid2, u32x2(100, 3), img, 100);
+    io.print("grid:   ");
+    io.print_float(f64(img[0] + img[150] + img[299]));
+    io.print("\n");
+    return bitcast(i32, counter) - 45;
+}

@@ -28,8 +28,12 @@
 #include "gpu_stub.c"
 #endif
 #include "gpu_run.c"
+#include "../runtime/cpu/lane_cpu.h"
+#define LANE_HELPER static
+#include "../runtime/cpu/lane_cpu_helpers.h"
 #include "x86.c"
 #include "native.c"
 #include "native_gen.c"
 #include "native_run.c"
+#include "native_exe.c"
 #include "driver.c"

@@ -10,7 +10,9 @@ rem   4. the particles project's manifest (project.lane) must evaluate and check
 rem   5. "// explain:" comments in tests\explain\ must match what lane explain finds
 rem   6. every kernel in tests\spirv\ and the examples must compile to SPIR-V at lane counts
 rem      4, 32 and 64, and pass spirv-val (when the Vulkan SDK is on PATH)
-rem   7. with a Vulkan GPU: every dispatch in tests\spirv\ and examples\ runs on the GPU too
+rem   7. executables: tests\exe\* and examples\stats build with lane build, and each
+rem      executable prints exactly what lane run prints and exits with the same code
+rem   8. with a Vulkan GPU: every dispatch in tests\spirv\ and examples\ runs on the GPU too
 rem      and must match the interpreter (lane test --gpu)
 setlocal
 set "ROOT=%~dp0"
@@ -36,6 +38,9 @@ for %%L in (4 32 64) do (
     )
 )
 if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
+for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%examples\stats") do (
+    call :exe_check "%%~P" || exit /b 1
+)
 "%ROOT%bin\lane.exe" gpu >nul 2>nul
 if errorlevel 1 (
     echo GPU: no Vulkan GPU, skipping lane test --gpu
@@ -43,3 +48,21 @@ if errorlevel 1 (
     "%ROOT%bin\lane.exe" test --gpu "%ROOT%tests\spirv" "%ROOT%tests\run\textures.lane" "%ROOT%examples" || exit /b 1
 )
 echo all tests passed
+exit /b 0
+
+rem Builds the project in %1, then runs its executable and lane run: the output
+rem (stdout and stderr) and the exit code must be the same.
+:exe_check
+set "P=%~1"
+set "N=%~n1"
+"%ROOT%bin\lane.exe" build "%P%" >nul
+if errorlevel 1 (echo lane build %P% failed & exit /b 1)
+"%ROOT%bin\lane.exe" run "%P%" > "%P%\lane-out\run.txt" 2>&1
+set "RC1=%ERRORLEVEL%"
+"%P%\lane-out\%N%\%N%.exe" > "%P%\lane-out\exe.txt" 2>&1
+set "RC2=%ERRORLEVEL%"
+fc /b "%P%\lane-out\run.txt" "%P%\lane-out\exe.txt" >nul
+if errorlevel 1 (echo %N%: the executable and lane run print different output & exit /b 1)
+if not "%RC1%"=="%RC2%" (echo %N%: the executable exits with %RC2%, lane run with %RC1% & exit /b 1)
+echo exe: %N% prints what lane run prints, exit code %RC2%
+exit /b 0
