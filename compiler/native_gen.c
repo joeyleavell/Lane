@@ -97,6 +97,7 @@ static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
     memcpy(name, s->name.ptr, (size_t)s->name.len);
     ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
     x_call_reg(x, RAX);
+    G->called = true;
     if (G->extern_count < ARRAY_COUNT(G->externs)) {
         bool seen = false;
         for (u32 i = 0; i < G->extern_count; i++) seen |= G->externs[i] == in->imm;
@@ -108,11 +109,35 @@ static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
     mem_to_lane(G, v, 0, RSP, RET);
 }
 
+// Loads a result its code wrote to the slot into its registers.
+static void reload_result(NGen *G, IrValue v) {
+    if (!G->regs_on || !G->unit_base[v]) return;
+    NLeaves *ls = leaves(G, vt_(G, v));
+    for (u32 li = 0; li < ls->n; li++) {
+        int r = G->ureg[G->unit_base[v] - 1 + li];
+        if (r < 0 || G->reg_written[li]) continue;
+        NLeaf *l = &ls->l[li];
+        XMem m = SA(G, v, li, 0);
+        if (r >= 16) x_vmovdqu_load(&G->x, r - 16, m);
+        else if (l->size == 8) x_mov_load64(&G->x, r, m);
+        else if (l->sg || l->kind == LF_BOOL) x_movsxd_load(&G->x, r, m);
+        else x_mov_load32(&G->x, r, m);
+    }
+}
+
 static void ng_inst(NGen *G, IrValue v, IrInst *in) {
+    G->cur = v;
+    G->called = false;
+    G->mem_only = G->self_mem[v] != 0;
+    memset(G->reg_written, 0, sizeof G->reg_written);
     bool f64 = computes_f64(G, in);
     if (f64) csr_set(G, false);
     ng_inst_body(G, v, in);
     if (f64) csr_set(G, true);
+    if (G->called) G->inst_calls[v] = 1;
+    if (in->type && in->type != G->t->t_void) reload_result(G, v);
+    G->cur = 0;
+    G->mem_only = false;
 }
 
 static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
@@ -259,6 +284,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         }
         return;
     case IR_CONVERT:
+        if (vec_convert(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) for (u32 k = 0; k < nl; k++) gen_convert_lane(G, in, v, li, k);
         return;
     case IR_BITCAST: {
@@ -424,7 +450,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     case IR_ELEM_ADDR: case IR_FIELD_ADDR: {
         u64 es = in->op == IR_ELEM_ADDR ? type_size(G->c, type_get(G->t, in->type)->elem) : 0;
         for (u32 k = 0; k < nl; k++) {
-            x_mov_load64(x, R10, S(G, in->a, 0, vy(G, in->a) ? k : 0));
+            ld_int(G, R10, in->a, 0, vy(G, in->a) ? k : 0);
             if (in->op == IR_ELEM_ADDR) {
                 ld_int(G, RAX, in->b, 0, vy(G, in->b) ? k : 0);
                 x_mov_imm64(x, RCX, es);
@@ -443,14 +469,14 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         bool per_lane = vy(G, in->a) || (!load && vy(G, in->b)) || (load && in->varying);
         if (!per_lane) {
             u32 skip = any_guard(G, in->c);
-            x_mov_load64(x, R10, S(G, in->a, 0, 0));
+            ld_int(G, R10, in->a, 0, 0);
             if (load) mem_to_lane(G, v, 0, R10, 0); else lane_to_mem(G, val, 0, R10, 0);
             lane_guard_end(G, skip);
             return;
         }
         for (u32 k = 0; k < NL; k++) {
             u32 skip = lane_guard(G, in->c, k);
-            x_mov_load64(x, R10, S(G, in->a, 0, vy(G, in->a) ? k : 0));
+            ld_int(G, R10, in->a, 0, vy(G, in->a) ? k : 0);
             if (load) mem_to_lane(G, v, k, R10, 0); else lane_to_mem(G, val, vy(G, val) ? k : 0, R10, 0);
             lane_guard_end(G, skip);
         }
@@ -502,6 +528,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         }
         return;
     case IR_MATH: {
+        if (vec_math(G, v, in)) return;
         TypeId at = vt_(G, in->a);
         NLeaf *l0 = &leaves(G, at)->l[0];
         bool fl = l0->kind == LF_FLOAT;
@@ -636,15 +663,11 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     case IR_ANY: case IR_ALL: case IR_NONE: case IR_BALLOT: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {
         if (in->op == IR_ALL) {
             // all: every active lane true -> no active lane false.
-            x_alu_rr(x, ALU_XOR, R8, R8);
-            for (u32 k = 0; k < NL; k++) {
-                x_mov_load32(x, RAX, S(G, in->a, 0, vy(G, in->a) ? k : 0));
-                x_not(x, RAX);
-                if (in->c) { x_mov_load32(x, RCX, S(G, in->c, 0, vy(G, in->c) ? k : 0)); x_alu_rr(x, ALU_AND, RAX, RCX); }
-                x_alu_imm(x, ALU_AND, RAX, 1);
-                x_alu_rr(x, ALU_OR, R8, RAX);
-            }
-            x_test_rr(x, R8, R8);
+            ld_y(G, 0, in->a, 0);
+            if (in->c) ld_y(G, 1, in->c, 0); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1);
+            x_vps(x, VPS_ANDN, 0, 0, 1);   // ~a & mask
+            x_vmovmskps(x, RAX, 0);
+            x_test_rr(x, RAX, RAX);
             bool_result(G, CC_E);
             st_int(G, v, 0, 0, RAX);
             return;
@@ -711,11 +734,13 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         u32 off = 0;
         for (u32 i = 0; i < n && i < g->param_count; i++) {
             bool pv = g->kind != FK_FN && g->param_varying[i];
+            need_slot(G, items[i]);
             copy_layout(G, g->param_types[i], RSP, (i32)(G->call_area + off), pv, RSP, (i32)G->voff[items[i]], vy(G, items[i]));
             off += slot_size(G, g->param_types[i], pv);
         }
         u32 mask_off = G->call_area + off;
         if (g->kind == FK_SPMD) {
+            need_slot(G, in->c);
             if (in->c) copy_layout(G, G->t->t_bool, RSP, (i32)mask_off, true, RSP, (i32)G->voff[in->c], vy(G, in->c));
             else {
                 x_mov_imm64(x, RAX, 0xFFFFFFFFu);
@@ -728,6 +753,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_mov_load64(x, R8, xm(RSP, F_CTX));
         x_lea(x, R9, xm(RSP, (i32)mask_off));
         x_call_label(x, native_fn_label(G, in->imm));
+        G->called = true;
         // A failure inside the call ends this function too.
         ctx_reg(G, R10);
         x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
@@ -790,6 +816,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         u32 off = 0;
         for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
             bool pv = k->param_varying[i];
+            need_slot(G, items[i + 1]);
             copy_layout(G, k->param_types[i], RSP, (i32)(G->call_area + off), pv, RSP, (i32)G->voff[items[i + 1]], vy(G, items[i + 1]));
             off += slot_size(G, k->param_types[i], pv);
         }
@@ -814,6 +841,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_lea(x, RDX, xm(RSP, D));
         ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);
         x_call_reg(x, RAX);
+        G->called = true;
         // A failed kernel fails the caller.
         ctx_reg(G, R10);
         x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
@@ -877,28 +905,367 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     }
 }
 
-// Copies the values a jump from block `from` gives the phis of block `to`:
-// first all of them to the staging area, then into the phis.
+// Writes leaf sl of value src (lane layout of dst's phi: varying or not)
+// to memory at [RSP + off].
+static void leaf_to_slot(NGen *G, IrValue src, u32 sl, NLeaf *l, bool dvar, i32 off) {
+    X86 *x = &G->x;
+    if (dvar && l->size == 4) { ld_y(G, 0, src, sl); x_vmovdqu_store(x, xm(RSP, off), 0); return; }
+    if (l->kind != LF_FLOAT && !vy(G, src)) {
+        ld_int(G, RAX, src, sl, 0);
+        for (u32 k = 0; k < (dvar ? NL : 1u); k++) {
+            if (l->size == 8) x_mov_store64(x, xm(RSP, off + (i32)(8 * k)), RAX); else x_mov_store32(x, xm(RSP, off + (i32)(4 * k)), RAX);
+        }
+        return;
+    }
+    for (u32 k = 0; k < (dvar ? NL : 1u); k++) copy_lane_raw(G, xm(RSP, off + (i32)(l->size * k)), SA(G, src, sl, vy(G, src) ? k : 0), l->size);
+}
+
+// Copies the values a jump from block `from` gives the phis of block `to`.
+// When a source is itself a phi of `to`, all of them go through the staging
+// area first (the copies are parallel); otherwise each goes straight to its
+// phi's register or slot.
 static void phi_copies(NGen *G, u32 from, u32 to) {
     IrFunc *f = G->f;
+    X86 *x = &G->x;
     IrBlock *b = &f->blocks[to];
     if (!b->phi_count) return;
     u32 pred = 0;
     while (pred < b->pred_count && b->preds[pred] != from) pred++;
+    bool staged = false;
+    for (u32 i = 0; i < b->phi_count; i++) {
+        IrValue src = ir_list_items(f, f->insts[b->insts[i]].list)[pred];
+        for (u32 j = 0; j < b->phi_count; j++) staged |= src == b->insts[j] && j != i;
+    }
+    G->cur = 0;
     u32 off = 0;
     for (u32 i = 0; i < b->phi_count; i++) {
         IrValue p = b->insts[i];
         IrValue src = ir_list_items(f, f->insts[p].list)[pred];
-        copy_layout(G, f->insts[p].type, RSP, (i32)(G->phi_stage + off), vy(G, p), RSP, (i32)G->voff[src], vy(G, src));
-        off += slot_size(G, f->insts[p].type, vy(G, p));
+        if (src == p) { off += slot_size(G, f->insts[p].type, vy(G, p)); continue; }
+        NLeaves *ls = leaves(G, f->insts[p].type);
+        bool pv = vy(G, p);
+        for (u32 li = 0; li < ls->n; li++) {
+            NLeaf *l = &ls->l[li];
+            i32 at = staged ? (i32)(G->phi_stage + off + leaf_offset(G, f->insts[p].type, li, pv)) : (i32)(G->voff[p] + leaf_offset(G, f->insts[p].type, li, pv));
+            int yr = yreg(G, p, li), gr = greg(G, p, li);
+            if (!staged && yr >= 0) {
+                ld_y(G, yr, src, li);
+                if (slot_kept(G, p)) x_vmovdqu_store(x, xm(RSP, at), yr);
+            } else if (!staged && gr >= 0) {
+                ld_int(G, gr, src, li, 0);
+                if (slot_kept(G, p)) {
+                    if (l->size == 8) x_mov_store64(x, xm(RSP, at), gr); else x_mov_store32(x, xm(RSP, at), gr);
+                }
+            } else {
+                leaf_to_slot(G, src, li, l, pv, at);
+            }
+        }
+        off += slot_size(G, f->insts[p].type, pv);
     }
+    if (!staged) return;
     off = 0;
     for (u32 i = 0; i < b->phi_count; i++) {
         IrValue p = b->insts[i];
-        u32 size = slot_size(G, f->insts[p].type, vy(G, p));
-        for (u32 o = 0; o + 4 <= size; o += 4) copy_lane_raw(G, xm(RSP, (i32)(G->voff[p] + o)), xm(RSP, (i32)(G->phi_stage + off + o)), 4);
+        IrValue src = ir_list_items(f, f->insts[p].list)[pred];
+        bool pv = vy(G, p);
+        u32 size = slot_size(G, f->insts[p].type, pv);
+        if (src == p) { off += size; continue; }
+        NLeaves *ls = leaves(G, f->insts[p].type);
+        for (u32 li = 0; li < ls->n; li++) {
+            NLeaf *l = &ls->l[li];
+            u32 lo = leaf_offset(G, f->insts[p].type, li, pv);
+            XMem from_m = xm(RSP, (i32)(G->phi_stage + off + lo));
+            int yr = yreg(G, p, li), gr = greg(G, p, li);
+            if (yr >= 0) x_vmovdqu_load(x, yr, from_m);
+            else if (gr >= 0) {
+                if (l->size == 8) x_mov_load64(x, gr, from_m);
+                else if (l->sg || l->kind == LF_BOOL) x_movsxd_load(x, gr, from_m);
+                else x_mov_load32(x, gr, from_m);
+            }
+            if ((yr < 0 && gr < 0) || slot_kept(G, p)) {
+                u32 n = l->size * (pv ? NL : 1);
+                for (u32 o = 0; o < n; o += 4) copy_lane_raw(G, xm(RSP, (i32)(G->voff[p] + lo + o)), xm(RSP, (i32)(G->phi_stage + off + lo + o)), 4);
+            }
+        }
         off += size;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Register allocation: liveness over the blocks, one interval per value (the
+// hull of where it is live), then linear scan.
+
+static const int ng_gprs[] = { RBX, RSI, RDI, R12, R13, R14, R15 };
+
+typedef struct NUnit {
+    u32 lo, hi;
+    u32 unit;
+    u8  ymm;
+} NUnit;
+
+static int nunit_cmp(const void *a, const void *b) {
+    const NUnit *x = a, *y = b;
+    return x->lo != y->lo ? (x->lo < y->lo ? -1 : 1) : (x->unit < y->unit ? -1 : x->unit > y->unit);
+}
+
+static void ng_regalloc(NGen *G) {
+    IrFunc *f = G->f;
+    u32 nv = f->inst_count, nb = f->block_count;
+    u32 *pos = arena_array(G->arena, u32, nv + 1);
+    u32 *bstart = arena_array(G->arena, u32, nb + 1), *bend = arena_array(G->arena, u32, nb + 1);
+    bool *live_block = arena_array(G->arena, bool, nb + 1);
+    u32 p = 2;
+    for (u32 b = 0; b < nb; b++) {
+        IrBlock *bl = &f->blocks[b];
+        live_block[b] = !b || bl->pred_count;
+        if (!live_block[b]) continue;
+        bstart[b] = p;
+        for (u32 i = 0; i < bl->count; i++) { pos[bl->insts[i]] = p; p += 2; }
+        bend[b] = p - 2;
+    }
+
+    // Liveness: live_in(b) = uses(b) + (live_out(b) - defs(b)); a phi's
+    // operand is live out of the matching predecessor.
+    u32 words = (nv + 63) / 64;
+    u64 *in = arena_array(G->arena, u64, (u64)words * nb + 1), *out = arena_array(G->arena, u64, (u64)words * nb + 1);
+    u64 *use = arena_array(G->arena, u64, (u64)words * nb + 1), *def = arena_array(G->arena, u64, (u64)words * nb + 1);
+    #define BIT_SET(set, b, v) ((set)[(u64)(b) * words + (v) / 64] |= 1ull << ((v) % 64))
+    #define BIT_GET(set, b, v) (((set)[(u64)(b) * words + (v) / 64] >> ((v) % 64)) & 1)
+    for (u32 b = 0; b < nb; b++) {
+        if (!live_block[b]) continue;
+        IrBlock *bl = &f->blocks[b];
+        for (u32 i = 0; i < bl->count; i++) {
+            IrValue v = bl->insts[i];
+            IrInst *ins = &f->insts[v];
+            BIT_SET(def, b, v);
+            if (ins->op == IR_PHI) continue;
+            for (const char *fp = ir_op_formats[ins->op]; *fp; fp++) {
+                IrValue o = *fp == 'a' ? ins->a : *fp == 'b' ? ins->b : *fp == 'c' ? ins->c : 0;
+                if (o && f->insts[o].block != b) BIT_SET(use, b, o);
+                if (*fp == 'l') {
+                    u32 *items = ir_list_items(f, ins->list);
+                    for (u32 j = 0; j < ir_list_count(f, ins->list); j++) if (items[j] && f->insts[items[j]].block != b) BIT_SET(use, b, items[j]);
+                }
+            }
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 bi = nb; bi-- > 0;) {
+            if (!live_block[bi]) continue;
+            IrBlock *bl = &f->blocks[bi];
+            IrInst *term = &f->insts[bl->insts[bl->count - 1]];
+            u32 succ[2], ns = 0;
+            if (term->op == IR_JUMP) succ[ns++] = term->imm;
+            if (term->op == IR_BRANCH) { succ[ns++] = term->imm; succ[ns++] = term->imm2; }
+            u64 *o = out + (u64)bi * words;
+            for (u32 s = 0; s < ns; s++) {
+                u64 *si = in + (u64)succ[s] * words;
+                for (u32 w = 0; w < words; w++) { u64 nw = o[w] | si[w]; changed |= nw != o[w]; o[w] = nw; }
+                IrBlock *sb = &f->blocks[succ[s]];
+                u32 pi = 0;
+                while (pi < sb->pred_count && sb->preds[pi] != bi) pi++;
+                for (u32 j = 0; j < sb->phi_count && pi < sb->pred_count; j++) {
+                    IrValue src = ir_list_items(f, f->insts[sb->insts[j]].list)[pi];
+                    if (src && !BIT_GET(out, bi, src)) { BIT_SET(out, bi, src); changed = true; }
+                }
+            }
+            u64 *ii = in + (u64)bi * words, *uu = use + (u64)bi * words, *dd = def + (u64)bi * words;
+            for (u32 w = 0; w < words; w++) { u64 nw = uu[w] | (o[w] & ~dd[w]); changed |= nw != ii[w]; ii[w] = nw; }
+        }
+    }
+
+    // Intervals: the hull of the definition, the uses and the blocks the value is live through.
+    u32 *lo = arena_array(G->arena, u32, nv + 1), *hi = arena_array(G->arena, u32, nv + 1);
+    for (IrValue v = 1; v < nv; v++) { lo[v] = hi[v] = pos[v]; }
+    for (u32 b = 0; b < nb; b++) {
+        if (!live_block[b]) continue;
+        IrBlock *bl = &f->blocks[b];
+        for (u32 i = 0; i < bl->count; i++) {
+            IrValue v = bl->insts[i];
+            IrInst *ins = &f->insts[v];
+            if (ins->op == IR_PHI) {
+                // Written at the end of each predecessor.
+                for (u32 j = 0; j < bl->pred_count; j++) {
+                    u32 e = bend[bl->preds[j]];
+                    if (!live_block[bl->preds[j]]) continue;
+                    if (e < lo[v]) lo[v] = e;
+                    if (e > hi[v]) hi[v] = e;
+                }
+                continue;
+            }
+            for (const char *fp = ir_op_formats[ins->op]; *fp; fp++) {
+                IrValue o = *fp == 'a' ? ins->a : *fp == 'b' ? ins->b : *fp == 'c' ? ins->c : 0;
+                if (o && pos[v] > hi[o]) hi[o] = pos[v];
+                if (*fp == 'l') {
+                    u32 *items = ir_list_items(f, ins->list);
+                    for (u32 j = 0; j < ir_list_count(f, ins->list); j++) if (items[j] && pos[v] > hi[items[j]]) hi[items[j]] = pos[v];
+                }
+            }
+        }
+        for (IrValue v = 1; v < nv; v++) {
+            if (BIT_GET(in, b, v)) { if (bstart[b] < lo[v]) lo[v] = bstart[b]; if (bstart[b] > hi[v]) hi[v] = bstart[b]; }
+            if (BIT_GET(out, b, v)) { if (bend[b] > hi[v]) hi[v] = bend[b]; }
+        }
+    }
+    #undef BIT_SET
+    #undef BIT_GET
+
+    // Units: varying 4-byte leaves (ymm; not live across a call, which
+    // clobbers ymm) and uniform non-float leaves (callee-saved GPRs).
+    u32 *calls = arena_array(G->arena, u32, nv + 1), ncalls = 0;
+    for (IrValue v = 1; v < nv; v++) if (G->inst_calls[v] && pos[v]) calls[ncalls++] = pos[v];
+    u32 nunits = 0;
+    for (IrValue v = 1; v < nv; v++) if (G->voff[v] && pos[v]) { G->unit_base[v] = nunits + 1; nunits += leaves(G, vt_(G, v))->n; }
+    G->ureg = arena_array(G->arena, i8, nunits + 1);
+    memset(G->ureg, -1, nunits + 1);
+    NUnit *units = arena_array(G->arena, NUnit, nunits + 1);
+    u32 n = 0;
+    for (IrValue v = 1; v < nv; v++) {
+        if (!G->unit_base[v]) continue;
+        IrInst *ins = &f->insts[v];
+        NLeaves *ls = leaves(G, ins->type);
+        bool across_call = false;
+        for (u32 c = 0; c < ncalls; c++) across_call |= calls[c] > lo[v] && calls[c] < hi[v];
+        for (u32 li = 0; li < ls->n; li++) {
+            NLeaf *l = &ls->l[li];
+            bool ymm = ins->varying && l->size == 4;
+            bool gpr = !ins->varying && l->kind != LF_FLOAT;
+            if ((ymm && across_call) || (!ymm && !gpr)) continue;
+            units[n++] = (NUnit){ lo[v], hi[v], G->unit_base[v] - 1 + li, ymm };
+        }
+    }
+    qsort(units, n, sizeof *units, nunit_cmp);
+    for (int cls = 0; cls < 2; cls++) {
+        NUnit *active[16];
+        u32 nactive = 0;
+        u32 nregs = cls ? 8 : ARRAY_COUNT(ng_gprs);
+        bool used[16] = { false };
+        for (u32 i = 0; i < n; i++) {
+            NUnit *u = &units[i];
+            if (u->ymm != cls) continue;
+            for (u32 a = 0; a < nactive;) {   // free what ended before u starts
+                if (active[a]->hi < u->lo) {
+                    int r = G->ureg[active[a]->unit];
+                    u32 idx = 0;
+                    if (cls) idx = (u32)(r - 24);
+                    else while (ng_gprs[idx] != r) idx++;
+                    used[idx] = false;
+                    active[a] = active[--nactive];
+                } else {
+                    a++;
+                }
+            }
+            int pick = -1;
+            for (u32 r = 0; r < nregs; r++) if (!used[r]) { pick = (int)r; break; }
+            if (pick < 0) {
+                // Spill whichever interval ends last (maybe this one).
+                u32 latest = 0;
+                for (u32 a = 1; a < nactive; a++) if (active[a]->hi > active[latest]->hi) latest = a;
+                if (active[latest]->hi <= u->hi) continue;
+                G->ureg[u->unit] = G->ureg[active[latest]->unit];
+                G->ureg[active[latest]->unit] = -1;
+                active[latest] = u;
+                continue;
+            }
+            used[pick] = true;
+            G->ureg[u->unit] = (i8)(cls ? 16 + 8 + pick : ng_gprs[pick]);
+            if (!cls) G->used_gprs |= 1u << ng_gprs[pick];
+            active[nactive++] = u;
+        }
+    }
+}
+
+// Prologue, blocks, epilogue.
+static void ng_body(NGen *G, u32 fi) {
+    IrFunc *f = G->f;
+    X86 *x = &G->x;
+    bool entry = f->kind == FK_KERNEL || fi == G->entry_fi;   // called from C
+    x_place(x, native_fn_label(G, fi));
+    x_push(x, RBP);
+    x_mov_rr(x, RBP, RSP);
+    // Windows commits the stack a page at a time, behind a guard page: a
+    // frame of a page or more touches each page in order.
+    if (G->frame >= 4096) {
+        u32 probe = x_label(x);
+        x_mov_imm64(x, RAX, G->frame / 4096);
+        x_place(x, probe);
+        x_alu_imm(x, ALU_SUB, RSP, 4096);
+        x_mov_store64(x, xm(RSP, 0), RAX);
+        x_alu_imm(x, ALU_SUB, RAX, 1);
+        x_jcc(x, CC_NE, probe);
+        if (G->frame % 4096) x_alu_imm(x, ALU_SUB, RSP, (i32)(G->frame % 4096));
+    } else {
+        x_alu_imm(x, ALU_SUB, RSP, (i32)G->frame);
+    }
+    x_mov_store64(x, xm(RSP, F_ARGS), RCX);
+    x_mov_store64(x, xm(RSP, F_RET), RDX);
+    x_mov_store64(x, xm(RSP, F_CTX), R8);
+    x_mov_store64(x, xm(RSP, F_MASK), R9);
+    // The callee-saved registers this function uses; for C callers also
+    // xmm6-15, which the code uses as scratch.
+    for (u32 i = 0; i < ARRAY_COUNT(ng_gprs); i++) {
+        if (G->used_gprs >> ng_gprs[i] & 1) x_mov_store64(x, xm(RSP, (i32)(G->save_area + 8 * i)), ng_gprs[i]);
+    }
+    if (entry) for (int r = 6; r < 16; r++) x_movdqu_store128(x, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))), r);
+
+    G->exit_label = x_label(x);
+    G->block_labels = arena_array(G->arena, u32, f->block_count + 1);
+    for (u32 b = 0; b < f->block_count; b++) G->block_labels[b] = x_label(x);
+
+    for (u32 b = 0; b < f->block_count && !G->failed; b++) {
+        IrBlock *bl = &f->blocks[b];
+        x_place(x, G->block_labels[b]);
+        if (b && !bl->pred_count) { x_jmp(x, G->exit_label); continue; }
+        for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
+            IrValue v = bl->insts[i];
+            IrInst *in = &f->insts[v];
+            switch (in->op) {
+            case IR_JUMP:
+                phi_copies(G, b, in->imm);
+                x_jmp(x, G->block_labels[in->imm]);
+                break;
+            case IR_BRANCH: {
+                u32 yes = x_label(x);
+                int R = vy(G, in->a) ? -1 : greg(G, in->a, 0);
+                if (R >= 0) x_test_rr(x, R, R);
+                else x_cmp_mem32_imm(x, vy(G, in->a) ? S(G, in->a, 0, 0) : SA(G, in->a, 0, 0), 0);
+                x_jcc(x, CC_NE, yes);
+                phi_copies(G, b, in->imm2);
+                x_jmp(x, G->block_labels[in->imm2]);
+                x_place(x, yes);
+                phi_copies(G, b, in->imm);
+                x_jmp(x, G->block_labels[in->imm]);
+            } break;
+            case IR_RETURN:
+                if (in->a) {
+                    x_mov_load64(x, R10, xm(RSP, F_RET));
+                    bool rv = f->kind != FK_FN && f->ret_varying;
+                    need_slot(G, in->a);
+                    copy_layout(G, f->ret, R10, 0, rv, RSP, (i32)G->voff[in->a], vy(G, in->a));
+                }
+                x_jmp(x, G->exit_label);
+                break;
+            case IR_UNREACHABLE:
+                fail_exit(G, 2, in->node, 0);
+                break;
+            default:
+                ng_inst(G, v, in);
+                break;
+            }
+        }
+    }
+    x_place(x, G->exit_label);
+    for (u32 i = 0; i < ARRAY_COUNT(ng_gprs); i++) {
+        if (G->used_gprs >> ng_gprs[i] & 1) x_mov_load64(x, ng_gprs[i], xm(RSP, (i32)(G->save_area + 8 * i)));
+    }
+    if (entry) {
+        for (int r = 6; r < 16; r++) x_movdqu_load128(x, r, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))));
+        x_vzeroupper(x);
+    }
+    x_mov_rr(x, RSP, RBP);
+    x_pop(x, RBP);
+    x_ret(x);
 }
 
 static void ng_function(NGen *G, u32 fi) {
@@ -937,6 +1304,8 @@ static void ng_function(NGen *G, u32 fi) {
     off += (phi_max + 15) & ~15u;
     G->call_area = off;
     off += (call_max + 15) & ~15u;
+    G->save_area = off;
+    off += 7 * 8 + 8 + 10 * 16;   // callee-saved GPRs (+ padding), xmm6-15
     for (IrValue v = 1; v < f->inst_count; v++) {
         IrInst *in = &f->insts[v];
         if (!in->type || in->type == G->t->t_void || in->op == IR_STORE) continue;
@@ -951,76 +1320,26 @@ static void ng_function(NGen *G, u32 fi) {
     G->frame = (off + 15) & ~15u;
     if (G->frame > 0x7FFF0000) { ng_fail(G, 0, "a frame this large"); return; }
 
-    x_place(x, native_fn_label(G, fi));
-    x_push(x, RBP);
-    x_mov_rr(x, RBP, RSP);
-    // Windows commits the stack a page at a time, behind a guard page: a
-    // frame of a page or more touches each page in order.
-    if (G->frame >= 4096) {
-        u32 probe = x_label(x);
-        x_mov_imm64(x, RAX, G->frame / 4096);
-        x_place(x, probe);
-        x_alu_imm(x, ALU_SUB, RSP, 4096);
-        x_mov_store64(x, xm(RSP, 0), RAX);
-        x_alu_imm(x, ALU_SUB, RAX, 1);
-        x_jcc(x, CC_NE, probe);
-        if (G->frame % 4096) x_alu_imm(x, ALU_SUB, RSP, (i32)(G->frame % 4096));
-    } else {
-        x_alu_imm(x, ALU_SUB, RSP, (i32)G->frame);
-    }
-    x_mov_store64(x, xm(RSP, F_ARGS), RCX);
-    x_mov_store64(x, xm(RSP, F_RET), RDX);
-    x_mov_store64(x, xm(RSP, F_CTX), R8);
-    x_mov_store64(x, xm(RSP, F_MASK), R9);
-    // Kernels: global memory is shared with the CPU; no other setup.
-
-    G->exit_label = x_label(x);
-    G->block_labels = arena_array(G->arena, u32, f->block_count + 1);
-    for (u32 b = 0; b < f->block_count; b++) G->block_labels[b] = x_label(x);
-
-    for (u32 b = 0; b < f->block_count && !G->failed; b++) {
-        IrBlock *bl = &f->blocks[b];
-        x_place(x, G->block_labels[b]);
-        if (b && !bl->pred_count) { x_jmp(x, G->exit_label); continue; }
-        for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
-            IrValue v = bl->insts[i];
-            IrInst *in = &f->insts[v];
-            switch (in->op) {
-            case IR_JUMP:
-                phi_copies(G, b, in->imm);
-                x_jmp(x, G->block_labels[in->imm]);
-                break;
-            case IR_BRANCH: {
-                u32 yes = x_label(x);
-                x_cmp_mem32_imm(x, S(G, in->a, 0, 0), 0);
-                x_jcc(x, CC_NE, yes);
-                phi_copies(G, b, in->imm2);
-                x_jmp(x, G->block_labels[in->imm2]);
-                x_place(x, yes);
-                phi_copies(G, b, in->imm);
-                x_jmp(x, G->block_labels[in->imm]);
-            } break;
-            case IR_RETURN:
-                if (in->a) {
-                    x_mov_load64(x, R10, xm(RSP, F_RET));
-                    bool rv = f->kind != FK_FN && f->ret_varying;
-                    copy_layout(G, f->ret, R10, 0, rv, RSP, (i32)G->voff[in->a], vy(G, in->a));
-                }
-                x_jmp(x, G->exit_label);
-                break;
-            case IR_UNREACHABLE:
-                fail_exit(G, 2, in->node, 0);
-                break;
-            default:
-                ng_inst(G, v, in);
-                break;
-            }
-        }
-    }
-    x_place(x, G->exit_label);
-    x_mov_rr(x, RSP, RBP);
-    x_pop(x, RBP);
-    x_ret(x);
+    // Two passes: the first records which values are read from their slots
+    // and which instructions call; registers are assigned; the second
+    // generates the code that is kept.
+    G->needs_mem = arena_array(G->arena, u8, f->inst_count + 1);
+    G->self_mem = arena_array(G->arena, u8, f->inst_count + 1);
+    G->inst_calls = arena_array(G->arena, u8, f->inst_count + 1);
+    G->unit_base = arena_array(G->arena, u32, f->inst_count + 1);
+    G->used_gprs = 0;
+    u32 n0 = x->n, fix0 = x->fixup_count, rel0 = x->reloc_count, str0 = G->strings_n;
+    G->regs_on = false;
+    ng_body(G, fi);
+    if (G->failed) return;
+    x->n = n0;
+    x->fixup_count = fix0;
+    x->reloc_count = rel0;
+    G->strings_n = str0;
+    if (!getenv("LANE_NO_REGALLOC")) ng_regalloc(G);
+    G->regs_on = true;
+    ng_body(G, fi);
+    G->regs_on = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1357,7 @@ typedef struct NativeKernel {
 
 static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel *out) {
     NGen *G = arena_item(c->arena, NGen);
+    G->entry_fi = UINT32_MAX;   // kernels are the entries
     G->c = c;
     G->m = m;
     G->t = &c->types;

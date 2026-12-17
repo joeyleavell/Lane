@@ -221,6 +221,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     G->arena = c->arena;
     G->x.arena = c->arena;
     G->obj = true;
+    G->entry_fi = main_fi;
     G->fn_labels = arena_array(c->arena, u32, m->fn_count + 1);
     G->global_table = arena_array(c->arena, u8 *, m->global_count + 1);
     G->global_used = arena_array(c->arena, u8, m->global_count + 1);

@@ -5,7 +5,8 @@ rem      named in their "// expect:" comments (parse tests stop after parsing)
 rem   2. examples\ and std\ must check with no diagnostics
 rem   3. test blocks in tests\run\, tests\spirv\ and examples\ must pass in the
 rem      interpreter at lane counts 4, 8, 16 and 64, and every dispatch must also run
-rem      as native AVX2 code and match the interpreter bit for bit (lane test --native)
+rem      as native AVX2 code and match the interpreter bit for bit (lane test --native),
+rem      with and without register allocation
 rem   4. the particles project's manifest (project.lane) must evaluate and check
 rem   5. "// explain:" comments in tests\explain\ must match what lane explain finds
 rem   6. every kernel in tests\spirv\ and the examples must compile to SPIR-V at lane counts
@@ -24,6 +25,9 @@ call "%ROOT%build.bat" %1 || exit /b 1
 "%ROOT%bin\lane.exe" check "%ROOT%examples" "%ROOT%std" || exit /b 1
 "%ROOT%bin\lane.exe" test "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" || exit /b 1
 "%ROOT%bin\lane.exe" test --native "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" || exit /b 1
+set "LANE_NO_REGALLOC=1"
+"%ROOT%bin\lane.exe" test --native "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" >nul || (echo lane test --native fails without register allocation & exit /b 1)
+set "LANE_NO_REGALLOC="
 "%ROOT%bin\lane.exe" build "%ROOT%examples\particles" || exit /b 1
 "%ROOT%bin\lane.exe" explain --expect "%ROOT%tests\explain" || exit /b 1
 

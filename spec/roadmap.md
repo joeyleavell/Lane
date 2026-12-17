@@ -64,7 +64,9 @@ Milestones are ordered so that each one produces something that runs.
 - Textures and the GPU host API in executables; user extern libraries; extern calls with more than 4 parameters
 - Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info
 - Instruction selection: SSE4.2 and AVX-512/AVX10 after AVX2
-- Linear-scan register allocation
+- [x] Linear-scan register allocation (ymm8-15 for varying 32-bit leaves, callee-saved GPRs for uniform integers)
+      and AVX2 paths for f32 math, conversions and mask queries: a Mandelbrot loop runs 5.7x faster than with slots only
+- Contiguous loads and stores as vector moves; per-lane address arithmetic in vectors; uniform floats in xmm registers
 - Multiple ISAs per binary with CPUID patching at load
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 

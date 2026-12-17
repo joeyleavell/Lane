@@ -113,13 +113,29 @@ For tests:
 `compiler/native.c` and `native_gen.c` turn IR into x86-64 code (encoder:
 `compiler/x86.c`); `native_run.c` runs it under `lane test --native`.
 
-- Lane count 8 (AVX2). Every value has a slot in the function's frame; there is
-  no register allocation yet. A value of aggregate type is split into leaves
-  (one per scalar), each stored as 8 lanes of 4 bytes (8 bytes for 64-bit
-  types). Bools are 0 or -1 in every lane.
-- 32-bit element-wise operations use AVX2 when every operand is 32-bit; the
-  rest runs lane by lane in scalar code. Masks guard memory accesses, bounds
-  checks and `expect` per lane.
+- Lane count 8 (AVX2). Every value has a slot in the function's frame. A
+  value of aggregate type is split into leaves (one per scalar), each stored
+  as 8 lanes of 4 bytes (8 bytes for 64-bit types). Bools are 0 or -1 in
+  every lane.
+- 32-bit element-wise operations use AVX2 when every operand is 32-bit:
+  arithmetic, comparisons, selects, f32 math (`dot`, `cross`, `normalize`,
+  `sqrt`, rounding, `min`/`max`/`clamp` with the NaN rule), int/f32
+  conversions, copies between leaves, and mask queries (`any`, `all`,
+  `ballot`, `active_count` through `vmovmskps`). The rest runs lane by lane
+  in scalar code. Masks guard memory accesses, bounds checks and `expect` per
+  lane.
+- Registers: each function is generated twice. The first pass records which
+  values some code reads straight from their slots, and which instructions
+  call. Liveness gives each value one interval (the hull of where it is
+  live), and linear scan assigns varying 4-byte leaves to ymm8-15 (never
+  across a call, which clobbers ymm) and uniform integer, bool and pointer
+  leaves to the callee-saved GPRs (rbx, rsi, rdi, r12-r15), spilling the
+  interval that ends last. The second pass generates the kept code: a value
+  with a register is written to its slot too only when some code reads the
+  slot. Phi copies go register to register, through the staging area when a
+  phi's source is another phi of the same block. Functions C calls (kernels,
+  main) save xmm6-15. `LANE_NO_REGALLOC=1` turns allocation off; test.bat
+  runs `lane test --native` both ways.
 - Functions take `(args, ret, ctx, mask)` in the Windows x64 registers:
   argument block, result slot, the dispatch context (ids, shared memory,
   failure record) and the entry mask. A failure records its kind, function,

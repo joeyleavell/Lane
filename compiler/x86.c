@@ -311,6 +311,22 @@ static void x_vmovdqu_store(X86 *x, XMem m, int y) { x_vop_rrm(x, VEX_0F, VEX_F3
 static void x_vpbroadcastd(X86 *x, int y, XMem m) { x_vop_rrm(x, VEX_0F38, VEX_66, 0x58, y, 0, m); }
 static void x_vpslld_imm(X86 *x, int y, u8 imm) { x_vex(x, VEX_0F, VEX_66, false, true, 6, y, -1, y); x_byte(x, 0x72); x_modrm_reg(x, 6, y); x_byte(x, imm); }
 static void x_vpsrad_imm(X86 *x, int y, u8 imm) { x_vex(x, VEX_0F, VEX_66, false, true, 4, y, -1, y); x_byte(x, 0x72); x_modrm_reg(x, 4, y); x_byte(x, imm); }
+static void x_vmov_yy(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_66, 0x6F, dst, 0, src); }   // vmovdqa
+static void x_vmovd_xr(X86 *x, int xr, int r) { x_vex(x, VEX_0F, VEX_66, false, false, xr, 0, -1, r); x_byte(x, 0x6E); x_modrm_reg(x, xr, r); }
+static void x_vpbroadcastd_rr(X86 *x, int y, int xr) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x58, y, 0, xr); }
+// Packed single: op ymm dst, ymm a, ymm b (VEX.256.0F op).
+enum { VPS_SQRT = 0x51, VPS_AND = 0x54, VPS_ANDN = 0x55, VPS_OR = 0x56, VPS_XOR = 0x57, VPS_ADD = 0x58, VPS_MUL = 0x59,
+       VPS_SUB = 0x5C, VPS_MIN = 0x5D, VPS_DIV = 0x5E, VPS_MAX = 0x5F };
+static void x_vps(X86 *x, u8 op, int dst, int a, int b) { x_vop_rrr(x, VEX_0F, VEX_NP, op, dst, a, b); }
+static void x_vsqrtps(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_NP, 0x51, dst, 0, src); }
+static void x_vroundps(X86 *x, int dst, int src, u8 mode) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x08, dst, 0, src); x_byte(x, mode); }
+static void x_vcvtdq2ps(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_NP, 0x5B, dst, 0, src); }
+static void x_vcvttps2dq(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_F3, 0x5B, dst, 0, src); }
+static void x_vpabsd(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x1E, dst, 0, src); }
+static void x_vmovmskps(X86 *x, int r, int y) { x_vex(x, VEX_0F, VEX_NP, false, true, r, 0, -1, y); x_byte(x, 0x50); x_modrm_reg(x, r, y); }
+static void x_vzeroupper(X86 *x) { x_byte(x, 0xC5); x_byte(x, 0xF8); x_byte(x, 0x77); }
+static void x_movdqu_load128(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF3, 0x0F6F, xr, m, false); }
+static void x_movdqu_store128(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF3, 0x0F7F, xr, m, false); }
 static void x_vcmpps(X86 *x, int dst, int a, int b, u8 pred) { x_vop_rrr(x, VEX_0F, VEX_NP, 0xC2, dst, a, b); x_byte(x, pred); }
 static void x_vblendvps(X86 *x, int dst, int a, int b, int mask) {
     // dst = mask ? b : a, per lane (by each element's sign bit)

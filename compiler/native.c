@@ -6,10 +6,11 @@
 // register. Leaves are 4 bytes per lane (8 for 64-bit integers, f64 and
 // pointers); integers stay wrapped to their width, bools are 0 or -1.
 //
-// 32-bit arithmetic, comparisons and selects on varying values compile to
-// AVX2 instructions; everything else compiles to straight-line per-lane
-// code. There is no register allocation yet: each instruction loads its
-// operands from their slots and stores its result.
+// 32-bit arithmetic, comparisons, selects, f32 math, int/f32 conversions
+// and mask queries on varying values compile to AVX2 instructions;
+// everything else compiles to straight-line per-lane code. Values live in
+// registers where linear scan finds room (see "Registers"), with their
+// slots as the fallback.
 //
 // Native code runs in-process (`lane test --native`), where every dispatch is
 // checked bit for bit against the interpreter.
@@ -78,6 +79,21 @@ typedef struct NGen {
     u32       strings_n, strings_cap;
     u32       externs[256], extern_count;   // extern "C" functions called
     bool      gpu_host;      // the program uses the std.gpu host API (not in the CPU runtime yet)
+    // Registers (see "Registers" below and ng_regalloc). Per value of the
+    // function; a unit is one leaf of one value.
+    u32      *unit_base;     // the value's first unit
+    i8       *ureg;          // per unit: 0-15 a GPR, 16-31 ymm(n - 16), -1 memory only
+    u8       *needs_mem;     // per value: some code reads its slot, so its slot is kept written
+    u8       *self_mem;      // per value: its own instruction touches its slot directly
+    u8       *inst_calls;    // per value: its instruction calls a function
+    IrValue   cur;           // the instruction being generated
+    bool      mem_only;      // the current result goes to memory only (then into its register)
+    bool      regs_on;       // the second pass: registers are assigned
+    bool      called;        // the current instruction called a function
+    u8        reg_written[256];   // per leaf of the current result: written to its register
+    u32       save_area;     // frame offset: callee-saved GPRs (7 x 8 bytes), then xmm6-15
+    u32       used_gprs;     // bit per GPR the function uses
+    u32       entry_fi;      // the function C code calls, besides kernels (main), or UINT32_MAX
 } NGen;
 
 // The data blocks of an object file.
@@ -257,12 +273,49 @@ static bool vy(NGen *G, IrValue v) { return G->f->insts[v].varying; }
 static TypeId vt_(NGen *G, IrValue v) { return G->f->insts[v].type; }
 
 // The frame address of lane k of leaf li of value v (uniform values: lane 0).
-static XMem S(NGen *G, IrValue v, u32 li, u32 k) {
+static XMem SA(NGen *G, IrValue v, u32 li, u32 k) {
     bool var = vy(G, v);
     NLeaves *ls = leaves(G, vt_(G, v));
     u32 size = li < ls->n ? ls->l[li].size : 4;
     return xm(RSP, (i32)(G->voff[v] + leaf_offset(G, vt_(G, v), li, var) + (var ? k * size : 0)));
 }
+
+// ---------------------------------------------------------------------------
+// Registers
+//
+// A value's leaves may live in registers: a varying leaf of 4 bytes in one
+// of ymm8-15, a uniform integer, bool or pointer leaf in a callee-saved GPR.
+// Its slot stays the fallback. Code that reads a slot directly goes through
+// S(), which records it, and such a value is then written to its slot as
+// well as its register. The register-aware helpers (ld_y, st_y, ld_int,
+// st_int, copy_leaf, phi copies, branches) use the register when there is
+// one. An instruction whose code writes its result to the slot directly
+// gets the result loaded into the register afterwards.
+//
+// The first pass generates code with no registers, recording slot reads and
+// calls; then ng_regalloc assigns registers; the second pass generates the
+// code that is kept.
+
+static XMem S(NGen *G, IrValue v, u32 li, u32 k) {
+    if (G->needs_mem) {
+        if (v == G->cur) G->self_mem[v] = 1;
+        else G->needs_mem[v] = 1;
+    }
+    return SA(G, v, li, k);
+}
+
+// For code that reads a whole value from its slot without S().
+static void need_slot(NGen *G, IrValue v) { if (G->needs_mem && v && v != G->cur) G->needs_mem[v] = 1; }
+
+static int unit_reg(NGen *G, IrValue v, u32 li) {
+    if (!G->regs_on || !G->unit_base || !G->unit_base[v]) return -1;
+    if (v == G->cur && G->mem_only) return -1;
+    return G->ureg[G->unit_base[v] - 1 + li];
+}
+
+static int yreg(NGen *G, IrValue v, u32 li) { int r = unit_reg(G, v, li); return r >= 16 ? r - 16 : -1; }
+static int greg(NGen *G, IrValue v, u32 li) { int r = unit_reg(G, v, li); return r >= 0 && r < 16 ? r : -1; }
+static bool slot_kept(NGen *G, IrValue v) { return !G->needs_mem || G->needs_mem[v]; }
 
 static NLeaf *L_(NGen *G, IrValue v, u32 li) { return &leaves(G, vt_(G, v))->l[li]; }
 static u32 nleaves(NGen *G, IrValue v) { return leaves(G, vt_(G, v))->n; }
@@ -271,7 +324,11 @@ static u32 lanes_of_v(NGen *G, IrValue v) { return vy(G, v) ? NL : 1; }
 // Integer lane into a 64-bit register, sign- or zero-extended.
 static void ld_int(NGen *G, int r, IrValue v, u32 li, u32 k) {
     NLeaf *l = L_(G, v, li);
-    XMem m = S(G, v, li, k);
+    if (!vy(G, v)) {
+        int R = greg(G, v, li);
+        if (R >= 0) { if (R != r) x_mov_rr(&G->x, r, R); return; }
+    }
+    XMem m = vy(G, v) ? S(G, v, li, k) : SA(G, v, li, k);
     if (l->size == 8) x_mov_load64(&G->x, r, m);
     else if (l->sg || l->kind == LF_BOOL) x_movsxd_load(&G->x, r, m);
     else x_mov_load32(&G->x, r, m);
@@ -287,8 +344,16 @@ static void norm_reg(NGen *G, int r, NLeaf *l) {
 static void st_int(NGen *G, IrValue v, u32 li, u32 k, int r) {
     NLeaf *l = L_(G, v, li);
     norm_reg(G, r, l);
-    if (l->size == 8) x_mov_store64(&G->x, S(G, v, li, k), r);
-    else x_mov_store32(&G->x, S(G, v, li, k), r);
+    if (!vy(G, v)) {
+        int R = greg(G, v, li);
+        if (R >= 0) {
+            if (R != r) x_mov_rr(&G->x, R, r);
+            if (v == G->cur) G->reg_written[li] = 1;
+            if (!slot_kept(G, v)) return;
+        }
+    }
+    if (l->size == 8) x_mov_store64(&G->x, SA(G, v, li, k), r);
+    else x_mov_store32(&G->x, SA(G, v, li, k), r);
 }
 
 static void ld_f(NGen *G, int xr, IrValue v, u32 li, u32 k) {
@@ -309,8 +374,14 @@ static void copy_lane_raw(NGen *G, XMem dst, XMem src, u32 size) {
 
 // Copies leaf sl of value src to leaf dl of value dst, broadcasting a
 // uniform source into a varying destination.
+static void ld_y(NGen *G, int y, IrValue v, u32 li);
+static void st_y(NGen *G, IrValue v, u32 li, int y);
+
 static void copy_leaf(NGen *G, IrValue dst, u32 dl, IrValue src, u32 sl) {
-    u32 size = L_(G, dst, dl)->size;
+    NLeaf *dleaf = L_(G, dst, dl);
+    if (vy(G, dst) && dleaf->size == 4) { ld_y(G, 0, src, sl); st_y(G, dst, dl, 0); return; }   // 8 lanes at once
+    if (!vy(G, dst) && dleaf->kind != LF_FLOAT) { ld_int(G, RAX, src, sl, 0); st_int(G, dst, dl, 0, RAX); return; }
+    u32 size = dleaf->size;
     for (u32 k = 0; k < lanes_of_v(G, dst); k++) copy_lane_raw(G, S(G, dst, dl, k), S(G, src, sl, vy(G, src) ? k : 0), size);
 }
 
@@ -468,6 +539,7 @@ static void call_c(NGen *G, const void *fn) {
     if (!name) { ng_fail(G, 0, "internal: a helper with no name"); return; }
     ng_addr(G, RAX, ng_sym(G, name, fn), 0);
     x_call_reg(&G->x, RAX);
+    G->called = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -481,8 +553,25 @@ static bool all_leaves4(NGen *G, IrValue v) {
 }
 
 static void ld_y(NGen *G, int y, IrValue v, u32 li) {
-    if (vy(G, v)) x_vmovdqu_load(&G->x, y, S(G, v, li, 0));
-    else x_vpbroadcastd(&G->x, y, S(G, v, li, 0));
+    if (vy(G, v)) {
+        int R = yreg(G, v, li);
+        if (R >= 0) { if (R != y) x_vmov_yy(&G->x, y, R); return; }
+        x_vmovdqu_load(&G->x, y, SA(G, v, li, 0));
+        return;
+    }
+    int R = greg(G, v, li);
+    if (R >= 0) { x_vmovd_xr(&G->x, y, R); x_vpbroadcastd_rr(&G->x, y, y); return; }
+    x_vpbroadcastd(&G->x, y, SA(G, v, li, 0));
+}
+
+static void st_y(NGen *G, IrValue v, u32 li, int y) {
+    int R = yreg(G, v, li);
+    if (R >= 0) {
+        if (R != y) x_vmov_yy(&G->x, R, y);
+        if (v == G->cur) G->reg_written[li] = 1;
+        if (!slot_kept(G, v)) return;
+    }
+    x_vmovdqu_store(&G->x, SA(G, v, li, 0), y);
 }
 
 static void y_const(NGen *G, int y, u32 value) {
@@ -522,7 +611,7 @@ static bool vec_binary(NGen *G, IrValue v, IrInst *in) {
         ld_y(G, 1, in->b, nleaves(G, in->b) == 1 ? 0 : li);
         x_vop_rrr(&G->x, map, pp, op, 0, 0, 1);
         norm_y(G, 0, L_(G, v, li));
-        x_vmovdqu_store(&G->x, S(G, v, li, 0), 0);
+        st_y(G, v, li, 0);
     }
     return true;
 }
@@ -557,7 +646,7 @@ static bool vec_compare(NGen *G, IrValue v, IrInst *in) {
                 x_vop_rrr(&G->x, VEX_0F, VEX_66, 0xEF, 2, 2, 3);
             }
         }
-        x_vmovdqu_store(&G->x, S(G, v, li, 0), 2);
+        st_y(G, v, li, 2);
     }
     return true;
 }
@@ -570,7 +659,131 @@ static bool vec_select(NGen *G, IrValue v, IrInst *in) {
         ld_y(G, 0, in->b, li);
         ld_y(G, 1, in->c, li);
         x_vblendvps(&G->x, 0, 1, 0, 2);   // mask ? b : c
-        x_vmovdqu_store(&G->x, S(G, v, li, 0), 0);
+        st_y(G, v, li, 0);
+    }
+    return true;
+}
+
+// Float min/max by the Lane rule (a NaN operand gives the other) on ymm0 = x,
+// ymm1 = y; the result in ymm0. Uses ymm2.
+static void vec_min_max(NGen *G, bool is_max) {
+    X86 *x = &G->x;
+    x_vps(x, is_max ? VPS_MAX : VPS_MIN, 2, 1, 0);   // (y < x ? y : x), a NaN gives x
+    x_vcmpps(x, 0, 0, 0, 0x03);                       // x is NaN (unordered)
+    x_vblendvps(x, 0, 2, 1, 0);                       // then y
+}
+
+// Element-wise math on varying 4-byte leaves. Returns false when not handled.
+static bool vec_math(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (!in->varying || !all_leaves4(G, in->a) || !all_leaves4(G, v)) return false;
+    if ((in->b && !all_leaves4(G, in->b)) || (in->c && !all_leaves4(G, in->c))) return false;
+    NLeaf *l0 = L_(G, in->a, 0);
+    bool fl = l0->kind == LF_FLOAT;
+    u32 kind = in->imm, n = nleaves(G, in->a);
+    if (l0->kind == LF_BOOL) return false;
+    if (fl && (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE)) {
+        // acc = 0; acc += a[i] * b[i]: each product and sum rounded, as the interpreter.
+        x_vps(x, VPS_XOR, 4, 4, 4);
+        for (u32 i = 0; i < n; i++) {
+            ld_y(G, 0, in->a, i);
+            if (kind == MATH_DOT) ld_y(G, 1, in->b, i); else x_vmov_yy(x, 1, 0);
+            x_vps(x, VPS_MUL, 0, 0, 1);
+            x_vps(x, VPS_ADD, 4, 4, 0);
+        }
+        if (kind == MATH_DOT) { st_y(G, v, 0, 4); return true; }
+        x_vsqrtps(x, 4, 4);
+        if (kind == MATH_LENGTH) { st_y(G, v, 0, 4); return true; }
+        for (u32 i = 0; i < n; i++) {
+            ld_y(G, 0, in->a, i);
+            x_vps(x, VPS_DIV, 0, 0, 4);
+            st_y(G, v, i, 0);
+        }
+        return true;
+    }
+    if (fl && kind == MATH_CROSS) {
+        for (u32 i = 0; i < 3; i++) {
+            u32 j = (i + 1) % 3, q = (i + 2) % 3;
+            ld_y(G, 0, in->a, j); ld_y(G, 1, in->b, q); x_vps(x, VPS_MUL, 0, 0, 1);
+            ld_y(G, 2, in->a, q); ld_y(G, 3, in->b, j); x_vps(x, VPS_MUL, 2, 2, 3);
+            x_vps(x, VPS_SUB, 0, 0, 2);
+            st_y(G, v, i, 0);
+        }
+        return true;
+    }
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        u32 bli = in->b && nleaves(G, in->b) == 1 ? 0 : li;
+        NLeaf *l = L_(G, in->a, li);
+        ld_y(G, 0, in->a, li);
+        if (in->b) ld_y(G, 1, in->b, bli);
+        if (in->c) ld_y(G, 3, in->c, nleaves(G, in->c) == 1 ? 0 : li);
+        if (fl) {
+            switch (kind) {
+            case MATH_SQRT:  x_vsqrtps(x, 0, 0); break;
+            case MATH_FLOOR: x_vroundps(x, 0, 0, 9); break;
+            case MATH_CEIL:  x_vroundps(x, 0, 0, 10); break;
+            case MATH_ROUND: x_vroundps(x, 0, 0, 8); break;
+            case MATH_ABS:
+                y_const(G, 1, 0x3F800000u);   // * 1.0 flushes a denormal, as the interpreter reads it
+                x_vps(x, VPS_MUL, 0, 0, 1);
+                y_const(G, 1, 0x7FFFFFFFu);
+                x_vps(x, VPS_AND, 0, 0, 1);
+                break;
+            case MATH_MIN: vec_min_max(G, false); break;
+            case MATH_MAX: vec_min_max(G, true); break;
+            case MATH_CLAMP:
+                vec_min_max(G, true);          // max(x, lo)
+                x_vmov_yy(x, 1, 3);
+                vec_min_max(G, false);         // min(that, hi)
+                break;
+            default: return li ? (ng_fail(G, in->node, "internal: vec_math"), true) : false;
+            }
+        } else {
+            bool sg = l->sg;
+            switch (kind) {
+            case MATH_ABS: if (!sg) break; x_vpabsd(x, 0, 0); norm_y(G, 0, L_(G, v, li)); break;
+            case MATH_MIN: x_vop_rrr(x, VEX_0F38, VEX_66, sg ? 0x39 : 0x3B, 0, 0, 1); break;
+            case MATH_MAX: x_vop_rrr(x, VEX_0F38, VEX_66, sg ? 0x3D : 0x3F, 0, 0, 1); break;
+            case MATH_CLAMP:
+                x_vop_rrr(x, VEX_0F38, VEX_66, sg ? 0x3D : 0x3F, 0, 0, 1);   // max(x, lo)
+                x_vop_rrr(x, VEX_0F38, VEX_66, sg ? 0x39 : 0x3B, 0, 0, 3);   // min(that, hi)
+                break;
+            default: return li ? (ng_fail(G, in->node, "internal: vec_math"), true) : false;
+            }
+        }
+        st_y(G, v, li, 0);
+    }
+    return true;
+}
+
+// int <-> f32 conversions of 32-bit leaves. Returns false when not handled.
+static bool vec_convert(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (!in->varying || !all_leaves4(G, in->a) || !all_leaves4(G, v)) return false;
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        NLeaf *fl = L_(G, in->a, li), *tl = L_(G, v, li);
+        bool ok = (fl->kind == LF_INT && (fl->sg || fl->bits < 32) && tl->kind == LF_FLOAT)   // fits i32: exact, one rounding
+               || (fl->kind == LF_FLOAT && tl->kind == LF_INT && tl->sg && tl->bits == 32)
+               || (fl->kind == LF_FLOAT && tl->kind == LF_FLOAT)
+               || (fl->kind == LF_BOOL && tl->kind == LF_FLOAT);
+        if (!ok) return false;
+    }
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        NLeaf *fl = L_(G, in->a, li);
+        ld_y(G, 0, in->a, li);
+        if (fl->kind == LF_BOOL) { y_const(G, 1, 1); x_vop_rrr(x, VEX_0F, VEX_66, 0xDB, 0, 0, 1); x_vcvtdq2ps(x, 0, 0); }
+        else if (fl->kind == LF_INT) x_vcvtdq2ps(x, 0, 0);
+        else if (L_(G, v, li)->kind == LF_INT) {
+            // Truncate, saturating: >= 2^31 gives INT32_MAX (cvtt gives INT32_MIN), NaN gives 0.
+            x_vcvttps2dq(x, 1, 0);
+            y_const(G, 2, 0x4F000000u);                  // 2^31
+            x_vcmpps(x, 2, 0, 2, 0x1D);                  // x >= 2^31
+            y_const(G, 3, 0x7FFFFFFFu);
+            x_vblendvps(x, 1, 1, 3, 2);
+            x_vcmpps(x, 2, 0, 0, 0x03);                  // NaN
+            x_vps(x, VPS_ANDN, 0, 2, 1);
+        }
+        st_y(G, v, li, 0);
     }
     return true;
 }
@@ -952,19 +1165,10 @@ static void gen_reduce(NGen *G, IrValue v, IrInst *in) {
 // rax = bit k set for every lane where `a` (or true) and the mask are on.
 static void lane_bits(NGen *G, IrValue a, IrValue mask) {
     X86 *x = &G->x;
-    x_alu_rr(x, ALU_XOR, R8, R8);
-    for (u32 k = 0; k < NL; k++) {
-        if (a) x_mov_load32(x, RAX, S(G, a, 0, vy(G, a) ? k : 0));
-        else x_mov_imm64(x, RAX, 0xFFFFFFFFu);
-        if (mask) {
-            x_mov_load32(x, RCX, S(G, mask, 0, vy(G, mask) ? k : 0));
-            x_alu_rr(x, ALU_AND, RAX, RCX);
-        }
-        x_alu_imm(x, ALU_AND, RAX, 1);
-        x_shift_imm(x, SH_SHL, RAX, (u8)k);
-        x_alu_rr(x, ALU_OR, R8, RAX);
-    }
-    x_mov_rr(x, RAX, R8);
+    if (a) ld_y(G, 0, a, 0);
+    else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 0, 0, 0);   // all ones
+    if (mask) { ld_y(G, 1, mask, 0); x_vps(x, VPS_AND, 0, 0, 1); }
+    x_vmovmskps(x, RAX, 0);   // bools are 0 or -1: the sign bits
 }
 
 // Copies lane `rax` (0..7) of value src, leaf by leaf, into uniform/lane k of dst.
