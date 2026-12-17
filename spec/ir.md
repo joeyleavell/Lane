@@ -121,9 +121,21 @@ For tests:
   arithmetic, comparisons, selects, f32 math (`dot`, `cross`, `normalize`,
   `sqrt`, rounding, `min`/`max`/`clamp` with the NaN rule), int/f32
   conversions, copies between leaves, and mask queries (`any`, `all`,
-  `ballot`, `active_count` through `vmovmskps`). The rest runs lane by lane
-  in scalar code. Masks guard memory accesses, bounds checks and `expect` per
-  lane.
+  `ballot`, `active_count` through `vmovmskps`), `not`/`neg`, and 64-bit
+  integer comparisons and 32/64-bit integer conversions. The rest runs lane
+  by lane in scalar code. Masks guard memory accesses and `expect` per lane.
+- Contiguous loads and stores (a `.contiguous` access through
+  `elem_addr(uniform base, linear index)`, of a value with one 4- or 8-byte
+  leaf) are one masked vector move (`vpmaskmovd`/`vpmaskmovq`) at lane 0's
+  address: lowering marks an index linear only when every active lane's
+  address is lane 0's plus `k` elements, and lanes that are off are not
+  touched. An `elem_addr` only such accesses use is not generated.
+- A bounds check of a varying 32-bit index against a uniform length is one
+  vector compare; only a failure (or a length of 2^31 or more) runs the
+  per-lane code, which reports the lane.
+- Every SSE instruction is VEX-encoded (legacy SSE next to 256-bit code costs
+  more than the work in small kernels), and calls into C are preceded by
+  `vzeroupper`.
 - Registers: each function is generated twice. The first pass records which
   values some code reads straight from their slots, and which instructions
   call. Liveness gives each value one interval (the hull of where it is

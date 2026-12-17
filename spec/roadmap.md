@@ -66,7 +66,9 @@ Milestones are ordered so that each one produces something that runs.
 - Instruction selection: SSE4.2 and AVX-512/AVX10 after AVX2
 - [x] Linear-scan register allocation (ymm8-15 for varying 32-bit leaves, callee-saved GPRs for uniform integers)
       and AVX2 paths for f32 math, conversions and mask queries: a Mandelbrot loop runs 5.7x faster than with slots only
-- Contiguous loads and stores as vector moves; per-lane address arithmetic in vectors; uniform floats in xmm registers
+- [x] Contiguous loads and stores as masked vector moves, vector bounds checks, VEX-only encoding, runtime gang
+      setup with 32-byte stores: a single-threaded axpy over 4M elements went from 75 ms to 7 ms per dispatch
+- Gathers and scatters (`vpgatherdd`); loads of 1- and 2-byte elements and bools; uniform floats in xmm registers
 - Multiple ISAs per binary with CPUID patching at load
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 

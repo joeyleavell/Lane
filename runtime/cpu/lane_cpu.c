@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "lane_cpu_helpers.h"
+#include <immintrin.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -133,26 +134,38 @@ typedef struct Pool {
     volatile LONG       stop;           // a gang failed: take no more groups
     LaneCtx             failure;
     volatile LONG       has_failure;
+    // Per gang slot of a workgroup, computed once per dispatch: local ids and the mask.
+    u32               (*gang_local)[3][LANE_CPU_LANES];
+    u32               (*gang_mask)[LANE_CPU_LANES];
+    u32                 gang_cap;
 } Pool;
 
 static Pool *g_pool;   // the pool cpu.dispatch uses (the last one created)
 
+// The ids of gang `gang` of the workgroup at group_id, from the per-dispatch
+// tables: copies and adds, as 32-byte stores (the kernel reads each id
+// vector with one 32-byte load, which a store of the same size forwards).
+// AVX2 is checked at startup.
+#ifdef __clang__
+__attribute__((target("avx2")))
+#endif
 static void gang_setup(Pool *p, Worker *w, u32 slot, u32 gang, const u32 group_id[3]) {
     const LaneDispatch *j = p->job;
     LaneCtx *ctx = &w->ctx[slot];
-    ctx_init(ctx);
+    ctx->failed = 0;
     ctx->shared = w->shared;
     ctx->subgroup = gang;
-    for (u32 d = 0; d < 3; d++) { ctx->group_id[d] = group_id[d]; ctx->group_count[d] = p->group_count[d]; }
-    for (u32 l = 0; l < LANE_CPU_LANES; l++) {
-        u32 linear = gang * LANE_CPU_LANES + l;
-        u32 local[3] = { linear % j->group[0], (linear / j->group[0]) % j->group[1], linear / (j->group[0] * j->group[1]) };
-        for (u32 d = 0; d < 3; d++) {
-            ctx->local_id[d][l] = local[d];
-            ctx->global_id[d][l] = group_id[d] * j->group[d] + local[d];
-        }
-        w->masks[slot][l] = linear < p->group_lanes ? 0xFFFFFFFFu : 0;
+    ctx->csr_ftz = g_csr_ftz;
+    ctx->csr_default = g_csr_default;
+    for (u32 d = 0; d < 3; d++) {
+        ctx->group_id[d] = group_id[d];
+        ctx->group_count[d] = p->group_count[d];
+        __m256i local = _mm256_loadu_si256((const __m256i *)p->gang_local[gang][d]);
+        _mm256_storeu_si256((__m256i *)ctx->local_id[d], local);
+        _mm256_storeu_si256((__m256i *)ctx->global_id[d], _mm256_add_epi32(local, _mm256_set1_epi32((int)(group_id[d] * j->group[d]))));
     }
+    _mm256_storeu_si256((__m256i *)w->masks[slot], _mm256_loadu_si256((const __m256i *)p->gang_mask[gang]));
+    _mm256_zeroupper();
 }
 
 static void record_failure(Pool *p, LaneCtx *ctx) {
@@ -287,6 +300,22 @@ void lane_dispatch(LaneCtx *caller, const LaneDispatch *j) {
     if (j->barrier && p->gangs > 64) {
         fprintf(stderr, "error: a workgroup of more than 64 gangs with group_barrier\n");
         ExitProcess(101);
+    }
+    if (p->gangs > p->gang_cap) {
+        free(p->gang_local);
+        free(p->gang_mask);
+        p->gang_local = malloc(sizeof *p->gang_local * p->gangs);
+        p->gang_mask = malloc(sizeof *p->gang_mask * p->gangs);
+        p->gang_cap = p->gangs;
+    }
+    for (u32 g = 0; g < p->gangs; g++) {
+        for (u32 l = 0; l < LANE_CPU_LANES; l++) {
+            u32 linear = g * LANE_CPU_LANES + l;
+            p->gang_local[g][0][l] = linear % j->group[0];
+            p->gang_local[g][1][l] = (linear / j->group[0]) % j->group[1];
+            p->gang_local[g][2][l] = linear / (j->group[0] * j->group[1]);
+            p->gang_mask[g][l] = linear < group_lanes ? 0xFFFFFFFFu : 0;
+        }
     }
     p->next_group = 0;
     p->stop = 0;

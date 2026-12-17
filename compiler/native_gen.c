@@ -16,6 +16,92 @@ static u32 param_block_offset(NGen *G, IrFunc *g, u32 index) {
     return off;
 }
 
+// ---------------------------------------------------------------------------
+// Contiguous loads and stores
+//
+// A load or store marked contiguous whose address is elem_addr(uniform base,
+// linear index) reaches base + (index of lane 0 + k) * size in lane k, for
+// every active lane (lowering marks an index linear only when it is lane_id,
+// a foreach index, or global_id.x of a 1-D kernel, plus or minus uniform
+// values; lanes past the end of a workgroup may differ, but they are masked
+// off). So one masked vector move at lane 0's address does it, and lanes that
+// are off are not touched. Values of one 4- or 8-byte leaf.
+
+static bool contig_vec_ok(NGen *G, IrInst *in) {
+    if ((in->op != IR_LOAD && in->op != IR_STORE) || in->flags != ACC_CONTIGUOUS) return false;
+    if (in->op == IR_LOAD && !in->varying) return false;
+    if (!vy(G, in->a)) return false;
+    IrInst *ea = &G->f->insts[in->a];
+    if (ea->op != IR_ELEM_ADDR || vy(G, ea->a) || !vy(G, ea->b)) return false;
+    NLeaves *il = leaves(G, vt_(G, ea->b));
+    if (!il->ok || il->n != 1 || il->l[0].kind != LF_INT) return false;
+    TypeId t = in->op == IR_LOAD ? in->type : vt_(G, in->b);
+    NLeaves *ls = leaves(G, t);
+    if (!ls->ok || ls->n != 1) return false;
+    NLeaf *l = &ls->l[0];
+    if (l->kind == LF_BOOL || l->mem_size != l->size) return false;
+    return type_size(G->c, type_get(G->t, ea->type)->elem) == l->size && type_size(G->c, t) == l->size;
+}
+
+static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    IrInst *ea = &G->f->insts[in->a];
+    TypeId t = in->op == IR_LOAD ? in->type : vt_(G, in->b);
+    NLeaf *l = &leaves(G, t)->l[0];
+    // r10 = base + index[lane 0] * size
+    NLeaf *il = L_(G, ea->b, 0);
+    int R = il->size == 4 ? yreg(G, ea->b, 0) : -1;
+    if (R >= 0) {
+        x_vmovd_rx(x, RAX, R);
+        if (il->sg || il->kind == LF_BOOL) { x_shift_imm(x, SH_SHL, RAX, 32); x_shift_imm(x, SH_SAR, RAX, 32); }
+    } else {
+        ld_int(G, RAX, ea->b, 0, 0);
+    }
+    x_mov_imm64(x, RCX, l->size);
+    x_imul_rr(x, RAX, RCX);
+    ld_int(G, R10, ea->a, 0, 0);
+    x_alu_rr(x, ALU_ADD, R10, RAX);
+    if (in->c) ld_y(G, 1, in->c, 0); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1);
+    if (l->size == 4) {
+        if (in->op == IR_LOAD) { x_vpmaskmov_load(x, false, 0, 1, xm(R10, 0)); st_y(G, v, 0, 0); }
+        else { ld_y(G, 0, in->b, 0); x_vpmaskmov_store(x, false, xm(R10, 0), 1, 0); }
+        return;
+    }
+    x_vextracti128(x, 2, 1, 1);   // the mask as qwords: lanes 0-3 in ymm3, 4-7 in ymm2
+    x_vpmovsxdq(x, 3, 1);
+    x_vpmovsxdq(x, 2, 2);
+    if (in->op == IR_LOAD) {
+        x_vpmaskmov_load(x, true, 0, 3, xm(R10, 0));
+        x_vpmaskmov_load(x, true, 4, 2, xm(R10, 32));
+        st_yq(G, v, 0, 0, 4);
+    } else {
+        ld_yq(G, 0, 4, in->b, 0);
+        x_vpmaskmov_store(x, true, xm(R10, 0), 3, 0);
+        x_vpmaskmov_store(x, true, xm(R10, 32), 2, 4);
+    }
+}
+
+// The elem_addrs only contiguous vector accesses use: not generated.
+static void find_elided(NGen *G) {
+    IrFunc *f = G->f;
+    u8 *bad = arena_array(G->arena, u8, f->inst_count + 1);
+    for (IrValue w = 1; w < f->inst_count; w++) {
+        IrInst *in = &f->insts[w];
+        if (in->removed) continue;
+        for (const char *fp = ir_op_formats[in->op]; *fp; fp++) {
+            if (*fp == 'l') {
+                u32 *items = ir_list_items(f, in->list);
+                for (u32 j = 0; j < ir_list_count(f, in->list); j++) bad[items[j]] = 1;
+                continue;
+            }
+            IrValue o = *fp == 'a' ? in->a : *fp == 'b' ? in->b : *fp == 'c' ? in->c : 0;
+            if (!o) continue;
+            if (!(*fp == 'a' && contig_vec_ok(G, in))) bad[o] = 1;
+        }
+    }
+    for (IrValue v = 1; v < f->inst_count; v++) G->elided[v] = f->insts[v].op == IR_ELEM_ADDR && !bad[v];
+}
+
 // Whether an instruction computes in f64 (and so runs with the default MXCSR).
 static bool computes_f64(NGen *G, IrInst *in) {
     IrValue probe = 0;
@@ -96,6 +182,7 @@ static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
     char *name = arena_array(G->arena, char, (u64)s->name.len + 1);
     memcpy(name, s->name.ptr, (size_t)s->name.len);
     ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
+    x_vzeroupper(x);
     x_call_reg(x, RAX);
     G->called = true;
     if (G->extern_count < ARRAY_COUNT(G->externs)) {
@@ -234,7 +321,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     }
     case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE: {
-        if (vec_compare(G, v, in)) return;
+        if (vec_compare(G, v, in) || vec_compare64(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *ol = L_(G, in->a, li);
             for (u32 k = 0; k < nl; k++) {
@@ -258,6 +345,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     }
     case IR_NEG: case IR_NOT:
+        if (vec_unary(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *l = L_(G, v, li);
             for (u32 k = 0; k < nl; k++) {
@@ -284,7 +372,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         }
         return;
     case IR_CONVERT:
-        if (vec_convert(G, v, in)) return;
+        if (vec_convert(G, v, in) || vec_convert_int(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) for (u32 k = 0; k < nl; k++) gen_convert_lane(G, in, v, li, k);
         return;
     case IR_BITCAST: {
@@ -448,6 +536,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         copy_leaf(G, v, 0, in->a, in->op == IR_SLICE_LEN ? 1 : 0);
         return;
     case IR_ELEM_ADDR: case IR_FIELD_ADDR: {
+        if (G->elided[v]) return;   // its contiguous loads and stores compute lane 0's address themselves
         u64 es = in->op == IR_ELEM_ADDR ? type_size(G->c, type_get(G->t, in->type)->elem) : 0;
         for (u32 k = 0; k < nl; k++) {
             ld_int(G, R10, in->a, 0, vy(G, in->a) ? k : 0);
@@ -464,6 +553,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     }
     case IR_LOAD: case IR_STORE: {
+        if (contig_vec_ok(G, in)) { gen_contiguous(G, v, in); return; }
         bool load = in->op == IR_LOAD;
         IrValue val = load ? v : in->b;
         bool per_lane = vy(G, in->a) || (!load && vy(G, in->b)) || (load && in->varying);
@@ -500,7 +590,34 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         ng_addr(G, RAX, ng_sym(G, NSYM_DATA, G->m->data), (i64)in->imm);
         x_mov_store64(x, S(G, v, 0, 0), RAX);
         return;
-    case IR_BOUNDS:
+    case IR_BOUNDS: {
+        u32 done = UINT32_MAX;
+        if (vy(G, in->a) && L_(G, in->a, 0)->size == 4 && !vy(G, in->b)) {
+            // Every active lane at once: unsigned idx >= len, with len below 2^31 (so a
+            // negative signed index, as u32, is out of range too). Any failure (or a
+            // larger length) takes the per-lane code, which reports the lane.
+            u32 slow = x_label(x);
+            done = x_label(x);
+            ld_int(G, RAX, in->b, 0, 0);
+            x_mov_imm64(x, RCX, 0x7FFFFFFF);
+            x_alu_rr(x, ALU_CMP, RAX, RCX);
+            x_jcc(x, CC_A, slow);
+            x_test_rr(x, RAX, RAX);
+            x_jcc(x, CC_E, slow);
+            x_alu_imm(x, ALU_SUB, RAX, 1);
+            x_alu_imm(x, ALU_XOR, RAX, (i32)0x80000000);
+            x_vmovd_xr(x, 1, RAX);
+            x_vpbroadcastd_rr(x, 1, 1);                       // (len - 1) ^ sign
+            ld_y(G, 0, in->a, 0);
+            y_const(G, 2, 0x80000000u);
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 2);      // idx ^ sign
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, 0, 0, 1);      // idx > len - 1: out of range
+            if (in->c) { ld_y(G, 1, in->c, 0); x_vps(x, VPS_AND, 0, 0, 1); }
+            x_vmovmskps(x, RAX, 0);
+            x_test_rr(x, RAX, RAX);
+            x_jcc(x, CC_E, done);
+            x_place(x, slow);
+        }
         for (u32 k = 0; k < NL; k++) {
             if (k > 0 && !vy(G, in->a) && !vy(G, in->b)) break;
             u32 skip = lane_guard(G, in->c, k), ok = x_label(x);
@@ -515,7 +632,9 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
             x_place(x, ok);
             lane_guard_end(G, skip);
         }
+        if (done != UINT32_MAX) x_place(x, done);
         return;
+    }
     case IR_EXPECT:
         for (u32 k = 0; k < NL; k++) {
             if (k > 0 && !vy(G, in->a) && !(in->c && vy(G, in->c))) break;
@@ -840,6 +959,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_mov_load64(x, RCX, xm(RSP, F_CTX));
         x_lea(x, RDX, xm(RSP, D));
         ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);
+        x_vzeroupper(x);
         x_call_reg(x, RAX);
         G->called = true;
         // A failed kernel fails the caller.
@@ -1039,6 +1159,11 @@ static void ng_regalloc(NGen *G) {
             IrInst *ins = &f->insts[v];
             BIT_SET(def, b, v);
             if (ins->op == IR_PHI) continue;
+            if ((ins->op == IR_LOAD || ins->op == IR_STORE) && G->elided[ins->a]) {
+                IrInst *ea = &f->insts[ins->a];   // the access computes its address from these
+                if (f->insts[ea->a].block != b) BIT_SET(use, b, ea->a);
+                if (f->insts[ea->b].block != b) BIT_SET(use, b, ea->b);
+            }
             for (const char *fp = ir_op_formats[ins->op]; *fp; fp++) {
                 IrValue o = *fp == 'a' ? ins->a : *fp == 'b' ? ins->b : *fp == 'c' ? ins->c : 0;
                 if (o && f->insts[o].block != b) BIT_SET(use, b, o);
@@ -1093,6 +1218,11 @@ static void ng_regalloc(NGen *G) {
                     if (e > hi[v]) hi[v] = e;
                 }
                 continue;
+            }
+            if ((ins->op == IR_LOAD || ins->op == IR_STORE) && G->elided[ins->a]) {
+                IrInst *ea = &f->insts[ins->a];
+                if (pos[v] > hi[ea->a]) hi[ea->a] = pos[v];
+                if (pos[v] > hi[ea->b]) hi[ea->b] = pos[v];
             }
             for (const char *fp = ir_op_formats[ins->op]; *fp; fp++) {
                 IrValue o = *fp == 'a' ? ins->a : *fp == 'b' ? ins->b : *fp == 'c' ? ins->c : 0;
@@ -1171,6 +1301,7 @@ static void ng_regalloc(NGen *G) {
             used[pick] = true;
             G->ureg[u->unit] = (i8)(cls ? 16 + 8 + pick : ng_gprs[pick]);
             if (!cls) G->used_gprs |= 1u << ng_gprs[pick];
+            else G->used_ymm |= 1u << (8 + pick);
             active[nactive++] = u;
         }
     }
@@ -1202,12 +1333,12 @@ static void ng_body(NGen *G, u32 fi) {
     x_mov_store64(x, xm(RSP, F_RET), RDX);
     x_mov_store64(x, xm(RSP, F_CTX), R8);
     x_mov_store64(x, xm(RSP, F_MASK), R9);
-    // The callee-saved registers this function uses; for C callers also
-    // xmm6-15, which the code uses as scratch.
+    // The callee-saved registers this function uses; for C callers also the
+    // xmm6-15 it uses (only allocation puts values there: scratch is xmm0-5).
     for (u32 i = 0; i < ARRAY_COUNT(ng_gprs); i++) {
         if (G->used_gprs >> ng_gprs[i] & 1) x_mov_store64(x, xm(RSP, (i32)(G->save_area + 8 * i)), ng_gprs[i]);
     }
-    if (entry) for (int r = 6; r < 16; r++) x_movdqu_store128(x, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))), r);
+    if (entry) for (int r = 6; r < 16; r++) if (G->used_ymm >> r & 1) x_movdqu_store128(x, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))), r);
 
     G->exit_label = x_label(x);
     G->block_labels = arena_array(G->arena, u32, f->block_count + 1);
@@ -1260,7 +1391,7 @@ static void ng_body(NGen *G, u32 fi) {
         if (G->used_gprs >> ng_gprs[i] & 1) x_mov_load64(x, ng_gprs[i], xm(RSP, (i32)(G->save_area + 8 * i)));
     }
     if (entry) {
-        for (int r = 6; r < 16; r++) x_movdqu_load128(x, r, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))));
+        for (int r = 6; r < 16; r++) if (G->used_ymm >> r & 1) x_movdqu_load128(x, r, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))));
         x_vzeroupper(x);
     }
     x_mov_rr(x, RSP, RBP);
@@ -1327,7 +1458,10 @@ static void ng_function(NGen *G, u32 fi) {
     G->self_mem = arena_array(G->arena, u8, f->inst_count + 1);
     G->inst_calls = arena_array(G->arena, u8, f->inst_count + 1);
     G->unit_base = arena_array(G->arena, u32, f->inst_count + 1);
+    G->elided = arena_array(G->arena, u8, f->inst_count + 1);
+    find_elided(G);
     G->used_gprs = 0;
+    G->used_ymm = 0;
     u32 n0 = x->n, fix0 = x->fixup_count, rel0 = x->reloc_count, str0 = G->strings_n;
     G->regs_on = false;
     ng_body(G, fi);

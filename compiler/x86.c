@@ -257,12 +257,29 @@ static void x_pop(X86 *x, int r) { x_rex(x, false, 0, -1, r, false); x_byte(x, (
 // ---------------------------------------------------------------------------
 // Scalar SSE (xmm registers 0-15)
 
-static void x_sse_mem(X86 *x, int prefix, u32 opcode, int xr, XMem m, bool w) { x_op_mem(x, w, opcode, xr, m, prefix); }
-static void x_sse_rr(X86 *x, int prefix, u32 opcode, int dst, int src, bool w) { x_op_reg(x, w, opcode, dst, src, prefix); }
+static void x_vex(X86 *x, int map, int pp, bool w, bool l256, int reg, int vvvv, int index, int base);
+static int sse_pp(int prefix) { return prefix == 0x66 ? 1 : prefix == 0xF3 ? 2 : prefix == 0xF2 ? 3 : 0; }
+static void x_sse_mem(X86 *x, int prefix, u32 opcode, int xr, XMem m, bool w) {   // loads and stores: no first source
+    x_vex(x, 1, sse_pp(prefix), w, false, xr, 0, m.index, m.base);
+    x_byte(x, (u8)opcode);
+    x_modrm_mem(x, xr, m);
+}
+// Scalar SSE is encoded as VEX.128: legacy SSE next to 256-bit code is slow
+// (and VEX.128 zeroes bits 128-255, which only scratch registers see). The
+// arithmetic and conversions take dst as their first source, as legacy SSE.
+static bool sse_nds(u8 op) {
+    return op == 0x10 || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F || op == 0x2A || op == 0x5A;
+}
+static void x_sse_rr(X86 *x, int prefix, u32 opcode, int dst, int src, bool w) {
+    u8 op = (u8)opcode;
+    x_vex(x, 1, sse_pp(prefix), w, false, dst, sse_nds(op) ? dst : 0, -1, src);
+    x_byte(x, op);
+    x_modrm_reg(x, dst, src);
+}
 
 static void x_movss_load(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF3, 0x0F10, xr, m, false); }
 static void x_movss_store(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF3, 0x0F11, xr, m, false); }
-static void x_ldmxcsr(X86 *x, XMem m) { x_op_mem(x, false, 0x0FAE, 2, m, 0); }
+static void x_ldmxcsr(X86 *x, XMem m) { x_vex(x, 1, 0, false, false, 2, 0, m.index, m.base); x_byte(x, 0xAE); x_modrm_mem(x, 2, m); }   // vldmxcsr
 static void x_movsd_load(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF2, 0x0F10, xr, m, false); }
 static void x_movsd_store(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF2, 0x0F11, xr, m, false); }
 // 58 add, 59 mul, 5C sub, 5E div, 51 sqrt; prefix F3 single, F2 double
@@ -274,10 +291,9 @@ static void x_cvtss2sd(X86 *x, int dst, int src) { x_sse_rr(x, 0xF3, 0x0F5A, dst
 static void x_cvtsd2ss(X86 *x, int dst, int src) { x_sse_rr(x, 0xF2, 0x0F5A, dst, src, false); }
 static void x_movq_x_r(X86 *x, int xr, int r) { x_sse_rr(x, 0x66, 0x0F6E, xr, r, true); }   // movq xmm, r64
 static void x_movq_r_x(X86 *x, int r, int xr) { x_sse_rr(x, 0x66, 0x0F7E, xr, r, true); }   // movq r64, xmm
-static void x_rounds(X86 *x, bool dbl, int dst, int src, u8 mode) {
-    x_byte(x, 0x66);
-    x_rex(x, false, dst, -1, src, false);
-    x_byte(x, 0x0F); x_byte(x, 0x3A); x_byte(x, dbl ? 0x0B : 0x0A);
+static void x_rounds(X86 *x, bool dbl, int dst, int src, u8 mode) {   // vroundss/vroundsd
+    x_vex(x, 3, 1, false, false, dst, dst, -1, src);
+    x_byte(x, dbl ? 0x0B : 0x0A);
     x_modrm_reg(x, dst, src);
     x_byte(x, mode);
 }
@@ -324,9 +340,32 @@ static void x_vcvtdq2ps(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_NP,
 static void x_vcvttps2dq(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_F3, 0x5B, dst, 0, src); }
 static void x_vpabsd(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x1E, dst, 0, src); }
 static void x_vmovmskps(X86 *x, int r, int y) { x_vex(x, VEX_0F, VEX_NP, false, true, r, 0, -1, y); x_byte(x, 0x50); x_modrm_reg(x, r, y); }
+// VEX with an explicit W bit: register form and memory form.
+static void x_vop_w(X86 *x, int map, int pp, bool w, u8 op, int dst, int a, int b) {
+    x_vex(x, map, pp, w, true, dst, a, -1, b);
+    x_byte(x, op);
+    x_modrm_reg(x, dst, b);
+}
+static void x_vop_wm(X86 *x, int map, int pp, bool w, u8 op, int reg, int a, XMem m) {
+    x_vex(x, map, pp, w, true, reg, a, m.index, m.base);
+    x_byte(x, op);
+    x_modrm_mem(x, reg, m);
+}
+static void x_vpmaskmov_load(X86 *x, bool q, int dst, int mask, XMem m) { x_vop_wm(x, VEX_0F38, VEX_66, q, 0x8C, dst, mask, m); }
+static void x_vpmaskmov_store(X86 *x, bool q, XMem m, int mask, int src) { x_vop_wm(x, VEX_0F38, VEX_66, q, 0x8E, src, mask, m); }
+static void x_vpmovsxdq(X86 *x, int dst, int src) { x_vop_w(x, VEX_0F38, VEX_66, false, 0x25, dst, 0, src); }
+static void x_vpmovzxdq(X86 *x, int dst, int src) { x_vop_w(x, VEX_0F38, VEX_66, false, 0x35, dst, 0, src); }
+static void x_vextracti128(X86 *x, int dst, int src, u8 imm) { x_vex(x, VEX_0F3A, VEX_66, false, true, src, 0, -1, dst); x_byte(x, 0x39); x_modrm_reg(x, src, dst); x_byte(x, imm); }
+static void x_vpermq(X86 *x, int dst, int src, u8 imm) { x_vop_w(x, VEX_0F3A, VEX_66, true, 0x00, dst, 0, src); x_byte(x, imm); }
+static void x_vshufps(X86 *x, int dst, int a, int b, u8 imm) { x_vop_rrr(x, VEX_0F, VEX_NP, 0xC6, dst, a, b); x_byte(x, imm); }
+static void x_vmovq_xr(X86 *x, int xr, int r) { x_vex(x, VEX_0F, VEX_66, true, false, xr, 0, -1, r); x_byte(x, 0x6E); x_modrm_reg(x, xr, r); }
+static void x_vmovd_rx(X86 *x, int r, int xr) { x_vex(x, VEX_0F, VEX_66, false, false, xr, 0, -1, r); x_byte(x, 0x7E); x_modrm_reg(x, xr, r); }
+static void x_vpbroadcastq_rr(X86 *x, int y, int xr) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x59, y, 0, xr); }
+static void x_vpbroadcastq(X86 *x, int y, XMem m) { x_vop_rrm(x, VEX_0F38, VEX_66, 0x59, y, 0, m); }
 static void x_vzeroupper(X86 *x) { x_byte(x, 0xC5); x_byte(x, 0xF8); x_byte(x, 0x77); }
-static void x_movdqu_load128(X86 *x, int xr, XMem m) { x_sse_mem(x, 0xF3, 0x0F6F, xr, m, false); }
-static void x_movdqu_store128(X86 *x, XMem m, int xr) { x_sse_mem(x, 0xF3, 0x0F7F, xr, m, false); }
+// vmovdqu xmm (VEX.128): no legacy SSE next to 256-bit code.
+static void x_movdqu_load128(X86 *x, int xr, XMem m) { x_vex(x, VEX_0F, VEX_F3, false, false, xr, 0, m.index, m.base); x_byte(x, 0x6F); x_modrm_mem(x, xr, m); }
+static void x_movdqu_store128(X86 *x, XMem m, int xr) { x_vex(x, VEX_0F, VEX_F3, false, false, xr, 0, m.index, m.base); x_byte(x, 0x7F); x_modrm_mem(x, xr, m); }
 static void x_vcmpps(X86 *x, int dst, int a, int b, u8 pred) { x_vop_rrr(x, VEX_0F, VEX_NP, 0xC2, dst, a, b); x_byte(x, pred); }
 static void x_vblendvps(X86 *x, int dst, int a, int b, int mask) {
     // dst = mask ? b : a, per lane (by each element's sign bit)
