@@ -1,0 +1,34 @@
+// A contiguous load whose u32 index wraps in an inactive lane: at the left
+// edge, i - w - 1 is 0xFFFFFFFF in lane 0 (off) and 0.. in the next lanes.
+// Native code once addressed every lane from lane 0 and crashed.
+
+import std.mem;
+import std.cpu;
+
+pub kernel blur_wrap(out: []f32, src: []const f32, w: u32, h: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let x = i % w;
+        let y = i / w;
+        var s: f32 = 0.0;
+        if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
+            s = src[i - w - 1] + src[i - w] + src[i - w + 1]
+              + src[i - 1]     + src[i]     + src[i + 1]
+              + src[i + w - 1] + src[i + w] + src[i + w + 1];
+        } else {
+            s = 1.0;
+        }
+        out[i] = s * (1.0 / 9.0);
+    }
+}
+
+test "a 3x3 blur whose edge lanes wrap" {
+    var arena = mem.arena_reserve(1 << 24);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let w: u32 = 64;
+    let src = mem.alloc(&arena, f32, 64 * 64);
+    for (i in 0..64 * 64) { src[i] = f32(i % 7); }
+    let out = mem.alloc(&arena, f32, 64 * 64);
+    cpu.dispatch(&pool, blur_wrap, 64 * 64, out, src, w, w);
+    expect(out[0] > 0.0 && out[65] > 0.0);
+}

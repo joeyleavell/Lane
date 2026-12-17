@@ -1,0 +1,65 @@
+// The same computations as kernels.lane, as plain `fn` code: one value at a
+// time, no lanes. The "Lane scalar" column of the matrix.
+
+pub fn saxpy_scalar(out: []f32, xs: []const f32, ys: []const f32, a: f32) {
+    for (i in 0..len(out)) { out[i] = a * xs[i] + ys[i]; }
+}
+
+// The kernel's partial sums, one value at a time: partials[i] adds xs[i],
+// xs[i + S], ... in that order, as the kernel's lane i does.
+pub fn sum_scalar(partials: []f32, xs: []const f32) {
+    let stride = len(partials);
+    for (i in 0..stride) { partials[i] = 0.0; }
+    for (k in 0..len(xs) / stride) {
+        for (i in 0..stride) { partials[i] += xs[k * stride + i]; }
+    }
+}
+
+pub fn mandelbrot_scalar(out: []u32, w: u32, h: u32) {
+    let scale = 3.0 / f32(w);
+    for (py in 0..h) {
+        for (px in 0..w) {
+            let cx = (f32(px) - f32(w) * 0.5) * scale - 0.5;
+            let cy = (f32(py) - f32(h) * 0.5) * scale;
+            var x: f32 = 0.0;
+            var y: f32 = 0.0;
+            var n: u32 = 0;
+            while (n < 256 && x * x + y * y < 4.0) {
+                let t = x * x - y * y + cx;
+                y = 2.0 * x * y + cy;
+                x = t;
+                n += 1;
+            }
+            out[u64(py) * u64(w) + u64(px)] = n;
+        }
+    }
+}
+
+pub fn gather_scalar(out: []f32, idx: []const u32, table: []const f32) {
+    for (i in 0..len(out)) { out[i] = table[idx[i]] * 2.0 + 1.0; }
+}
+
+pub fn blur_scalar(out: []f32, src: []const f32, w: u32, h: u32) {
+    for (y in 0..h) {
+        for (x in 0..w) {
+            var s: f32 = 0.0;
+            let i = u64(y) * u64(w) + u64(x);
+            let row = u64(w);
+            if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
+                s = src[i - row - 1] + src[i - row] + src[i - row + 1]
+                  + src[i - 1]       + src[i]       + src[i + 1]
+                  + src[i + row - 1] + src[i + row] + src[i + row + 1];
+                out[i] = s * (1.0 / 9.0);
+                continue;
+            }
+            for (dy in 0..3) {
+                for (dx in 0..3) {
+                    let cx = min(max(bitcast(i32, x) + i32(dx) - 1, 0), bitcast(i32, w) - 1);
+                    let cy = min(max(bitcast(i32, y) + i32(dy) - 1, 0), bitcast(i32, h) - 1);
+                    s += src[u64(bitcast(u32, cy)) * u64(w) + u64(bitcast(u32, cx))];
+                }
+            }
+            out[u64(y) * u64(w) + u64(x)] = s * (1.0 / 9.0);
+        }
+    }
+}

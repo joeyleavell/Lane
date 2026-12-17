@@ -44,6 +44,32 @@ static bool contig_vec_ok(NGen *G, IrInst *in) {
     return type_size(G->c, type_get(G->t, ea->type)->elem) == l->size && type_size(G->c, t) == l->size;
 }
 
+// gen_contiguous's way around a wrapped index: jumps over it to `done`, then
+// at `slow` does each active lane's access at its own address.
+static void contig_lanes(NGen *G, IrValue v, IrInst *in, u32 slow, u32 done) {
+    X86 *x = &G->x;
+    IrInst *ea = &G->f->insts[in->a];
+    u64 es = type_size(G->c, type_get(G->t, ea->type)->elem);
+    bool load = in->op == IR_LOAD;
+    x_jmp(x, done);
+    x_place(x, slow);
+    for (u32 k = 0; k < NL; k++) {
+        u32 skip = lane_guard(G, in->c, k);
+        ld_int(G, RAX, ea->b, 0, k);
+        x_mov_imm64(x, RCX, es);
+        x_imul_rr(x, RAX, RCX);
+        ld_int(G, R10, ea->a, 0, 0);
+        x_alu_rr(x, ALU_ADD, R10, RAX);
+        if (load) mem_to_lane(G, v, k, R10, 0); else lane_to_mem(G, in->b, vy(G, in->b) ? k : 0, R10, 0);
+        lane_guard_end(G, skip);
+    }
+    if (load) {   // the fast path left the result in its register, if it has one: so must this one
+        int R = yreg(G, v, 0);
+        if (R >= 0) x_vmovdqu_load(x, R, SA(G, v, 0, 0));
+    }
+    x_place(x, done);
+}
+
 static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
     X86 *x = &G->x;
     IrInst *ea = &G->f->insts[in->a];
@@ -58,6 +84,17 @@ static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
     } else {
         ld_int(G, RAX, ea->b, 0, 0);
     }
+    // An unsigned index wraps at the top of its type: when lane 0's is within
+    // NL - 1 of it (lane 0 is then off: u32 i - w - 1 at the image's edge),
+    // the later lanes are near 0, not past lane 0. Lane by lane then.
+    u32 slow = 0, done = 0;
+    if (!il->sg && il->kind != LF_BOOL && il->bits < 64) {
+        slow = x_label(x);
+        done = x_label(x);
+        x_mov_imm64(x, RCX, ((1ull << il->bits) - 1) - (NL - 1));
+        x_alu_rr(x, ALU_CMP, RAX, RCX);
+        x_jcc(x, CC_A, slow);
+    }
     x_mov_imm64(x, RCX, l->size);
     x_imul_rr(x, RAX, RCX);
     ld_int(G, R10, ea->a, 0, 0);
@@ -66,6 +103,7 @@ static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
     if (l->size == 4) {
         if (in->op == IR_LOAD) { x_vpmaskmov_load(x, false, 0, 1, xm(R10, 0)); st_y(G, v, 0, 0); }
         else { ld_y(G, 0, in->b, 0); x_vpmaskmov_store(x, false, xm(R10, 0), 1, 0); }
+        if (slow) contig_lanes(G, v, in, slow, done);
         return;
     }
     x_vextracti128(x, 2, 1, 1);   // the mask as qwords: lanes 0-3 in ymm3, 4-7 in ymm2
@@ -80,6 +118,7 @@ static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
         x_vpmaskmov_store(x, true, xm(R10, 0), 3, 0);
         x_vpmaskmov_store(x, true, xm(R10, 32), 2, 4);
     }
+    if (slow) contig_lanes(G, v, in, slow, done);
 }
 
 // The elem_addrs only contiguous vector accesses use: not generated.
@@ -996,6 +1035,14 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, shared_size)), RAX);
         x_mov_imm64(x, RAX, kernel_uses_barrier(k));
         x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, barrier)), RAX);
+        // The pool: cpu.dispatch's first argument points to a cpu.Pool, whose handle comes first.
+        x_mov_imm64(x, RAX, 0);
+        if (in->a) {
+            need_slot(G, in->a);
+            x_mov_load64(x, RAX, S(G, in->a, 0, 0));
+            x_mov_load64(x, RAX, xm(RAX, 0));
+        }
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, pool)), RAX);
         x_mov_load64(x, RCX, xm(RSP, F_CTX));
         x_lea(x, RDX, xm(RSP, D));
         ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);

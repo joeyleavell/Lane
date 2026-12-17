@@ -1,0 +1,10 @@
+// The benchmark matrix: Lane against C on x86 and GLSL on the GPU (bench/run.py).
+
+import std.build;
+
+pub const project = build.Project{
+    name = "bench",
+    outputs = [build.exe("bench", "."), build.spirv("bench-gpu", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

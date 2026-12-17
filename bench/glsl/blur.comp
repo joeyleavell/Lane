@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { F32 out_; uint64_t out_len; F32R src; uint64_t src_len; uint w; uint h; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.out_len) return;
+    uint w = p.w, h = p.h, x = i % w, y = i / w;
+    float s = 0.0;
+    if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
+        s = p.src.v[i - w - 1] + p.src.v[i - w] + p.src.v[i - w + 1]
+          + p.src.v[i - 1]     + p.src.v[i]     + p.src.v[i + 1]
+          + p.src.v[i + w - 1] + p.src.v[i + w] + p.src.v[i + w + 1];
+    } else {
+        for (int dy = 0; dy < 3; dy++)
+            for (int dx = 0; dx < 3; dx++) {
+                int cx = clamp(int(x) + dx - 1, 0, int(w) - 1);
+                int cy = clamp(int(y) + dy - 1, 0, int(h) - 1);
+                s += p.src.v[uint(cy) * w + uint(cx)];
+            }
+    }
+    p.out_.v[i] = s * (1.0 / 9.0);
+}

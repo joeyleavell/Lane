@@ -1,0 +1,110 @@
+#version 460
+// The ray tracer's shade kernel (examples/raytracer/render.lane) in GLSL.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+struct Sphere { vec3 center; float radius; vec3 color; float reflect_; };
+struct Camera { vec3 eye; vec3 forward; vec3 right; vec3 up; float tan_half; };
+struct Scene {
+    Camera camera;
+    vec3 sun_dir; vec3 sun_color; vec3 horizon; vec3 zenith;
+    float floor_y;
+    vec3 floor_a; vec3 floor_b;
+    float floor_reflect;
+};
+struct View { uint width; uint height; uint samples; };
+
+layout(buffer_reference, scalar) buffer Colors { vec4 v[]; };
+layout(buffer_reference, scalar) readonly buffer Spheres { Sphere v[]; };
+layout(push_constant, scalar) uniform P { Colors out_; uint64_t out_len; Spheres spheres; uint64_t sphere_count; Scene scene; View view; } p;
+
+const float FAR = 1.0e30;
+const float EPS = 0.001;
+
+uint rt_hash(uint a, uint b, uint c) {
+    uint h = a * 0x9E3779B1u + b * 0x85EBCA77u + c * 0xC2B2AE3Du;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12)) * 0x297A2D39u;
+    return h ^ (h >> 15);
+}
+
+float rt_random(uint a, uint b, uint c) { return float(rt_hash(a, b, c) >> 8) / 16777216.0; }
+
+vec3 sky(vec3 d) {
+    float t = sqrt(clamp(d.y, 0.0, 1.0));
+    return p.scene.horizon + (p.scene.zenith - p.scene.horizon) * t;
+}
+
+struct Hit { float t; vec3 normal; vec3 color; float reflect_; };
+
+Hit intersect(vec3 o, vec3 d) {
+    Hit hit = Hit(FAR, vec3(0, 1, 0), vec3(0), 0.0);
+    if (d.y < -0.0001) {
+        float t = (p.scene.floor_y - o.y) / d.y;
+        if (t > EPS) {
+            vec3 q = o + d * t;
+            int odd = (int(floor(q.x)) + int(floor(q.z))) & 1;
+            hit = Hit(t, vec3(0, 1, 0), odd == 0 ? p.scene.floor_a : p.scene.floor_b, p.scene.floor_reflect);
+        }
+    }
+    for (uint k = 0; k < uint(p.sphere_count); k++) {
+        Sphere s = p.spheres.v[k];
+        vec3 oc = o - s.center;
+        float b = dot(oc, d);
+        float c = dot(oc, oc) - s.radius * s.radius;
+        float disc = b * b - c;
+        if (disc > 0.0) {
+            float t = -b - sqrt(disc);
+            if (t > EPS && t < hit.t) hit = Hit(t, (o + d * t - s.center) / s.radius, s.color, s.reflect_);
+        }
+    }
+    return hit;
+}
+
+float sunlit(vec3 q) {
+    float lit = 1.0;
+    for (uint k = 0; k < uint(p.sphere_count); k++) {
+        Sphere s = p.spheres.v[k];
+        vec3 oc = q - s.center;
+        float b = dot(oc, p.scene.sun_dir);
+        float c = dot(oc, oc) - s.radius * s.radius;
+        float disc = b * b - c;
+        if (disc > 0.0 && -b - sqrt(disc) > EPS) lit = 0.0;
+    }
+    return lit;
+}
+
+vec3 trace(vec3 o, vec3 d) {
+    vec3 color = vec3(0), weight = vec3(1);
+    for (int bounce = 0; bounce < 4; bounce++) {
+        Hit hit = intersect(o, d);
+        if (hit.t == FAR) { color += weight * sky(d); break; }
+        vec3 q = o + d * hit.t;
+        vec3 n = hit.normal;
+        float diffuse = max(dot(n, p.scene.sun_dir), 0.0) * sunlit(q + n * EPS);
+        vec3 ambient = sky(n) * 0.35;
+        color += weight * hit.color * (p.scene.sun_color * diffuse + ambient) * (1.0 - hit.reflect_);
+        weight *= hit.color * hit.reflect_;
+        d = d - n * (2.0 * dot(d, n));
+        o = q + n * EPS;
+        if (!(hit.reflect_ > 0.0 && max(weight.x, max(weight.y, weight.z)) > 0.01)) break;
+    }
+    return color;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.out_len) return;
+    uint x = i % p.view.width, y = i / p.view.width;
+    Camera cam = p.scene.camera;
+    float aspect = float(p.view.width) / float(p.view.height);
+    vec3 acc = vec3(0);
+    for (uint s = 0; s < p.view.samples; s++) {
+        float u = ((float(x) + rt_random(i, s, 0)) / float(p.view.width) * 2.0 - 1.0) * cam.tan_half * aspect;
+        float v = (1.0 - (float(y) + rt_random(i, s, 1)) / float(p.view.height) * 2.0) * cam.tan_half;
+        vec3 d = normalize(cam.forward + cam.right * u + cam.up * v);
+        acc += trace(cam.eye, d);
+    }
+    p.out_.v[i] = vec4(acc / float(p.view.samples), 1.0);
+}

@@ -219,7 +219,7 @@ typedef struct Pool {
     u32                 gang_cap;
 } Pool;
 
-static Pool *g_pool;   // the pool cpu.dispatch uses (the last one created)
+static Pool *g_pool;   // the last pool created: dispatches that name none use it
 
 // The ids of gang `gang` of the workgroup at group_id, from the per-dispatch
 // tables: copies and adds, as 32-byte stores (the kernel reads each id
@@ -416,7 +416,7 @@ LanePool lane_pool_create(LaneArena *a, u32 threads) {
 // cpu.dispatch: every workgroup of the grid, on the pool's threads and the
 // calling one. A failure is copied into the caller's context.
 void lane_dispatch(LaneCtx *caller, const LaneDispatch *j) {
-    Pool *p = g_pool;
+    Pool *p = j->pool ? (Pool *)j->pool : g_pool;
     if (!p) { LaneArena none = { 0 }; lane_pool_create(&none, 0); p = g_pool; }
     u32 group_lanes = j->group[0] * j->group[1] * j->group[2];
     for (u32 d = 0; d < 3; d++) p->group_count[d] = (j->count[d] + j->group[d] - 1) / j->group[d];

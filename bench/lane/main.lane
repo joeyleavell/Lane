@@ -1,0 +1,197 @@
+// The Lane side of the benchmark matrix on the CPU. For each kernel it times
+//   lane-scalar   the `fn` version (scalar.lane)
+//   lane-simd-1t  the kernel through cpu.dispatch on a pool of one thread
+//   lane-simd-mt  the kernel on a pool with a thread per core
+// and prints one line per (implementation, kernel):
+//   R <implementation> <kernel> <checksum> <ms> <ms> ...
+// bench/run.py runs it next to the C version and makes the table.
+
+import std.mem;
+import std.cpu;
+import std.io;
+import std.time;
+import std.str;
+
+const WARMUP: u32 = 2;
+const REPS: u32 = 10;
+
+const N: u32 = 1 << 24;          // saxpy, sum, gather
+const TABLE: u32 = 1 << 20;      // gather's table: 4 MB
+const PARTIALS: u32 = 1 << 16;   // sum: items, each adding N / PARTIALS values
+const MW: u32 = 1024;            // Mandelbrot
+const BW: u32 = 2048;            // blur
+const RW: u32 = 640;             // ray tracer
+const RH: u32 = 360;
+const RS: u32 = 4;
+
+struct Samples {
+    ms: [32]f64,
+    n:  u32,
+}
+
+fn add(s: *Samples, rep: u32, t0: u64) {
+    let t1 = time.now_ns();
+    if (rep >= WARMUP && s.n < 32) {
+        s.ms[s.n] = f64(t1 - t0) / 1.0e6;
+        s.n += 1;
+    }
+}
+
+fn report(a: *mem.Arena, impl_name: []const u8, name: []const u8, check: f64, s: *Samples) {
+    var b = str.builder(a, 1024);
+    str.append(&b, "R ");
+    str.append(&b, impl_name);
+    str.append(&b, " ");
+    str.append(&b, name);
+    str.append(&b, " ");
+    str.append_float(&b, check);
+    for (i in 0..s.n) {
+        str.append(&b, " ");
+        str.append_fixed(&b, s.ms[i], 4);
+    }
+    str.append(&b, "\n");
+    io.print(str.text(&b));
+}
+
+fn sum_f32(xs: []const f32) -> f64 {
+    var s: f64 = 0.0;
+    for (i in 0..len(xs)) { s += f64(xs[i]); }
+    return s;
+}
+
+fn sum_u32(xs: []const u32) -> f64 {
+    var s: f64 = 0.0;
+    for (i in 0..len(xs)) { s += f64(xs[i]); }
+    return s;
+}
+
+fn sum_f32x4(xs: []const f32x4) -> f64 {
+    var s: f64 = 0.0;
+    for (i in 0..len(xs)) { s += f64(xs[i].x) + f64(xs[i].y) + f64(xs[i].z); }
+    return s;
+}
+
+fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera {
+    let forward = normalize(target - eye);
+    let right = normalize(cross(f32x3(0.0, 1.0, 0.0), forward));
+    let up = cross(forward, right);
+    let half = fov_degrees * 0.5 * 3.14159265 / 180.0;
+    return Camera{ eye = eye, forward = forward, right = right, up = up, tan_half = sin(half) / cos(half) };
+}
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(u64(1) << 33);
+    defer mem.arena_release(&arena);
+    var one = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var all = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+
+    // Inputs, the same as bench/common.h makes them.
+    let xs = mem.alloc(&arena, f32, u64(N));
+    let ys = mem.alloc(&arena, f32, u64(N));
+    let table = mem.alloc(&arena, f32, u64(TABLE));
+    let idx = mem.alloc(&arena, u32, u64(N));
+    let image = mem.alloc(&arena, f32, u64(BW) * u64(BW));
+    cpu.dispatch(&all, fill_unit, N, xs, 1);
+    cpu.dispatch(&all, fill_unit, N, ys, 2);
+    cpu.dispatch(&all, fill_unit, TABLE, table, 4);
+    cpu.dispatch(&all, fill_index, N, idx, 5, TABLE - 1);
+    cpu.dispatch(&all, fill_unit, BW * BW, image, 6);
+
+    let out = mem.alloc(&arena, f32, u64(N));
+    let partials = mem.alloc(&arena, f32, u64(PARTIALS));
+    let counts = mem.alloc(&arena, u32, u64(MW) * u64(MW));
+    let blurred = mem.alloc(&arena, f32, u64(BW) * u64(BW));
+    let colors = mem.alloc(&arena, f32x4, u64(RW) * u64(RH));
+
+    // saxpy
+    var s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); saxpy_scalar(out, xs, ys, 2.5); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "saxpy", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, saxpy, N, out, xs, ys, 2.5); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "saxpy", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, saxpy, N, out, xs, ys, 2.5); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "saxpy", sum_f32(out), &s);
+
+    // sum
+    s = Samples{ n = 0, .. };
+    var check: f64 = 0.0;
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); sum_scalar(partials, xs); check = sum_f32(partials); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "sum", check, &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, sum_strided, PARTIALS, partials, xs);
+        check = sum_f32(partials);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "sum", check, &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, sum_strided, PARTIALS, partials, xs);
+        check = sum_f32(partials);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "sum", check, &s);
+
+    // Mandelbrot
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); mandelbrot_scalar(counts, MW, MW); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "mandelbrot", sum_u32(counts), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, mandelbrot, MW * MW, counts, MW, MW); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "mandelbrot", sum_u32(counts), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, mandelbrot, MW * MW, counts, MW, MW); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "mandelbrot", sum_u32(counts), &s);
+
+    // gather
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); gather_scalar(out, idx, table); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "gather", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, gather_table, N, out, idx, table); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "gather", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, gather_table, N, out, idx, table); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "gather", sum_f32(out), &s);
+
+    // blur
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); blur_scalar(blurred, image, BW, BW); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "blur", sum_f32(blurred), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, blur, BW * BW, blurred, image, BW, BW); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "blur", sum_f32(blurred), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, blur, BW * BW, blurred, image, BW, BW); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "blur", sum_f32(blurred), &s);
+
+    // ray tracer (the spheres.scene of examples/raytracer)
+    let spheres = mem.alloc(&arena, Sphere, 4);
+    spheres[0] = Sphere{ center = f32x3(0.0, 0.8, 0.0), radius = 0.8, color = f32x3(0.85, 0.2, 0.15), reflect = 0.3 };
+    spheres[1] = Sphere{ center = f32x3(-1.7, 0.55, 0.6), radius = 0.55, color = f32x3(0.95, 0.95, 0.95), reflect = 0.9 };
+    spheres[2] = Sphere{ center = f32x3(1.6, 0.45, -0.3), radius = 0.45, color = f32x3(0.2, 0.6, 0.9), reflect = 0.05 };
+    spheres[3] = Sphere{ center = f32x3(0.7, 0.2, -1.4), radius = 0.2, color = f32x3(0.95, 0.8, 0.2), reflect = 0.5 };
+    let scene = Scene{
+        camera = camera_from(f32x3(0.0, 1.4, -5.0), f32x3(0.0, 0.6, 0.0), 40.0),
+        sun_dir = normalize(f32x3(-0.6, 0.8, -0.5)),
+        sun_color = f32x3(1.0, 0.92, 0.8),
+        horizon = f32x3(0.7, 0.8, 0.95),
+        zenith = f32x3(0.1, 0.3, 0.8),
+        floor_y = 0.0,
+        floor_a = f32x3(0.9, 0.9, 0.85),
+        floor_b = f32x3(0.25, 0.25, 0.3),
+        floor_reflect = 0.15,
+    };
+    let view = View{ width = RW, height = RH, samples = RS };
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, shade, RW * RH, colors, spheres, scene, view); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "raytrace", sum_f32x4(colors), &s);
+    s = Samples{ n = 0, .. };
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, shade, RW * RH, colors, spheres, scene, view); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "raytrace", sum_f32x4(colors), &s);
+    return 0;
+}

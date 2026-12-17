@@ -96,7 +96,7 @@ typedef u32 IrValue;   // instruction index; 0 = none
     X(FIRST_ACTIVE,    "first_active",    "c")   \
     X(CALL,            "call",            "Flc") /* function, arguments, mask */ \
     X(CALL_EXTERN,     "call_extern",     "Sl")  \
-    X(DISPATCH,        "dispatch",        "Fl")  /* kernel; count, arguments */ \
+    X(DISPATCH,        "dispatch",        "Fal") /* kernel; the pool (*cpu.Pool); count, arguments */ \
     X(GPU_SPIRV,       "gpu_spirv",       "F")   /* the kernel's SPIR-V words: []const u32 */ \
     X(INTRINSIC,       "intrinsic",       "Pl")  /* a builtin the interpreter cannot run yet */ \
     X(EXPECT,          "expect",          "ac")  \

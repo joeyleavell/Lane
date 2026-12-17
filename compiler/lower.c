@@ -1219,11 +1219,11 @@ static IrValue lower_builtin(Lower *L, u32 n) {
         Symbol *ks = L->c->syms[ki->ref];
         IrValue vals[64];
         u32 nv = 0;
-        lv(L, a[0]);
+        IrValue pool = lv(L, a[0]);
         vals[nv++] = lv_to(L, a[2], t->t_u32);
         for (u32 i = 3; i < count && nv < 64; i++) vals[nv++] = lv_to(L, a[i], ks->sig.params[i - 3].type);
         return emit(L, (IrInst){ .op = IR_DISPATCH, .type = t->t_void, .imm = ir_fn_for(L->c, L->m, ki->ref, 0),
-                                 .list = ir_list(L->m, L->f, vals, nv) });
+                                 .a = pool, .list = ir_list(L->m, L->f, vals, nv) });
     }
     default: {
         // Builtins the interpreter cannot run yet (textures, the GPU frame graph):

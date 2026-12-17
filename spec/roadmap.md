@@ -100,6 +100,19 @@ Milestones are ordered so that each one produces something that runs.
   conversion when `at` is u64)
 - Large aggregates (Vulkan's property structs) are copied part by part in native code; keep them in memory
 
+## From the benchmark matrix (bench/)
+- [x] `bench/run.py`: six kernels in Lane, C (scalar, auto-vectorized, AVX2 intrinsics) and GLSL, on one CPU
+      thread, all cores and the GPU, every result checked equal; `bench/results.md`
+- [x] `cpu.dispatch` runs on the pool it is given (it used the last pool created)
+- [x] Contiguous loads and stores whose unsigned index wraps in an inactive lane (they crashed)
+- x86: memory-bound kernels (saxpy, sum) at parity with C on one thread (they are 6-18x slower); suspects are
+  per-gang overhead, values kept in frame slots, `vpmaskmov` stores (slow on AMD Zen) where every lane is on
+- x86: Mandelbrot within 1.2x of hand-written AVX2 (2.9x now); the ray tracer faster than scalar C (2.4x slower now)
+- x86: `fn` code within 1.5x of scalar C (5-20x slower now): uniform floats in registers, scalar loops
+- GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
+- Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
+- `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse
+
 ## M5: Tooling
 - `lane serve` daemon: build cache, LSP, hot reload
 - FastIDE integration

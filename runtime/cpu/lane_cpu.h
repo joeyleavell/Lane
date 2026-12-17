@@ -47,6 +47,7 @@ typedef struct LaneDispatch {
     uint32_t group[3];         // the kernel's workgroup size
     uint32_t shared_size;      // bytes of group_shared memory
     uint32_t barrier;          // whether the kernel calls group_barrier
+    void    *pool;             // the cpu.Pool's handle (NULL: the last pool created)
 } LaneDispatch;
 
 // Bit operations (nh_bitop's op).
