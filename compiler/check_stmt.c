@@ -4,6 +4,7 @@
 static void check_stmt(Checker *c, u32 n);
 static void check_block(Checker *c, u32 n);
 static void lower_function(Checker *c, struct IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body);
+static bool ir_fn_built(Checker *c, u32 sym, u32 instance);   // comptime.c
 static void lower_global_init(Checker *c, struct IrModule *m, u32 sym);
 
 static u8 *unit_varying(Checker *c) {
@@ -110,6 +111,7 @@ static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args) {
             b[nb++] = (Binding){ .name = p->name, .is_type = true, .type = v.type };
         } else {
             Val v = check_value(c, items[i], p->type);
+            if (!v_err(c, v)) v = comptime_value(c, coerce(c, v, p->type, items[i]));
             if (v_err(c, v)) return 0;
             if (!(v.flags & VF_CONST)) {
                 error_at(c, items[i], DIAG_NOT_CONST, "argument for comptime parameter '%.*s' must be a compile-time constant",
@@ -166,7 +168,7 @@ static void resolve_kernel_attrs(Checker *c, Symbol *s) {
         if (str_eq(name, STR("grid"))) {
             grid_node = a;
             if (nargs != 1) { error_at(c, a, DIAG_BAD_KERNEL_ATTR, "grid takes one number: grid(1), grid(2) or grid(3)"); continue; }
-            Val v = check_value(c, ast_list_items(ast, args)[0], 0);
+            Val v = comptime_value(c, check_value(c, ast_list_items(ast, args)[0], 0));
             if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT || v.cv.i < 1 || v.cv.i > 3) {
                 error_at(c, a, DIAG_BAD_KERNEL_ATTR, "grid takes a constant 1, 2 or 3");
                 continue;
@@ -176,7 +178,7 @@ static void resolve_kernel_attrs(Checker *c, Symbol *s) {
             group_node = a;
             for (u32 j = 0; j < nargs; j++) {
                 u32 e = ast_list_items(ast, args)[j];
-                Val v = check_value(c, e, 0);
+                Val v = comptime_value(c, check_value(c, e, 0));
                 if (!v_err(c, v) && (!(v.flags & VF_CONST) || v.cv.kind != CV_INT || v.cv.i < 1)) {
                     error_at(c, e, DIAG_BAD_KERNEL_ATTR, "workgroup sizes must be positive constants");
                 }
@@ -289,7 +291,7 @@ static void resolve_type_decl(Checker *c, Symbol *s) {
             EnumValue *ev = &s->values[s->value_count];
             ev->name = node_str(c, vn);
             if (ast->a[vn]) {
-                Val v = check_value(c, ast->a[vn], s->backing);
+                Val v = comptime_value(c, coerce(c, check_value(c, ast->a[vn], s->backing), s->backing, ast->a[vn]));
                 if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT) {
                     if (!v_err(c, v)) error_at(c, ast->a[vn], DIAG_NOT_CONST, "enum values must be compile-time constants");
                 } else {
@@ -334,15 +336,21 @@ static void resolve_symbol(Checker *c, u32 sym) {
     case SYM_CONST: {
         TypeId declared = ast->a[n] ? resolve_type(c, ast->a[n]) : 0;
         Val v = check_value(c, ast->b[n], declared);
-        if (declared) v = coerce(c, v, declared, ast->b[n]);
+        v = declared ? coerce(c, v, declared, ast->b[n]) : default_type(c, v, ast->b[n]);
         s->type = v.type;
+        v = comptime_value(c, v);
+        TypeKind vk = type_kind(t, v.type);
         if (v.flags & VF_CONST) {
             s->value = v.cv;
-        } else if (!v_err(c, v)) {
-            TypeKind k = type_kind(t, v.type);
-            if (k == TY_INT || k == TY_BOOL || k == TY_UNTYPED_INT || k == TY_ENUM) {
-                error_at(c, ast->b[n], DIAG_NOT_CONST, "the value of a const must be known at compile time");
-            }
+        } else if (v_err(c, v) || ty_is_error(t, v.type)) {
+            // already reported
+        } else if (vk == TY_INT || vk == TY_BOOL || vk == TY_ENUM) {
+            error_at(c, ast->b[n], DIAG_NOT_CONST, "the value of a const must be known at compile time");
+        } else {
+            // Not a number: computed now all the same, and kept as bytes.
+            u64 size = type_size(c, v.type);
+            u8 *bytes = arena_array(c->arena, u8, size + 1);
+            if (comptime_eval(c, ast->b[n], v.type, bytes)) s->const_bytes = bytes;
         }
     } break;
     case SYM_GLOBAL: {
@@ -562,7 +570,8 @@ static void check_switch(Checker *c, u32 n) {
             u32 e = ast_list_items(ast, vals)[j];
             Val cv = check_value(c, e, ok_type ? v.type : 0);
             if (v_err(c, cv) || !ok_type) continue;
-            cv = coerce(c, cv, v.type, e);
+            cv = comptime_value(c, coerce(c, cv, v.type, e));
+            if (v_err(c, cv)) continue;
             if (!(cv.flags & VF_CONST)) {
                 error_at(c, e, DIAG_NOT_CONST, "case values must be compile-time constants");
                 continue;
@@ -640,9 +649,16 @@ static void check_stmt(Checker *c, u32 n) {
         Str name = node_str(c, n);
         TypeId declared = ast->a[n] ? resolve_type(c, ast->a[n]) : 0;
         Val v = check_value(c, ast->b[n], declared);
-        if (declared) v = coerce(c, v, declared, ast->b[n]);
-        if (!v_err(c, v) && !(v.flags & VF_CONST)) {
+        v = declared ? coerce(c, v, declared, ast->b[n]) : default_type(c, v, ast->b[n]);
+        v = comptime_value(c, v);
+        TypeKind vk = type_kind(&c->types, v.type);
+        if (!v_err(c, v) && !(v.flags & VF_CONST) && (vk == TY_INT || vk == TY_BOOL || vk == TY_ENUM)) {
             error_at(c, ast->b[n], DIAG_NOT_CONST, "the value of a const must be known at compile time");
+        } else if (!v_err(c, v) && !(v.flags & VF_CONST)) {
+            // Not a number: checked by evaluating it; uses compute it like a let.
+            u64 size = type_size(c, v.type);
+            u8 *bytes = arena_array(c->arena, u8, size + 1);
+            comptime_eval(c, ast->b[n], v.type, bytes);
         }
         Local l = { .name = name, .type = v.type, .node = n, .kind = LK_CONST, .value = v.cv };
         push_local(c, l, n);
@@ -817,22 +833,35 @@ static void check_block(Checker *c, u32 n) {
 // ---------------------------------------------------------------------------
 // Function bodies
 
-static void check_fn_body(Checker *c, u32 sym, u32 instance) {
+// Checks a function body once. `lower` asks for IR as well, which
+// compile-time evaluation needs before the body's turn comes; a body that was
+// already checked without lowering is checked again for it (its diagnostics
+// were already reported, so the repeat ones are dropped).
+static void check_fn_body(Checker *c, u32 sym, u32 instance, bool lower) {
     Symbol *s = c->syms[sym];
     Instance *inst = instance ? c->instances[instance - 1] : NULL;
     FnSig sig = inst ? inst->sig : s->sig;
+    u8 *state = inst ? &inst->body_state : &s->body_state;
+    lower = (lower || c->lower_all) && c->ir;
+    if (*state == BODY_ACTIVE) return;
+    bool again = *state == BODY_DONE;
+    if (again && (!lower || ir_fn_built(c, sym, instance))) return;
 
     SavedCtx saved = ctx_enter(c, s->module, s->unit);
     Ast *ast = cur_ast(c);
     u32 body = s->kind == SYM_TEST ? ast->a[s->node] : ast_fn(ast, s->node).body;
     if (!body) { ctx_leave(c, saved); return; }
 
+    *state = BODY_ACTIVE;
+    s->active_bodies++;
+    u32 errors_before = c->diags->error_count;
     FnCtx fc;
     c->fn = &fc;
-    u32 errors_before = c->diags->error_count;
+    u32 own_errors = 0;
     for (u32 iter = 0; iter < 64; iter++) {
-        u32 diag_mark = c->diags->count, error_mark = c->diags->error_count;
+        u32 diag_mark = c->diags->count;
         memset(&fc, 0, sizeof fc);
+        fc.id = ++c->next_body_id;
         fc.sym = sym;
         fc.instance = instance;
         fc.kind = s->kind == SYM_TEST ? FK_FN : s->fn_kind;
@@ -856,15 +885,25 @@ static void check_fn_body(Checker *c, u32 sym, u32 instance) {
             error_at(c, s->node, DIAG_MISSING_RETURN, "'%.*s' can reach its end without returning a value",
                      (int)s->name.len, s->name.ptr);
         }
-        if (!fc.changed) break;
-        // Uniformity inference made a local varying: diagnostics from this
-        // pass may be wrong, so drop them and check the body again.
-        c->diags->count = diag_mark;
-        c->diags->error_count = error_mark;
+        own_errors = count_errors_of(c, diag_mark, fc.id);
+        // Run the body again when uniformity inference made a local varying
+        // (diagnostics from this pass may be wrong), or when checking another
+        // instance of this function for compile-time evaluation overwrote
+        // this body's node info.
+        bool redo = fc.changed || s->clobbered;
+        s->clobbered = false;
+        if (!redo) {
+            if (again) drop_diags_of(c, diag_mark, fc.id);   // already reported the first time
+            break;
+        }
+        drop_diags_of(c, diag_mark, fc.id);
     }
+    s->active_bodies--;
+    *state = BODY_DONE;
     // Lower now, while the per-node results describe this body (and, for a
     // generic function, this instance).
-    if (c->ir && c->diags->error_count == errors_before) {
+    bool clean = c->lower_all ? c->diags->error_count == errors_before && !own_errors : !own_errors;
+    if (lower && clean) {
         c->fn = NULL;
         lower_function(c, c->ir, sym, instance, s->kind == SYM_TEST ? NULL : &sig, body);
     }
@@ -960,13 +999,13 @@ static void check_program(Checker *c) {
         if (mod->broken) continue;
         for (u32 i = 0; i < mod->sym_count; i++) {
             Symbol *s = c->syms[mod->syms[i]];
-            if (s->kind == SYM_TEST) check_fn_body(c, mod->syms[i], 0);
-            else if (s->kind == SYM_FN && !s->is_generic && !s->builtin && !s->is_extern) check_fn_body(c, mod->syms[i], 0);
+            if (s->kind == SYM_TEST) check_fn_body(c, mod->syms[i], 0, false);
+            else if (s->kind == SYM_FN && !s->is_generic && !s->builtin && !s->is_extern) check_fn_body(c, mod->syms[i], 0, false);
         }
     }
-    for (u32 j = 0; j < c->job_count; j++) check_fn_body(c, c->jobs[j].sym, c->jobs[j].instance);
+    for (u32 j = 0; j < c->job_count; j++) check_fn_body(c, c->jobs[j].sym, c->jobs[j].instance, false);
     check_recursion(c);
-    if (c->ir && !c->diags->error_count) {
+    if (c->lower_all && c->ir && !c->diags->error_count) {
         for (u32 m = 0; m < module_count; m++) {
             Module *mod = c->modules[m];
             if (mod->broken) continue;

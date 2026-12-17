@@ -1,0 +1,59 @@
+// Values computed at compile time, used at run time.
+
+fn crc_table_entry(i: u32) -> u32 {
+    var c = i;
+    for (k in 0..u32(8)) {
+        if (c & 1 != 0) { c = 0xEDB88320 ^ (c >> 1); } else { c = c >> 1; }
+    }
+    return c;
+}
+
+fn crc_table() -> [16]u32 {
+    var t: [16]u32 = undefined;
+    for (i in 0..u32(16)) { t[i] = crc_table_entry(i); }
+    return t;
+}
+
+const TABLE: [16]u32 = crc_table();
+const ENTRY_1: u32 = crc_table_entry(1);
+const PRIMES: []const u32 = [2, 3, 5, 7, 11];
+
+struct Config {
+    name:  []const u8,
+    sizes: []const u32,
+}
+
+fn default_config() -> Config {
+    return Config{ name = "fast", sizes = [64, 256] };
+}
+
+const CONFIG = default_config();
+
+test "a table computed at compile time" {
+    expect(TABLE[0] == 0);
+    expect(TABLE[1] == 0x77073096);
+    expect(TABLE[1] == ENTRY_1);
+    expect(TABLE[15] == crc_table_entry(15));
+}
+
+test "constants of slices and structs" {
+    expect(len(PRIMES) == 5 && PRIMES[4] == 11);
+    expect(len(CONFIG.name) == 4 && CONFIG.sizes[1] == 256);
+}
+
+fn fib(comptime n: u32) -> u32 {
+    var a: u32 = 0;
+    var b: u32 = 1;
+    for (i in 0..n) {
+        let t = a + b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+fn twice(x: u32) -> u32 { return x * 2; }
+
+test "comptime arguments from calls" {
+    expect(fib(twice(5)) == 55);
+}

@@ -17,4 +17,5 @@
 #include "ir.c"
 #include "lower.c"
 #include "interp.c"
+#include "comptime.c"
 #include "driver.c"

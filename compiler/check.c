@@ -62,6 +62,8 @@ enum {
     DIAG_BREAK_IN_FOREACH    = 226,
     DIAG_NOT_IN_LOOP         = 227,
     DIAG_STATIC_ASSERT       = 228,
+    DIAG_COMPTIME_FAILED     = 229,
+    DIAG_COMPTIME_FUEL       = 230,
 
     DIAG_NEEDS_GATHER        = 301,
     DIAG_SPMD_RECURSION      = 302,
@@ -130,7 +132,13 @@ typedef struct Symbol {
     EnumValue *values;
     u32      value_count;
     u64      size, align;
+    u8       body_state;       // BODY_*: functions and tests
+    u16      active_bodies;    // bodies of this function being checked right now
+    bool     clobbered;        // another instance's check overwrote this body's node info
+    u8      *const_bytes;      // constants that are not numbers: the value computed at compile time
 } Symbol;
+
+enum { BODY_NONE, BODY_ACTIVE, BODY_DONE };
 
 // What the checker learned about one syntax node, kept for lowering to IR.
 // Expressions record their type before and after implicit conversion, and
@@ -208,6 +216,7 @@ typedef struct Instance {
     Binding *bindings;
     u32      binding_count;
     FnSig    sig;
+    u8       body_state;
 } Instance;
 
 enum { LK_LET, LK_VAR, LK_PARAM, LK_LOOP, LK_TYPE, LK_CONST, LK_SHARED };
@@ -226,6 +235,7 @@ typedef struct Local {
 } Local;
 
 typedef struct FnCtx {
+    u32    id;                 // this checking pass: owns the diagnostics it reports
     u32    sym;
     u32    instance;           // 0 = not generic, else index + 1
     u8     kind;               // FK_*
@@ -265,7 +275,12 @@ typedef struct Checker {
     u32       local_count, local_cap;
 
     char      std_root[1024];
-    struct IrModule *ir;       // when set, function bodies are lowered to IR as they are checked
+    struct IrModule *ir;       // created on first use (lane ir/test/build, or compile-time evaluation)
+    bool      lower_all;       // lower every function body after checking it, not only those run at compile time
+    u32       comptime_depth;
+    u32      *diag_owner;      // per diagnostic: the checking pass that reported it (0: none)
+    u32       diag_owner_count, diag_owner_cap;
+    u32       next_body_id;
 
     // Current context.
     u32       mod, unit;
@@ -334,11 +349,61 @@ static bool in_vcf(Checker *c) {
 // ---------------------------------------------------------------------------
 // Diagnostics
 
+// Keeps diag_owner as long as the diagnostics list; new entries have no owner.
+static void sync_diag_owners(Checker *c) {
+    u32 n = c->diags->count;
+    if (n > c->diag_owner_cap) {
+        u32 cap = c->diag_owner_cap ? c->diag_owner_cap * 2 : 64;
+        while (cap < n) cap *= 2;
+        u32 *o = arena_array(c->arena, u32, cap);
+        if (c->diag_owner_count) memcpy(o, c->diag_owner, sizeof(u32) * c->diag_owner_count);
+        c->diag_owner = o;
+        c->diag_owner_cap = cap;
+    }
+    for (u32 i = c->diag_owner_count; i < n; i++) c->diag_owner[i] = 0;
+    c->diag_owner_count = n;
+}
+
+static void note_diag_owner(Checker *c) {
+    sync_diag_owners(c);
+    if (c->diags->count) c->diag_owner[c->diags->count - 1] = c->fn ? c->fn->id : 0;
+}
+
+// Removes the diagnostics a checking pass reported from `from` on, keeping
+// those other checks reported in between (a constant resolved, or a body
+// checked for compile-time evaluation).
+static void drop_diags_of(Checker *c, u32 from, u32 owner) {
+    sync_diag_owners(c);
+    Diags *d = c->diags;
+    u32 w = from;
+    for (u32 i = from; i < d->count; i++) {
+        if (c->diag_owner[i] == owner) {
+            if (d->items[i].severity == DIAG_ERROR) d->error_count--;
+            continue;
+        }
+        d->items[w] = d->items[i];
+        c->diag_owner[w] = c->diag_owner[i];
+        w++;
+    }
+    d->count = w;
+    c->diag_owner_count = w;
+}
+
+static u32 count_errors_of(Checker *c, u32 from, u32 owner) {
+    sync_diag_owners(c);
+    u32 n = 0;
+    for (u32 i = from; i < c->diags->count; i++) {
+        if (c->diag_owner[i] == owner && c->diags->items[i].severity == DIAG_ERROR) n++;
+    }
+    return n;
+}
+
 static void error_span(Checker *c, u32 offset, u32 length, u16 code, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     diag_emitv(c->diags, DIAG_ERROR, code, cur_unit(c)->file, offset, length, fmt, args);
     va_end(args);
+    note_diag_owner(c);
 }
 
 static void error_at(Checker *c, u32 node, u16 code, const char *fmt, ...) {
@@ -348,7 +413,13 @@ static void error_at(Checker *c, u32 node, u16 code, const char *fmt, ...) {
     va_start(args, fmt);
     diag_emitv(c->diags, DIAG_ERROR, code, u->file, u->toks.offset[tok], u->toks.length[tok], fmt, args);
     va_end(args);
+    note_diag_owner(c);
 }
+
+// Compile-time evaluation (comptime.c): runs a checked expression in the
+// interpreter and writes its value, in memory layout, to `out`.
+static bool comptime_eval(Checker *c, u32 node, TypeId type, u8 *out);
+static u32 comptime_blocker(Checker *c, u32 node);   // the first runtime value an expression uses, or 0
 
 #define TN(c, ty, buf) type_name(&(c)->types, (ty), (buf), sizeof(buf))
 
@@ -714,6 +785,17 @@ static bool const_fits(ConstVal v, u32 bits, bool is_signed) {
     }
     if (v.i < 0) return false;
     return bits >= 64 || (u64)v.i < (1ull << bits);
+}
+
+// A scalar constant (integer, bool, enum or packed struct) from its bytes.
+static i64 const_from_bytes(Types *t, Symbol **syms, TypeId type, const u8 *b) {
+    const Type *ty = type_get(t, type);
+    if (ty->kind == TY_ENUM || ty->kind == TY_PACKED) return const_from_bytes(t, syms, syms[ty->decl]->backing, b);
+    if (ty->kind == TY_BOOL) return b[0] != 0;
+    u32 bits = ty->bits;
+    u64 v = 0;
+    memcpy(&v, b, bits <= 8 ? 1 : bits <= 16 ? 2 : bits <= 32 ? 4 : 8);
+    return const_wrap((i64)v, bits, (ty->flags & TF_SIGNED) != 0);
 }
 
 static void const_print(ConstVal v, char *buf, size_t size) {

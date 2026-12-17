@@ -42,6 +42,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
 - Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name **every** field. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Constants can call functions: `const TABLE: [256]u32 = make_table();` runs `make_table` at compile time. So can array lengths, `bits` bounds, comptime arguments and `static_assert`. They cannot use parameters, locals or module variables.
 - Every local is initialized; `var buf: [64]u8 = undefined;` is the explicit opt-out. No shadowing: a name can be declared once per function.
 - Untyped literals with no context default to `i32` / `f32`: `let n = 5;` is `i32`. Write `let n: u32 = 5;` when you mean `u32`.
 
@@ -173,6 +174,8 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 | L0221 | switch misses an enum value | add the `case` or a `default` |
 | L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
+| L0229 | compile-time evaluation failed | read the location inside the message: an `expect` or an index failed while computing the constant |
+| L0230 | compile-time evaluation ran out of fuel | the loop probably never ends; check its condition |
 | L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |
 | L0303 | write through `[]const` / `*const` | take a `[]T` / `*T` parameter instead |
 | L0401 | call to an allocating function without an arena | pass an `*Arena`, or allocate in setup |
@@ -183,6 +186,8 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - `lane fmt`: the canonical formatter. Never hand-format.
 - `lane explain <fn>`: shows per line whether values are uniform or varying, whether access is contiguous or a gather, and the instruction cost. Use it when asked about performance.
 - `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
+- `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
+- `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and prints the build plan. It does not generate code yet.
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane build`, `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

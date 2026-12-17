@@ -1,0 +1,4 @@
+// expect: L0229
+spmd fn lanes() -> uniform u32 { return lane_count; }
+
+const WIDTH: u32 = lanes();   // differs between targets

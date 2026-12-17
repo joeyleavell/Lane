@@ -72,6 +72,7 @@ typedef struct Lower {
 } Lower;
 
 static IrValue lv(Lower *L, u32 n);
+static u64 data_reserve(IrModule *m, u64 size, u64 align);
 static IrValue lv_to(Lower *L, u32 n, TypeId to);
 static IrValue lv_natural(Lower *L, u32 n);
 static void lower_stmt(Lower *L, u32 n);
@@ -339,7 +340,10 @@ static IrValue lv_to(Lower *L, u32 n, TypeId to) {
     u32 saved = L->node;
     L->node = n;
     IrValue v;
-    if (ni->flags & VF_UNDEF) {
+    if (ty_is_error(L->t, ni->type)) {
+        L->failed = true;   // the error was reported where the type went wrong
+        v = ir_undef(L->m, L->f, L->t->t_u32);
+    } else if (ni->flags & VF_UNDEF) {
         v = ir_undef(L->m, L->f, to);
     } else if ((ni->flags & VF_CONST) && to && tk(L, to) != TY_UNTYPED_FLOAT) {
         bool uns = tk(L, ni->type) == TY_INT && !ty_is_signed(L->t, ni->type);
@@ -700,14 +704,8 @@ static IrValue lower_string(Lower *L, u32 n) {
                 i += 2;
             }
         }
-        if (m->data_size == m->data_cap) {
-            u64 cap = m->data_cap ? m->data_cap * 2 : 4096;
-            u8 *d = arena_array(m->arena, u8, cap);
-            if (m->data_size) memcpy(d, m->data, m->data_size);
-            m->data = d;
-            m->data_cap = cap;
-        }
-        m->data[m->data_size++] = (u8)ch;
+        u64 at = data_reserve(m, 1, 1);   // may move m->data: read it after
+        m->data[at] = (u8)ch;
     }
     TypeId t = L->t->t_string;
     IrValue addr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, L->t->t_u8, true), .imm = (u32)start });
@@ -752,12 +750,63 @@ static IrValue lower_struct_lit(Lower *L, u32 n) {
     return e_list(L, IR_MAKE, T, members, s->field_count, 0);
 }
 
+static u64 data_reserve(IrModule *m, u64 size, u64 align) {
+    u64 start = (m->data_size + align - 1) & ~(align - 1);
+    if (start + size > m->data_cap) {
+        u64 cap = m->data_cap ? m->data_cap * 2 : 4096;
+        while (cap < start + size) cap *= 2;
+        u8 *d = arena_array(m->arena, u8, cap);
+        if (m->data_size) memcpy(d, m->data, m->data_size);
+        m->data = d;
+        m->data_cap = cap;
+    }
+    memset(m->data + m->data_size, 0, start + size - m->data_size);
+    m->data_size = start + size;
+    return start;
+}
+
+// An array literal of constants is static data, like a string literal, so a
+// slice of it stays valid after the function returns. Returns false when an
+// element is computed.
+static bool array_lit_data(Lower *L, u32 items, u32 count, TypeId elem, u64 *offset) {
+    TypeKind k = tk(L, elem);
+    if (k != TY_INT && k != TY_BOOL && k != TY_ENUM && k != TY_FLOAT) return false;
+    for (u32 i = 0; i < count; i++) {
+        NodeInfo *ni = &L->info[ast_list_items(L->ast, items)[i]];
+        bool is_float_lit = L->ast->kind[ast_list_items(L->ast, items)[i]] == N_FLOAT;
+        if (!(ni->flags & VF_CONST) && !is_float_lit) return false;
+    }
+    u64 es, ea;
+    type_layout(L->c, elem, &es, &ea);
+    u64 at = data_reserve(L->m, es * count, ea ? ea : 1);
+    for (u32 i = 0; i < count; i++) {
+        u32 e = ast_list_items(L->ast, items)[i];
+        NodeInfo *ni = &L->info[e];
+        u64 bits;
+        if (k == TY_FLOAT) {
+            double d = L->ast->kind[e] == N_FLOAT ? parse_float_literal(node_str(L->c, e))
+                     : (tk(L, ni->type) == TY_INT && !ty_is_signed(L->t, ni->type)) ? (double)(u64)ni->cv : (double)ni->cv;
+            bits = float_bits(L, elem, d);
+        } else {
+            bits = (u64)ni->cv;
+        }
+        memcpy(L->m->data + at + es * i, &bits, es);
+    }
+    *offset = at;
+    return true;
+}
+
 static IrValue lower_array_lit(Lower *L, u32 n) {
     Ast *ast = L->ast;
     TypeId F = L->info[n].final;
     u32 items = ast->a[n];
     u32 count = ast_list_count(ast, items);
     TypeId elem = type_get(L->t, F)->elem;
+    u64 data_at;
+    if (tk(L, F) == TY_SLICE && array_lit_data(L, items, count, elem, &data_at)) {
+        IrValue ptr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, elem, true), .imm = (u32)data_at });
+        return e_op(L, IR_SLICE_MAKE, F, ptr, e_int(L, L->t->t_u64, count), 0);
+    }
     IrValue vals[1024];
     if (count > 1024) { lower_fail(L, "an array literal this long"); return 0; }
     for (u32 i = 0; i < count; i++) vals[i] = lv_to(L, ast_list_items(ast, items)[i], elem);
@@ -1434,7 +1483,13 @@ static void lower_stmt(Lower *L, u32 n) {
     case N_ATTRS:     lower_stmt(L, ast->b[n]); break;
     case N_BLOCK:     lower_block(L, n); break;
     case N_LET: case N_VAR: lower_decl(L, n); break;
-    case N_CONST:     break;   // folded at every use
+    case N_CONST:
+        // Numbers are folded at every use; other constants are computed like a let.
+        if (!(L->info[ast->b[n]].flags & VF_CONST)) {
+            NodeInfo *ni = &L->info[n];
+            declare(L, n, ni->type, false, lv_to(L, ast->b[n], ni->type));
+        }
+        break;
     case N_LET_TUPLE: {
         IrValue v = lv(L, ast->b[n]);
         u32 names = ast->a[n];

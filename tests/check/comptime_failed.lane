@@ -1,0 +1,7 @@
+// expect: L0229
+fn checked_div(a: u32, b: u32) -> u32 {
+    expect(b != 0);
+    return a / b;
+}
+
+const RATIO: u32 = checked_div(10, 0);   // the expect fails at compile time

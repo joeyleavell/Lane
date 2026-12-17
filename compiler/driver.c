@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.4-bootstrap"
+#define LANE_VERSION "0.0.5-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -15,7 +15,9 @@ static void print_usage(void) {
         "  lane check --expect <files|dirs>    check each file alone; compare with '// expect: L0012' comments\n"
         "  lane check --parse-only ...         stop after parsing\n"
         "  lane ir [--all] <files|dirs>        print the IR of the given modules (--all: and their imports)\n"
-        "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n",
+        "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n"
+        "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
+        "  lane build [dir]                    evaluate project.lane, check the outputs, print the build plan\n",
         stderr);
 }
 
@@ -318,6 +320,7 @@ static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, P
     memset(ir, 0, sizeof *ir);
     ir->arena = arena;
     c->ir = ir;
+    c->lower_all = true;
     for (u32 r = 0; r < roots.count; r++) {
         if (!checker_add_root(c, roots.items[r])) {
             fprintf(stderr, "error: no .lane files in '%s'\n", roots.items[r]);
@@ -342,7 +345,7 @@ static int cmd_ir(Arena *arena, int argc, char **argv) {
     if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
     for (u32 i = 0; i < ir.fn_count; i++) {
         IrFunc *f = ir.fns[i];
-        if (!f->built || (!all && !c.modules[f->module]->root)) continue;
+        if (!f->built || f->is_comptime || (!all && !c.modules[f->module]->root)) continue;
         ir_print_func(stdout, &c, &ir, f);
     }
     return 0;
@@ -387,12 +390,12 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         bool ok = true;
         for (u32 l = 0; l < nlanes && ok; l++) {
             Interp I;
-            interp_init(&I, &c, &ir, lane_counts[l]);
-            if (!interp_run_test(&I, i)) {
+            interp_init(&I, &c, &ir, lane_counts[l], false);
+            if (!interp_run(&I, i, NULL)) {
                 printf("FAIL %.*s (lane_count %u)\n    %s\n", (int)f->name.len, f->name.ptr, lane_counts[l], I.message);
                 ok = false;
             }
-            interp_free(&I);
+            interp_free(&I, false);
         }
         if (ok) printf("PASS %.*s\n", (int)f->name.len, f->name.ptr);
         ok ? passed++ : failed++;
@@ -402,6 +405,215 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     for (u32 l = 0; l < nlanes; l++) printf(" %u", lane_counts[l]);
     printf("; %.1f ms)\n", ms);
     return failed ? 1 : 0;
+}
+
+// Checks the modules under `paths` (without lowering every function) and
+// returns the checker. Prints diagnostics; false when there are errors.
+static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print) {
+    PathList roots = {0};
+    for (u32 i = 0; i < paths->count; i++) collect_module_roots(arena, paths->items[i], &roots);
+    qsort(roots.items, roots.count, sizeof(char *), compare_cstr);
+    checker_init(c, arena, diags);
+    for (u32 r = 0; r < roots.count; r++) {
+        if (!checker_add_root(c, roots.items[r])) {
+            fprintf(stderr, "error: no .lane files in '%s'\n", roots.items[r]);
+            return false;
+        }
+    }
+    check_program(c);
+    if (print && diags->count) diags_print(diags, false);
+    return diags->error_count == 0;
+}
+
+static Symbol *find_root_symbol(Checker *c, const char *name) {
+    for (u32 m = 0; m < c->module_count; m++) {
+        Module *mod = c->modules[m];
+        if (!mod->root || mod->broken) continue;
+        u32 s = module_lookup(c, mod, (Str){ name, (i64)strlen(name) });
+        if (s) return c->syms[s - 1];
+    }
+    return NULL;
+}
+
+// lane eval <dir> <name>: prints the value of a constant, computed at compile time.
+static int cmd_eval(Arena *arena, int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "usage: lane eval <file|dir> <const name>\n"); return 2; }
+    PathList paths = {0};
+    path_list_add(arena, &paths, argv[0]);
+    Diags diags = { .arena = arena };
+    Checker c;
+    if (!check_paths(arena, &diags, &c, &paths, true)) return 1;
+    Symbol *s = find_root_symbol(&c, argv[1]);
+    if (!s || s->kind != SYM_CONST) {
+        fprintf(stderr, "error: no constant named '%s' in %s\n", argv[1], argv[0]);
+        return 1;
+    }
+    const u8 *bytes = const_value_bytes(&c, s);
+    if (!bytes) { fprintf(stderr, "error: '%s' has no value\n", argv[1]); return 1; }
+    char tn[128];
+    printf("%s: %s = ", argv[1], TN(&c, s->type, tn));
+    print_value(stdout, &c, s->type, bytes, 0);
+    printf("\n");
+    return 0;
+}
+
+static bool find_project_dir(const char *start, char *out, size_t size) {
+    char dir[1024];
+    if (!GetFullPathNameA(start, sizeof dir, dir, NULL)) return false;
+    DWORD a = GetFileAttributesA(dir);
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        char *slash = strrchr(dir, '\\');
+        if (slash) *slash = 0;
+    }
+    for (;;) {
+        char probe[1100];
+        snprintf(probe, sizeof probe, "%s\\project.lane", dir);
+        if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) { snprintf(out, size, "%s", dir); return true; }
+        char *slash = strrchr(dir, '\\');
+        if (!slash) return false;
+        *slash = 0;
+    }
+}
+
+enum { DIAG_NO_PROJECT = 501, DIAG_NOT_A_PROJECT = 502, DIAG_BAD_MANIFEST = 503 };
+
+static const char *enum_value_name(Checker *c, TypeId type, i64 v) {
+    Symbol *e = c->syms[type_get(&c->types, type)->decl];
+    for (u32 i = 0; i < e->value_count; i++) {
+        if (e->values[i].value == v) {
+            char *s = arena_array(c->arena, char, (u64)e->values[i].name.len + 1);
+            memcpy(s, e->values[i].name.ptr, (size_t)e->values[i].name.len);
+            return s;
+        }
+    }
+    return "?";
+}
+
+// lane build [dir]: evaluates project.lane, checks the manifest and every
+// output's module, and prints the build plan. Code generation comes with M3/M4.
+static int cmd_build(Arena *arena, int argc, char **argv) {
+    const char *start = argc > 0 ? argv[0] : ".";
+    char proj[1024];
+    if (!find_project_dir(start, proj, sizeof proj)) {
+        fprintf(stderr, "error L%04u: no project.lane in %s or any directory above it\n", DIAG_NO_PROJECT, start);
+        return 1;
+    }
+    PathList paths = {0};
+    path_list_add(arena, &paths, proj);
+    Diags diags = { .arena = arena };
+    Checker c;
+    bool ok = check_paths(arena, &diags, &c, &paths, false);
+    Symbol *ps = find_root_symbol(&c, "project");
+    Types *t = &c.types;
+    u32 errors = 0;
+    #define MANIFEST_ERROR(code, ...) do { \
+            Unit *u_ = &c.modules[ps ? ps->module : 0]->units[ps ? ps->unit : 0]; \
+            u32 tok_ = ps ? u_->ast.token[ps->node] : 0; \
+            diag_emit(&diags, DIAG_ERROR, code, u_->file, ps ? u_->toks.offset[tok_] : 0, ps ? u_->toks.length[tok_] : 0, __VA_ARGS__); \
+            errors++; \
+        } while (0)
+    if (!ok) { diags_print(&diags, false); return 1; }
+    if (!ps || ps->kind != SYM_CONST) {
+        fprintf(stderr, "error L%04u: %s\\project.lane must declare 'pub const project = build.Project{ ... };'\n",
+                DIAG_NOT_A_PROJECT, proj);
+        return 1;
+    }
+    const Type *pty = type_get(t, ps->type);
+    Symbol *pdecl = pty->kind == TY_STRUCT ? c.syms[pty->decl] : NULL;
+    if (!pdecl || !str_eq(pdecl->name, STR("Project")) || strcmp(c.modules[pdecl->module]->display, "std.build") != 0) {
+        MANIFEST_ERROR(DIAG_NOT_A_PROJECT, "'project' must be a build.Project (import std.build)");
+        diags_print(&diags, false);
+        return 1;
+    }
+    if (!ps->is_pub) MANIFEST_ERROR(DIAG_NOT_A_PROJECT, "'project' must be pub");
+    const u8 *pb = const_value_bytes(&c, ps);
+    if (!pb) { diags_print(&diags, false); return 1; }
+
+    TypeId ft;
+    Str name = slice_string(field_bytes(&c, ps->type, pb, "name", &ft));
+    const u8 *outs = field_bytes(&c, ps->type, pb, "outputs", &ft);
+    TypeId out_type = type_get(t, ft)->elem;
+    u64 out_ptr, out_count;
+    memcpy(&out_ptr, outs, 8);
+    memcpy(&out_count, outs + 8, 8);
+    const u8 *targets = field_bytes(&c, ps->type, pb, "cpu_targets", &ft);
+    TypeId target_type = type_get(t, ft)->elem;
+    u64 tgt_ptr, tgt_count;
+    memcpy(&tgt_ptr, targets, 8);
+    memcpy(&tgt_count, targets + 8, 8);
+    u32 lane_count;
+    memcpy(&lane_count, field_bytes(&c, ps->type, pb, "gpu_lane_count", &ft), 4);
+
+    if (!name.len) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "the project needs a name");
+    if (!out_count) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "the project has no outputs; add build.exe(...) or build.spirv(...)");
+    bool any_exe = false, any_spirv = false;
+    u64 osize = type_size(&c, out_type);
+    PathList out_roots = {0};
+    for (u64 i = 0; i < out_count; i++) {
+        const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
+        TypeId kt;
+        const u8 *kb = field_bytes(&c, out_type, o, "kind", &kt);
+        const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
+        Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
+        Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
+        if (!strcmp(kname, "exe")) any_exe = true;
+        if (!strcmp(kname, "spirv")) any_spirv = true;
+        if (!oname.len) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "output %llu has no name", (unsigned long long)i + 1);
+        for (u64 j = 0; j < i; j++) {
+            const u8 *o2 = (const u8 *)(uintptr_t)out_ptr + osize * j;
+            if (str_eq(slice_string(field_bytes(&c, out_type, o2, "name", &kt)), oname)) {
+                MANIFEST_ERROR(DIAG_BAD_MANIFEST, "two outputs are named \"%.*s\"", (int)oname.len, oname.ptr);
+            }
+        }
+        char dir[1200];
+        snprintf(dir, sizeof dir, "%s\\%.*s", proj, (int)root.len, root.ptr);
+        for (char *p = dir; *p; p++) if (*p == '/') *p = '\\';
+        char full[1200];
+        if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);
+        if (!dir_has_lane_files(full)) {
+            MANIFEST_ERROR(DIAG_BAD_MANIFEST, "output \"%.*s\": '%.*s' is not a module (a directory of .lane files)",
+                           (int)oname.len, oname.ptr, (int)root.len, root.ptr);
+        } else {
+            path_list_add(arena, &out_roots, full);
+        }
+    }
+    if (any_exe && !tgt_count) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "an exe output needs at least one CPU target in cpu_targets");
+    if (any_spirv && (lane_count < 4 || lane_count > 64 || (lane_count & (lane_count - 1)))) {
+        MANIFEST_ERROR(DIAG_BAD_MANIFEST, "gpu_lane_count must be a power of two from 4 to 64, not %u", lane_count);
+    }
+    if (errors) { diags_print(&diags, false); return 1; }
+
+    printf("project \"%.*s\" in %s\n", (int)name.len, name.ptr, proj);
+    for (u64 i = 0; i < out_count; i++) {
+        const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
+        TypeId kt;
+        const u8 *kb = field_bytes(&c, out_type, o, "kind", &kt);
+        const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
+        Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
+        Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
+        printf("  %-6s %-20.*s from %.*s", kname, (int)oname.len, oname.ptr, (int)root.len, root.ptr);
+        if (!strcmp(kname, "exe")) {
+            printf("  (CPU targets:");
+            for (u64 j = 0; j < tgt_count; j++) {
+                const u8 *tb = (const u8 *)(uintptr_t)tgt_ptr + type_size(&c, target_type) * j;
+                printf(" %s", enum_value_name(&c, target_type, const_from_bytes(t, c.syms, target_type, tb)));
+            }
+            printf(")");
+        } else if (!strcmp(kname, "spirv")) {
+            printf("  (lane count %u)", lane_count);
+        }
+        printf("\n");
+    }
+
+    // Check every output's module on its own.
+    Diags out_diags = { .arena = arena };
+    Checker oc;
+    bool outputs_ok = check_paths(arena, &out_diags, &oc, &out_roots, true);
+    if (!outputs_ok) return 1;
+    printf("the manifest and %u module(s) check; code generation is not implemented yet (roadmap M3, M4), "
+           "so nothing was written\n", oc.module_count);
+    return 0;
+    #undef MANIFEST_ERROR
 }
 
 int main(int argc, char **argv) {
@@ -418,6 +630,10 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "eval") == 0) {
+        rc = cmd_eval(&arena, argc - 2, argv + 2);
+    } else if (strcmp(cmd, "build") == 0) {
+        rc = cmd_build(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "test") == 0 && argc >= 3) {
         rc = cmd_test(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "ir") == 0 && argc >= 3) {

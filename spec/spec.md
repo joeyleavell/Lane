@@ -446,14 +446,28 @@ extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
 
 ## 11. Compile-time evaluation
 
-- `const` initializers, array lengths, `bits` bounds and `comptime` parameters are evaluated at compile time by the IR interpreter.
+- These are evaluated at compile time by the IR interpreter, and may call any function:
+  - `const` initializers;
+  - array lengths and `bits` bounds;
+  - `comptime` arguments;
+  - enum values and `case` values;
+  - `grid`/`group` sizes;
+  - `static_assert` conditions.
+
+  For example, `const TABLE: [256]u32 = crc_table();`.
+- A called function is checked and lowered on demand, before its turn in the checker.
+- A compile-time expression may not use run-time values: locals, parameters, module variables, or lane and kernel built-ins (L0218).
+- A failing `expect`, a bounds trap or another run-time error during evaluation is a compile error (L0229), located at the expression, with the place where it failed.
+- A value computed with SPMD code is computed at two lane counts (4 and 16) and must agree. A constant cannot depend on `lane_count` (L0229).
+- Constants that are not numbers (structs, arrays, slices, floats) are computed once and stored. `lane eval <dir> <name>` prints any constant's value.
+- An array literal of constants is static data, like a string literal: a slice of it stays valid after the function that wrote it returns. An array literal with computed elements is a temporary that lives as long as the function.
 - Generic code takes `comptime` parameters, including types:
   ```
   fn max(comptime T: type, a: T, b: T) -> T { return select(a > b, a, b); }
   ```
   Each distinct set of arguments is instantiated **once per program** and cached across builds. The body is type-checked per instance.
 - `static_assert(cond, "message");`
-- Each evaluation has a fuel limit (default 10M IR steps), which makes a runaway evaluation an error, not a hang.
+- Each evaluation has a fuel limit (10 million IR instructions). A runaway evaluation is therefore an error (L0230), not a hang.
 
 ---
 
@@ -484,6 +498,13 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
       cpu_targets = [build.avx2, build.avx512],
   };
   ```
+- `lane build [dir]` finds `project.lane` in `dir` or the nearest directory above it. It then:
+  - evaluates `project`;
+  - checks the manifest: every output root is a module, output names are unique, an exe has CPU targets, and `gpu_lane_count` is a power of two from 4 to 64;
+  - checks every output's module;
+  - prints the build plan.
+
+  Code generation comes with milestones M3 and M4. Manifest errors are L05xx.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
@@ -564,15 +585,20 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0226 | `break` in `foreach` |
   | L0227 | `break`/`continue` outside a loop |
   | L0228 | `static_assert` failed |
+  | L0229 | compile-time evaluation failed (an `expect`, a bounds trap, a value that depends on `lane_count`) |
+  | L0230 | compile-time evaluation ran out of fuel |
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
+  | L0501 | no `project.lane` found (`lane build`) |
+  | L0502 | `project` is not a `pub const` of type `build.Project` |
+  | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |
 
 - Syntax errors are reported once per mistake. After an error the parser skips to the next `;`, the closing `}`, or a keyword that starts a statement or declaration. A repeated mistake inside one `{ … }` list is reported once.
 - `lane check <dirs|files>` checks modules: each directory that holds `.lane` files is a module, and a single file is a module of its own. Diagnostics are printed in source order.
 - `lane check --expect <files|dirs>` checks each file as a module of its own and compares its diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. `--parse-only` stops after parsing. The compiler's own tests in `tests/parse` and `tests/check` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
-- `lane test <dirs>` runs every `test` block in the interpreter, once each at lane counts 4, 8, 16 and 64, so a test also shows its code does not depend on `lane_count`. `--lanes 8` picks one. `lane ir <dirs>` prints the IR (`spec/ir.md`).
+- `lane test <dirs>` runs every `test` block in the interpreter, once each at lane counts 4, 8, 16 and 64, so a test also shows its code does not depend on `lane_count`. `--lanes 8` picks one. `lane ir <dirs>` prints the IR (`spec/ir.md`). `lane eval <dir> <const>` prints a constant's value in Lane syntax.
 - `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
 - `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
 

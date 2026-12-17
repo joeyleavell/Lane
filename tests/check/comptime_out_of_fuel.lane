@@ -1,0 +1,8 @@
+// expect: L0230
+fn count_to(n: u64) -> u64 {
+    var i: u64 = 0;
+    while (i < n) { i += 1; }
+    return i;
+}
+
+const BIG: u64 = count_to(1 << 40);   // far more than the fuel allows

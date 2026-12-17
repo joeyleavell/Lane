@@ -1,0 +1,4 @@
+// expect: L0219
+fn next() -> u32 { return SEED + 1; }
+
+const SEED: u32 = next();

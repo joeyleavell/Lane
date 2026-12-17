@@ -74,6 +74,14 @@ Efficient Construction of Static Single Assignment Form", CC 2013):
 
 ## Interpreter
 
+The interpreter also evaluates constants for the checker (`compiler/comptime.c`):
+
+- The expression is lowered into a function of its own and run with a fuel limit.
+- Any function it calls is checked and lowered on demand.
+- A result that used SPMD code is computed at lane counts 4 and 16 and must agree.
+
+For tests:
+
 - `lane test <dirs>` runs every `test` block at lane counts 4, 8, 16 and 64.
   A test that depends on the lane count fails at one of them.
 - `--lanes 8` picks one lane count.

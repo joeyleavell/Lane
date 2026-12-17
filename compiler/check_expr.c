@@ -215,6 +215,24 @@ static Val check_value(Checker *c, u32 n, TypeId want) {
     return v;
 }
 
+// A number that is not a constant yet (it calls a function, say) gets its
+// value by running it at compile time. Anything else is returned unchanged.
+static Val comptime_value(Checker *c, Val v) {
+    if ((v.flags & VF_CONST) || v_err(c, v) || !v.node || v.varying) return v;
+    TypeKind k = type_kind(&c->types, v.type);
+    if (k != TY_INT && k != TY_BOOL && k != TY_ENUM) return v;
+    if (comptime_blocker(c, v.node)) return v;   // uses a runtime value: the caller says what it needed
+    u8 buf[16] = {0};
+    if (!comptime_eval(c, v.node, v.type, buf)) return v_error(c);
+    i64 x = const_from_bytes(&c->types, c->syms, v.type, buf);
+    v.flags |= VF_CONST;
+    v.cv = (ConstVal){ .kind = (u8)(k == TY_BOOL ? CV_BOOL : CV_INT), .i = x };
+    NodeInfo *ni = ninfo(c, v.node);
+    ni->flags |= VF_CONST;
+    ni->cv = x;
+    return v;
+}
+
 static void require_uniform(Checker *c, Val v, u32 n, const char *what) {
     if (v.varying && !v_err(c, v)) {
         error_at(c, n, DIAG_VARYING_TO_UNIFORM,
@@ -696,7 +714,7 @@ static bool is_memory_base(Checker *c, Val base) {
 }
 
 static Val require_const_int(Checker *c, u32 n, const char *what) {
-    Val v = check_value(c, n, 0);
+    Val v = comptime_value(c, check_value(c, n, 0));
     if (v_err(c, v)) return v;
     if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT) {
         error_at(c, n, DIAG_BITS_NOT_CONST, "%s must be a compile-time constant", what);
@@ -1564,6 +1582,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         if (!arg_count(c, n, count, 1, b == B_EXPECT ? 1 : 2, name)) return v_error(c);
         Val v = check_value(c, a[0], t->t_bool);
         v = coerce(c, v, t->t_bool, a[0]);
+        if (b == B_STATIC_ASSERT) v = comptime_value(c, v);
         if (b == B_STATIC_ASSERT && !v_err(c, v)) {
             if (!(v.flags & VF_CONST)) error_at(c, a[0], DIAG_NOT_CONST, "static_assert needs a compile-time condition");
             else if (!v.cv.i) {
@@ -1849,7 +1868,7 @@ static TypeId resolve_type_q(Checker *c, u32 n, u8 *qual) {
         return t->t_error;
     }
     case N_TYPE_ARRAY: {
-        Val len = check_value(c, ast->a[n], 0);
+        Val len = comptime_value(c, check_value(c, ast->a[n], 0));
         TypeId elem = resolve_type(c, ast->b[n]);
         if (v_err(c, len) || ty_is_error(t, elem)) return t->t_error;
         if (!(len.flags & VF_CONST) || len.cv.kind != CV_INT) {

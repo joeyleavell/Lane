@@ -182,7 +182,7 @@ typedef struct IrFunc {
     u32      sym;            // the declaration (UINT32_MAX for initializers)
     u32      instance;       // generic instance id + 1, or 0
     u8       kind;           // FK_*
-    bool     is_test, is_init, built, broken;
+    bool     is_test, is_init, is_comptime, built, broken;
     u32      module, unit;
     TypeId   ret;
     u8       ret_varying;

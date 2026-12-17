@@ -29,13 +29,22 @@ typedef struct Interp {
     FnLayout *layouts;
     u8       *stack;
     u64       stack_size, stack_top;
+    u32       layout_cap;
     u8      **global_mem;
     u8       *global_state;   // 0 = not initialized, 1 = initializing, 2 = ready
+    u32       global_cap;
     KernelCtx *kernel;
     u32       depth;
+    bool      comptime;       // running for the checker: lowers callees on demand, counts fuel
+    u64       fuel;           // instructions left (comptime)
+    bool      out_of_fuel;
+    bool      used_spmd;      // the result may depend on lane_count
+    bool      callee_errors;  // a function it called has errors (already reported)
     bool      failed;
     char      message[1024];
 } Interp;
+
+static bool ensure_lowered(Checker *c, IrModule *m, u32 fi);   // comptime.c
 
 typedef struct Frame {
     IrFunc   *f;
@@ -159,6 +168,13 @@ static u64 int_max_u(u32 bits) { return bits >= 64 ? UINT64_MAX : (1ull << bits)
 // Frames
 
 static FnLayout *layout_of(Interp *I, u32 fi) {
+    if (fi >= I->layout_cap) {   // compile-time evaluation lowers functions as it goes
+        u32 cap = I->m->fn_count + 16;
+        FnLayout *n = arena_array(I->c->arena, FnLayout, cap);
+        if (I->layout_cap) memcpy(n, I->layouts, sizeof(FnLayout) * I->layout_cap);
+        I->layouts = n;
+        I->layout_cap = cap;
+    }
     FnLayout *L = &I->layouts[fi];
     if (L->ready) return L;
     IrFunc *f = I->m->fns[fi];
@@ -674,6 +690,18 @@ static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_
 
 static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
     u32 g = in->imm;
+    if (g >= I->global_cap) {
+        u32 cap = I->m->global_count + 16;
+        u8 **mem = arena_array(I->c->arena, u8 *, cap);
+        u8 *state = arena_array(I->c->arena, u8, cap);
+        if (I->global_cap) {
+            memcpy(mem, I->global_mem, sizeof(u8 *) * I->global_cap);
+            memcpy(state, I->global_state, I->global_cap);
+        }
+        I->global_mem = mem;
+        I->global_state = state;
+        I->global_cap = cap;
+    }
     IrGlobal *gl = &I->m->globals[g];
     if (I->global_state[g] == 2) return I->global_mem[g];
     if (I->global_state[g] == 1) {
@@ -683,7 +711,10 @@ static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
     I->global_state[g] = 1;
     u64 size = tsize(I, gl->type);
     I->global_mem[g] = calloc(1, size ? size : 1);
-    if (gl->init) {
+    Symbol *sym = I->c->syms[gl->sym];
+    if (sym->const_bytes) {
+        memcpy(I->global_mem[g], sym->const_bytes, size);   // computed when the constant was checked
+    } else if (gl->init) {
         VRef none = { 0 };
         interp_call(I, gl->init - 1, NULL, none, I->global_mem[g]);
     }
@@ -781,6 +812,12 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
         u32 next = UINT32_MAX;
         for (u32 i = b->phi_count; i < b->count && next == UINT32_MAX; i++) {
             if (I->failed) return;
+            if (I->comptime && !I->fuel--) {
+                I->out_of_fuel = true;
+                interp_fail_at(I, f, f->insts[b->insts[i]].node,
+                               "out of fuel after 10 million instructions; is this loop meant to end?");
+                return;
+            }
             IrValue v = b->insts[i];
             IrInst *in = &f->insts[v];
             u8 *out = fr->base + fr->lay->offset[v];
@@ -1225,10 +1262,14 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
 
 static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_out) {
     IrFunc *f = I->m->fns[fi];
+    if (!f->built && I->comptime) ensure_lowered(I->c, I->m, fi);
     if (!f->built || f->broken) {
-        interp_fail_at(I, f, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr);
+        I->callee_errors = true;
+        interp_fail_at(I, f, 0, "'%.*s' cannot run: it has errors, or it is still being checked",
+                       (int)f->name.len, f->name.ptr);
         return;
     }
+    if (f->kind != FK_FN) I->used_spmd = true;
     if (++I->depth > 1000) {
         interp_fail_at(I, f, 0, "calls nested more than 1000 deep");
         I->depth--;
@@ -1249,33 +1290,35 @@ static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_
     I->depth--;
 }
 
-static void interp_init(Interp *I, Checker *c, IrModule *m, u32 lanes) {
+static void interp_init(Interp *I, Checker *c, IrModule *m, u32 lanes, bool comptime) {
     memset(I, 0, sizeof *I);
     I->c = c;
     I->m = m;
     I->t = &c->types;
     I->lanes = lanes;
-    I->layouts = arena_array(c->arena, FnLayout, m->fn_count + 1);
-    I->stack_size = 64ull << 20;
+    I->comptime = comptime;
+    I->fuel = 10000000;
+    I->stack_size = comptime ? 4ull << 20 : 64ull << 20;
     I->stack = VirtualAlloc(NULL, I->stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    I->global_mem = arena_array(c->arena, u8 *, m->global_count + 1);
-    I->global_state = arena_array(c->arena, u8, m->global_count + 1);
 }
 
-static void interp_free(Interp *I) {
+// Global memory is kept when `keep_globals` is set: compile-time values may
+// point into it.
+static void interp_free(Interp *I, bool keep_globals) {
     VirtualFree(I->stack, 0, MEM_RELEASE);
-    for (u32 g = 0; g < I->m->global_count; g++) free(I->global_mem[g]);
+    if (!keep_globals) for (u32 g = 0; g < I->global_cap; g++) free(I->global_mem[g]);
 }
 
-// Runs one test. Returns true when it passes; otherwise I->message says why.
-static bool interp_run_test(Interp *I, u32 fi) {
+// Runs a function with no arguments (a test, or a compile-time expression),
+// writing its result to `ret_out`. Returns false with I->message on failure.
+static bool interp_run(Interp *I, u32 fi, u8 *ret_out) {
     I->failed = false;
     I->message[0] = 0;
     I->stack_top = 0;
     I->depth = 0;
     VRef none = { 0 };
     __try {
-        interp_call(I, fi, NULL, none, NULL);
+        interp_call(I, fi, NULL, none, ret_out);
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         interp_fail_at(I, I->m->fns[fi], 0, "invalid memory access");
     }

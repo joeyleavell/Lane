@@ -25,7 +25,9 @@ Milestones are ordered so that each one produces something that runs.
 - [x] SSA IR with native masks and lanes (`spec/ir.md`), built on the fly while lowering; `lane ir`
 - [x] Interpreter for `test` blocks: `lane test` runs each test at lane counts 4, 8, 16, 64;
       `std.mem` arenas and `cpu.dispatch` work; `tests/run` covers integer, bit, SPMD and value semantics
-- Interpreter for `comptime` arguments and `project.lane` (initializers are already lowered)
+- [x] Compile-time evaluation in the interpreter: constants, array lengths, bit bounds, comptime arguments,
+      enum/case values, static_assert; callees lowered on demand; fuel limit; lane-count independence check
+- [x] `project.lane`: `lane build` evaluates and validates the manifest and checks the outputs; `lane eval` prints constants
 - Workgroups with more than one gang (`group_barrier` needs gangs to run as coroutines)
 - `lane explain`, first version: uniformity and access patterns (the IR records both)
 
