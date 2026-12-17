@@ -7,6 +7,7 @@ The C runtime that Lane programs link against. It is written in C first; it may 
 `lane_cpu.c`, built by `build.bat` into `bin\lane_cpu.obj` (static CRT), is linked into every executable `lane build` writes:
 
 - `main`: checks for AVX2, sets MXCSR (FTZ and DAZ: Lane flushes f32 denormals), runs the program's `lane_main`, and prints a failure (a bounds check, an `expect`, unreachable code) as `lane run` would, exiting with 101.
+- Crashes: the unhandled-exception filter prints the crashed thread's Lane frames (function and line, through dbghelp from the PDB `lane build` links: the innermost 16, then a count and the outermost 4). Every thread keeps 256 KB of stack for it, so a stack overflow is reported too.
 - `std.mem` arenas on `VirtualAlloc` reserve and commit; `std.io` printing.
 - Pools: worker threads started once, each pinned to one physical core (either SMT sibling), starting after the creating thread's core. Left alone, Windows tends to put two busy threads on the siblings of one preferred core.
 - `cpu.dispatch` hands out chunks of workgroups (about 64 chunks per thread) through an atomic counter on its own cache line; the calling thread works too. It uses at most one thread per chunk and per 1024 lanes of work, so small dispatches stay cheap (about 7 us).

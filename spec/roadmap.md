@@ -62,7 +62,9 @@ Milestones are ordered so that each one produces something that runs.
       what `lane run` prints; tests/exe and examples/stats print exactly what `lane run` prints
 - [x] CPU `dispatch` thread pool; `group_shared` and barriers with gangs as fibers
 - Textures and the GPU host API in executables; user extern libraries; extern calls with more than 4 parameters
-- Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info
+- [x] Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info (functions, lines) and a PDB per executable;
+      crash reports with a Lane backtrace
+- Local variables in debug info (locations over register and slot ranges); types
 - Instruction selection: SSE4.2 and AVX-512/AVX10 after AVX2
 - [x] Linear-scan register allocation (ymm8-15 for varying 32-bit leaves, callee-saved GPRs for uniform integers)
       and AVX2 paths for f32 math, conversions and mask queries: a Mandelbrot loop runs 5.7x faster than with slots only

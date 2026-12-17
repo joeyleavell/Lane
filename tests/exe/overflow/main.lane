@@ -1,0 +1,19 @@
+// Runaway recursion: the executable overflows its stack and reports it with
+// a backtrace of Lane functions and lines (from the PDB lane build writes).
+// lane run stops earlier: the interpreter allows calls 1000 deep.
+
+import std.io;
+
+fn depth(n: u64) -> u64 {
+    if (n == 0) { return 0; }
+    return descend(n) + 1;
+}
+
+fn descend(n: u64) -> u64 {
+    return depth(n + 1);   // never reaches 0: n grows
+}
+
+pub fn main() -> i32 {
+    io.print("recursing\n");
+    return bitcast(i32, trunc(u32, depth(1)));
+}

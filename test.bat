@@ -45,6 +45,7 @@ if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32,
 for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
+call :crash_check || exit /b 1
 "%ROOT%bin\lane.exe" gpu >nul 2>nul
 if errorlevel 1 (
     echo GPU: no Vulkan GPU, skipping lane test --gpu
@@ -69,4 +70,18 @@ fc /b "%P%\lane-out\run.txt" "%P%\lane-out\exe.txt" >nul
 if errorlevel 1 (echo %N%: the executable and lane run print different output & exit /b 1)
 if not "%RC1%"=="%RC2%" (echo %N%: the executable exits with %RC2%, lane run with %RC1% & exit /b 1)
 echo exe: %N% prints what lane run prints, exit code %RC2%
+exit /b 0
+
+rem tests\exe\overflow recurses until its stack overflows: the executable must
+rem report it with a backtrace of Lane functions and lines (debug info).
+:crash_check
+set "P=%ROOT%tests\exe\overflow"
+"%ROOT%bin\lane.exe" build "%P%" >nul
+if errorlevel 1 (echo lane build %P% failed & exit /b 1)
+"%P%\lane-out\overflow\overflow.exe" > "%P%\lane-out\exe.txt" 2>&1
+if not "%ERRORLEVEL%"=="101" (echo overflow: the executable should exit with 101 & exit /b 1)
+findstr /c:"error: stack overflow" "%P%\lane-out\exe.txt" >nul || (echo overflow: no stack overflow report & exit /b 1)
+findstr /r /c:"at overflow\.descend (.*main\.lane:13)" "%P%\lane-out\exe.txt" >nul || (echo overflow: no Lane frame with its line & exit /b 1)
+findstr /r /c:"at overflow\.main (.*main\.lane:18)" "%P%\lane-out\exe.txt" >nul || (echo overflow: main is not at the bottom of the backtrace & exit /b 1)
+echo exe: overflow reports a stack overflow with a Lane backtrace
 exit /b 0

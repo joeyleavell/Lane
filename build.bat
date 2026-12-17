@@ -38,9 +38,9 @@ if defined VULKAN_SDK if exist "%VULKAN_SDK%\Include\vulkan\vulkan.h" set VK=/I"
 set "EXTRA="
 echo %CC% | findstr /i "clang-cl" >nul && set "EXTRA=-fuse-ld=lld -Wno-unused-function"
 
-"%CC%" %COMMON% %FLAGS% %EXTRA% %VK% "%ROOT%compiler\main.c" /link /DEBUG /INCREMENTAL:NO
+"%CC%" %COMMON% %FLAGS% %EXTRA% %VK% "%ROOT%compiler\main.c" /link /DEBUG /INCREMENTAL:NO /STACK:0x4000000
 if errorlevel 1 exit /b 1
 rem The CPU runtime Lane executables link against (lane build): static CRT, always optimized.
-"%CC%" /nologo /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /c /MT /O2 /Zi /Fd"%ROOT%obj\lane_cpu.pdb" %EXTRA% "%ROOT%runtime\cpu\lane_cpu.c" /Fo"%ROOT%bin\lane_cpu.obj"
+"%CC%" /nologo /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /c /MT /O2 /Z7 %EXTRA% "%ROOT%runtime\cpu\lane_cpu.c" /Fo"%ROOT%bin\lane_cpu.obj"
 if errorlevel 1 exit /b 1
 echo built bin\lane.exe (%MODE%)

@@ -149,6 +149,156 @@ static bool coff_write(const char *path, CoffSection *secs, u32 nsec, CoffSymbol
 }
 
 // ---------------------------------------------------------------------------
+// CodeView debug info (.debug$S): for each function a symbol (its name, code
+// range and frame) and a line table, plus the file table. lld-link turns it
+// into a PDB, which debuggers and the runtime's crash report read.
+//
+// Records: S_OBJNAME, S_COMPILE3, then per function S_GPROC32, S_FRAMEPROC,
+// S_END. Addresses are relocations against .text: IMAGE_REL_AMD64_SECREL
+// (offset) and IMAGE_REL_AMD64_SECTION (section index).
+
+enum { CV_SYMBOLS = 0xF1, CV_LINES = 0xF2, CV_STRINGS = 0xF3, CV_FILES = 0xF4 };
+enum { S_END = 0x0006, S_FRAMEPROC = 0x1012, S_OBJNAME = 0x1101, S_GPROC32 = 0x1110, S_COMPILE3 = 0x113C };
+enum { REL_SECTION = 0x0A, REL_SECREL = 0x0B };
+
+static void cb_pad4(CoffBuf *b) { while (b->n & 3) cb_bytes(b, NULL, 1); }
+static void cb_u8(CoffBuf *b, u8 v) { cb_bytes(b, &v, 1); }
+
+// A symbol record: u16 length, u16 kind, data, padded to 4 bytes. Returns
+// the offset of its data in b.
+static u32 cv_record_begin(CoffBuf *b, u16 kind) {
+    cb_u16(b, 0);   // length, patched by cv_record_end
+    cb_u16(b, kind);
+    return (u32)b->n;
+}
+static void cv_record_end(CoffBuf *b, u32 data_at) {
+    cb_pad4(b);
+    u16 len = (u16)(b->n - data_at + 2);
+    memcpy(b->p + data_at - 4, &len, 2);
+}
+
+// A subsection: u32 kind, u32 length, data (padded to 4 bytes).
+static u32 cv_sub_begin(CoffBuf *b, u32 kind) { cb_u32(b, kind); cb_u32(b, 0); return (u32)b->n; }
+static void cv_sub_end(CoffBuf *b, u32 data_at) {
+    u32 len = (u32)(b->n - data_at);
+    memcpy(b->p + data_at - 4, &len, 4);
+    cb_pad4(b);
+}
+
+// A function's name in debug info: module.function, std modules by their
+// name, the program's by its directory.
+static void cv_name(NGen *G, IrFunc *f, char *out, u32 cap) {
+    const char *mod = G->c->modules[f->module]->display;
+    for (const char *q = mod; *q; q++) if (*q == '\\' || *q == '/') mod = q + 1;
+    snprintf(out, cap, "%s.%.*s", mod, (int)f->name.len, f->name.ptr);
+}
+
+// Writes the .debug$S section into b and its relocations into rel (against
+// symbol `text_sym`, which is .text at offset 0).
+static void cv_debug(NGen *G, const char *obj_path, u32 text_sym, CoffBuf *b, CoffReloc **rel, u32 *nrel) {
+    Checker *c = G->c;
+    *nrel = 0;
+    *rel = arena_array(c->arena, CoffReloc, 4 * G->func_count + 4);
+    cb_u32(b, 4);   // CV_SIGNATURE_C13
+    // Files: the string table and the checksum entries (no checksums).
+    CoffBuf strs = { 0 }, files = { 0 };
+    cb_u8(&strs, 0);
+    u32 *file_of = arena_array(c->arena, u32, G->func_count + 1);
+    const char **paths = arena_array(c->arena, const char *, G->func_count + 1);
+    u32 *path_entry = arena_array(c->arena, u32, G->func_count + 1), npaths = 0;
+    for (u32 i = 0; i < G->func_count; i++) {
+        IrFunc *f = G->m->fns[G->funcs[i].fi];
+        const char *path = c->modules[f->module]->units[f->unit].path;
+        u32 k = 0;
+        while (k < npaths && strcmp(paths[k], path) != 0) k++;
+        if (k == npaths) {
+            paths[npaths] = path;
+            path_entry[npaths] = (u32)files.n;
+            cb_u32(&files, (u32)strs.n);
+            cb_bytes(&strs, path, strlen(path) + 1);
+            cb_u8(&files, 0);   // no checksum
+            cb_u8(&files, 0);
+            cb_pad4(&files);
+            npaths++;
+        }
+        file_of[i] = path_entry[k];
+    }
+
+    u32 sub = cv_sub_begin(b, CV_SYMBOLS);
+    u32 r = cv_record_begin(b, S_OBJNAME);
+    cb_u32(b, 0);
+    cb_bytes(b, obj_path, strlen(obj_path) + 1);
+    cv_record_end(b, r);
+    r = cv_record_begin(b, S_COMPILE3);
+    cb_u32(b, 0);            // language C (there is no code for Lane), no flags
+    cb_u16(b, 0xD0);         // CV_CFL_AMD64
+    for (u32 i = 0; i < 8; i++) cb_u16(b, i == 1 ? 1 : 0);   // front end and back end versions
+    const char *ver = "Lane " LANE_VERSION;
+    cb_bytes(b, ver, strlen(ver) + 1);
+    cv_record_end(b, r);
+    for (u32 i = 0; i < G->func_count; i++) {
+        NFunc *nf = &G->funcs[i];
+        IrFunc *f = G->m->fns[nf->fi];
+        char name[512];
+        cv_name(G, f, name, sizeof name);
+        u32 len = nf->end - nf->start;
+        r = cv_record_begin(b, S_GPROC32);
+        cb_u32(b, 0); cb_u32(b, 0); cb_u32(b, 0);   // parent, end, next: the linker fills them in
+        cb_u32(b, len);
+        cb_u32(b, nf->prolog_end - nf->start);        // debug start: after the prologue
+        cb_u32(b, len - 1);                           // debug end
+        cb_u32(b, 0);                                 // no type
+        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECREL };
+        cb_u32(b, nf->start);                         // the addend: the function's offset in .text
+        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECTION };
+        cb_u16(b, 0);
+        cb_u8(b, 0);                                  // flags
+        cb_bytes(b, name, strlen(name) + 1);
+        cv_record_end(b, r);
+        r = cv_record_begin(b, S_FRAMEPROC);
+        cb_u32(b, nf->frame);                         // frame size
+        cb_u32(b, 0); cb_u32(b, 0);                   // padding
+        cb_u32(b, 0);                                 // callee-saved registers (in the frame)
+        cb_u32(b, 0); cb_u16(b, 0);                   // no exception handler
+        cb_u32(b, 1u << 14 | 1u << 16);               // locals and parameters relative to rsp
+        cv_record_end(b, r);
+        r = cv_record_begin(b, S_END);
+        cv_record_end(b, r);
+    }
+    cv_sub_end(b, sub);
+
+    // Line tables: one per function, from its code offsets to lines.
+    for (u32 i = 0; i < G->func_count; i++) {
+        NFunc *nf = &G->funcs[i];
+        if (!nf->line_count) continue;
+        sub = cv_sub_begin(b, CV_LINES);
+        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECREL };
+        cb_u32(b, nf->start);
+        (*rel)[(*nrel)++] = (CoffReloc){ (u32)b->n, text_sym, REL_SECTION };
+        cb_u16(b, 0);
+        cb_u16(b, 0);                                 // flags: no columns
+        cb_u32(b, nf->end - nf->start);
+        cb_u32(b, file_of[i]);
+        cb_u32(b, nf->line_count);
+        cb_u32(b, 12 + 8 * nf->line_count);
+        for (u32 k = 0; k < nf->line_count; k++) {
+            NLine *l = &G->lines[nf->line_first + k];
+            cb_u32(b, l->offset - nf->start);
+            cb_u32(b, (l->line & 0xFFFFFF) | 1u << 31);   // a statement
+        }
+        cv_sub_end(b, sub);
+    }
+    sub = cv_sub_begin(b, CV_FILES);
+    cb_bytes(b, files.p, files.n);
+    cv_sub_end(b, sub);
+    sub = cv_sub_begin(b, CV_STRINGS);
+    cb_bytes(b, strs.p, strs.n);
+    cv_sub_end(b, sub);
+    free(strs.p);
+    free(files.p);
+}
+
+// ---------------------------------------------------------------------------
 // Module variables at build time
 
 // Finds where a pointer value from the interpreter's memory goes in the
@@ -332,8 +482,10 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     }
 
     // Symbols: the backend's (data blocks and called functions), then
-    // lane_main and the section starts the unwind data refers to.
-    u32 nsym = G->sym_count + 3;
+    // lane_main and the section starts the unwind data refers to, then one
+    // per function (named module.function, so debuggers and profilers name
+    // the code; a name used twice, by generic instances, gets #2, #3, ...).
+    u32 nsym = G->sym_count + 3 + G->func_count;
     CoffSymbol *syms = arena_array(c->arena, CoffSymbol, nsym);
     for (u32 i = 0; i < G->sym_count; i++) {
         const char *n = G->syms[i].name;
@@ -345,17 +497,37 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     syms[G->sym_count] = (CoffSymbol){ "lane_main", G->x.labels[entry], 1, 1, 1 };
     syms[sym_text] = (CoffSymbol){ "__lane_text", 0, 1, 0, 0 };
     syms[sym_xdata] = (CoffSymbol){ "__lane_xdata", 0, 4, 0, 0 };
+    for (u32 i = 0; i < G->func_count; i++) {
+        char name[512];
+        cv_name(G, G->m->fns[G->funcs[i].fi], name, sizeof name);
+        u32 same = 0;
+        for (u32 k = 0; k < i; k++) {
+            char other[512];
+            cv_name(G, G->m->fns[G->funcs[k].fi], other, sizeof other);
+            same += strcmp(other, name) == 0;
+        }
+        if (same) snprintf(name + strlen(name), sizeof name - strlen(name), "#%u", same + 1);
+        char *copy = arena_array(c->arena, char, strlen(name) + 1);
+        memcpy(copy, name, strlen(name) + 1);
+        syms[G->sym_count + 3 + i] = (CoffSymbol){ copy, G->funcs[i].start, 1, 1, 1 };
+    }
 
     CoffReloc *trel = arena_array(c->arena, CoffReloc, G->x.reloc_count + 1);
     for (u32 i = 0; i < G->x.reloc_count; i++) trel[i] = (CoffReloc){ G->x.relocs[i].at, G->x.relocs[i].sym, 0 };
-    CoffSection secs[5] = {
+    CoffBuf dbg = { 0 };
+    CoffReloc *drel_dbg;
+    u32 ndrel_dbg;
+    cv_debug(G, obj_path, sym_text, &dbg, &drel_dbg, &ndrel_dbg);
+    CoffSection secs[6] = {
         { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60500020u, 0, 0 },    // code, execute, read, align 16
         { ".data", data, data_total, drel, ndrel, 0xC0500040u, 0, 0 },                // data, read, write, align 16
         { ".rdata", (const u8 *)G->strings, G->strings_n, NULL, 0, 0x40500040u, 0, 0 },   // data, read, align 16
         { ".xdata", xdata, xdata_size, NULL, 0, 0x40300040u, 0, 0 },                     // data, read, align 4
         { ".pdata", (const u8 *)pdata, 12 * G->func_count, prel, 3 * G->func_count, 0x40300040u, 0, 0 },
+        { ".debug$S", dbg.p, (u32)dbg.n, drel_dbg, ndrel_dbg, 0x42100040u, 0, 0 },          // discardable, read, align 1
     };
-    bool ok = coff_write(obj_path, secs, 5, syms, nsym);
+    bool ok = coff_write(obj_path, secs, 6, syms, nsym);
+    free(dbg.p);
     free(data);
     if (!ok) diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", obj_path);
     return ok;
@@ -433,8 +605,14 @@ static bool native_link(Checker *c, const char *obj_path, const char *exe_path) 
         diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "the CPU runtime (lane_cpu.obj) is missing next to lane.exe: run build.bat");
         return false;
     }
-    char cmd[4 * MAX_PATH + 256];
-    snprintf(cmd, sizeof cmd, "\"%s\" /nologo /subsystem:console /stack:0x1000000 /out:\"%s\" \"%s\" \"%s\"", lld, exe_path, obj_path, rt);
+    char cmd[6 * MAX_PATH + 256];
+    // /DEBUG: a PDB next to the executable, for debuggers and the runtime's crash report.
+    char pdb[MAX_PATH];
+    snprintf(pdb, sizeof pdb, "%s", exe_path);
+    char *dot = strrchr(pdb, '.');
+    if (dot) strcpy(dot, ".pdb");
+    snprintf(cmd, sizeof cmd, "\"%s\" /nologo /subsystem:console /stack:0x1000000 /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
+             lld, pdb, exe_path, obj_path, rt);
     char out[8192];
     int code = run_capture(cmd, out, sizeof out);
     if (code != 0) {

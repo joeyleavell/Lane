@@ -19,11 +19,15 @@
 
 #include "lane_cpu_helpers.h"
 #include <immintrin.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "synchronization.lib")   // WaitOnAddress
 
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+
+static void guarantee_stack(void);
 
 // The program's main, compiled by `lane build`.
 extern void lane_main(u8 *args, u8 *ret, LaneCtx *ctx, u8 *mask);
@@ -270,6 +274,7 @@ enum { SPIN_TICKS = 100000 };
 static DWORD WINAPI worker_main(void *arg) {
     Worker *w = arg;
     Pool *p = w->pool;
+    guarantee_stack();
     _mm_setcsr(g_csr_ftz);
     LONG64 seen = 0;
     for (;;) {
@@ -420,11 +425,70 @@ void lane_dispatch(LaneCtx *caller, const LaneDispatch *j) {
 // ---------------------------------------------------------------------------
 // Entry
 
+// The Lane frames of the crashed thread, from the unwind tables and the PDB
+// next to the executable (lane build links one): the innermost 16, and for a
+// deeper stack (a runaway recursion) a count and the outermost 4.
+static void print_lane_backtrace(const CONTEXT *crash) {
+    HANDLE proc = GetCurrentProcess();
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS);
+    if (!SymInitialize(proc, NULL, TRUE)) return;
+    CONTEXT ctx = *crash;
+    STACKFRAME64 fr;
+    memset(&fr, 0, sizeof fr);
+    fr.AddrPC.Offset = ctx.Rip;
+    fr.AddrStack.Offset = ctx.Rsp;
+    fr.AddrFrame.Offset = ctx.Rbp;
+    fr.AddrPC.Mode = fr.AddrStack.Mode = fr.AddrFrame.Mode = AddrModeFlat;
+    enum { INNER = 16, OUTER = 4 };
+    static char outer[OUTER][600];   // the last frames seen, a ring
+    u64 frames = 0, lane_frames = 0;
+    union { SYMBOL_INFO info; char buf[sizeof(SYMBOL_INFO) + 256]; } sym;
+    while (frames < 1000000 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, GetCurrentThread(), &fr, &ctx, NULL,
+                                           SymFunctionTableAccess64, SymGetModuleBase64, NULL)) {
+        DWORD64 pc = fr.AddrPC.Offset;
+        if (!pc) break;
+        DWORD64 at = frames++ ? pc - 1 : pc;   // a return address: the call is just before it
+        IMAGEHLP_LINE64 line;
+        memset(&line, 0, sizeof line);
+        line.SizeOfStruct = sizeof line;
+        DWORD col;
+        if (!SymGetLineFromAddr64(proc, at, &col, &line) || !line.FileName) continue;
+        size_t fl = strlen(line.FileName);
+        if (fl < 5 || _stricmp(line.FileName + fl - 5, ".lane") != 0) continue;   // runtime and C library frames
+        memset(&sym, 0, sizeof sym);
+        sym.info.SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym.info.MaxNameLen = 255;
+        DWORD64 disp;
+        const char *name = SymFromAddr(proc, at, &disp, &sym.info) ? sym.info.Name : "?";
+        if (strcmp(name, "lane_main") == 0) name = "main";
+        char text[600];
+        snprintf(text, sizeof text, "  at %s (%s:%lu)\n", name, line.FileName, line.LineNumber);
+        if (lane_frames < INNER) fputs(text, stderr);
+        else memcpy(outer[(lane_frames - INNER) % OUTER], text, sizeof text);
+        lane_frames++;
+    }
+    if (lane_frames > INNER) {
+        u64 rest = lane_frames - INNER, shown = rest < OUTER ? rest : OUTER;
+        if (rest > shown) fprintf(stderr, "  ... %llu more frames\n", (unsigned long long)(rest - shown));
+        for (u64 k = rest - shown; k < rest; k++) fputs(outer[k % OUTER], stderr);
+    }
+    SymCleanup(proc);
+}
+
 static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) {
-    fprintf(stderr, "error: the program crashed (exception 0x%08lx at %p)\n", (unsigned long)e->ExceptionRecord->ExceptionCode,
-            e->ExceptionRecord->ExceptionAddress);
+    fflush(stdout);
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_STACK_OVERFLOW) fprintf(stderr, "error: stack overflow (calls nested too deep)\n");
+    else fprintf(stderr, "error: the program crashed (exception 0x%08lx at %p)\n", (unsigned long)code, e->ExceptionRecord->ExceptionAddress);
+    print_lane_backtrace(e->ContextRecord);
     fflush(stderr);
     ExitProcess(101);
+}
+
+// Stack kept for the crash report after a stack overflow.
+static void guarantee_stack(void) {
+    ULONG size = 256 * 1024;
+    SetThreadStackGuarantee(&size);
 }
 
 #ifdef __clang__
@@ -451,6 +515,7 @@ int main(void) {
         return 101;
     }
     SetUnhandledExceptionFilter(on_crash);
+    guarantee_stack();
     g_csr_default = _mm_getcsr() & ~0x8040u;
     g_csr_ftz = g_csr_default | 0x8040u;   // f32: flush denormals, as Lane computes them
     _mm_setcsr(g_csr_ftz);

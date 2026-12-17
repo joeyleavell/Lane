@@ -96,16 +96,65 @@ typedef struct NGen {
     u32       used_ymm;      // bit per ymm register allocation assigned (8-15)
     u32       entry_fi;      // the function C code calls, besides kernels (main), or UINT32_MAX
     u8       *elided;        // per value: an elem_addr only contiguous vector accesses use (not generated)
-    struct NFunc *funcs;     // every generated function, for unwind data
+    struct NFunc *funcs;     // every generated function, for unwind and debug data
     u32       func_count, func_cap;
+    // Line numbers (debug info): where each source line's code starts.
+    struct NLine *lines;
+    u32       line_count, line_cap;
+    u32       last_line;
+    const void *lines_unit;  // the unit line_starts belongs to
+    u32      *line_starts, line_start_count;
 } NGen;
+
+typedef struct NLine {
+    u32 offset;   // in the code
+    u32 line;
+} NLine;
 
 // A generated function's layout, for its Windows x64 unwind data.
 typedef struct NFunc {
     u32 start, prolog_end, end;   // code offsets
     u32 frame, save_area;
     u32 gprs, xmms;               // registers saved: bits by number
+    u32 fi;                       // the IR function
+    u32 line_first, line_count;   // its entries in NGen.lines
 } NFunc;
+
+// The source line of a node of the current function (1-based), through a
+// table of line starts per unit (built when the unit changes).
+static u32 ng_line_of(NGen *G, u32 node) {
+    Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
+    if (G->lines_unit != u) {
+        u32 n = 1;
+        for (i64 i = 0; i < u->text.len; i++) n += u->text.ptr[i] == '\n';
+        G->line_starts = arena_array(G->arena, u32, n + 1);
+        G->line_starts[0] = 0;
+        u32 k = 1;
+        for (i64 i = 0; i < u->text.len; i++) if (u->text.ptr[i] == '\n') G->line_starts[k++] = (u32)i + 1;
+        G->line_start_count = k;
+        G->lines_unit = u;
+    }
+    u32 off = u->toks.offset[u->ast.token[node]];
+    u32 lo = 0, hi = G->line_start_count;   // the last line start <= off
+    while (hi - lo > 1) { u32 mid = (lo + hi) / 2; if (G->line_starts[mid] <= off) lo = mid; else hi = mid; }
+    return lo + 1;
+}
+
+// Records that code from here on comes from `node`'s line (kept pass only).
+static void ng_mark_line(NGen *G, u32 node) {
+    if (!G->regs_on || !node || !G->obj) return;
+    u32 line = ng_line_of(G, node);
+    if (line == G->last_line) return;
+    G->last_line = line;
+    if (G->line_count == G->line_cap) {
+        u32 cap = G->line_cap ? G->line_cap * 2 : 1024;
+        NLine *l = arena_array(G->arena, NLine, cap);
+        if (G->line_count) memcpy(l, G->lines, sizeof(NLine) * G->line_count);
+        G->lines = l;
+        G->line_cap = cap;
+    }
+    G->lines[G->line_count++] = (NLine){ G->x.n, line };
+}
 
 // The data blocks of an object file.
 static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals", NSYM_STRINGS[] = "__lane_strings";

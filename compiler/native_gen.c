@@ -1317,6 +1317,12 @@ static void ng_body(NGen *G, u32 fi) {
     bool entry = f->kind == FK_KERNEL || fi == G->entry_fi;   // called from C
     x_place(x, native_fn_label(G, fi));
     u32 fn_start = x->n;
+    u32 line_first = G->line_count;
+    G->last_line = 0;
+    if (f->sym != UINT32_MAX) {   // the prologue: the declaration's line
+        Symbol *fs = G->c->syms[f->sym];
+        if (fs->module == f->module && fs->unit == f->unit) ng_mark_line(G, fs->node);
+    }
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
     // Windows commits the stack a page at a time, behind a guard page: a
@@ -1356,6 +1362,7 @@ static void ng_body(NGen *G, u32 fi) {
         for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
+            ng_mark_line(G, in->node);
             switch (in->op) {
             case IR_JUMP:
                 phi_copies(G, b, in->imm);
@@ -1412,7 +1419,8 @@ static void ng_body(NGen *G, u32 fi) {
         }
         u32 xmms = 0;
         if (entry) for (int r = 6; r < 16; r++) if (G->used_ymm >> r & 1) xmms |= 1u << r;
-        G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms };
+        G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms,
+                                              fi, line_first, G->line_count - line_first };
     }
 }
 

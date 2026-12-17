@@ -1,7 +1,6 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.16-bootstrap"
 
 static void print_usage(void) {
     fputs(

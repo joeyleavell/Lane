@@ -67,3 +67,6 @@ static void  arena_reset(Arena *a, u64 mark);
 
 static bool read_entire_file(Arena *a, const char *path, Str *out);
 static u64  time_now_ns(void);
+
+// The compiler version (lane version; written into debug info).
+#define LANE_VERSION "0.0.17-bootstrap"
