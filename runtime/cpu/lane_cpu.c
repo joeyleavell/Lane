@@ -19,6 +19,7 @@
 
 #include "lane_cpu_helpers.h"
 #include <immintrin.h>
+#pragma comment(lib, "synchronization.lib")   // WaitOnAddress
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -87,6 +88,14 @@ typedef struct LaneStr {
 void lane_print(LaneStr *s) { fwrite(s->ptr, 1, (size_t)s->len, stdout); }
 void lane_print_i64(int64_t v) { printf("%lld", (long long)v); }
 void lane_print_u64(u64 v) { printf("%llu", (unsigned long long)v); }
+uint64_t lane_time_ns(void) {
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (uint64_t)((double)t.QuadPart * 1e9 / (double)freq.QuadPart);
+}
+
 void lane_print_f64(double v) { NH_DEFAULT_CSR(printf("%.9g", v)); }   // DAZ would print a denormal as 0
 
 // ---------------------------------------------------------------------------
@@ -100,7 +109,10 @@ typedef struct GangFiber {
 } GangFiber;
 
 typedef struct Worker {
-    HANDLE     thread;
+    // Written by the dispatching thread to start this worker: alone on a line.
+    _Alignas(64) volatile LONG64 go;    // the dispatch generation to work on
+    volatile LONG  sleeping;            // in WaitOnAddress (else spinning or working)
+    _Alignas(64) HANDLE thread;
     u32        index;
     void      *main_fiber;
     GangFiber  gangs[64];
@@ -122,18 +134,20 @@ void lane_gang_yield(void) {
 // std.cpu: pools
 
 typedef struct Pool {
+    // Set by the dispatching thread before workers start; read-only while they run.
     Worker             *workers;
-    u32                 count;          // worker threads, besides the caller
-    SRWLOCK             lock;
-    CONDITION_VARIABLE  wake, done;
-    u64                 generation;     // bumped for each dispatch
+    u32                 count;          // threads, the calling one included (workers[0])
+    LONG64              generation;     // bumped for each dispatch
     const LaneDispatch *job;
     u32                 group_count[3], total_groups, gangs, group_lanes;
-    volatile LONG       next_group;
-    volatile LONG       busy;           // workers still on the current job
-    volatile LONG       stop;           // a gang failed: take no more groups
+    u32                 chunk, chunks;  // workgroups taken at a time; how many such chunks
     LaneCtx             failure;
-    volatile LONG       has_failure;
+    // Written while a dispatch runs: each on its own cache line.
+    _Alignas(64) volatile LONG next_chunk;
+    _Alignas(64) volatile LONG done;    // helpers that finished the current job
+    _Alignas(64) volatile LONG fail_group;   // the lowest workgroup that failed, or LONG_MAX
+    SRWLOCK             fail_lock;
+    _Alignas(64) u32    pad;
     // Per gang slot of a workgroup, computed once per dispatch: local ids and the mask.
     u32               (*gang_local)[3][LANE_CPU_LANES];
     u32               (*gang_mask)[LANE_CPU_LANES];
@@ -168,9 +182,16 @@ static void gang_setup(Pool *p, Worker *w, u32 slot, u32 gang, const u32 group_i
     _mm256_zeroupper();
 }
 
-static void record_failure(Pool *p, LaneCtx *ctx) {
-    if (InterlockedCompareExchange(&p->has_failure, 1, 0) == 0) p->failure = *ctx;
-    InterlockedExchange(&p->stop, 1);
+// Keeps the failure of the lowest workgroup: groups above it are skipped,
+// groups below it still run, so the report is the interpreter's (which runs
+// workgroups in order and stops at the first failure), whatever the timing.
+static void record_failure(Pool *p, LaneCtx *ctx, u32 gi) {
+    AcquireSRWLockExclusive(&p->fail_lock);
+    if ((LONG)gi < p->fail_group) {
+        p->failure = *ctx;
+        InterlockedExchange(&p->fail_group, (LONG)gi);
+    }
+    ReleaseSRWLockExclusive(&p->fail_lock);
 }
 
 // A gang's fiber lives as long as its worker: each time it is switched to
@@ -195,7 +216,7 @@ static void run_group(Pool *p, Worker *w, u32 gi) {
         for (u32 g = 0; g < p->gangs; g++) {
             gang_setup(p, w, 0, g, group_id);
             j->fn(j->args, NULL, &w->ctx[0], (u8 *)w->masks[0]);
-            if (w->ctx[0].failed) { record_failure(p, &w->ctx[0]); return; }
+            if (w->ctx[0].failed) { record_failure(p, &w->ctx[0], gi); return; }
         }
         return;
     }
@@ -219,11 +240,11 @@ static void run_group(Pool *p, Worker *w, u32 gi) {
     }
     t_worker = NULL;
     for (u32 g = 0; g < p->gangs; g++) {
-        if (w->ctx[g].failed) { record_failure(p, &w->ctx[g]); break; }
+        if (w->ctx[g].failed) { record_failure(p, &w->ctx[g], gi); break; }
     }
 }
 
-// Takes groups until none are left (or one failed).
+// Takes chunks of workgroups until none are left (or a gang failed).
 static void work(Pool *p, Worker *w) {
     if (p->job->shared_size > w->shared_cap) {
         free(w->shared);
@@ -233,28 +254,63 @@ static void work(Pool *p, Worker *w) {
     if (!p->job->shared_size) { free(w->shared); w->shared = NULL; w->shared_cap = 0; }
     if (p->job->barrier && !w->main_fiber) w->main_fiber = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
     for (;;) {
-        if (p->stop) return;
-        LONG gi = InterlockedIncrement(&p->next_group) - 1;
-        if ((u32)gi >= p->total_groups) return;
-        run_group(p, w, (u32)gi);
+        LONG c = InterlockedIncrement(&p->next_chunk) - 1;
+        if ((u32)c >= p->chunks) return;
+        u32 first = (u32)c * p->chunk, last = first + p->chunk;
+        if (last > p->total_groups) last = p->total_groups;
+        if ((LONG)first > p->fail_group) return;   // chunks come in order: the rest are above it too
+        for (u32 gi = first; gi < last && (LONG)gi < p->fail_group; gi++) run_group(p, w, gi);
     }
 }
+
+// About 30 microseconds of spinning before a worker sleeps: back-to-back
+// dispatches find it awake.
+enum { SPIN_TICKS = 100000 };
 
 static DWORD WINAPI worker_main(void *arg) {
     Worker *w = arg;
     Pool *p = w->pool;
     _mm_setcsr(g_csr_ftz);
-    u64 seen = 0;
+    LONG64 seen = 0;
     for (;;) {
-        AcquireSRWLockExclusive(&p->lock);
-        while (p->generation == seen) SleepConditionVariableSRW(&p->wake, &p->lock, INFINITE, 0);
-        seen = p->generation;
-        ReleaseSRWLockExclusive(&p->lock);
+        u64 start = __rdtsc();
+        while (w->go == seen && __rdtsc() - start < SPIN_TICKS) _mm_pause();
+        while (w->go == seen) {
+            InterlockedExchange(&w->sleeping, 1);   // a full barrier: the dispatcher sees it, or WaitOnAddress sees go change
+            WaitOnAddress(&w->go, &seen, sizeof seen, INFINITE);
+            InterlockedExchange(&w->sleeping, 0);
+        }
+        seen = w->go;
         work(p, w);
-        AcquireSRWLockExclusive(&p->lock);
-        if (--p->busy == 0) WakeAllConditionVariable(&p->done);
-        ReleaseSRWLockExclusive(&p->lock);
+        InterlockedIncrement(&p->done);
     }
+}
+
+// The physical cores in the order workers get them: starting after the
+// calling thread's core, which comes last. Each as the affinity of all its
+// logical processors (SMT siblings). Returns how many.
+static u32 core_order(GROUP_AFFINITY *out, u32 cap) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    u8 *buf = malloc(len ? len : 1);
+    if (!buf || !GetLogicalProcessorInformationEx(RelationProcessorCore, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len)) { free(buf); return 0; }
+    GROUP_AFFINITY cores[512];
+    u32 ncores = 0;
+    for (DWORD at = 0; at < len && ncores < 512;) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + at);
+        cores[ncores] = info->Processor.GroupMask[0];
+        memset(cores[ncores].Reserved, 0, sizeof cores[ncores].Reserved);
+        ncores++;
+        at += info->Size;
+    }
+    free(buf);
+    PROCESSOR_NUMBER me;
+    GetCurrentProcessorNumberEx(&me);
+    u32 mine = 0;
+    for (u32 c = 0; c < ncores; c++) if (cores[c].Group == me.Group && (cores[c].Mask >> me.Number & 1)) mine = c;
+    u32 n = 0;
+    for (u32 i = 1; i <= ncores && n < cap; i++) out[n++] = cores[(mine + i) % ncores];
+    return n;
 }
 
 typedef struct LanePool {
@@ -269,16 +325,23 @@ LanePool lane_pool_create(LaneArena *a, u32 threads) {
         GetSystemInfo(&si);
         threads = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
     }
-    Pool *p = calloc(1, sizeof *p);
-    InitializeSRWLock(&p->lock);
-    InitializeConditionVariable(&p->wake);
-    InitializeConditionVariable(&p->done);
+    Pool *p = _aligned_malloc(sizeof *p, 64);
+    memset(p, 0, sizeof *p);
+    InitializeSRWLock(&p->fail_lock);
     p->count = threads;   // workers[0] is the calling thread
-    p->workers = calloc(threads, sizeof(Worker));
+    p->workers = _aligned_malloc(sizeof(Worker) * threads, 64);
+    memset(p->workers, 0, sizeof(Worker) * threads);
+    GROUP_AFFINITY cores[512];
+    u32 ncores = core_order(cores, 512);
     for (u32 i = 0; i < threads; i++) {
         p->workers[i].index = i;
         p->workers[i].pool = p;
-        if (i) p->workers[i].thread = CreateThread(NULL, 16 << 20, worker_main, &p->workers[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!i) continue;
+        p->workers[i].thread = CreateThread(NULL, 16 << 20, worker_main, &p->workers[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        // One physical core per worker (either of its SMT siblings), the calling
+        // thread's core last: left alone, Windows tends to put two busy threads
+        // on the siblings of one preferred core, at about 0.65 the speed each.
+        if (ncores) SetThreadGroupAffinity(p->workers[i].thread, &cores[(i - 1) % ncores], NULL);
     }
     g_pool = p;
     return (LanePool){ p, threads };
@@ -317,19 +380,34 @@ void lane_dispatch(LaneCtx *caller, const LaneDispatch *j) {
             p->gang_mask[g][l] = linear < group_lanes ? 0xFFFFFFFFu : 0;
         }
     }
-    p->next_group = 0;
-    p->stop = 0;
-    p->has_failure = 0;
-    AcquireSRWLockExclusive(&p->lock);
-    p->busy = (LONG)(p->count - 1);
+    // About 64 chunks per thread: uneven work (one region of the grid far
+    // costlier than another) still balances, with few atomics. Helpers only
+    // for chunks there are.
+    p->chunk = total / (p->count * 64);
+    if (!p->chunk) p->chunk = 1;
+    p->chunks = (total + p->chunk - 1) / p->chunk;
+    // Threads: at most one per chunk, and one per 1024 lanes of work (a small
+    // dispatch costs more to share than to run; every waiting helper is one
+    // the OS may have descheduled).
+    u32 helpers = p->count - 1;
+    if (helpers > p->chunks - 1) helpers = p->chunks - 1;
+    u64 by_size = (u64)total * group_lanes / 1024;
+    if (helpers > by_size) helpers = by_size ? (u32)by_size - 1 : 0;
+    p->next_chunk = 0;
+    p->done = 0;
+    p->fail_group = LONG_MAX;
     p->generation++;
-    WakeAllConditionVariable(&p->wake);
-    ReleaseSRWLockExclusive(&p->lock);
+    for (u32 i = 1; i <= helpers; i++) {
+        Worker *w = &p->workers[i];
+        InterlockedExchange64(&w->go, p->generation);   // a full barrier, then: is it asleep?
+        if (w->sleeping) WakeByAddressSingle((void *)&w->go);
+    }
     work(p, &p->workers[0]);
-    AcquireSRWLockExclusive(&p->lock);
-    while (p->busy) SleepConditionVariableSRW(&p->done, &p->lock, INFINITE, 0);
-    ReleaseSRWLockExclusive(&p->lock);
-    if (p->has_failure) {
+    for (u32 spins = 0; (u32)p->done < helpers; spins++) {
+        _mm_pause();
+        if (spins > 100000) SwitchToThread();   // a helper was descheduled: let it run
+    }
+    if (p->fail_group != LONG_MAX) {
         LaneCtx f = p->failure;
         caller->failed = f.failed;
         caller->fail_where = f.fail_where;

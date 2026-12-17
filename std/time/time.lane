@@ -1,0 +1,7 @@
+// std.time: a monotonic clock.
+
+extern "C" fn lane_time_ns() -> u64;
+
+// Nanoseconds since some fixed point (the computer's start, typically):
+// only differences mean anything. Never goes backwards.
+pub fn now_ns() -> u64 { return lane_time_ns(); }

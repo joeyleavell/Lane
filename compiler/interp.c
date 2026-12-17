@@ -713,6 +713,14 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         else { double d; memcpy(&d, &v, 8); printf("%.9g", d); }
         return;
     }
+    if (str_eq(s->name, STR("lane_time_ns")) && n == 0) {
+        LARGE_INTEGER f, t;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t);
+        u64 ns = (u64)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
+        memcpy(out, &ns, 8);
+        return;
+    }
     if (str_eq(s->name, STR("lane_pool_create")) && n == 2) {
         memset(out, 0, tsize(I, in->type));   // the interpreter runs dispatches on the calling thread
         return;

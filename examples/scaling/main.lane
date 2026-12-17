@@ -1,0 +1,74 @@
+// How cpu.dispatch scales with threads: a compute-bound kernel (Mandelbrot),
+// a memory-bound one (axpy over 4M floats) and a tiny one (the fixed cost of
+// a dispatch), each timed with pools of 1 to 24 threads.
+//
+//   lane build examples/scaling
+//   examples\scaling\lane-out\scaling\scaling.exe
+
+import std.mem;
+import std.cpu;
+import std.io;
+import std.time;
+
+spmd fn escape(c: varying f32x2) -> varying u32 {
+    var z: f32x2 = f32x2(0.0, 0.0);
+    var n: u32 = 0;
+    while (n < 256 && dot(z, z) < 4.0) {
+        z = f32x2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        n += 1;
+    }
+    return n;
+}
+
+kernel mandel(out: []u32, w: u32, h: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let p = f32x2(f32(i % w), f32(i / w));
+        let c = (p - f32x2(f32(w), f32(h)) * 0.5) * (3.0 / f32(w)) + f32x2(-0.5, 0.0);
+        out[i] = escape(c);
+    }
+}
+
+kernel axpy(ys: []f32, xs: []const f32, a: f32) grid(1) group(256) {
+    let i = global_id.x;
+    if (i < len(ys)) { ys[i] = a * xs[i] + ys[i]; }
+}
+
+kernel tiny(xs: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(xs)) { xs[i] += 1; }
+}
+
+fn report(name: []const u8, threads: u32, ns: u64, reps: u64) {
+    io.print(name);
+    io.print_uint(u64(threads));
+    io.print(" threads: ");
+    io.print_float(f64(ns / reps) / 1000.0);
+    io.print(" us\n");
+}
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(1 << 30);
+    let w: u32 = 2048;
+    let img = mem.alloc(&arena, u32, u64(w * w));
+    let n: u32 = 1 << 22;
+    let xs = mem.alloc(&arena, f32, u64(n));
+    let ys = mem.alloc(&arena, f32, u64(n));
+    let small = mem.alloc(&arena, u32, 4096);
+    let counts: [6]u32 = [1, 2, 4, 6, 12, 24];
+    for (k in 0..u32(6)) {
+        let t = counts[k];
+        var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = t });
+        cpu.dispatch(&pool, tiny, 4096, small);
+        var t0 = time.now_ns();
+        for (r in 0..u32(3)) { cpu.dispatch(&pool, mandel, w * w, img, w, w); }
+        report("mandel ", t, time.now_ns() - t0, 3);
+        t0 = time.now_ns();
+        for (r in 0..u32(10)) { cpu.dispatch(&pool, axpy, n, ys, xs, 0.5); }
+        report("axpy   ", t, time.now_ns() - t0, 10);
+        t0 = time.now_ns();
+        for (r in 0..u32(1000)) { cpu.dispatch(&pool, tiny, 4096, small); }
+        report("tiny   ", t, time.now_ns() - t0, 1000);
+    }
+    return 0;
+}

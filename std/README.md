@@ -8,6 +8,7 @@ The standard library, written in Lane. Planned modules:
 | `std.math` | scalar and vector math with defined precision on every target |
 | `std.reduce` | deterministic reductions in canonical 64-element blocks |
 | `std.cpu` | `Pool`, `dispatch` |
+| `std.time` | `now_ns`: a monotonic clock |
 | `std.io` | `print`, `print_int`, `print_uint`, `print_float` (standard output) |
 | `std.gpu` | device, heap, frame graph, `run`/`submit` (wraps `runtime/gpu`) |
 | `std.build` | `Project` and output and target descriptions for `project.lane` |

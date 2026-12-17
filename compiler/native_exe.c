@@ -13,7 +13,7 @@
 // The extern "C" functions the CPU runtime defines.
 static const char *const native_runtime_externs[] = {
     "lane_arena_reserve", "lane_arena_release", "lane_arena_push", "lane_pool_create",
-    "lane_print", "lane_print_i64", "lane_print_u64", "lane_print_f64",
+    "lane_print", "lane_print_i64", "lane_print_u64", "lane_print_f64", "lane_time_ns",
 };
 
 static bool native_runtime_has(Str name) {

@@ -1,0 +1,8 @@
+import std.build;
+
+pub const project = build.Project{
+    name = "many_failures",
+    outputs = [build.exe("many_failures", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

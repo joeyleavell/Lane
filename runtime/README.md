@@ -8,7 +8,11 @@ The C runtime that Lane programs link against. It is written in C first; it may 
 
 - `main`: checks for AVX2, sets MXCSR (FTZ and DAZ: Lane flushes f32 denormals), runs the program's `lane_main`, and prints a failure (a bounds check, an `expect`, unreachable code) as `lane run` would, exiting with 101.
 - `std.mem` arenas on `VirtualAlloc` reserve and commit; `std.io` printing.
-- Pools: worker threads started once. `cpu.dispatch` hands out workgroups through an atomic counter; the calling thread works too. The gangs of a workgroup that calls `group_barrier` run as fibers (reused across workgroups): every gang runs to the barrier before any continues.
+- Pools: worker threads started once, each pinned to one physical core (either SMT sibling), starting after the creating thread's core. Left alone, Windows tends to put two busy threads on the siblings of one preferred core.
+- `cpu.dispatch` hands out chunks of workgroups (about 64 chunks per thread) through an atomic counter on its own cache line; the calling thread works too. It uses at most one thread per chunk and per 1024 lanes of work, so small dispatches stay cheap (about 7 us).
+- A worker waits on its own word: it spins about 30 us after a dispatch, then sleeps in `WaitOnAddress`; the dispatcher makes a system call only to wake a sleeping one.
+- A failure keeps the lowest failing workgroup: groups above it are skipped, groups below still run. So the report is the one `lane run` gives, whatever the timing.
+- The gangs of a workgroup that calls `group_barrier` run as fibers (reused across workgroups): every gang runs to the barrier before any continues.
 - The helpers native code calls (`lane_cpu_helpers.h`, shared with the compiler's JIT): f32 math under the default MXCSR, saturating float-to-integer conversion, bit operations.
 
 `lane_cpu.h` is the ABI shared with the compiler: the context every native function gets (`LaneCtx`) and the dispatch descriptor.

@@ -70,6 +70,9 @@ Milestones are ordered so that each one produces something that runs.
       setup with 32-byte stores: a single-threaded axpy over 4M elements went from 75 ms to 7 ms per dispatch
 - [x] Gathers (`vpgatherqd`/`vpgatherqq`), scatters lane by lane from a vector spill, varying address arithmetic
       in vectors; unwind data for every native function (JIT and executables), so faults are reported
+- [x] Pool scaling: chunked work, cache-line separated counters, spin-then-sleep workers, one physical core per
+      worker, threads by dispatch size, deterministic failure reports; on a 12-core Ryzen 9 5900X a Mandelbrot
+      dispatch runs 10.5x faster on 12 threads (12.7x on 24), axpy reaches about 35 GB/s (`examples/scaling`)
 - Loads of 1- and 2-byte elements and bools; gathers of multi-leaf values; uniform floats in xmm registers
 - Multiple ISAs per binary with CPUID patching at load
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results

@@ -1,0 +1,3 @@
+// A benchmark: run the executable (lane run works too, but slowly).
+import std.build;
+pub const project = build.Project{ name = "scaling", outputs = [build.exe("scaling", ".")], cpu_targets = [build.avx2], gpu_lane_count = 32 };
