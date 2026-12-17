@@ -28,7 +28,7 @@ where spirv-val >nul 2>nul
 set "HAVE_SPIRV_VAL=%ERRORLEVEL%"
 for %%L in (4 32 64) do (
     if exist "%SPV%" rmdir /s /q "%SPV%"
-    "%ROOT%bin\lane.exe" spirv --lanes %%L -o "%SPV%" "%ROOT%tests\spirv" "%ROOT%examples\saxpy" "%ROOT%examples\decode" "%ROOT%examples\reduce" "%ROOT%examples\particles" >nul || exit /b 1
+    "%ROOT%bin\lane.exe" spirv --lanes %%L -o "%SPV%" "%ROOT%tests\spirv" "%ROOT%examples\saxpy" "%ROOT%examples\decode" "%ROOT%examples\reduce" "%ROOT%examples\particles" "%ROOT%examples\mandelbrot" "%ROOT%tests\run\textures.lane" >nul || exit /b 1
     if "%HAVE_SPIRV_VAL%"=="0" (
         for %%F in ("%SPV%\*.spv") do spirv-val --target-env vulkan1.3 --scalar-block-layout "%%F" || exit /b 1
     )
@@ -38,6 +38,6 @@ if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32,
 if errorlevel 1 (
     echo GPU: no Vulkan GPU, skipping lane test --gpu
 ) else (
-    "%ROOT%bin\lane.exe" test --gpu "%ROOT%tests\spirv" "%ROOT%examples" || exit /b 1
+    "%ROOT%bin\lane.exe" test --gpu "%ROOT%tests\spirv" "%ROOT%tests\run\textures.lane" "%ROOT%examples" || exit /b 1
 )
 echo all tests passed

@@ -175,6 +175,7 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 
 - A **module is a directory**. Every `.lane` file in it shares one namespace. File order does not matter.
 - `import std.math;` makes the module available as `math`. `import std.math as m;` renames it. Imports form a DAG; a cycle is an error.
+- Each file states the imports it uses. Several files of one module may import the same module under the same name.
 - `pub` exports a declaration. Everything else is private to the module.
 - There are no headers. The compiler extracts each module's interface (its `pub` signatures and types) and hashes it. A dependent module is only re-checked when that hash changes.
 
@@ -403,6 +404,27 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
 ```
 
 - Resource types: `[]T` and `[]const T`, `*T` and `*const T`, `tex1d/tex2d/tex3d/texcube<T>`, `rwtex1d/rwtex2d/rwtex3d<T>`, `sampler`, `accel` (ray query).
+
+### Textures and samplers
+
+```
+let img  = gpu.texture2d(f32x4, 640, 480);              // rwtex2d<f32x4>, zeroed
+let smp  = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+store(img, u32x2(3, 4), f32x4(1.0));                    // write one texel
+let t    = load(img, u32x2(3, 4));                      // read one texel
+let c    = sample_lod(img, smp, f32x2(0.5, 0.5), 0.0);  // filtered read, normalized coordinates
+```
+
+- **Texel types:** `f32`, `u32` or `i32`, with 1, 2 or 4 components (`f32x4`, `u32x2`, ...).
+- **Creation:** `gpu.texture1d/2d/3d(T, sizes...)` creates a zeroed texture and returns it writable. A writable `rwtexNd<T>` converts implicitly to the read-only, sampleable `texNd<T>`.
+- **Values:** a texture or sampler is a 32-bit index into the descriptor heap. `bitcast` converts it to and from `u32`, so a kernel can choose a texture per lane.
+- **Integer coordinates:** `load(t, p)` and `store(t, p, v)` take one integer component per dimension. Out of range, `load` gives zero and `store` does nothing, on every target.
+- **Sampling:** `sample_lod(t, smp, uv, lod)` works on float textures only, with normalized coordinates. Textures have one mip level, so `lod` selects nothing yet.
+  - Nearest filtering takes the texel containing `uv * size`.
+  - Linear filtering weights the 2, 4 or 8 texels around `uv * size - 0.5`.
+  - Wrap modes: `repeat`, `clamp` (to the edge texel) and `mirror`.
+  - GPUs filter at limited sub-texel precision, so sampled results can differ from the CPU in low bits.
+- **Generic names:** in an expression, a texture type name followed by `<` is a type, as in `bitcast(rwtex2d<u32>, i)`. These are the only generic types.
 - Every struct reachable from a resource uses scalar block layout, which is identical to the CPU layout.
 - **Classic bindings:** writing `@binding(set, n)` on a field turns that resource into a classic descriptor. This is for interop with existing pipelines.
 - **Outputs:** the compiler emits SPIR-V, a reflection JSON file, and a C header with matching structs and a push-constant layout for C and C++ hosts.
@@ -413,7 +435,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
 
 How a kernel runs on the GPU:
 
-- **Lanes and gangs:** one lane is one invocation, and a gang is one subgroup. The subgroup size is the project's `gpu_lane_count` (`--lanes`), fixed at pipeline creation with `requiredSubgroupSize` and full subgroups. A workgroup must be a whole number of gangs (L0602).
+- **Lanes and gangs:** one lane is one invocation, and a gang is one subgroup. The subgroup size is the project's `gpu_lane_count` (`--lanes`), fixed at pipeline creation with `requiredSubgroupSize` and full subgroups. A gang is a run of consecutive x positions, so the workgroup's x size must be a multiple of the lane count (L0602).
 - **Parameters:** they are one push-constant block in scalar block layout, the CPU layout. A slice is `{ u64 address, u64 length }` and a pointer is a `u64` device address, read and written through `PhysicalStorageBuffer` pointers. Devices need `bufferDeviceAddress` and `scalarBlockLayout`, plus 8- and 16-bit storage when those types are used.
 - **Masks:** a varying `if` is straight-line code, so every invocation stays active. A masked load or store becomes a small branch around that one access.
 - **Cross-lane operations:** these are subgroup operations. Reductions use a butterfly of shuffles in the same tree order as the CPU, so float results match bit for bit. A float `prefix_add` adds in lane order.
@@ -422,8 +444,12 @@ How a kernel runs on the GPU:
 - **Exact results:** integer arithmetic, bits, conversions, comparisons, `min`/`max`/`clamp`, `floor`/`ceil`/`round`, `abs`, float `+ - *`, `dot`, `cross`, and matrix products give the same bits on the GPU as on the CPU. `dot`, `cross` and matrix products are written out as separate rounded multiplies and adds in a fixed order, so they never fuse. Reductions give the same bits too.
 - **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `exp`, `log` and `pow` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
 - **Conflicting writes:** when several lanes `scatter` to the same element, one of them wins, and which one is unspecified. The same holds for two gangs writing the same address.
+- **Textures and samplers:** these use descriptor set 0, which `runtime/gpu` binds for every kernel. The three bindings below are runtime arrays indexed by the texture's or sampler's value. A per-lane (varying) index is marked `NonUniform`.
+  - binding 0: sampled images;
+  - binding 1: storage images, declared with their exact format (`R32f`, `Rg32ui`, `Rgba32f`, ...);
+  - binding 2: samplers.
 - **Not supported yet (L0601):**
-  - textures and samplers;
+  - cube textures;
   - local arrays, and locals whose address is taken;
   - module variables, and string and array constants;
   - matrices in memory, and vectors of more than 4 elements;
@@ -617,7 +643,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
   | L0601 | not supported by the SPIR-V backend yet |
-  | L0602 | a kernel's workgroup is not a whole number of gangs at the GPU lane count |
+  | L0602 | a kernel's workgroup x size is not a multiple of the GPU lane count |
   | L0501 | no `project.lane` found (`lane build`) |
   | L0502 | `project` is not a `pub const` of type `build.Project` |
   | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |
@@ -731,6 +757,7 @@ postfix       = primary { "(" [ expr_list ] ")"
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;
 primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined"
+              | texture_type                       (* tex2d<T> and the like: a type argument *)
               | "(" expr ")" | "(" expr "," expr { "," expr } ")"
               | "[" [ expr_list ] "]" ;
 expr_list     = expr { "," expr } [ "," ] ;

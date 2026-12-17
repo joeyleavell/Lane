@@ -26,3 +26,19 @@ bool lane_gpu_dispatch(LaneGpu *gpu, LaneGpuKernel *kernel, const void *push, ui
     snprintf(err, err_size, "no GPU runtime");
     return false;
 }
+bool lane_gpu_texture(LaneGpu *gpu, uint32_t index, uint32_t dims, uint32_t width, uint32_t height, uint32_t depth,
+                      LaneTexelKind kind, uint32_t components, char *err, size_t err_size) {
+    (void)gpu; (void)index; (void)dims; (void)width; (void)height; (void)depth; (void)kind; (void)components;
+    snprintf(err, err_size, "no GPU runtime");
+    return false;
+}
+bool lane_gpu_texture_write(LaneGpu *gpu, uint32_t index, const void *texels, uint64_t bytes, char *err, size_t err_size) {
+    (void)gpu; (void)index; (void)texels; (void)bytes; snprintf(err, err_size, "no GPU runtime"); return false;
+}
+bool lane_gpu_texture_read(LaneGpu *gpu, uint32_t index, void *texels, uint64_t bytes, char *err, size_t err_size) {
+    (void)gpu; (void)index; (void)texels; (void)bytes; snprintf(err, err_size, "no GPU runtime"); return false;
+}
+bool lane_gpu_sampler(LaneGpu *gpu, uint32_t index, uint32_t filter, uint32_t wrap, char *err, size_t err_size) {
+    (void)gpu; (void)index; (void)filter; (void)wrap; snprintf(err, err_size, "no GPU runtime"); return false;
+}
+void lane_gpu_reset_textures(LaneGpu *gpu) { (void)gpu; }

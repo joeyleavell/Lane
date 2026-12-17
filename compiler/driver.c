@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.8-bootstrap"
+#define LANE_VERSION "0.0.9-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -419,9 +419,11 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         for (u32 l = 0; l < nlanes && ok; l++) {
             Interp I;
             interp_init(&I, &c, &ir, lane_counts[l], false);
+            textures_reset();
             if (runner) {
                 I.gpu = runner;
                 lane_gpu_reset_heap(runner->gpu);
+                gpu_runner_reset_textures(runner);
             }
             if (!interp_run(&I, i, NULL)) {
                 printf("FAIL %.*s (lane_count %u)\n    %s\n", (int)f->name.len, f->name.ptr, lane_counts[l], I.message);

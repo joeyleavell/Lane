@@ -18,7 +18,14 @@ typedef struct GpuRunner {
     GpuKernelEntry  entries[256];
     u32             entry_count;
     u32             dispatches, compared, approximate, gpu_only;
+    u32             gpu_textures, gpu_samplers;   // created on the GPU so far (indices match the interpreter's)
 } GpuRunner;
+
+static void gpu_runner_reset_textures(GpuRunner *R) {
+    lane_gpu_reset_textures(R->gpu);
+    R->gpu_textures = 0;
+    R->gpu_samplers = 0;
+}
 
 typedef struct GpuBuffer {
     u8    *host;
@@ -107,6 +114,7 @@ static bool uses_approximate_math(Types *t, IrModule *m, u32 fi, u8 *seen) {
             TypeId s = (k == TY_VECTOR || k == TY_MATRIX) ? type_get(t, in->type)->elem : in->type;
             if (type_kind(t, s) == TY_FLOAT) return true;   // within 2.5 ULP on the GPU
         }
+        if (in->op == IR_INTRINSIC && in->imm == B_SAMPLE_LOD) return true;   // filtering at hardware precision
         if (in->op == IR_CALL && uses_approximate_math(t, m, in->imm, seen)) return true;
     }
     return false;
@@ -236,6 +244,40 @@ static void *gpu_heap_alloc(Interp *I, u64 size, u64 align) {
     return lane_gpu_alloc(I->gpu->gpu, size, align);
 }
 
+// Makes the GPU's textures and samplers match the interpreter's: creates the
+// missing ones (same indices) and uploads every texture's texels.
+static bool gpu_sync_textures(Interp *I, GpuRunner *R, char *err, size_t err_size) {
+    for (; R->gpu_textures < g_texture_count; R->gpu_textures++) {
+        LaneTexture *t = &g_textures[R->gpu_textures];
+        TypeId es = type_kind(I->t, t->texel) == TY_VECTOR ? type_get(I->t, t->texel)->elem : t->texel;
+        LaneTexelKind kind = type_kind(I->t, es) == TY_FLOAT ? LANE_TEXEL_FLOAT
+                           : (type_get(I->t, es)->flags & TF_SIGNED) ? LANE_TEXEL_SINT : LANE_TEXEL_UINT;
+        if (!lane_gpu_texture(R->gpu, R->gpu_textures, t->dims, t->size[0], t->size[1], t->size[2], kind, t->texel_size / 4,
+                              err, err_size)) return false;
+    }
+    for (; R->gpu_samplers < g_sampler_count; R->gpu_samplers++) {
+        LaneSampler *s = &g_samplers[R->gpu_samplers];
+        if (!lane_gpu_sampler(R->gpu, R->gpu_samplers, s->filter, s->wrap, err, err_size)) return false;
+    }
+    for (u32 i = 0; i < g_texture_count; i++) {
+        if (!lane_gpu_texture_write(R->gpu, i, g_textures[i].data, texture_bytes(&g_textures[i]), err, err_size)) return false;
+    }
+    return true;
+}
+
+static void gpu_texture_mismatch(Interp *I, Frame *fr, IrInst *in, IrFunc *k, u32 index, const u8 *cpu, bool approximate) {
+    LaneTexture *t = &g_textures[index];
+    u64 n = texture_bytes(t) / t->texel_size, at = 0;
+    while (at < n && gpu_same(I, t->texel, t->data + at * t->texel_size, cpu + at * t->texel_size, approximate)) at++;
+    u32 x = (u32)(at % t->size[0]), y = (u32)((at / t->size[0]) % t->size[1]), z = (u32)(at / ((u64)t->size[0] * t->size[1]));
+    char gv[256], cv[256];
+    gpu_value_text(I, t->texel, t->data + at * t->texel_size, gv, sizeof gv);
+    gpu_value_text(I, t->texel, cpu + at * t->texel_size, cv, sizeof cv);
+    interp_fail_at(I, fr->f, in->node, "GPU and interpreter disagree on kernel '%.*s' at lane_count %u: texture %u at "
+                   "(%u, %u, %u) is %s on the GPU, %s in the interpreter", (int)k->name.len, k->name.ptr, I->lanes,
+                   index, x, y, z, gv, cv);
+}
+
 static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
     GpuRunner *R = I->gpu;
     IrFunc *k = I->m->fns[in->imm];
@@ -245,7 +287,9 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
 
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
-    u32 count = (u32)rd_int(lane_ptr(vref(fr, args[0]), 0), scalar_of(I, fr->f->insts[args[0]].type));
+    u32 count[3] = { 1, 1, 1 };
+    u32 count_dims = count_of(I, fr->f->insts[args[0]].type);
+    for (u32 d = 0; d < count_dims && d < 3; d++) memcpy(&count[d], lane_ptr(vref(fr, args[0]), 0) + 4 * d, 4);
     GpuArgs *a = calloc(1, sizeof *a);
     for (u32 i = 0; i + 1 < n && i < e->spv.param_count; i++) {
         SpvParam *p = &e->spv.params[i];
@@ -257,10 +301,16 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
         }
     }
 
-    // The interpreter first, from a snapshot of every buffer.
+    // The interpreter first, from a snapshot of every buffer and texture.
     for (u32 i = 0; i < a->count; i++) {
         a->buffers[i].before = malloc(a->buffers[i].size);
         memcpy(a->buffers[i].before, a->buffers[i].host, a->buffers[i].size);
+    }
+    u32 ntex = g_texture_count;
+    u8 **tex_before = calloc(ntex + 1, sizeof(u8 *)), **tex_cpu = calloc(ntex + 1, sizeof(u8 *));
+    for (u32 i = 0; i < ntex; i++) {
+        tex_before[i] = malloc(texture_bytes(&g_textures[i]));
+        memcpy(tex_before[i], g_textures[i].data, texture_bytes(&g_textures[i]));
     }
     bool compare = true;
     exec_dispatch_cpu(I, fr, in);
@@ -277,11 +327,29 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
             memcpy(a->buffers[i].cpu, a->buffers[i].host, a->buffers[i].size);
             memcpy(a->buffers[i].host, a->buffers[i].before, a->buffers[i].size);
         }
+        for (u32 i = 0; i < ntex; i++) {
+            tex_cpu[i] = malloc(texture_bytes(&g_textures[i]));
+            memcpy(tex_cpu[i], g_textures[i].data, texture_bytes(&g_textures[i]));
+            memcpy(g_textures[i].data, tex_before[i], texture_bytes(&g_textures[i]));
+        }
         // Then the GPU, from the same memory.
-        u32 groups = (count + k->group[0] - 1) / k->group[0];
+        if (!gpu_sync_textures(I, R, err, sizeof err)) interp_fail_at(I, fr->f, in->node, "GPU: %s", err);
+        u32 groups[3];
+        for (u32 d = 0; d < 3; d++) groups[d] = (count[d] + k->group[d] - 1) / (k->group[d] ? k->group[d] : 1);
         R->dispatches++;
-        if (!lane_gpu_dispatch(R->gpu, e->kernel, a->push, e->spv.push_size, groups ? groups : 1, 1, 1, err, sizeof err)) {
+        if (I->failed) {
+            // reported above
+        } else if (!lane_gpu_dispatch(R->gpu, e->kernel, a->push, e->spv.push_size, groups[0], groups[1], groups[2], err, sizeof err)) {
             interp_fail_at(I, fr->f, in->node, "GPU: %s", err);
+        } else {
+            for (u32 i = 0; i < ntex && !I->failed; i++) {
+                if (!lane_gpu_texture_read(R->gpu, i, g_textures[i].data, texture_bytes(&g_textures[i]), err, sizeof err)) {
+                    interp_fail_at(I, fr->f, in->node, "GPU: %s", err);
+                }
+            }
+        }
+        if (I->failed) {
+            // nothing to compare
         } else if (compare) {
             if (e->approximate) R->approximate++;
             else R->compared++;
@@ -297,6 +365,16 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
                     break;
                 }
             }
+            for (u32 i = 0; i < ntex && !I->failed; i++) {
+                LaneTexture *t = &g_textures[i];
+                u64 n = texture_bytes(t) / t->texel_size;
+                for (u64 x = 0; x < n; x++) {
+                    if (!gpu_same(I, t->texel, t->data + x * t->texel_size, tex_cpu[i] + x * t->texel_size, e->approximate)) {
+                        gpu_texture_mismatch(I, fr, in, k, i, tex_cpu[i], e->approximate);
+                        break;
+                    }
+                }
+            }
         } else {
             R->gpu_only++;
         }
@@ -305,5 +383,8 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
         free(a->buffers[i].before);
         free(a->buffers[i].cpu);
     }
+    for (u32 i = 0; i < ntex; i++) { free(tex_before[i]); free(tex_cpu[i]); }
+    free(tex_before);
+    free(tex_cpu);
     free(a);
 }

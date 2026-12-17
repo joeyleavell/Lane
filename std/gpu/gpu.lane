@@ -103,3 +103,20 @@ pub fn poll_events(dev: *Device) -> bool {
 pub fn frame_dt(dev: *Device) -> f32 {
     return lane_gpu_frame_dt(dev);
 }
+
+// Textures and samplers are indices into one global descriptor heap
+// (bindless), so they are four bytes and can live in any struct.
+//
+// gpu.texture1d(T, width), gpu.texture2d(T, width, height) and
+// gpu.texture3d(T, width, height, depth) create a texture of texels T
+// (f32, u32 or i32 with 1, 2 or 4 components), zeroed. The result is
+// writable (rwtex2d<T>) and converts to a sampled tex2d<T>.
+@builtin("gpu.texture1d") pub fn texture1d();
+@builtin("gpu.texture2d") pub fn texture2d();
+@builtin("gpu.texture3d") pub fn texture3d();
+
+pub enum Filter : u8 { nearest, linear }
+pub enum Wrap : u8 { repeat, clamp, mirror }
+
+// gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp)
+@builtin("gpu.sampler") pub fn sampler();

@@ -747,20 +747,29 @@ static void exec_dispatch_cpu(Interp *I, Frame *fr, IrInst *in) {
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
     IrFunc *k = I->m->fns[in->imm];
-    u32 count = (u32)rd_int(lane_ptr(vref(fr, args[0]), 0), scalar_of(I, fr->f->insts[args[0]].type));
+    // The count is grid points per dimension: u32, u32x2 or u32x3.
+    u32 count[3] = { 1, 1, 1 };
+    TypeId count_type = fr->f->insts[args[0]].type;
+    u32 count_dims = count_of(I, count_type);
+    for (u32 d = 0; d < count_dims && d < 3; d++) memcpy(&count[d], lane_ptr(vref(fr, args[0]), 0) + 4 * d, 4);
     VRef vals[64];
     for (u32 i = 1; i < n && i < 65; i++) vals[i - 1] = vref(fr, args[i]);
     KernelCtx ctx = {0};
-    for (u32 d = 0; d < 3; d++) { ctx.group_size[d] = k->group[d] ? k->group[d] : 1; ctx.group_count[d] = 1; }
-    ctx.group_count[0] = (count + ctx.group_size[0] - 1) / ctx.group_size[0];
+    for (u32 d = 0; d < 3; d++) {
+        ctx.group_size[d] = k->group[d] ? k->group[d] : 1;
+        ctx.group_count[d] = (count[d] + ctx.group_size[d] - 1) / ctx.group_size[d];
+    }
     u32 group_lanes = ctx.group_size[0] * ctx.group_size[1] * ctx.group_size[2];
     ctx.gangs = (group_lanes + I->lanes - 1) / I->lanes;
     ctx.shared = k->shared_size ? calloc(1, k->shared_size) : NULL;
     KernelCtx *saved = I->kernel;
     I->kernel = &ctx;
     u8 mask[64];
-    for (u32 gx = 0; gx < ctx.group_count[0] && !I->failed; gx++) {
-        ctx.group_id[0] = gx;
+    u32 total_groups = ctx.group_count[0] * ctx.group_count[1] * ctx.group_count[2];
+    for (u32 gi = 0; gi < total_groups && !I->failed; gi++) {
+        ctx.group_id[0] = gi % ctx.group_count[0];
+        ctx.group_id[1] = (gi / ctx.group_count[0]) % ctx.group_count[1];
+        ctx.group_id[2] = gi / (ctx.group_count[0] * ctx.group_count[1]);
         if (ctx.shared) memset(ctx.shared, 0, k->shared_size);
         for (u32 g = 0; g < ctx.gangs && !I->failed; g++) {
             ctx.subgroup = g;
@@ -822,6 +831,167 @@ static void enter_block(Interp *I, Frame *fr, u32 from, u32 to) {
         u64 sz = (u64)fr->lay->size[p] * (f->insts[p].varying ? I->lanes : 1);
         memcpy(fr->base + fr->lay->offset[p], tmp + off, sz);
         off += sz;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textures and samplers: indices into one table, as on the GPU (bindless).
+// Texels are kept in their Lane layout; out-of-range loads give zero and
+// out-of-range stores are dropped, on every target.
+
+typedef struct LaneTexture {
+    u32    dims, size[3];
+    TypeId texel;
+    u32    texel_size;
+    u8    *data;
+} LaneTexture;
+
+typedef struct LaneSampler {
+    u8 filter, wrap;   // gpu.Filter, gpu.Wrap
+} LaneSampler;
+
+static LaneTexture g_textures[4096];
+static u32         g_texture_count;
+static LaneSampler g_samplers[256];
+static u32         g_sampler_count;
+
+static void textures_reset(void) {
+    for (u32 i = 0; i < g_texture_count; i++) free(g_textures[i].data);
+    g_texture_count = 0;
+    g_sampler_count = 0;
+}
+
+static u64 texture_bytes(LaneTexture *t) { return (u64)t->size[0] * t->size[1] * t->size[2] * t->texel_size; }
+
+// The texel at integer coordinates, or NULL when they are out of range.
+static u8 *texel_at(LaneTexture *t, const i64 *p) {
+    u64 at = 0, stride = 1;
+    for (u32 d = 0; d < t->dims; d++) {
+        if (p[d] < 0 || (u64)p[d] >= t->size[d]) return NULL;
+        at += (u64)p[d] * stride;
+        stride *= t->size[d];
+    }
+    return t->data + at * t->texel_size;
+}
+
+static i64 wrap_coord(i64 i, i64 n, u8 wrap) {
+    if (wrap == 0) return ((i % n) + n) % n;                        // repeat
+    if (wrap == 1) return i < 0 ? 0 : i >= n ? n - 1 : i;           // clamp
+    i64 m = ((i % (2 * n)) + 2 * n) % (2 * n);                      // mirror
+    return m < n ? m : 2 * n - 1 - m;
+}
+
+static LaneTexture *texture_of(Interp *I, Frame *fr, IrInst *in, IrValue v, u32 lane) {
+    u32 index;
+    memcpy(&index, lane_ptr(vref(fr, v), lane), 4);
+    if (index >= g_texture_count) {
+        interp_fail_at(I, fr->f, in->node, "texture %u does not exist", index);
+        return NULL;
+    }
+    return &g_textures[index];
+}
+
+static bool exec_texture(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    IrFunc *f = fr->f;
+    u32 *args = ir_list_items(f, in->list);
+    u32 n = ir_list_count(f, in->list);
+    u32 nl = lanes_of(I, in);
+    switch (in->imm) {
+    case B_GPU_TEXTURE1D: case B_GPU_TEXTURE2D: case B_GPU_TEXTURE3D: {
+        if (g_texture_count == ARRAY_COUNT(g_textures)) { interp_fail_at(I, f, in->node, "too many textures"); return true; }
+        const Type *tt = type_get(I->t, in->type);
+        LaneTexture *t = &g_textures[g_texture_count];
+        t->dims = in->imm == B_GPU_TEXTURE1D ? 1 : in->imm == B_GPU_TEXTURE2D ? 2 : 3;
+        t->size[0] = t->size[1] = t->size[2] = 1;
+        for (u32 d = 0; d < t->dims && d < n; d++) memcpy(&t->size[d], lane_ptr(vref(fr, args[d]), 0), 4);
+        t->texel = tt->elem;
+        t->texel_size = (u32)tsize(I, tt->elem);
+        if (texture_bytes(t) > (1ull << 30) || !texture_bytes(t)) {
+            interp_fail_at(I, f, in->node, "a texture of %ux%ux%u texels is empty or too large", t->size[0], t->size[1], t->size[2]);
+            return true;
+        }
+        t->data = calloc(1, texture_bytes(t));
+        u32 index = g_texture_count++;
+        memcpy(out, &index, 4);
+        return true;
+    }
+    case B_GPU_SAMPLER: {
+        if (g_sampler_count == ARRAY_COUNT(g_samplers)) { interp_fail_at(I, f, in->node, "too many samplers"); return true; }
+        LaneSampler *s = &g_samplers[g_sampler_count];
+        s->filter = *lane_ptr(vref(fr, args[0]), 0);
+        s->wrap = *lane_ptr(vref(fr, args[1]), 0);
+        u32 index = g_sampler_count++;
+        memcpy(out, &index, 4);
+        return true;
+    }
+    case B_LOAD: case B_STORE: {
+        TypeId ct = f->insts[args[1]].type;
+        Sc cs = scalar_of(I, elem_of(I, ct));
+        u32 cn = count_of(I, ct);
+        u32 lanes = in->op == IR_INTRINSIC && in->imm == B_STORE ? I->lanes : nl;
+        for (u32 k = 0; k < lanes; k++) {
+            if (in->imm == B_STORE && !lane_on(fr, in->c, k)) continue;
+            if (in->imm == B_STORE && k > 0 && !f->insts[args[0]].varying && !f->insts[args[1]].varying && !f->insts[args[2]].varying) break;
+            LaneTexture *t = texture_of(I, fr, in, args[0], k);
+            if (!t) return true;
+            i64 p[3] = { 0, 0, 0 };
+            const u8 *cp = lane_ptr(vref(fr, args[1]), k);
+            for (u32 d = 0; d < cn && d < 3; d++) p[d] = rd_int(cp + d * cs.size, cs);
+            u8 *texel = texel_at(t, p);
+            if (in->imm == B_LOAD) {
+                if (texel) memcpy(out + (u64)t->texel_size * k, texel, t->texel_size);
+                else memset(out + (u64)t->texel_size * k, 0, t->texel_size);
+            } else if (texel) {
+                memcpy(texel, lane_ptr(vref(fr, args[2]), k), t->texel_size);
+            }
+        }
+        return true;
+    }
+    case B_SAMPLE_LOD: {
+        TypeId ct = f->insts[args[2]].type;
+        Sc cs = scalar_of(I, elem_of(I, ct));
+        u32 cn = count_of(I, ct);
+        for (u32 k = 0; k < nl; k++) {
+            LaneTexture *t = texture_of(I, fr, in, args[0], k);
+            if (!t) return true;
+            u32 si;
+            memcpy(&si, lane_ptr(vref(fr, args[1]), k), 4);
+            if (si >= g_sampler_count) { interp_fail_at(I, f, in->node, "sampler %u does not exist", si); return true; }
+            LaneSampler *s = &g_samplers[si];
+            const u8 *cp = lane_ptr(vref(fr, args[2]), k);
+            double u[3] = { 0, 0, 0 };
+            for (u32 d = 0; d < cn && d < 3; d++) u[d] = rd_float(cp + d * cs.size, cs);
+            TypeId es = type_kind(I->t, t->texel) == TY_VECTOR ? type_get(I->t, t->texel)->elem : t->texel;
+            Sc ts = scalar_of(I, es);
+            u32 comps = t->texel_size / 4;
+            double acc[4] = { 0, 0, 0, 0 };
+            // Nearest: the texel containing the point. Linear: the 2^dims
+            // texels around it, weighted (texel centres at +0.5).
+            i64 base[3] = { 0, 0, 0 };
+            double frac[3] = { 0, 0, 0 };
+            for (u32 d = 0; d < t->dims; d++) {
+                double x = u[d] * t->size[d];
+                if (s->filter == 0) { base[d] = (i64)floor(x); }
+                else { x -= 0.5; base[d] = (i64)floor(x); frac[d] = x - floor(x); }
+            }
+            u32 taps = s->filter == 0 ? 1 : 1u << t->dims;
+            for (u32 tap = 0; tap < taps; tap++) {
+                i64 p[3] = { 0, 0, 0 };
+                double w = 1.0;
+                for (u32 d = 0; d < t->dims; d++) {
+                    u32 hi = (tap >> d) & 1;
+                    p[d] = wrap_coord(base[d] + hi, t->size[d], s->wrap);
+                    if (s->filter) w *= hi ? frac[d] : 1.0 - frac[d];
+                }
+                u8 *texel = texel_at(t, p);
+                for (u32 c2 = 0; c2 < comps && texel; c2++) acc[c2] += w * rd_float(texel + 4 * c2, ts);
+            }
+            for (u32 c2 = 0; c2 < comps; c2++) wr_float(out + (u64)t->texel_size * k + 4 * c2, ts, acc[c2]);
+        }
+        return true;
+    }
+    default:
+        return false;
     }
 }
 
@@ -1233,7 +1403,9 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                 else exec_dispatch_cpu(I, fr, in);
                 break;
             case IR_INTRINSIC:
-                interp_fail_at(I, f, in->node, "%s is not supported by the interpreter yet", builtin_info[in->imm].name);
+                if (!exec_texture(I, fr, in, out)) {
+                    interp_fail_at(I, f, in->node, "%s is not supported by the interpreter yet", builtin_info[in->imm].name);
+                }
                 break;
             case IR_EXPECT: {
                 VRef A = vref(fr, in->a);

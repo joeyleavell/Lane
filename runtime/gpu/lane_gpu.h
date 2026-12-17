@@ -35,6 +35,18 @@ void lane_gpu_reset_heap(LaneGpu *gpu);
 // The device address of host memory inside the heap; false outside it.
 bool lane_gpu_address(LaneGpu *gpu, const void *host, uint64_t *address);
 
+// Textures and samplers live in one bindless descriptor set (set 0):
+// binding 0 sampled images, binding 1 storage images, binding 2 samplers.
+// `index` is the texture's value in Lane code; the caller assigns them.
+typedef enum LaneTexelKind { LANE_TEXEL_FLOAT, LANE_TEXEL_UINT, LANE_TEXEL_SINT } LaneTexelKind;
+bool lane_gpu_texture(LaneGpu *gpu, uint32_t index, uint32_t dims, uint32_t width, uint32_t height, uint32_t depth,
+                      LaneTexelKind kind, uint32_t components, char *err, size_t err_size);
+bool lane_gpu_texture_write(LaneGpu *gpu, uint32_t index, const void *texels, uint64_t bytes, char *err, size_t err_size);
+bool lane_gpu_texture_read(LaneGpu *gpu, uint32_t index, void *texels, uint64_t bytes, char *err, size_t err_size);
+// filter: 0 nearest, 1 linear. wrap: 0 repeat, 1 clamp to edge, 2 mirrored repeat.
+bool lane_gpu_sampler(LaneGpu *gpu, uint32_t index, uint32_t filter, uint32_t wrap, char *err, size_t err_size);
+void lane_gpu_reset_textures(LaneGpu *gpu);
+
 LaneGpuKernel *lane_gpu_kernel(LaneGpu *gpu, const uint32_t *spirv, size_t words, const char *entry,
                                uint32_t push_size, uint32_t lanes, char *err, size_t err_size);
 // Runs a kernel and waits for it to finish.

@@ -682,12 +682,16 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         } else if (tm->state == MOD_NEW) {
             collect_module(c, target);
         }
+        Module *m = c->modules[mod];
+        u32 existing = module_lookup(c, m, name);
+        if (existing && c->syms[existing - 1]->kind == SYM_IMPORT && c->syms[existing - 1]->import_module == target) {
+            return;   // another file of the module imports it too: each file states what it uses
+        }
         u32 s = new_symbol(c, mod, unit, SYM_IMPORT, name, decl, attrs);
         c->syms[s]->import_module = target;
         c->syms[s]->state = RES_DONE;
         sk = SYM_IMPORT;
-        Module *m = c->modules[mod];
-        if (module_lookup(c, m, name)) {
+        if (existing) {
             error_at(c, decl, DIAG_DUPLICATE_DECL, "'%.*s' is already declared in this module", (int)name.len, name.ptr);
             return;
         }
@@ -915,6 +919,7 @@ static u32 type_bit_width(Checker *c, TypeId id) {
     case TY_ENUM: case TY_PACKED:
         resolve_symbol(c, ty.decl);
         return type_bit_width(c, c->syms[ty.decl]->backing);
+    case TY_TEXTURE: case TY_SAMPLER: return 32;   // an index into the descriptor heap
     default: return 0;
     }
 }

@@ -10,6 +10,7 @@ The C runtime that Lane programs link against. It is written in C first so GPU k
 - One host-visible, coherent heap (device-local too when the GPU offers it) whose memory has device addresses. `lane_gpu_address` turns a host pointer inside it into the address a kernel uses.
 - Pipelines are built from the compiler's SPIR-V with a required subgroup size (the lane count) and full subgroups. Each kernel has one push-constant range.
 - Dispatches are synchronous: the kernel runs, then its writes are made visible to the host.
+- Textures and samplers sit in one bindless descriptor set: sampled images, storage images and samplers are runtime arrays at bindings 0, 1 and 2 of set 0, and every kernel's pipeline layout includes it. Images stay in `GENERAL` layout. Texels move through a host-visible staging buffer.
 
 The compiler builds it in when the Vulkan SDK headers are present (`VULKAN_SDK`), and links nothing.
 

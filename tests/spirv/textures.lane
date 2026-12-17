@@ -1,0 +1,28 @@
+// Textures on the GPU: storage and sampled access, a texture chosen per lane
+// (a non-uniform descriptor index), and integer texels.
+
+import std.gpu;
+
+kernel fill_pages(base: u32, pages: u32, size: u32) grid(2) group(64, 1) {
+    let p = global_id.xy;
+    if (p.x < size && p.y < size * pages) {
+        let page = bitcast(rwtex2d<u32>, base + p.y / size);   // a different texture per row of pages
+        store(page, u32x2(p.x, p.y % size), p.x * 1000 + p.y);
+    }
+}
+
+kernel gather_pages(base: u32, pages: u32, size: u32, out: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let page = bitcast(tex2d<u32>, base + i % pages);     // varying: NonUniform
+        out[i] = load(page, u32x2(i % size, (i / pages) % size)) + load(page, u32x2(size + 3, 0));
+    }
+}
+
+kernel resample(src: tex2d<f32x2>, smp: sampler, dst: rwtex1d<f32x2>, n: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < n) {
+        let u = (f32(i) + 0.25) / f32(n);
+        store(dst, i, sample_lod(src, smp, f32x2(u, 0.5), 0.0));
+    }
+}

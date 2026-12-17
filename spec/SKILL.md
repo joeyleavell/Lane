@@ -138,6 +138,17 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - Workgroup memory is `group_shared var tile: [256]f32;` together with `group_barrier();`.
 - Raw SPIR-V: `extern spirv fn name(...) -> T = OpXxx [cap: …, ext: …];`
 
+## Textures
+
+```lane
+let img = gpu.texture2d(f32x4, w, h);                       // rwtex2d<f32x4>; converts to tex2d<f32x4>
+let smp = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+store(img, p, v); let t = load(img, p);                     // integer coordinates; out of range: 0 / dropped
+let c = sample_lod(img, smp, uv, 0.0);                      // float textures, normalized uv
+```
+
+Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` index: `bitcast(tex2d<f32>, base + i)` picks one per lane. `cpu.dispatch` takes a `u32x2` count for a `grid(2)` kernel.
+
 ## Arithmetic rules worth remembering
 
 - Integers wrap. `+| -| *|` saturate. Dividing by 0 gives 0. A shift of at least the width gives 0.
@@ -189,7 +200,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.
 - `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, and writes SPIR-V for `build.spirv` outputs (`build.exe` comes later).
-- `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's `group(...)` must be a multiple of the lane count (L0602). Not supported there yet: textures, local arrays, module variables (L0601).
+- `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
 - `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane build`, `lane bench` (planned).

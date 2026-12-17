@@ -96,6 +96,9 @@ typedef struct SpvGen {
     u32       interface[64], interface_count;
     u32       push_var, push_struct;
     u32       shared_offsets[32], shared_vars[32], shared_count;
+    u32       tex_keys[32], tex_images[32], tex_vars[32], tex_count;   // descriptor arrays, by (binding, dim, kind, comps)
+    u32       sampler_var, sampler_type, t_sint32;
+    u32       sampled_image_types[32];   // OpTypeSampledImage per tex_images entry
     u32      *fn_ids;        // per IR function: SPIR-V function id (0 = not generated)
     u32       queue[256], queue_count;
     bool      uses_f32;
@@ -272,6 +275,7 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
     case TY_BOOL: r = mem ? spv_int(G, 8) : spv_bool(G); break;
     case TY_INT: r = spv_int(G, ty.bits); break;
     case TY_PTR: r = spv_int(G, 64); break;
+    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: r = spv_int(G, 32); break;   // an index into the descriptor heap
     case TY_FLOAT:
         if (ty.flags & TF_BF16) { spv_fail(G, node, "bf16"); return 0; }
         r = spv_float(G, ty.bits);
@@ -447,7 +451,8 @@ static u32 spv_const_of(SpvGen *G, TypeId type, u64 bits) {
     }
     u32 st = vt(G, type, 0);
     if (ty->kind == TY_BOOL) return spv_const_bool(G, bits != 0);
-    u32 width = ty->kind == TY_FLOAT ? ty->bits : container_bits(ty->kind == TY_INT ? ty->bits : 64);
+    u32 width = ty->kind == TY_FLOAT ? ty->bits : ty->kind == TY_INT ? container_bits(ty->bits)
+              : (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER || ty->kind == TY_ACCEL) ? 32 : 64;
     if (ty->kind == TY_ENUM || ty->kind == TY_PACKED) width = container_bits(type_get(G->t, G->c->syms[ty->decl]->backing)->bits);
     if (width < 32) bits &= (1ull << width) - 1;   // narrow constants are zero-extended in the literal word
     return spv_const(G, st, bits, width == 64 ? 2 : 1);
@@ -525,6 +530,7 @@ static IntT int_t(SpvGen *G, TypeId id) {
     const Type *ty = type_get(G->t, s);
     if (ty->kind == TY_ENUM || ty->kind == TY_PACKED) ty = type_get(G->t, G->c->syms[ty->decl]->backing);
     if (ty->kind == TY_PTR) return (IntT){ 64, 64, false };
+    if (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER || ty->kind == TY_ACCEL) return (IntT){ 32, 32, false };   // indices
     return (IntT){ ty->bits, container_bits(ty->bits), (ty->flags & TF_SIGNED) != 0 };
 }
 
@@ -707,3 +713,182 @@ static u32 ballot_raw(SpvGen *G, u32 pred) {
 }
 
 static u32 mask_or_true(SpvGen *G, IrValue mask) { return mask ? val(G, mask) : spv_const_bool(G, true); }
+
+// ---------------------------------------------------------------------------
+// Textures and samplers: runtime arrays in descriptor set 0, indexed by the
+// texture's value. Binding 0 holds sampled images, binding 1 storage images
+// and binding 2 samplers; one variable per image type aliases each binding.
+
+enum {
+    SpvOpTypeSampler = 26, SpvOpTypeSampledImage = 27, SpvOpTypeRuntimeArray = 29, SpvOpTypeImage = 25,
+    SpvOpSampledImage = 86, SpvOpImageSampleExplicitLod = 88, SpvOpImageFetch = 95, SpvOpImageRead = 98,
+    SpvOpImageWrite = 99, SpvOpImageQuerySizeLod = 103, SpvOpImageQuerySize = 104, SpvOpAll = 155,
+};
+enum { SpvStorageUniformConstant = 0, SpvDecBinding = 33, SpvDecDescriptorSet = 34, SpvDecNonUniform = 5300 };
+enum {
+    SpvCapSampled1D = 43, SpvCapImage1D = 44, SpvCapStorageImageExtendedFormats = 49, SpvCapImageQuery = 50,
+    SpvCapShaderNonUniform = 5301, SpvCapRuntimeDescriptorArray = 5302,
+    SpvCapSampledImageArrayNonUniformIndexing = 5307, SpvCapStorageImageArrayNonUniformIndexing = 5309,
+};
+
+typedef struct TexInfo {
+    u32  dim;        // TEX_*
+    bool storage;
+    u32  kind;       // 0 float, 1 unsigned, 2 signed
+    u32  comps;
+    TypeId texel;
+} TexInfo;
+
+static TexInfo tex_info(SpvGen *G, TypeId tex, bool storage) {
+    const Type *tt = type_get(G->t, tex);
+    TypeId es = type_kind(G->t, tt->elem) == TY_VECTOR ? type_get(G->t, tt->elem)->elem : tt->elem;
+    u32 kind = type_kind(G->t, es) == TY_FLOAT ? 0 : (type_get(G->t, es)->flags & TF_SIGNED) ? 2 : 1;
+    u32 comps = type_kind(G->t, tt->elem) == TY_VECTOR ? (u32)type_get(G->t, tt->elem)->count : 1;
+    return (TexInfo){ tt->bits, storage, kind, comps, tt->elem };
+}
+
+// The scalar type images of this kind hold (signedness matters to Vulkan).
+static u32 image_scalar(SpvGen *G, TexInfo ti) {
+    if (ti.kind == 0) return spv_float(G, 32);
+    if (ti.kind == 1) return spv_int(G, 32);
+    if (!G->t_sint32) {
+        G->t_sint32 = spv_id(G);
+        SPV(G, &G->globals, SpvOpTypeInt, G->t_sint32, 32, 1);
+    }
+    return G->t_sint32;
+}
+
+static u32 image_vec4(SpvGen *G, TexInfo ti) {
+    u32 sc = image_scalar(G, ti);
+    if (ti.kind != 2) return vt(G, type_vector(G->t, ti.kind == 0 ? G->t->t_f32 : G->t->t_u32, 4), 0);
+    for (u32 i = 0; i < G->ptr_count; i++) if (G->ptr_keys[i][0] == 0xFFFF && G->ptr_keys[i][1] == sc) return G->ptr_keys[i][2];
+    u32 id = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeVector, id, sc, 4);
+    if (G->ptr_count < ARRAY_COUNT(G->ptr_keys)) {
+        G->ptr_keys[G->ptr_count][0] = 0xFFFF;
+        G->ptr_keys[G->ptr_count][1] = sc;
+        G->ptr_keys[G->ptr_count][2] = id;
+        G->ptr_count++;
+    }
+    return id;
+}
+
+// The image type and descriptor-array variable for a texture type.
+static u32 tex_var(SpvGen *G, TexInfo ti, u32 *image_type, u32 node) {
+    if (ti.dim == TEX_CUBE && ti.storage) { spv_fail(G, node, "storage access to cube textures"); return 0; }
+    u32 key = (ti.storage ? 1u : 0u) | ti.dim << 1 | ti.kind << 4 | ti.comps << 6;
+    for (u32 i = 0; i < G->tex_count; i++) {
+        if (G->tex_keys[i] == key) { *image_type = G->tex_images[i]; return G->tex_vars[i]; }
+    }
+    if (G->tex_count == ARRAY_COUNT(G->tex_keys)) { spv_fail(G, node, "this many texture kinds in one kernel"); return 0; }
+    u32 dim = ti.dim == TEX_1D ? 0 : ti.dim == TEX_2D ? 1 : ti.dim == TEX_3D ? 2 : 3;
+    u32 format = 0;   // Unknown: sampled images
+    if (ti.storage) {
+        static const u32 formats[3][5] = {   // [kind][comps]
+            { 0, 3, 6, 0, 1 },     // R32f, Rg32f, Rgba32f
+            { 0, 33, 35, 0, 30 },  // R32ui, Rg32ui, Rgba32ui
+            { 0, 24, 25, 0, 21 },  // R32i, Rg32i, Rgba32i
+        };
+        format = formats[ti.kind][ti.comps];
+        if (ti.comps == 2) spv_cap(G, SpvCapStorageImageExtendedFormats);
+    }
+    if (dim == 0) spv_cap(G, ti.storage ? SpvCapImage1D : SpvCapSampled1D);
+    u32 img = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeImage, img, image_scalar(G, ti), dim, 0, 0, 0, ti.storage ? 2u : 1u, format);
+    u32 arr = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeRuntimeArray, arr, img);
+    u32 var = spv_id(G);
+    SPV(G, &G->globals, SpvOpVariable, spv_ptr(G, SpvStorageUniformConstant, arr), var, SpvStorageUniformConstant);
+    SPV(G, &G->annot, SpvOpDecorate, var, SpvDecDescriptorSet, 0);
+    SPV(G, &G->annot, SpvOpDecorate, var, SpvDecBinding, ti.storage ? 1u : 0u);
+    spv_cap(G, SpvCapRuntimeDescriptorArray);
+    G->tex_keys[G->tex_count] = key;
+    G->tex_images[G->tex_count] = img;
+    G->tex_vars[G->tex_count++] = var;
+    G->interface[G->interface_count++] = var;
+    *image_type = img;
+    return var;
+}
+
+static u32 sampler_var(SpvGen *G) {
+    if (G->sampler_var) return G->sampler_var;
+    u32 st = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeSampler, st);
+    G->sampler_type = st;
+    u32 arr = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeRuntimeArray, arr, st);
+    u32 var = spv_id(G);
+    SPV(G, &G->globals, SpvOpVariable, spv_ptr(G, SpvStorageUniformConstant, arr), var, SpvStorageUniformConstant);
+    SPV(G, &G->annot, SpvOpDecorate, var, SpvDecDescriptorSet, 0);
+    SPV(G, &G->annot, SpvOpDecorate, var, SpvDecBinding, 2);
+    spv_cap(G, SpvCapRuntimeDescriptorArray);
+    G->sampler_var = var;
+    G->interface[G->interface_count++] = var;
+    return var;
+}
+
+static u32 sampled_image_type(SpvGen *G, u32 image_type) {
+    for (u32 i = 0; i < G->tex_count; i++) {
+        if (G->tex_images[i] != image_type) continue;
+        if (!G->sampled_image_types[i]) {
+            G->sampled_image_types[i] = spv_id(G);
+            SPV(G, &G->globals, SpvOpTypeSampledImage, G->sampled_image_types[i], image_type);
+        }
+        return G->sampled_image_types[i];
+    }
+    return 0;
+}
+
+// Loads descriptor `index` of an array; a varying index is NonUniform.
+static u32 load_descriptor(SpvGen *G, u32 var, u32 type, u32 index, bool varying, u32 nonuniform_cap) {
+    u32 p = op2(G, SpvOpAccessChain, spv_ptr(G, SpvStorageUniformConstant, type), var, index);
+    u32 d = op1(G, SpvOpLoad, type, p);
+    if (varying) {
+        // The access and the descriptor it loads are NonUniform (the index
+        // itself may be shared by several accesses, and is not decorated).
+        spv_cap(G, SpvCapShaderNonUniform);
+        if (nonuniform_cap) spv_cap(G, nonuniform_cap);
+        SPV(G, &G->annot, SpvOpDecorate, p, SpvDecNonUniform);
+        SPV(G, &G->annot, SpvOpDecorate, d, SpvDecNonUniform);
+    }
+    return d;
+}
+
+// vec4 texel <-> the Lane texel type.
+static u32 texel_from_vec4(SpvGen *G, TexInfo ti, u32 v4) {
+    u32 ty = vt(G, ti.texel, 0);
+    if (ti.kind == 2) v4 = op1(G, SpvOpBitcast, vt(G, type_vector(G->t, G->t->t_u32, 4), 0), v4);
+    if (ti.comps == 4) return v4;
+    u32 id = spv_id(G);
+    if (ti.comps == 1) { SPV(G, &G->code, SpvOpCompositeExtract, ty, id, v4, 0); return id; }
+    SPV(G, &G->code, SpvOpVectorShuffle, ty, id, v4, v4, 0, 1);
+    return id;
+}
+
+static u32 texel_to_vec4(SpvGen *G, TexInfo ti, u32 x) {
+    u32 v4 = image_vec4(G, ti);
+    TypeId sc = ti.kind == 0 ? G->t->t_f32 : G->t->t_u32;
+    u32 u4 = vt(G, type_vector(G->t, sc, 4), 0);
+    u32 parts[4];
+    for (u32 i = 0; i < 4; i++) {
+        if (i >= ti.comps) { parts[i] = spv_const_of(G, sc, 0); continue; }
+        if (ti.comps == 1) { parts[i] = x; continue; }
+        parts[i] = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, vt(G, sc, 0), parts[i], x, i);
+    }
+    u32 id = spv_id(G);
+    SPV(G, &G->code, SpvOpCompositeConstruct, u4, id, parts[0], parts[1], parts[2], parts[3]);
+    return ti.kind == 2 ? op1(G, SpvOpBitcast, v4, id) : id;
+}
+
+// Are integer coordinates inside the image? (A negative i32 is a huge u32.)
+static u32 coords_in_range(SpvGen *G, TexInfo ti, u32 img, TypeId coord_type, u32 coords) {
+    spv_cap(G, SpvCapImageQuery);
+    u32 cty = vt(G, coord_type, 0);
+    u32 size = spv_id(G);
+    if (ti.storage) SPV(G, &G->code, SpvOpImageQuerySize, cty, size, img);
+    else SPV(G, &G->code, SpvOpImageQuerySizeLod, cty, size, img, spv_const_u32(G, 0));
+    u32 n = type_kind(G->t, coord_type) == TY_VECTOR ? (u32)type_get(G->t, coord_type)->count : 1;
+    u32 lt = op2(G, SpvOpULessThan, vt(G, bool_like_t(G, coord_type), 0), coords, size);
+    return n == 1 ? lt : op1(G, SpvOpAll, spv_bool(G), lt);
+}

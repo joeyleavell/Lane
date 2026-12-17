@@ -142,3 +142,28 @@ test "matrices, dot and cross, bit for bit" {
     }
     cpu.dispatch(&pool, linear_algebra, N, ps, out);
 }
+
+test "a texture per lane" {
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    for (i in 0..u32(3)) { gpu.texture1d(u32, 1); }        // so the pages start at index 3, not 0
+    let first = gpu.texture2d(u32, 16, 16);
+    for (i in 0..u32(3)) { gpu.texture2d(u32, 16, 16); }   // four pages, consecutive indices
+    let base = bitcast(u32, first);
+    cpu.dispatch(&pool, fill_pages, u32x2(16, 64), base, 4, 16);
+    let out = mem.alloc(&arena, u32, 256);
+    cpu.dispatch(&pool, gather_pages, 256, base, 4, 16, out);
+    expect(out[5] == 5 * 1000 + 1 % 16 + 16 * (5 % 4));   // page 1, texel (5, 1), plus 0 from out of range
+}
+
+test "sampling a two-channel texture" {
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let src = gpu.texture2d(f32x2, 8, 4);
+    for (x in 0..u32(8)) {
+        for (y in 0..u32(4)) { store(src, u32x2(x, y), f32x2(f32(x), f32(y * 10))); }
+    }
+    let dst = gpu.texture1d(f32x2, 32);
+    cpu.dispatch(&pool, resample, 32, src, gpu.sampler(gpu.Filter.linear, gpu.Wrap.mirror), dst, 32);
+    cpu.dispatch(&pool, resample, 32, src, gpu.sampler(gpu.Filter.nearest, gpu.Wrap.repeat), dst, 32);
+}

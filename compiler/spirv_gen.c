@@ -368,6 +368,67 @@ static bool member_in_memory(SpvGen *G, TypeId agg) {
     return k == TY_STRUCT || k == TY_RESOURCES || k == TY_TUPLE || k == TY_ARRAY;
 }
 
+// load, store and sample_lod.
+static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
+    IrFunc *f = G->f;
+    u32 *args = ir_list_items(f, in->list);
+    u32 node = in->node;
+    (void)v;
+    switch (in->imm) {
+    case B_LOAD: case B_STORE: {
+        TypeId tt = f->insts[args[0]].type;
+        bool storage = (type_get(G->t, tt)->flags & TF_RW) != 0;
+        TexInfo ti = tex_info(G, tt, storage);
+        if (ti.dim == TEX_CUBE) { spv_fail(G, node, "load and store on cube textures"); return 0; }
+        u32 img_type;
+        u32 var = tex_var(G, ti, &img_type, node);
+        if (!var) return 0;
+        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+                                  storage ? SpvCapStorageImageArrayNonUniformIndexing : SpvCapSampledImageArrayNonUniformIndexing);
+        TypeId ct = f->insts[args[1]].type;
+        u32 coords = val(G, args[1]);
+        u32 inside = coords_in_range(G, ti, img, ct, coords);
+        if (in->imm == B_STORE) {
+            // Out-of-range stores are dropped, like inactive lanes.
+            u32 cond = in->c && !G->known_true[in->c] ? op2(G, SpvOpLogicalAnd, spv_bool(G), inside, val(G, in->c)) : inside;
+            u32 texel = texel_to_vec4(G, ti, val(G, args[2]));
+            u32 after;
+            begin_guard(G, cond, &after);
+            SPV(G, &G->code, SpvOpImageWrite, img, coords, texel);
+            end_guard(G, after);
+            return 0;
+        }
+        // Out-of-range loads read zero: fetch from (0, 0) and select.
+        u32 safe = op3(G, SpvOpSelect, vt(G, ct, node), inside, coords, spv_const_of(G, ct, 0));
+        u32 v4 = spv_id(G);
+        if (storage) SPV(G, &G->code, SpvOpImageRead, image_vec4(G, ti), v4, img, safe);
+        else SPV(G, &G->code, SpvOpImageFetch, image_vec4(G, ti), v4, img, safe, 2, spv_const_u32(G, 0));   // Lod 0
+        u32 texel = texel_from_vec4(G, ti, v4);
+        return op3(G, SpvOpSelect, vt(G, ti.texel, node), inside, texel, spv_const_of(G, ti.texel, 0));
+    }
+    case B_SAMPLE_LOD: {
+        TypeId tt = f->insts[args[0]].type;
+        TexInfo ti = tex_info(G, tt, false);
+        u32 img_type;
+        u32 var = tex_var(G, ti, &img_type, node);
+        if (!var) return 0;
+        bool varying = f->insts[args[0]].varying || f->insts[args[1]].varying;
+        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+                                  SpvCapSampledImageArrayNonUniformIndexing);
+        u32 svar = sampler_var(G);
+        u32 smp = load_descriptor(G, svar, G->sampler_type, val(G, args[1]), f->insts[args[1]].varying, 0);
+        u32 si = op2(G, SpvOpSampledImage, sampled_image_type(G, img_type), img, smp);
+        if (varying) SPV(G, &G->annot, SpvOpDecorate, si, SpvDecNonUniform);
+        u32 v4 = spv_id(G);
+        SPV(G, &G->code, SpvOpImageSampleExplicitLod, image_vec4(G, ti), v4, si, val(G, args[2]), 2, val(G, args[3]));
+        return texel_from_vec4(G, ti, v4);
+    }
+    default:
+        spv_fail(G, node, "%s in GPU code", builtin_info[in->imm].name);
+        return 0;
+    }
+}
+
 // Generates one IR instruction and returns its SPIR-V value (0 for none).
 static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
     IrFunc *f = G->f;
@@ -477,6 +538,8 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         if (G->logical[in->a]) { spv_fail(G, node, "casting a group_shared address"); return 0; }
         TypeKind fk = type_kind(G->t, from), tk_ = type_kind(G->t, in->type);
         if (fk == TY_PTR && tk_ == TY_PTR) return a;
+        bool index_like = fk == TY_TEXTURE || fk == TY_SAMPLER || tk_ == TY_TEXTURE || tk_ == TY_SAMPLER;
+        if (index_like) return a;   // u32 <-> texture or sampler: the same index
         if (fk == TY_BOOL || tk_ == TY_BOOL) return convert(G, from, in->type, a, CONV_EXACT, node);
         if (vt(G, from, node) == ty) return normalize(G, in->type, a);   // same container: re-wrap the sign
         return normalize(G, in->type, op1(G, SpvOpBitcast, ty, a));
@@ -711,7 +774,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return 0;
     case IR_CALL_EXTERN: spv_fail(G, node, "extern functions in GPU code"); return 0;
     case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
-    case IR_INTRINSIC:   spv_fail(G, node, "%s", builtin_info[in->imm].name); return 0;
+    case IR_INTRINSIC: return gen_texture(G, v, in);
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
         return 0;
     }
@@ -923,13 +986,14 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
 
-    u32 group = k->group[0] * k->group[1] * k->group[2];
-    if (group % lanes) {
+    // A gang is a run of consecutive x positions, so the workgroup's x size
+    // must be whole gangs (Vulkan requires it for full subgroups too).
+    if (k->group[0] % lanes) {
         Unit *u = &c->modules[k->module]->units[k->unit];
         u32 tok = u->ast.token[ks->node];
         diag_emit(c->diags, DIAG_ERROR, 602, u->file, u->toks.offset[tok], u->toks.length[tok],
-                  "kernel '%.*s' has a workgroup of %u invocations, which is not a whole number of gangs of %u "
-                  "lanes; make group(...) a multiple of the GPU lane count", (int)k->name.len, k->name.ptr, group, lanes);
+                  "kernel '%.*s' has a workgroup %u wide, which is not a whole number of gangs of %u lanes; make the "
+                  "first group(...) size a multiple of the GPU lane count", (int)k->name.len, k->name.ptr, k->group[0], lanes);
         ctx_leave(c, saved);
         return false;
     }

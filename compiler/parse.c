@@ -348,7 +348,16 @@ static u32 parse_struct_literal(Parser *p, u32 type_name) {
 static u32 parse_primary(Parser *p) {
     u32 t = p->pos;
     switch (peek(p)) {
-    case TOK_IDENT:         advance(p); return node(p, N_IDENT, t, 0, 0, 0);
+    case TOK_IDENT: {
+        // The texture types are the only generic types, so `tex2d<` starts a
+        // type even in an expression: bitcast(rwtex2d<u32>, index).
+        static const char *generic[] = { "tex1d", "tex2d", "tex3d", "texcube", "rwtex1d", "rwtex2d", "rwtex3d" };
+        if (p->toks->kind[t + 1] == TOK_LT) {
+            for (u32 i = 0; i < ARRAY_COUNT(generic); i++) if (token_is_word(p, t, generic[i])) return parse_type(p);
+        }
+        advance(p);
+        return node(p, N_IDENT, t, 0, 0, 0);
+    }
     case TOK_INT:           advance(p); return node(p, N_INT, t, 0, 0, 0);
     case TOK_FLOAT:         advance(p); return node(p, N_FLOAT, t, 0, 0, 0);
     case TOK_STRING:        advance(p); return node(p, N_STRING, t, 0, 0, 0);

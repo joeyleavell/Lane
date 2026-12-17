@@ -65,7 +65,9 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4 };
     X(SAMPLE_LOD, "sample_lod", 0) X(LOAD, "load", 0) X(STORE, "store", 0) \
     X(CPU_DISPATCH, "cpu.dispatch", BF_ATTR) X(GPU_RUN, "gpu.run", BF_ATTR) \
     X(GPU_COMPUTE_PASS, "gpu.compute_pass", BF_ATTR) X(GPU_READS, "gpu.reads", BF_ATTR) \
-    X(GPU_WRITES, "gpu.writes", BF_ATTR)
+    X(GPU_WRITES, "gpu.writes", BF_ATTR) \
+    X(GPU_TEXTURE1D, "gpu.texture1d", BF_ATTR) X(GPU_TEXTURE2D, "gpu.texture2d", BF_ATTR) \
+    X(GPU_TEXTURE3D, "gpu.texture3d", BF_ATTR) X(GPU_SAMPLER, "gpu.sampler", BF_ATTR)
 
 enum {
     B_INVALID,
@@ -191,6 +193,12 @@ static Val coerce_inner(Checker *c, Val v, TypeId to, u32 n) {
     }
     if ((fk == TY_PTR || fk == TY_SLICE) && fk == tk && type_get(t, v.type)->elem == type_get(t, to)->elem &&
         (type_get(t, to)->flags & TF_CONST)) {
+        v.type = to;
+        return v;
+    }
+    // A writable texture can be read and sampled: rwtex2d<T> -> tex2d<T>.
+    if (fk == TY_TEXTURE && tk == TY_TEXTURE && (type_get(t, v.type)->flags & TF_RW) && !(type_get(t, to)->flags & TF_RW) &&
+        type_get(t, v.type)->elem == type_get(t, to)->elem && type_get(t, v.type)->bits == type_get(t, to)->bits) {
         v.type = to;
         return v;
     }
@@ -1609,7 +1617,11 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         u32 dims = tt.bits == TEX_CUBE ? 3 : tt.bits;
         bool varying = tex.varying;
         if (b == B_SAMPLE_LOD) {
-            if (tt.flags & TF_RW) error_at(c, a[0], DIAG_TYPE_MISMATCH, "sample_lod needs a sampled texture, not %s", TN(c, tex.type, x));
+            if (tt.flags & TF_RW) coerce(c, tex, type_texture(t, tt.bits, false, tt.elem), a[0]);   // rwtex -> tex
+            if (type_kind(t, ty_scalar(t, tt.elem)) != TY_FLOAT) {
+                error_at(c, a[0], DIAG_TYPE_MISMATCH, "only float textures can be sampled (filtering mixes texels); use load for %s",
+                         TN(c, tex.type, x));
+            }
             Val s = check_value(c, a[1], 0);
             if (!v_err(c, s) && s.type != t->t_sampler) error_at(c, a[1], DIAG_TYPE_MISMATCH, "expected a sampler");
             TypeId coord = dims == 1 ? t->t_f32 : type_vector(t, t->t_f32, dims);
@@ -1623,7 +1635,8 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         if (b == B_STORE && !(tt.flags & TF_RW)) {
             error_at(c, a[0], DIAG_CONST_MEMORY, "store needs a writable texture (rwtex), found %s", TN(c, tex.type, x));
         }
-        Val p = check_value(c, a[1], 0);
+        Val p = check_value(c, a[1], dims == 1 ? t->t_u32 : 0);
+        if (!v_err(c, p) && ty_is_untyped(t, p.type)) p = coerce(c, p, t->t_u32, a[1]);
         if (!v_err(c, p)) {
             TypeId sc = ty_scalar(t, p.type);
             u32 pn = type_kind(t, p.type) == TY_VECTOR ? (u32)type_get(t, p.type)->count : 1;
@@ -1644,8 +1657,20 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         // cpu.dispatch(pool, kernel, count, args...)   gpu.run(frame, kernel, groups, args...)
         if (count < 3) { arg_count(c, n, count, 3, 64, name); return v_error(c); }
         check_value(c, a[0], 0);
-        Val size = check_value(c, a[2], b == B_GPU_RUN ? t->t_u32x3 : t->t_u32);
-        if (!v_err(c, size)) coerce(c, size, b == B_GPU_RUN ? t->t_u32x3 : t->t_u32, a[2]);
+        // cpu.dispatch counts grid points in each of the kernel's dimensions:
+        // u32 for grid(1), u32x2 for grid(2), u32x3 for grid(3).
+        TypeId size_type = t->t_u32x3;
+        if (b == B_CPU_DISPATCH) {
+            Val kv = check_expr(c, a[1], 0);
+            u32 dims = 1;
+            if ((kv.flags & VF_FN) && c->syms[kv.ref]->fn_kind == FK_KERNEL) {
+                resolve_symbol(c, kv.ref);
+                dims = c->syms[kv.ref]->grid_dims ? c->syms[kv.ref]->grid_dims : 1;
+            }
+            size_type = dims == 1 ? t->t_u32 : type_vector(t, t->t_u32, dims);
+        }
+        Val size = check_value(c, a[2], size_type);
+        if (!v_err(c, size)) coerce(c, size, size_type, a[2]);
         u32 reordered[64];
         u32 m = 0;
         reordered[m++] = a[1];
@@ -1668,6 +1693,37 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
             coerce(c, v, access, a[i]);
         }
         return v_rvalue(t->t_void, false);
+    }
+    case B_GPU_TEXTURE1D: case B_GPU_TEXTURE2D: case B_GPU_TEXTURE3D: {
+        // gpu.texture2d(f32x4, width, height): a new texture, zeroed.
+        u32 dims = b == B_GPU_TEXTURE1D ? 1 : b == B_GPU_TEXTURE2D ? 2 : 3;
+        if (!arg_count(c, n, count, dims + 1, dims + 1, name)) return v_error(c);
+        Val tv = type_arg(c, a[0]);
+        if (v_err(c, tv)) return v_error(c);
+        for (u32 i = 1; i <= dims; i++) {
+            Val s = check_value(c, a[i], t->t_u32);
+            coerce(c, s, t->t_u32, a[i]);
+        }
+        TypeId e = tv.type;
+        TypeId es = ty_scalar(t, e);
+        u32 comps = type_kind(t, e) == TY_VECTOR ? (u32)type_get(t, e)->count : 1;
+        if (!((type_kind(t, es) == TY_FLOAT || type_kind(t, es) == TY_INT) && ty_bits(t, es) == 32 &&
+              type_kind(t, e) != TY_MATRIX && (comps == 1 || comps == 2 || comps == 4))) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "texels are f32, u32 or i32, with 1, 2 or 4 components, found %s",
+                     TN(c, e, x));
+            return v_error(c);
+        }
+        return v_rvalue(type_texture(t, dims == 1 ? TEX_1D : dims == 2 ? TEX_2D : TEX_3D, true, e), false);
+    }
+    case B_GPU_SAMPLER: {
+        // gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp)
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        TypeId filter = std_type(c, decl_sym, "Filter"), wrap = std_type(c, decl_sym, "Wrap");
+        Val f = check_value(c, a[0], filter);
+        coerce(c, f, filter, a[0]);
+        Val w = check_value(c, a[1], wrap);
+        coerce(c, w, wrap, a[1]);
+        return v_rvalue(t->t_sampler, false);
     }
     case B_GPU_READS: case B_GPU_WRITES: {
         for (u32 i = 0; i < count; i++) {
@@ -1791,6 +1847,12 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
     case N_STRUCT_LIT:  return check_struct_lit(c, n);
     case N_ARRAY_LIT:   return check_array_lit(c, n, want);
     case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
+    case N_TYPE_GENERIC: {
+        Val v = v_rvalue(resolve_type(c, n), false);
+        if (v_err(c, v)) return v;
+        v.flags |= VF_TYPE;
+        return v;
+    }
     case N_RANGE:
         error_at(c, n, DIAG_TYPE_MISMATCH, "a range can only appear in a loop header or an index");
         return v_error(c);
@@ -1857,8 +1919,14 @@ static TypeId resolve_type_q(Checker *c, u32 n, u8 *qual) {
                 return t->t_error;
             }
             TypeId e = resolve_type(c, ast_list_items(ast, args)[0]);
-            if (!ty_is_numeric(t, e)) {
-                error_at(c, n, DIAG_TYPE_MISMATCH, "texel type must be a number or numeric vector, found %s", TN(c, e, x));
+            if (ty_is_error(t, e)) return t->t_error;
+            TypeId es = ty_scalar(t, e);
+            u32 comps = type_kind(t, e) == TY_VECTOR ? (u32)type_get(t, e)->count : 1;
+            bool ok = (type_kind(t, es) == TY_FLOAT || type_kind(t, es) == TY_INT) && ty_bits(t, es) == 32 &&
+                      !(type_get(t, es)->flags & TF_BF16) && type_kind(t, e) != TY_MATRIX && (comps == 1 || comps == 2 || comps == 4);
+            if (!ok) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "texels are f32, u32 or i32, with 1, 2 or 4 components (f32x4, u32x2, ...), "
+                         "found %s", TN(c, e, x));
                 return t->t_error;
             }
             return type_texture(t, tex[i].dim, tex[i].rw, e);

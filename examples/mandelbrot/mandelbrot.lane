@@ -1,6 +1,10 @@
 // Varying control flow: a `while` with a varying condition runs until every
 // lane has finished, so its cost is the slowest lane. `lane explain` reports it.
 
+import std.gpu;
+import std.mem;
+import std.cpu;
+
 const MAX_ITER: u32 = 256;
 
 spmd fn escape(c: varying f32x2) -> varying u32 {
@@ -14,7 +18,7 @@ spmd fn escape(c: varying f32x2) -> varying u32 {
 }
 
 pub kernel mandelbrot(img: rwtex2d<f32x4>, size: u32x2, center: f32x2, scale: f32)
-    grid(2) group(8, 8)
+    grid(2) group(64, 1)
 {
     let p = global_id.xy;
     let inside = p.x < size.x && p.y < size.y;  // varying bool
@@ -28,4 +32,16 @@ pub kernel mandelbrot(img: rwtex2d<f32x4>, size: u32x2, center: f32x2, scale: f3
             store(img, p, f32x4(t, t * t, sqrt(t), 1.0));
         }
     }
+}
+
+test "render a small image" {
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let size = u32x2(128, 64);
+    let img = gpu.texture2d(f32x4, 128, 64);
+    cpu.dispatch(&pool, mandelbrot, size, img, size, f32x2(-0.5, 0.0), 3.0 / 128.0);
+    expect(load(img, u32x2(64, 32)).x == 1.0);    // c = -0.5: inside the set, every iteration used
+    expect(load(img, u32x2(0, 0)).x < 0.1);       // c = -2 - 0.75i: escapes at once
+    expect(load(img, u32x2(127, 63)).w == 1.0);
 }

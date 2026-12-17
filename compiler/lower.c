@@ -1074,7 +1074,7 @@ static IrValue lower_builtin(Lower *L, u32 n) {
             vals[nv++] = lv(L, a[i]);
         }
         return emit(L, (IrInst){ .op = IR_INTRINSIC, .type = T ? T : t->t_void, .imm = b,
-                                 .list = ir_list(L->m, L->f, vals, nv), .varying = ni->varying });
+                                 .list = ir_list(L->m, L->f, vals, nv), .c = mask, .varying = ni->varying });
     }
     }
 }
