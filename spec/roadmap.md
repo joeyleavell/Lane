@@ -12,10 +12,14 @@ Milestones are ordered so that each one produces something that runs.
 ## M1: Front end
 - [x] Lexer and parser for the whole grammar, with an arena-allocated SoA syntax tree
 - [x] `lane parse` tree dump; `lane check --expect` diagnostic tests (`tests/`)
-- Name resolution and module interfaces (hashed `pub` signatures)
-- Type checking: widths, conversions, `bits`, uniformity inference
-- Structured diagnostics (`--json`) and `lane check`
+- [x] Name resolution: modules are directories, lazy declaration resolution, import cycles
+- [x] Type checking: widths, conversions, `bits`, uniformity inference, access patterns, kernels, generics
+- [x] Structured diagnostics (`--json`, source order) and `lane check` over modules; `tests/check`
+- [x] std stubs (`mem`, `cpu`, `gpu`, `reduce`, `build`) so every example checks
+- Module interfaces (hashed `pub` signatures) for incremental re-checking
 - Target: a 1M lines/sec front end on one core, with files parsed in parallel
+  (today, release build: checking about 800k lines/s, but opening many small files dominates;
+  the lexer's keyword and punctuation lookups are the next hot spot)
 
 ## M2: IR and interpreter
 - SSA IR with native masks and lanes

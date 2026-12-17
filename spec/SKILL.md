@@ -41,7 +41,9 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - Functions are free functions only: no methods, no overloading, no default arguments.
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
-- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name **every** field. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Every local is initialized; `var buf: [64]u8 = undefined;` is the explicit opt-out. No shadowing: a name can be declared once per function.
+- Untyped literals with no context default to `i32` / `f32`: `let n = 5;` is `i32`. Write `let n: u32 = 5;` when you mean `u32`.
 
 ## Function kinds
 
@@ -49,7 +51,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 |---|---|---|
 | `fn` | once | all values uniform; can call `fn`; no `varying` |
 | `spmd fn` | across a gang | **every param and the return must say `uniform` or `varying`**; locals are inferred |
-| `kernel` | dispatched over a grid, one lane per grid point | params are uniform; use `global_id`, `local_id`, `lane_id` |
+| `kernel` | dispatched over a grid, one lane per grid point | params are uniform; `global_id`/`local_id` are `u32x3`; `grid(n)` needs `n` sizes in `group(...)` |
 
 - To call a per-lane helper from a kernel, declare it `spmd fn`.
 - `fn` code can call an `spmd fn` directly when all of its parameters are `uniform`; it runs on one gang.
@@ -57,6 +59,9 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - `&&` and `||` on varying values evaluate both sides.
 - A `fn` called from SPMD code must get uniform arguments.
 - No recursion in `spmd fn` or `kernel`.
+- Kernels are never called directly. Pass the kernel itself: `cpu.dispatch(&pool, k, count, args…)` or `gpu.run(&frame, k, gpu.groups(n, 64), args…)`; the args are checked against `k`'s parameters.
+- No `break` inside `foreach` (`continue` is fine).
+- Storing a varying value to one uniform address (`out[0] = v`) is an error: reduce first.
 
 ## Types
 
@@ -85,7 +90,7 @@ Type arguments are ordinary arguments, so write `trunc(u8, x)`, never `trunc<u8>
 let op:  u7  = w.bits[0..7];       // constant half-open range, LSB = 0, width 7
 let f:   u5  = w.bits[off +: 5];   // runtime offset, constant width
 let x:   u12 = concat(hi5, lo7);   // the first argument is the high bits
-w.bits[7..12] = rd;                // rd must be exactly u5
+w.bits[7..12] = rd;                // rd must fit in u5 (u1..u5 widen implicitly)
 
 packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8
 enum Op : u3 { add, sub, mul }
@@ -144,22 +149,37 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 |---|---|---|
 | L0010 | expected `;` / `{` / `)` … | add the token; `if`/`for`/`while` bodies always need braces |
 | L0011 | expected a declaration | statements go inside a function |
+| L0020 | unknown name | check the spelling, or import the module and qualify the name (`mem.alloc`) |
+| L0023 | name already declared in this function | pick a new name; there is no shadowing |
+| L0027 | kernel cannot be called directly | dispatch it with `cpu.dispatch` or `gpu.run` |
+| L0029 | not public | the declaration needs `pub` in its module |
 | L0014 | comparisons cannot be chained | `a < b && b < c` |
 | L0018 | expected a name, found a keyword | rename it (`kernel`, `type`, `test`, `fast` are reserved) |
 | L0101 | parameter of `spmd fn` needs `uniform` or `varying` | add the qualifier |
 | L0102 | varying value used where uniform is required | reduce it (`reduce_*`, `broadcast_first`) or make the target varying |
 | L0103 | assigning to a uniform under varying control flow | make the variable varying, or test with `if (any(c))` |
+| L0104 | `varying`, `foreach` or `lane_id` in a `fn` | make it an `spmd fn` |
+| L0105 | `fn` calls an `spmd fn` with varying parameters | dispatch a kernel instead, or make the caller SPMD |
+| L0106 | `global_id`, `group_barrier`… outside a kernel | pass the value in as a parameter |
+| L0200 | type mismatch | convert explicitly (§ Conversions) |
 | L0201 | value of type uN does not fit in uM | `trunc(uM, x)` or `sat(uM, x)` |
 | L0202 | `bits` range bounds must be compile-time constants | use `x.bits[off +: width]` |
 | L0203 | packed struct widths add up to N, backing type is M | fix the widths or add a `_: uK` padding field |
 | L0204 | mixed operand types | convert one side explicitly; there are no implicit narrowing or sign changes |
+| L0207 | missing return | return on every path, or end with `return` |
+| L0208 | condition is not bool | compare: `if (x != 0)`; for vectors use `any`/`all` |
+| L0213 | struct literal misses a field | name every field |
+| L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
+| L0221 | switch misses an enum value | add the `case` or a `default` |
+| L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
 | L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |
+| L0303 | write through `[]const` / `*const` | take a `[]T` / `*T` parameter instead |
 | L0401 | call to an allocating function without an arena | pass an `*Arena`, or allocate in setup |
 
 ## Tools
 
-- `lane check`: type-check only. Run it after every edit.
+- `lane check <dir>`: type-check a module (a directory of `.lane` files) and its imports. Run it after every edit.
 - `lane fmt`: the canonical formatter. Never hand-format.
 - `lane explain <fn>`: shows per line whether values are uniform or varying, whether access is contiguous or a gather, and the instruction cost. Use it when asked about performance.
 - `lane build`, `lane test`, `lane bench`.

@@ -21,7 +21,7 @@ These rules decide every question the spec does not answer directly.
 
 - Source files are UTF-8 and use the `.lane` extension. Identifiers are ASCII: `[A-Za-z_][A-Za-z0-9_]*`.
 - Comments: `// line` and `/* block */` (blocks do not nest). `///` is a doc comment.
-- Integer literals: `123`, `0x7F`, `0b1010`, `0o17`, with `_` allowed as a separator (`1_000_000`). A literal has no fixed type: it takes the type it is used as, and the compiler checks it fits.
+- Integer literals: `123`, `0x7F`, `0b1010`, `0o17`, with `_` allowed as a separator (`1_000_000`). A literal has no fixed type: it takes the type it is used as, and the compiler checks it fits. With nothing to take a type from (`let n = 5;`), an integer literal is `i32` and a float literal is `f32`. An integer literal can also become a float (`let x: f32 = 1;`).
 - Float literals: `1.0`, `1e-3`, `0x1.8p3`. A float literal must contain `.`, `e` or `p`.
 - Statements end with `;`. Braces are required on every `if`, `else`, `for`, `while` and `switch` body.
 
@@ -89,6 +89,8 @@ varying f32     // lane_count values
   - a local's uniformity is **inferred**: it is uniform only if every value it depends on is uniform and it is never assigned under varying control flow;
   - a local may state its uniformity, and the compiler reports an error if the inferred uniformity is different.
 - A uniform value converts to varying automatically (broadcast). Varying to uniform must be explicit: `broadcast_first(v)`, `extract(v, lane)`, or a reduction such as `reduce_add(v)`.
+- Storing a varying value to a uniform address (`out[0] = v`, or a field of a uniform pointer) is error L0102: every lane would write the same location.
+- A local declared `uniform` and assigned under varying control flow is error L0103, because lanes may disagree about whether the assignment runs.
 - A struct with any varying field is varying as a whole. A `varying Particle` is held in registers in SoA form.
 
 `lane_count` is a compile-time `uniform u32` that is constant per target. Code must work for any power of two from 4 to 64.
@@ -121,6 +123,7 @@ spmd fn shade(n: varying f32x3, l: uniform f32x3) -> varying f32 {
 - `spmd fn` runs across a gang. It can be called from `spmd fn` or `kernel` code. `fn` code can call it directly if every one of its parameters is `uniform`; it then runs on one gang on the calling thread. To spread work across cores, use `cpu.dispatch` with a kernel.
 - `fn` can be called from SPMD code only with uniform arguments, and it runs once for the gang. To call a helper per lane, declare it `spmd fn`.
 - Passing a uniform argument to a `varying` parameter broadcasts it.
+- A function with a return type must return on every path (L0207).
 - There is no overloading and no default argument value. Recursion is a compile error in `spmd fn` and `kernel`, which keeps stack size statically known. In `fn` it is allowed.
 - Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }`, destructured with `let (q, r) = divmod(a, b);`. A tuple value is written `(a, b)` and has at least two elements; `(a)` is just a parenthesized `a`.
 
@@ -136,8 +139,10 @@ kernel blur(res: BlurRes, radius: u32) grid(2) group(8, 8) {
 ```
 
 - Kernel parameters are always uniform; they come from the dispatch.
-- `grid(n)` sets the dimensionality (1–3). `group(...)` sets the workgroup size.
-- Built-ins: `global_id`, `local_id` (varying `u32xN`); `group_id`, `group_count` (uniform `u32xN`); `lane_id` (varying u32); `subgroup_id` (uniform u32: which gang within the workgroup); `lane_count`.
+- `grid(n)` sets the dimensionality (1–3). `group(...)` sets the workgroup size, with one positive constant per dimension (L0210).
+- In a `grid(1)` kernel, `global_id.x` is contiguous across the gang, so `a[global_id.x]` is a vector load.
+- A kernel is never called directly (L0027). `cpu.dispatch(&pool, k, count, args…)`, `gpu.run(&frame, k, groups, args…)` and `gpu.compute_pass(&graph, "name", k, accesses…)` take the kernel itself, and check `args…` against its parameters.
+- Built-ins: `global_id`, `local_id` (varying `u32x3`; unused dimensions are 0); `group_id`, `group_count` (uniform `u32x3`); `lane_id` (varying u32); `subgroup_id` (uniform u32: which gang within the workgroup); `lane_count`.
 - On the CPU, a dispatch splits the grid across a thread pool. Each worker runs `lane_count` consecutive grid points per gang. Workgroup barriers and `group_shared` memory are emulated per group.
 - On a GPU, `lane_count` is fixed for each pipeline through a required subgroup size (Vulkan 1.3 `subgroupSizeControl`).
 
@@ -163,6 +168,7 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - The field widths of a `packed struct` must add up to exactly the width of its backing type. Unused bits are named `_`: `_: u3`.
 - A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
 - An enum has an explicit backing type, and every listed value must fit in it.
+- A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213; there are no default values. Padding fields named `_` in a packed struct may be left out.
 
 ### 4.4 Imports and modules
 
@@ -201,7 +207,7 @@ let f:   u5  = w.bits[off +: 5];      // runtime offset, constant width 5
 let imm: u8  = w.bits[20..32];        // ERROR L0201: slice is u12, does not fit in u8
 let imm: u8  = trunc(u8, w.bits[20..32]);  // explicit narrowing is fine
 let hi:  u12 = concat(rd, op);        // u5 and u7 give u12; the first argument is the high bits
-w.bits[7..12] = rd;                   // insert; rd must be exactly u5
+w.bits[7..12] = rd;                   // insert; rd must convert implicitly to u5
 ```
 
 - `x.bits[a..b]` (half-open, LSB = 0) needs compile-time `a` and `b`, and gives `u(b-a)`.
@@ -298,9 +304,9 @@ foreach (i in 0..n) { out[i] = a[i] + b[i]; }
 foreach (x in 0..w, y in 0..h) { ... }   // 2D
 ```
 
-`foreach` spreads iterations across the gang: lane `k` takes `base + k`. The index is varying. Its pattern is `uniform + lane_id`, so memory accesses through it are contiguous. The tail is masked.
+`foreach` spreads iterations across the gang: lane `k` takes `base + k`. The index is varying. Its pattern is `uniform + lane_id`, so memory accesses through it are contiguous. The tail is masked. In a multi-dimensional `foreach`, the first index is the contiguous one; the others are varying with no known pattern. The bounds must be uniform.
 
-The loop itself is uniform control flow: every lane runs the same number of iterations, and only the last one is masked. Uniform variables can therefore be updated inside a `foreach` body. The update runs once per gang-iteration; inactive tail lanes count as `false` in `ballot`, `any` and `active_count`.
+The loop itself is uniform control flow: every lane runs the same number of iterations, and only the last one is masked. `break` is therefore not allowed in a `foreach` (L0226); `continue` is. Uniform variables can therefore be updated inside a `foreach` body. The update runs once per gang-iteration; inactive tail lanes count as `false` in `ballot`, `any` and `active_count`.
 
 On a GPU, `foreach` inside a kernel is a cooperative loop for the subgroup.
 
@@ -442,7 +448,7 @@ extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
   ```
   fn max(comptime T: type, a: T, b: T) -> T { return select(a > b, a, b); }
   ```
-  Each distinct set of arguments is instantiated **once per program** and cached across builds.
+  Each distinct set of arguments is instantiated **once per program** and cached across builds. The body is type-checked per instance.
 - `static_assert(cond, "message");`
 - Each evaluation has a fuel limit (default 10M IR steps), which makes a runaway evaluation an error, not a hang.
 
@@ -456,6 +462,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 ```
 
 - Structs, enums with a backing type, pointers and slices passed as (ptr, len) pairs cross the boundary using the Win64 ABI.
+- The standard library declares operations that need special checking (for example `cpu.dispatch`, which checks its arguments against a kernel) as body-less functions marked `@builtin("cpu.dispatch")`. Only names the compiler knows are accepted (L0030). Any other function without a body must be `extern` (L0031).
 - C headers are never parsed by the compiler. Bindings are generated offline (`tools/vkgen` reads `vk.xml`; a libclang-based tool covers other headers) and checked into the repository.
 
 ---
@@ -485,7 +492,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 
 - Every diagnostic has a stable code (`L0201`), a primary span, and optional notes and fixes. `--json` emits machine-readable output.
 - Code ranges: `L00xx` lexing and syntax, `L01xx` uniformity, `L02xx` types, widths and bits, `L03xx` memory access, `L04xx` allocation and effects.
-- The syntax codes that exist today:
+- The syntax codes:
 
   | Code | Meaning |
   |---|---|
@@ -504,8 +511,63 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0017 | `spmd kernel` (`kernel` already implies `spmd`) |
   | L0018 | expected a name (for example, a keyword used as a name) |
 
+- The checker's codes:
+
+  | Code | Meaning |
+  |---|---|
+  | L0020 | unknown name |
+  | L0022 | declared twice in one module, struct or enum |
+  | L0023 | a local reuses a name already declared in the function (no shadowing) |
+  | L0024 | imported module not found |
+  | L0025 | import cycle |
+  | L0026 | not a type |
+  | L0027 | not callable (including calling a kernel directly) |
+  | L0028 | wrong number of arguments |
+  | L0029 | not `pub` in the imported module |
+  | L0030 | unknown or malformed `@builtin` |
+  | L0031 | function needs a body |
+  | L0101 | `spmd fn` parameter or return type without `uniform`/`varying` |
+  | L0102 | varying value where a uniform one is required |
+  | L0103 | uniform local or return under varying control flow |
+  | L0104 | varying value, `foreach` or lane built-in outside SPMD code |
+  | L0105 | `fn` code calls an `spmd fn` that has varying parameters |
+  | L0106 | kernel-only built-in (`global_id`, `group_barrier`, `group_shared`…) outside a kernel |
+  | L0107 | `uniform`/`varying` nested inside a type |
+  | L0200 | type mismatch |
+  | L0201 | value or type does not fit (narrowing or sign change needs `trunc`/`sat`/`bitcast`) |
+  | L0202 | bit range bound or width is not a compile-time constant |
+  | L0203 | packed struct field widths do not add up to the backing width |
+  | L0204 | mixed operand types |
+  | L0205 | constant index or bit range out of range |
+  | L0206 | operator not defined for the operand types |
+  | L0207 | missing return |
+  | L0208 | condition is not `bool` |
+  | L0209 | conversion not allowed with `T(x)` |
+  | L0210 | bad kernel attributes (`grid`, `group`) or kernel signature |
+  | L0211 | assignment to a `let`, parameter or loop variable |
+  | L0212 | no such field, enum value or swizzle |
+  | L0213 | struct literal misses or repeats a field |
+  | L0214 | not assignable, or `&` of a non-variable |
+  | L0215 | `bitcast` between different widths |
+  | L0216 | enum value does not fit its backing type |
+  | L0217 | `concat` result wider than 64 bits |
+  | L0218 | value must be a compile-time constant |
+  | L0219 | declaration defined in terms of itself |
+  | L0221 | `switch` on an enum misses a value and has no `default` |
+  | L0222 | duplicate `case` value |
+  | L0223 | `undefined` without a declared type |
+  | L0224 | missing initializer |
+  | L0225 | expression result unused |
+  | L0226 | `break` in `foreach` |
+  | L0227 | `break`/`continue` outside a loop |
+  | L0228 | `static_assert` failed |
+  | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
+  | L0302 | recursion in SPMD code |
+  | L0303 | write through `[]const` or `*const` |
+
 - Syntax errors are reported once per mistake. After an error the parser skips to the next `;`, the closing `}`, or a keyword that starts a statement or declaration. A repeated mistake inside one `{ … }` list is reported once.
-- `lane check --expect <files|dirs>` compares each file's diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. The compiler's own tests in `tests/` use this.
+- `lane check <dirs|files>` checks modules: each directory that holds `.lane` files is a module, and a single file is a module of its own. Diagnostics are printed in source order.
+- `lane check --expect <files|dirs>` checks each file as a module of its own and compares its diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. `--parse-only` stops after parsing. The compiler's own tests in `tests/parse` and `tests/check` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
 - `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
 - `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
