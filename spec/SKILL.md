@@ -39,6 +39,9 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - C-like: `;` ends statements, braces are required, and conditions go in `( )`.
 - `let` is immutable and `var` is mutable. Types come after names (`x: u32`), and arrays and pointers are prefix (`[4]u32`, `[]f32`, `*const T`).
 - Functions are free functions only: no methods, no overloading, no default arguments.
+- **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
+- Assignment is a statement: no `a = b = c` and no `if (x = y)`.
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
 
 ## Function kinds
 
@@ -139,6 +142,10 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 
 | Code | Message (short) | Fix |
 |---|---|---|
+| L0010 | expected `;` / `{` / `)` … | add the token; `if`/`for`/`while` bodies always need braces |
+| L0011 | expected a declaration | statements go inside a function |
+| L0014 | comparisons cannot be chained | `a < b && b < c` |
+| L0018 | expected a name, found a keyword | rename it (`kernel`, `type`, `test`, `fast` are reserved) |
 | L0101 | parameter of `spmd fn` needs `uniform` or `varying` | add the qualifier |
 | L0102 | varying value used where uniform is required | reduce it (`reduce_*`, `broadcast_first`) or make the target varying |
 | L0103 | assigning to a uniform under varying control flow | make the variable varying, or test with `if (any(c))` |

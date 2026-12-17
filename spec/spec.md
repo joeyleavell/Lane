@@ -122,7 +122,7 @@ spmd fn shade(n: varying f32x3, l: uniform f32x3) -> varying f32 {
 - `fn` can be called from SPMD code only with uniform arguments, and it runs once for the gang. To call a helper per lane, declare it `spmd fn`.
 - Passing a uniform argument to a `varying` parameter broadcasts it.
 - There is no overloading and no default argument value. Recursion is a compile error in `spmd fn` and `kernel`, which keeps stack size statically known. In `fn` it is allowed.
-- Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32)`, destructured with `let (q, r) = divmod(a, b);`.
+- Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }`, destructured with `let (q, r) = divmod(a, b);`. A tuple value is written `(a, b)` and has at least two elements; `(a)` is just a parenthesized `a`.
 
 ### 4.2 Kernels
 
@@ -227,6 +227,28 @@ w.bits[7..12] = rd;                   // insert; rd must be exactly u5
 | literal → a specific type | `T(lit)`, for example `u1(0)`; it is checked to fit |
 
 `T(x)` also accepts any conversion that is implicit, which is useful for stating a type. There are no other implicit conversions. Type arguments are passed as ordinary arguments (`trunc(u8, x)`). `<…>` appears only in type position, which keeps the grammar LL(1).
+
+### 5.4 Precedence
+
+From lowest to highest. Binary operators are left-associative, except comparisons, which do not associate at all: `a < b < c` is error L0014.
+
+| Level | Operators |
+|---|---|
+| 1 | `\|\|` |
+| 2 | `&&` |
+| 3 | `== != < <= > >=` (non-associative) |
+| 4 | `\|` |
+| 5 | `^` |
+| 6 | `&` |
+| 7 | `<< >>` |
+| 8 | `+ - +\| -\|` |
+| 9 | `* / % *\|` |
+| unary | `- ! ~ &` (address-of) |
+| postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, struct literal `T{ … }` |
+
+Unlike C, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`.
+
+Assignment (`= += -= *= /= %= &= |= ^= <<= >>=`) is a statement, not an expression, so `a = b = c` and `if (x = y)` cannot be written.
 
 ---
 
@@ -462,6 +484,28 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 ## 14. Diagnostics and tooling
 
 - Every diagnostic has a stable code (`L0201`), a primary span, and optional notes and fixes. `--json` emits machine-readable output.
+- Code ranges: `L00xx` lexing and syntax, `L01xx` uniformity, `L02xx` types, widths and bits, `L03xx` memory access, `L04xx` allocation and effects.
+- The syntax codes that exist today:
+
+  | Code | Meaning |
+  |---|---|
+  | L0001 | unexpected character |
+  | L0002 | block comment not terminated |
+  | L0003 | string not terminated before the end of the line |
+  | L0004 | malformed number literal |
+  | L0005 | unknown escape sequence |
+  | L0010 | expected a specific token (a missing `;`, `)`, `{` and so on) |
+  | L0011 | expected a declaration (often a statement outside a function) |
+  | L0012 | expected an expression |
+  | L0013 | expected a type |
+  | L0014 | chained comparison |
+  | L0015 | nesting deeper than 256 levels |
+  | L0016 | unknown `extern` ABI |
+  | L0017 | `spmd kernel` (`kernel` already implies `spmd`) |
+  | L0018 | expected a name (for example, a keyword used as a name) |
+
+- Syntax errors are reported once per mistake. After an error the parser skips to the next `;`, the closing `}`, or a keyword that starts a statement or declaration. A repeated mistake inside one `{ … }` list is reported once.
+- `lane check --expect <files|dirs>` compares each file's diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. The compiler's own tests in `tests/` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
 - `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
 - `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
@@ -475,3 +519,84 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - **Open:** whether `lane_count` can be doubled per target (x16 on AVX2) to hide latency, and how code selects that.
 - **Open:** pointer-to-function values in `fn` code (needed for callbacks into C). They are banned in SPMD code.
 - **Open:** whether `f16` arithmetic on CPUs without AVX-512 FP16 is emulated or a compile error.
+
+---
+
+## Appendix A. Grammar
+
+This EBNF matches `compiler/parse.c`. `{ x }` means zero or more, `[ x ]` means optional, and quoted text is a literal token. `step`, `grid`, `group` and `spirv` are ordinary identifiers that have meaning only in the positions shown.
+
+```ebnf
+file          = { decl } EOF ;
+decl          = { attr } [ "pub" ] decl_body ;
+decl_body     = import | const_decl | var_decl | fn_decl | extern_decl
+              | struct_decl | packed_decl | resources_decl | enum_decl | test_decl ;
+attr          = "@" IDENT [ "(" [ expr_list ] ")" ] ;
+
+import        = "import" name_path [ "as" IDENT ] ";" ;
+name_path     = IDENT { "." IDENT } ;
+const_decl    = "const" IDENT [ ":" type ] "=" expr ";" ;
+var_decl      = "var" IDENT [ ":" type ] [ "=" expr ] ";" ;
+
+fn_decl       = [ "spmd" ] "fn" IDENT params [ "->" type ] block
+              | "kernel" IDENT params [ "->" type ] { IDENT "(" [ expr_list ] ")" } block ;
+extern_decl   = "extern" STRING [ "spmd" ] "fn" IDENT params [ "->" type ] ";"
+              | "extern" "spirv" [ "spmd" ] "fn" IDENT params [ "->" type ]
+                "=" IDENT [ "(" named_list ")" ] [ "[" named_list "]" ] ";" ;
+params        = "(" [ param { "," param } [ "," ] ] ")" ;
+param         = { attr } [ "comptime" ] IDENT ":" type ;
+named_list    = IDENT ":" expr { "," IDENT ":" expr } [ "," ] ;
+
+struct_decl   = "struct" IDENT fields ;
+packed_decl   = "packed" "struct" IDENT ":" type fields ;
+resources_decl= "resources" IDENT fields ;
+fields        = "{" [ field { "," field } [ "," ] ] "}" ;
+field         = { attr } IDENT ":" type ;
+enum_decl     = "enum" IDENT ":" type "{" [ enum_value { "," enum_value } [ "," ] ] "}" ;
+enum_value    = IDENT [ "=" expr ] ;
+test_decl     = ( "test" | "bench" ) STRING block ;
+
+type          = ( "uniform" | "varying" ) type
+              | "[" "]" [ "const" ] type
+              | "[" expr "]" type
+              | "*" [ "const" ] type
+              | "(" type { "," type } ")"
+              | "type"
+              | name_path [ "<" type { "," type } ">" ] ;
+
+block         = "{" { stmt } "}" ;
+stmt          = { attr } stmt_body ;
+stmt_body     = block
+              | "let" IDENT [ ":" type ] "=" expr ";"
+              | "let" "(" IDENT { "," IDENT } ")" "=" expr ";"
+              | "var" IDENT [ ":" type ] [ "=" expr ] ";"
+              | "group_shared" "var" IDENT ":" type ";"
+              | const_decl
+              | "if" "(" expr ")" block [ "else" ( if_stmt | block ) ]
+              | "while" "(" expr ")" block
+              | "for" "(" IDENT "in" range [ "step" expr ] ")" block
+              | "foreach" "(" IDENT "in" range { "," IDENT "in" range } ")" block
+              | "switch" "(" expr ")" "{" { case } "}"
+              | "return" [ expr ] ";"
+              | "break" ";" | "continue" ";"
+              | "defer" stmt
+              | "fast" block
+              | expr [ assign_op expr ] ";" ;
+case          = ( "case" expr { "," expr } | "default" ) ":" block ;
+range         = expr ".." expr ;
+assign_op     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
+
+expr          = binary ;                         (* precedence in §5.4 *)
+binary        = unary { binary_op unary } ;
+unary         = ( "-" | "!" | "~" | "&" ) unary | postfix ;
+postfix       = primary { "(" [ expr_list ] ")"
+                        | "[" index "]"
+                        | "." IDENT
+                        | "{" [ field_init { "," field_init } [ "," ] ] "}" } ;  (* only after a name_path *)
+index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
+field_init    = IDENT "=" expr ;
+primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined"
+              | "(" expr ")" | "(" expr "," expr { "," expr } ")"
+              | "[" [ expr_list ] "]" ;
+expr_list     = expr { "," expr } [ "," ] ;
+```

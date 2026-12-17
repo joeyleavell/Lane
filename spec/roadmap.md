@@ -10,7 +10,8 @@ Milestones are ordered so that each one produces something that runs.
 - [x] C bootstrap skeleton that builds with `build.bat`
 
 ## M1: Front end
-- Lexer and parser for the whole grammar, with an arena-allocated SoA syntax tree
+- [x] Lexer and parser for the whole grammar, with an arena-allocated SoA syntax tree
+- [x] `lane parse` tree dump; `lane check --expect` diagnostic tests (`tests/`)
 - Name resolution and module interfaces (hashed `pub` signatures)
 - Type checking: widths, conversions, `bits`, uniformity inference
 - Structured diagnostics (`--json`) and `lane check`
