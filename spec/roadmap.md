@@ -1,0 +1,45 @@
+# Roadmap
+
+Milestones are ordered so that each one produces something that runs.
+
+## M0: Design (now)
+- [x] Repository and layout
+- [x] Spec draft 0
+- [x] SKILL.md
+- [x] Example programs: the code we want to write
+- [x] C bootstrap skeleton that builds with `build.bat`
+
+## M1: Front end
+- Lexer and parser for the whole grammar, with an arena-allocated SoA syntax tree
+- Name resolution and module interfaces (hashed `pub` signatures)
+- Type checking: widths, conversions, `bits`, uniformity inference
+- Structured diagnostics (`--json`) and `lane check`
+- Target: a 1M lines/sec front end on one core, with files parsed in parallel
+
+## M2: IR and interpreter
+- SSA IR with native masks and lanes
+- Interpreter used for `comptime`, `test` blocks and `project.lane`
+- `lane explain`, first version: uniformity and access patterns
+
+## M3: SPIR-V backend + C runtime
+- Generates SPIR-V directly (structured control flow, no regalloc); `spirv-val` in tests
+- Reflection JSON and generated C headers
+- `runtime/gpu`: Vulkan 1.3, bindless, a few large memory blocks, static frame graph, timeline semaphores
+- `tools/vkgen`: bindings generated from vk.xml
+- **Milestone demo:** a C host dispatching Lane kernels on the GPU
+
+## M4: x86-64 backend
+- Instruction selection: AVX2 first, then SSE4.2 and AVX-512/AVX10
+- Linear-scan register allocation, COFF `.obj` output, linked with `lld-link`
+- Multiple ISAs per binary with CPUID patching at load
+- CPU `dispatch` thread pool; emulation of `group_shared` and barriers
+- **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
+
+## M5: Tooling
+- `lane serve` daemon: build cache, LSP, hot reload
+- FastIDE integration
+- CodeView/PDB debug info; `NonSemantic.Shader.DebugInfo.100` for RenderDoc
+
+## Later
+- The graphics runtime ported into Lane
+- Other CPU targets (AArch64 NEON/SVE) and operating systems

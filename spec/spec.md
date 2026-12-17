@@ -1,0 +1,469 @@
+# Lane Language Specification (draft 0)
+
+This is a working draft. Sections marked **Open** are undecided. The aim is to keep the whole spec small enough to read in one sitting.
+
+---
+
+## 1. Design rules
+
+These rules decide every question the spec does not answer directly.
+
+1. **Cost is visible in the source.** Gathers, scatters, allocation, real branches and cross-lane traffic each have their own spelling. Nothing expensive happens implicitly.
+2. **No undefined behaviour.** Every operation has a defined result on every target. The optimizer never reasons from "this can't happen".
+3. **No hidden control flow.** No exceptions, destructors, implicit calls or lazy initialization.
+4. **Inference is local; boundaries are explicit.** Locals may be inferred. Function signatures, struct fields and module exports are always written out.
+5. **One way to do each thing.** No overloading, no implicit conversion chains, and a canonical formatter.
+6. **Compile time stays linear.** No preprocessor and no textual inclusion. Each generic instantiation is built once per program.
+
+---
+
+## 2. Lexical structure
+
+- Source files are UTF-8 and use the `.lane` extension. Identifiers are ASCII: `[A-Za-z_][A-Za-z0-9_]*`.
+- Comments: `// line` and `/* block */` (blocks do not nest). `///` is a doc comment.
+- Integer literals: `123`, `0x7F`, `0b1010`, `0o17`, with `_` allowed as a separator (`1_000_000`). A literal has no fixed type: it takes the type it is used as, and the compiler checks it fits.
+- Float literals: `1.0`, `1e-3`, `0x1.8p3`. A float literal must contain `.`, `e` or `p`.
+- Statements end with `;`. Braces are required on every `if`, `else`, `for`, `while` and `switch` body.
+
+**Keywords**
+
+```
+fn spmd kernel struct packed enum resources const let var
+if else for while foreach in switch case default break continue return defer
+uniform varying comptime import pub extern group_shared true false type
+```
+
+The grammar is LL(1) and context-free. A declaration never needs name lookup to parse; C's `a * b;` ambiguity does not exist.
+
+---
+
+## 3. Types
+
+### 3.1 Scalars
+
+| Type | Meaning |
+|---|---|
+| `u1` … `u64` | unsigned integer of exactly N bits |
+| `i2` … `i64` | two's-complement signed integer of exactly N bits |
+| `bool` | true / false (stored as `u8` in memory, `u1` in a `packed struct`) |
+| `f16`, `bf16`, `f32`, `f64` | IEEE-754 binary16, bfloat16, binary32, binary64 |
+
+Integers whose width is not a power of two are value types. In memory they occupy the next power-of-two size (`u5` occupies one byte), except inside a `packed struct`, where they are bit-exact.
+
+### 3.2 Vectors and matrices
+
+- `f32x4`, `u8x16`, `i32x3` and so on: element type `x` count, with a count of 2–16. These are *small vectors*, one value holding several elements, as in shader languages. They are unrelated to SIMD lanes: a `varying f32x4` is `lane_count` separate 4-vectors.
+- `f32x4x4`: a 4×4 matrix, column-major, with `m[c]` giving column `c`. Matrix sizes run from 2×2 to 4×4.
+- Operators work element-wise on vectors. `*` between matrices, and between a matrix and a vector, is the linear-algebra product.
+- Swizzles: `.xyzw` and `.rgba`, for example `v.zyx` or `c.rgb`.
+
+### 3.3 Aggregates and references
+
+```
+[N]T            fixed array; N is a compile-time constant
+[]T             slice: pointer + u64 length, read-write
+[]const T       read-only slice
+*T              pointer, read-write
+*const T        read-only pointer
+struct S { … }  structure, C layout (natural alignment, fields in order)
+```
+
+Pointer arithmetic is not allowed; index a slice instead. A slice can be made from a pointer and a length: `slice(p, n)`.
+
+### 3.4 Uniformity
+
+Every value in SPMD code is either **uniform** (one value shared by the whole gang) or **varying** (one value per lane).
+
+```
+uniform u32     // one value for the gang
+varying f32     // lane_count values
+```
+
+- In `fn` (scalar) code there are no lanes, every value is uniform, and the qualifier is never written.
+- In `spmd fn` and `kernel` code:
+  - parameters and return types **must** state `uniform` or `varying`;
+  - a local's uniformity is **inferred**: it is uniform only if every value it depends on is uniform and it is never assigned under varying control flow;
+  - a local may state its uniformity, and the compiler reports an error if the inferred uniformity is different.
+- A uniform value converts to varying automatically (broadcast). Varying to uniform must be explicit: `broadcast_first(v)`, `extract(v, lane)`, or a reduction such as `reduce_add(v)`.
+- A struct with any varying field is varying as a whole. A `varying Particle` is held in registers in SoA form.
+
+`lane_count` is a compile-time `uniform u32` that is constant per target. Code must work for any power of two from 4 to 64.
+
+---
+
+## 4. Declarations
+
+```
+const MAX_LIGHTS: u32 = 256;        // compile-time constant
+let x: f32 = 1.0;                   // immutable local
+var acc: u32 = 0;                   // mutable local
+let y = x * 2.0;                    // type inferred from the initializer
+```
+
+- Locals must be initialized. `var buf: [64]u8 = undefined;` is allowed, but it is the only way to get uninitialized memory and it shows up in `--explain`.
+- Module-level mutable state uses `pub var` or `var`, must be initialized at compile time, and is uniform.
+
+### 4.1 Functions
+
+```
+fn add(a: u32, b: u32) -> u32 { return a + b; }
+
+spmd fn shade(n: varying f32x3, l: uniform f32x3) -> varying f32 {
+    return max(dot(n, l), 0.0);
+}
+```
+
+- `fn` runs once, with no lanes. It is the host and scalar code.
+- `spmd fn` runs across a gang. It can be called from `spmd fn` or `kernel` code, or from `fn` code through `dispatch`.
+- `fn` can be called from SPMD code only with uniform arguments, and it runs once for the gang. To call a helper per lane, declare it `spmd fn`.
+- Passing a uniform argument to a `varying` parameter broadcasts it.
+- There is no overloading and no default argument value. Recursion is a compile error in `spmd fn` and `kernel`, which keeps stack size statically known. In `fn` it is allowed.
+- Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32)`, destructured with `let (q, r) = divmod(a, b);`.
+
+### 4.2 Kernels
+
+A kernel is an entry point that is dispatched over a grid. Each grid point is one lane. The same kernel compiles for the CPU and for SPIR-V.
+
+```
+kernel blur(res: BlurRes, radius: u32) grid(2) group(8, 8) {
+    let p = global_id.xy;           // varying u32x2
+    ...
+}
+```
+
+- Kernel parameters are always uniform; they come from the dispatch.
+- `grid(n)` sets the dimensionality (1–3). `group(...)` sets the workgroup size.
+- Built-ins: `global_id`, `group_id`, `local_id` (varying `u32xN`), `lane_id` (varying u32), `lane_count`, `group_count`.
+- On the CPU, a dispatch splits the grid across a thread pool. Each worker runs `lane_count` consecutive grid points per gang. Workgroup barriers and `group_shared` memory are emulated per group.
+- On a GPU, `lane_count` is fixed for each pipeline through a required subgroup size (Vulkan 1.3 `subgroupSizeControl`).
+
+### 4.3 Structs, packed structs, enums
+
+```
+struct Particle {
+    pos: f32x3,
+    vel: f32x3,
+    flags: Flags,
+}
+
+packed struct Flags : u8 {          // fields from the least-significant bit up
+    alive: u1,
+    kind:  u3,
+    team:  u4,                      // widths must add up to exactly 8
+}
+
+enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
+```
+
+- `struct` layout is C layout. It is identical on the CPU and in SPIR-V (scalar block layout), so one definition serves both.
+- The field widths of a `packed struct` must add up to exactly the width of its backing type. Unused bits are named `_`: `_: u3`.
+- A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
+- An enum has an explicit backing type, and every listed value must fit in it.
+
+### 4.4 Imports and modules
+
+- A **module is a directory**. Every `.lane` file in it shares one namespace. File order does not matter.
+- `import std.math;` makes the module available as `math`. `import std.math as m;` renames it. Imports form a DAG; a cycle is an error.
+- `pub` exports a declaration. Everything else is private to the module.
+- There are no headers. The compiler extracts each module's interface (its `pub` signatures and types) and hashes it. A dependent module is only re-checked when that hash changes.
+
+---
+
+## 5. Expressions and operators
+
+### 5.1 Arithmetic
+
+| Operator | Integers | Floats |
+|---|---|---|
+| `+ - *` | wrap modulo 2^N | IEEE |
+| `+\| -\| *\|` | saturate | not allowed |
+| `/ %` | truncating; dividing by 0 gives 0, and `x % 0` gives `x` | IEEE |
+| `<< >>` | shifting by ≥ the width gives 0 (`>>` on a signed value fills with the sign) | not allowed |
+| `& \| ^ ~` | bitwise | not allowed |
+
+- Both operands of a binary operator must have the same type after implicit widening (§5.3).
+- Floats: no reassociation and no automatic contraction into FMA. Write `fma(a, b, c)` explicitly. `fast { … }` blocks allow reassociation, contraction and reciprocal approximations inside the block only.
+- Denormals are flushed to zero for `f32` and `f16` on every target (the MXCSR FTZ/DAZ bits on CPU, `DenormFlushToZero` in SPIR-V). This avoids a well-known cliff where CPU work slows down dramatically. `f64` keeps denormals.
+- Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask.
+
+### 5.2 Bits
+
+```
+let w: u32 = ...;
+let op:  u7  = w.bits[0..7];          // constant bounds: result width is 7
+let b:   u1  = w.bits[31];            // a single bit
+let f:   u5  = w.bits[off +: 5];      // runtime offset, constant width 5
+let imm: u8  = w.bits[20..32];        // ERROR L0201: slice is u12, does not fit in u8
+let imm: u8  = trunc(u8, w.bits[20..32]);  // explicit narrowing is fine
+let hi:  u12 = concat(rd, op);        // u5 and u7 give u12; the first argument is the high bits
+w.bits[7..12] = rd;                   // insert; rd must be exactly u5
+```
+
+- `x.bits[a..b]` (half-open, LSB = 0) needs compile-time `a` and `b`, and gives `u(b-a)`.
+- `x.bits[o +: n]` needs a compile-time `n`. `o` may be a runtime value. Bits beyond the width read as 0.
+- `concat(a, b, …)` gives an unsigned integer whose width is the sum of the arguments' widths, which must be at most 64.
+- Built-ins: `popcount`, `clz`, `ctz`, `bit_reverse`, `byte_swap`, `rotl`, `rotr`. `ballot(mask)` gives a `uniform u64` with one bit per lane.
+- On SPIR-V these lower to `OpBitFieldUExtract`/`OpBitFieldInsert`. On x86 they lower to shift and mask, or to BMI where the target table marks it as fast.
+
+### 5.3 Conversions
+
+| From → To | How |
+|---|---|
+| uN → uM, M ≥ N | implicit |
+| iN → iM, M ≥ N | implicit |
+| uN → iM, M > N | implicit |
+| integer → narrower integer | `trunc(T, x)` (drops high bits) or `sat(T, x)` (clamps) |
+| signed ↔ unsigned, same width | `bitcast(T, x)` |
+| integer ↔ float | `T(x)`: rounds to nearest, ties to even; a float→int conversion saturates and NaN gives 0 |
+| float → narrower float | `T(x)`: rounds to nearest, ties to even |
+| any type → same-width type | `bitcast(T, x)`, checked at compile time |
+| uniform → varying | implicit (broadcast) |
+| bool → integer | `u1(b)`, then widen |
+
+There are no other implicit conversions. Type arguments are passed as ordinary arguments (`trunc(u8, x)`). `<…>` appears only in type position, which keeps the grammar LL(1).
+
+---
+
+## 6. Control flow
+
+### 6.1 Uniform control flow
+
+`if`, `while`, `for`, `switch`, `break`, `continue` and `return` behave as in C when their condition is uniform.
+
+```
+for (i in 0..n) { ... }            // half-open range; i is uniform
+for (i in 0..n step 4) { ... }
+while (cond) { ... }
+switch (op) {                      // no fall-through
+    case Op.add: { ... }
+    case Op.sub, Op.mul: { ... }
+    default: { ... }
+}
+```
+
+A `switch` on an enum must handle every value or have a `default`.
+
+### 6.2 Varying control flow
+
+| Construct | Meaning | Cost |
+|---|---|---|
+| `if (c)` with varying `c` | **always predicated**: both sides run under a mask | the sum of both sides, regardless of data |
+| `if (any(c))`, `if (all(c))`, `if (none(c))` | a real branch on a uniform condition | the side taken |
+| `while (c)` with varying `c` | runs until every lane has finished | the maximum over lanes; the compiler reports it |
+| `break`, `continue`, `return` under a varying condition | turn lanes off | as above |
+| `select(c, a, b)` | lane-wise choice, both sides evaluated | one blend |
+
+Combining the two:
+
+```
+if (any(dist < radius)) {          // skip the work when no lane needs it
+    if (dist < radius) {           // predicated: only the lanes in range write
+        color += shade(p);
+    }
+}
+```
+
+### 6.3 `foreach`
+
+```
+foreach (i in 0..n) { out[i] = a[i] + b[i]; }
+foreach (x in 0..w, y in 0..h) { ... }   // 2D
+```
+
+`foreach` spreads iterations across the gang: lane `k` takes `base + k`. The index is varying. Its pattern is `uniform + lane_id`, so memory accesses through it are contiguous. The tail is masked.
+
+On a GPU, `foreach` inside a kernel is a cooperative loop for the subgroup.
+
+---
+
+## 7. Memory
+
+### 7.1 Access patterns
+
+The compiler tracks the pattern of every index:
+
+| Index | Access | Spelling |
+|---|---|---|
+| uniform | scalar load or store | `a[u]` |
+| `uniform + lane_id` (from `foreach` or `global_id`) | contiguous vector load or store | `a[i]` |
+| any other varying index | gather or scatter | **must** be written `gather(a, idx)` or `scatter(a, idx, v)` |
+
+`a[v]` with an arbitrary varying `v` is error L0301 and suggests `gather`.
+
+Bounds checks are on in debug builds. A failure traps with the lane index and the source location. In release builds, accesses inside `foreach` ranges are unchecked, and other accesses are checked unless `@unchecked` is written.
+
+### 7.2 Aliasing
+
+Slices and pointers passed as parameters to `spmd fn` and `kernel` are assumed **not to alias**. A parameter marked `@alias` opts out. In debug builds, the dispatch code checks that rw ranges passed to a kernel do not overlap.
+
+### 7.3 Allocation
+
+- There is no global allocator. Memory comes from an `Arena` (`std.mem`):
+  ```
+  fn setup(a: *Arena, n: u32) -> []Particle {
+      return alloc(a, Particle, n);
+  }
+  ```
+- A function can only allocate if it receives an arena. A hot function does not take one, so the signature alone proves it never allocates.
+- `defer stmt;` runs `stmt` when the scope exits. It is the only scope-exit mechanism.
+
+### 7.4 Workgroup memory
+
+```
+kernel reduce(...) group(256) {
+    group_shared var tile: [256]f32;
+    tile[local_id.x] = v;
+    group_barrier();
+    ...
+}
+```
+
+- `group_shared` is allowed only in kernels.
+- `group_barrier()` is a workgroup control barrier with acquire-release semantics on workgroup memory.
+- For explicit scopes and semantics, use `barrier(scope, semantics)` and the atomics in §10.
+
+---
+
+## 8. Cross-lane operations
+
+All of these work in `spmd fn` and `kernel` code on every target:
+
+```
+any(b) all(b) none(b) -> uniform bool
+ballot(b) -> uniform u64
+reduce_add / reduce_min / reduce_max / reduce_and / reduce_or (v) -> uniform T
+prefix_add(v) -> varying T            // exclusive prefix sum
+broadcast_first(v) -> uniform T       // value from the first active lane
+extract(v, lane) -> uniform T
+shuffle(v, idx) -> varying T          // idx varying
+rotate(v, n) -> varying T             // n uniform
+active_count() -> uniform u32
+first_active() -> uniform u32
+```
+
+**Deterministic reductions.** The floating-point `reduce_add` and similar operations combine lanes in a fixed tree order by lane index. `std.reduce.sum(slice)` goes further: it reduces in canonical 64-element blocks, so its result is bit-identical on every target, whatever its `lane_count`.
+
+---
+
+## 9. Resources (GPU)
+
+A `resources` block declares the data a kernel uses. The default model is bindless: buffers are device addresses and textures are indices into one global descriptor heap. When dispatched, a `resources` value is passed in push constants.
+
+```
+resources Sim {
+    particles: []Particle,           // rw buffer: device address + length
+    params:    *const SimParams,     // ro buffer
+    albedo:    tex2d<f32x4>,         // sampled image
+    out_img:   rwtex2d<f32x4>,       // storage image
+    smp:       sampler,
+}
+
+kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
+```
+
+- Resource types: `[]T` and `[]const T`, `*T` and `*const T`, `tex1d/tex2d/tex3d/texcube<T>`, `rwtex1d/rwtex2d/rwtex3d<T>`, `sampler`, `accel` (ray query).
+- Every struct reachable from a resource uses scalar block layout, which is identical to the CPU layout.
+- **Classic bindings:** writing `@binding(set, n)` on a field turns that resource into a classic descriptor. This is for interop with existing pipelines.
+- **Outputs:** the compiler emits SPIR-V, a reflection JSON file, and a C header with matching structs and a push-constant layout for C and C++ hosts.
+
+---
+
+## 10. SPIR-V and atomics
+
+### 10.1 Atomics and memory model
+
+```
+atomic_add(p: *u32, v: u32, scope: Scope, order: Order) -> u32
+atomic_cas / atomic_min / atomic_max / atomic_and / atomic_or / atomic_xor / atomic_exchange
+barrier(scope: Scope, order: Order)        // OpControlBarrier
+fence(scope: Scope, order: Order)          // OpMemoryBarrier
+Scope = lane | subgroup | group | device | system
+Order = relaxed | acquire | release | acq_rel
+```
+
+On the CPU, these map onto the x86 memory model: `lock` instructions and fences.
+
+### 10.2 Direct SPIR-V intrinsics
+
+Any SPIR-V instruction can be declared and called with full type checking:
+
+```
+extern spirv fn read_clock(scope: uniform u32) -> uniform u64
+    = OpReadClockKHR [cap: ShaderClockKHR, ext: SPV_KHR_shader_clock];
+
+extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
+    = OpGroupNonUniformRotateKHR(scope: Subgroup) [cap: GroupNonUniformRotateKHR, ext: SPV_KHR_subgroup_rotate];
+```
+
+- The compiler gathers `OpCapability` and `OpExtension` from the intrinsics a module actually uses.
+- On the CPU, calling an `extern spirv` function is a compile error unless the function also has an `@cpu` body.
+
+### 10.3 Control hints
+
+- `@unroll`, `@unroll(n)`, `@dont_unroll`, `@min_iterations(n)` on loops. These map to SPIR-V loop control on the GPU and are honoured on the CPU.
+- `@flatten` / `@dont_flatten` on uniform `if` statements. These map to `OpSelectionMerge` flags.
+
+---
+
+## 11. Compile-time evaluation
+
+- `const` initializers, array lengths, `bits` bounds and `comptime` parameters are evaluated at compile time by the IR interpreter.
+- Generic code takes `comptime` parameters, including types:
+  ```
+  fn max(comptime T: type, a: T, b: T) -> T { return select(a > b, a, b); }
+  ```
+  Each distinct set of arguments is instantiated **once per program** and cached across builds.
+- `static_assert(cond, "message");`
+- Each evaluation has a fuel limit (default 10M IR steps), which makes a runaway evaluation an error, not a hang.
+
+---
+
+## 12. C interop
+
+```
+extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8;
+@export("lane_update") fn update(...) { ... }
+```
+
+- Structs, enums with a backing type, pointers and slices passed as (ptr, len) pairs cross the boundary using the Win64 ABI.
+- C headers are never parsed by the compiler. Bindings are generated offline (`tools/vkgen` reads `vk.xml`; a libclang-based tool covers other headers) and checked into the repository.
+
+---
+
+## 13. Build
+
+- The compiler is the build system. A project is the directory that contains `project.lane`, which is ordinary Lane code evaluated at compile time:
+  ```
+  import std.build;
+  pub const project = build.Project{
+      name = "particles",
+      outputs = [
+          build.exe("particles", "app"),
+          build.spirv("kernels", "sim"),
+      ],
+      cpu_targets = [build.avx2, build.avx512],
+  };
+  ```
+- Custom steps are `fn` code run by the interpreter.
+- The cache is content-addressed. No timestamps and no globbing.
+- `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
+- **Multiple ISAs:** each kernel and `spmd fn` is compiled for every listed CPU target. The best variant is chosen once at load by CPUID, by patching a function table, so no call pays a dispatch cost.
+
+---
+
+## 14. Diagnostics and tooling
+
+- Every diagnostic has a stable code (`L0201`), a primary span, and optional notes and fixes. `--json` emits machine-readable output.
+- `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
+- `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
+- `test "name" { ... }` and `bench "name" { ... }` blocks are built in. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
+
+---
+
+## 15. Open questions
+
+- **Open:** error-handling convention, beyond enum codes and tuple returns.
+- **Open:** methods or uniform call syntax (`p.step(dt)` for `step(p, dt)`). Currently there are free functions only.
+- **Open:** whether `lane_count` can be doubled per target (x16 on AVX2) to hide latency, and how code selects that.
+- **Open:** pointer-to-function values in `fn` code (needed for callbacks into C). They are banned in SPMD code.
+- **Open:** whether `f16` arithmetic on CPUs without AVX-512 FP16 is emulated or a compile error.
