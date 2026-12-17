@@ -68,7 +68,11 @@ Integers whose width is not a power of two are value types. In memory they occup
 struct S { … }  structure, C layout (natural alignment, fields in order)
 ```
 
-Pointer arithmetic is not allowed; index a slice instead. A slice can be made from a pointer and a length: `slice(p, n)`.
+- Pointer arithmetic is not allowed; index a slice instead.
+- A slice can be made from a pointer and a length: `slice(p, n)`. It can also be taken from an array or another slice: `a[lo..hi]`, `a[lo..]`, `a[..]`.
+- `len(s)` gives the length of a slice or array as `u64`.
+- `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
+- `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
 
 ### 3.4 Uniformity
 
@@ -114,7 +118,7 @@ spmd fn shade(n: varying f32x3, l: uniform f32x3) -> varying f32 {
 ```
 
 - `fn` runs once, with no lanes. It is the host and scalar code.
-- `spmd fn` runs across a gang. It can be called from `spmd fn` or `kernel` code, or from `fn` code through `dispatch`.
+- `spmd fn` runs across a gang. It can be called from `spmd fn` or `kernel` code. `fn` code can call it directly if every one of its parameters is `uniform`; it then runs on one gang on the calling thread. To spread work across cores, use `cpu.dispatch` with a kernel.
 - `fn` can be called from SPMD code only with uniform arguments, and it runs once for the gang. To call a helper per lane, declare it `spmd fn`.
 - Passing a uniform argument to a `varying` parameter broadcasts it.
 - There is no overloading and no default argument value. Recursion is a compile error in `spmd fn` and `kernel`, which keeps stack size statically known. In `fn` it is allowed.
@@ -133,7 +137,7 @@ kernel blur(res: BlurRes, radius: u32) grid(2) group(8, 8) {
 
 - Kernel parameters are always uniform; they come from the dispatch.
 - `grid(n)` sets the dimensionality (1–3). `group(...)` sets the workgroup size.
-- Built-ins: `global_id`, `group_id`, `local_id` (varying `u32xN`), `lane_id` (varying u32), `lane_count`, `group_count`.
+- Built-ins: `global_id`, `local_id` (varying `u32xN`); `group_id`, `group_count` (uniform `u32xN`); `lane_id` (varying u32); `subgroup_id` (uniform u32: which gang within the workgroup); `lane_count`.
 - On the CPU, a dispatch splits the grid across a thread pool. Each worker runs `lane_count` consecutive grid points per gang. Workgroup barriers and `group_shared` memory are emulated per group.
 - On a GPU, `lane_count` is fixed for each pipeline through a required subgroup size (Vulkan 1.3 `subgroupSizeControl`).
 
@@ -184,7 +188,8 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - Both operands of a binary operator must have the same type after implicit widening (§5.3).
 - Floats: no reassociation and no automatic contraction into FMA. Write `fma(a, b, c)` explicitly. `fast { … }` blocks allow reassociation, contraction and reciprocal approximations inside the block only.
 - Denormals are flushed to zero for `f32` and `f16` on every target (the MXCSR FTZ/DAZ bits on CPU, `DenormFlushToZero` in SPIR-V). This avoids a well-known cliff where CPU work slows down dramatically. `f64` keeps denormals.
-- Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask.
+- Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask. Comparing small vectors gives a vector of `bool` (`boolx3`), and `select` accepts one element-wise.
+- `&&` and `||` short-circuit when the left operand is uniform. When it is varying, both sides are evaluated (masked): a branch per lane would cost the same anyway.
 
 ### 5.2 Bits
 
@@ -216,11 +221,12 @@ w.bits[7..12] = rd;                   // insert; rd must be exactly u5
 | signed ↔ unsigned, same width | `bitcast(T, x)` |
 | integer ↔ float | `T(x)`: rounds to nearest, ties to even; a float→int conversion saturates and NaN gives 0 |
 | float → narrower float | `T(x)`: rounds to nearest, ties to even |
-| any type → same-width type | `bitcast(T, x)`, checked at compile time |
+| any type → same-width type | `bitcast(T, x)`, checked at compile time; this also covers enum ↔ its backing type and packed struct ↔ its backing type |
 | uniform → varying | implicit (broadcast) |
 | bool → integer | `u1(b)`, then widen |
+| literal → a specific type | `T(lit)`, for example `u1(0)`; it is checked to fit |
 
-There are no other implicit conversions. Type arguments are passed as ordinary arguments (`trunc(u8, x)`). `<…>` appears only in type position, which keeps the grammar LL(1).
+`T(x)` also accepts any conversion that is implicit, which is useful for stating a type. There are no other implicit conversions. Type arguments are passed as ordinary arguments (`trunc(u8, x)`). `<…>` appears only in type position, which keeps the grammar LL(1).
 
 ---
 
@@ -272,6 +278,8 @@ foreach (x in 0..w, y in 0..h) { ... }   // 2D
 
 `foreach` spreads iterations across the gang: lane `k` takes `base + k`. The index is varying. Its pattern is `uniform + lane_id`, so memory accesses through it are contiguous. The tail is masked.
 
+The loop itself is uniform control flow: every lane runs the same number of iterations, and only the last one is masked. Uniform variables can therefore be updated inside a `foreach` body. The update runs once per gang-iteration; inactive tail lanes count as `false` in `ballot`, `any` and `active_count`.
+
 On a GPU, `foreach` inside a kernel is a cooperative loop for the subgroup.
 
 ---
@@ -300,8 +308,8 @@ Slices and pointers passed as parameters to `spmd fn` and `kernel` are assumed *
 
 - There is no global allocator. Memory comes from an `Arena` (`std.mem`):
   ```
-  fn setup(a: *Arena, n: u32) -> []Particle {
-      return alloc(a, Particle, n);
+  fn setup(a: *mem.Arena, n: u32) -> []Particle {
+      return mem.alloc(a, Particle, n);
   }
   ```
 - A function can only allocate if it receives an arena. A hot function does not take one, so the signature alone proves it never allocates.
@@ -456,7 +464,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - Every diagnostic has a stable code (`L0201`), a primary span, and optional notes and fixes. `--json` emits machine-readable output.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
 - `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
-- `test "name" { ... }` and `bench "name" { ... }` blocks are built in. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
+- `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
 
 ---
 

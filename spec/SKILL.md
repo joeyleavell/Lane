@@ -1,0 +1,159 @@
+---
+name: lane
+description: Writing, reading and fixing Lane code (.lane files): an SPMD language for CPU SIMD and Vulkan SPIR-V with uniform/varying types, exact-width integers, bit slicing and bindless GPU resources. Use whenever a task touches .lane files or the Lane compiler's output.
+---
+
+# Writing Lane
+
+Lane runs one program across many **lanes** at once: SIMD lanes on a CPU, a subgroup on a GPU. Every value is **uniform** (one value for the whole gang) or **varying** (one per lane). The full spec is `spec/spec.md`; this page covers what you need 95% of the time.
+
+## Syntax at a glance
+
+```lane
+import std.math;
+
+const N: u32 = 1024;                       // compile-time constant
+
+struct Particle { pos: f32x3, vel: f32x3 } // C layout, same on CPU and GPU
+
+fn host_only(a: u32, b: u32) -> u32 {      // scalar: no lanes, no qualifiers
+    var s: u32 = 0;
+    for (i in a..b) { s += i; }            // half-open range
+    return s;
+}
+
+spmd fn lerp(a: varying f32, b: varying f32, t: uniform f32) -> varying f32 {
+    return a + (b - a) * t;                // params MUST say uniform/varying
+}
+
+kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
+    let i = global_id.x;                   // varying, contiguous
+    if (i < len(ps)) {                     // varying if = predicated
+        var p = ps[i];
+        p.pos += p.vel * dt;
+        ps[i] = p;
+    }
+}
+```
+
+- C-like: `;` ends statements, braces are required, and conditions go in `( )`.
+- `let` is immutable and `var` is mutable. Types come after names (`x: u32`), and arrays and pointers are prefix (`[4]u32`, `[]f32`, `*const T`).
+- Functions are free functions only: no methods, no overloading, no default arguments.
+
+## Function kinds
+
+| Kind | Runs | Rules |
+|---|---|---|
+| `fn` | once | all values uniform; can call `fn`; no `varying` |
+| `spmd fn` | across a gang | **every param and the return must say `uniform` or `varying`**; locals are inferred |
+| `kernel` | dispatched over a grid, one lane per grid point | params are uniform; use `global_id`, `local_id`, `lane_id` |
+
+- To call a per-lane helper from a kernel, declare it `spmd fn`.
+- `fn` code can call an `spmd fn` directly when all of its parameters are `uniform`; it runs on one gang.
+- `foreach` loops are uniform control flow, so uniform counters can be updated inside one.
+- `&&` and `||` on varying values evaluate both sides.
+- A `fn` called from SPMD code must get uniform arguments.
+- No recursion in `spmd fn` or `kernel`.
+
+## Types
+
+- Integers: `u1`…`u64` and `i2`…`i64`, of any width. Also `bool`, `f16`, `bf16`, `f32`, `f64`.
+- Small vectors: `f32x3`, `u8x4`. Matrices: `f32x4x4` (column-major). Swizzles: `.xyz`, `.rgb`.
+- Uniform converts to varying implicitly. Varying to uniform must be explicit: `reduce_add`, `broadcast_first`, `extract`.
+
+## Conversions: the most common source of errors
+
+| Want | Write |
+|---|---|
+| widen (u8 → u32) | implicit |
+| narrow, keeping the low bits | `trunc(u8, x)` |
+| narrow with clamping | `sat(u8, x)` |
+| int ↔ float | `f32(x)`, `i32(f)` (saturating) |
+| reinterpret the bits | `bitcast(f32, u)` |
+| enum or packed struct ↔ its backing integer | `bitcast(Op, x)`, `bitcast(u32, flags)` |
+| typed literal | `u1(0)`, `u8(255)` |
+| bool → int | `u32(u1(b))` |
+
+Type arguments are ordinary arguments, so write `trunc(u8, x)`, never `trunc<u8>(x)`.
+
+## Bits
+
+```lane
+let op:  u7  = w.bits[0..7];       // constant half-open range, LSB = 0, width 7
+let f:   u5  = w.bits[off +: 5];   // runtime offset, constant width
+let x:   u12 = concat(hi5, lo7);   // the first argument is the high bits
+w.bits[7..12] = rd;                // rd must be exactly u5
+
+packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8
+enum Op : u3 { add, sub, mul }
+```
+
+## Branches and loops in SPMD code
+
+| You want | Write |
+|---|---|
+| per-lane conditional work | `if (c) { … }`: predicated, both sides always cost |
+| skip work when no lane needs it | `if (any(c)) { … }` |
+| choose a value per lane | `select(c, a, b)` |
+| a loop where lanes split the iterations | `foreach (i in 0..n) { … }` |
+| a loop that every lane runs the same way | `for (i in 0..n) { … }` with a uniform `n` |
+
+The idiom for this style of code: compute both sides with `select`, and wrap expensive optional work in `if (any(...))`.
+
+## Memory access
+
+- `a[i]` where `i` comes from `foreach` or `global_id` (or is that plus a uniform) is a contiguous load. Use it.
+- `a[u]` with a uniform `u` is a scalar load.
+- **Any other varying index is a compile error.** Write `gather(a, idx)` or `scatter(a, idx, v)`.
+- There is no global allocator. Allocate up front from an arena: `mem.alloc(arena, T, n)`. Hot functions don't take an arena.
+- `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices, and `&x` takes an address.
+- `defer stmt;` handles cleanup. There are no destructors and no exceptions.
+
+## Cross-lane operations
+
+`any` `all` `none` `ballot` `reduce_add/min/max/and/or` `prefix_add` `broadcast_first` `extract` `shuffle` `rotate` `active_count` `first_active`. They work on both CPU and GPU, and `lane_count` is a compile-time constant. **Never assume a particular `lane_count`.**
+
+## GPU resources
+
+```lane
+resources Sim {
+    particles: []Particle,          // rw buffer
+    params:    *const SimParams,    // ro buffer
+    albedo:    tex2d<f32x4>,
+    smp:       sampler,
+}
+kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
+```
+
+- Resources are bindless by default.
+- Workgroup memory is `group_shared var tile: [256]f32;` together with `group_barrier();`.
+- Raw SPIR-V: `extern spirv fn name(...) -> T = OpXxx [cap: …, ext: …];`
+
+## Arithmetic rules worth remembering
+
+- Integers wrap. `+| -| *|` saturate. Dividing by 0 gives 0. A shift of at least the width gives 0.
+- Floats never use fast-math implicitly. Write `fma()` explicitly, or wrap code in `fast { }`.
+- Every operation is defined; nothing is undefined behaviour.
+
+## Common errors and fixes
+
+| Code | Message (short) | Fix |
+|---|---|---|
+| L0101 | parameter of `spmd fn` needs `uniform` or `varying` | add the qualifier |
+| L0102 | varying value used where uniform is required | reduce it (`reduce_*`, `broadcast_first`) or make the target varying |
+| L0103 | assigning to a uniform under varying control flow | make the variable varying, or test with `if (any(c))` |
+| L0201 | value of type uN does not fit in uM | `trunc(uM, x)` or `sat(uM, x)` |
+| L0202 | `bits` range bounds must be compile-time constants | use `x.bits[off +: width]` |
+| L0203 | packed struct widths add up to N, backing type is M | fix the widths or add a `_: uK` padding field |
+| L0204 | mixed operand types | convert one side explicitly; there are no implicit narrowing or sign changes |
+| L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
+| L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |
+| L0401 | call to an allocating function without an arena | pass an `*Arena`, or allocate in setup |
+
+## Tools
+
+- `lane check`: type-check only. Run it after every edit.
+- `lane fmt`: the canonical formatter. Never hand-format.
+- `lane explain <fn>`: shows per line whether values are uniform or varying, whether access is contiguous or a gather, and the instruction cost. Use it when asked about performance.
+- `lane build`, `lane test`, `lane bench`.
+- `--json` on any command gives machine-readable diagnostics.
