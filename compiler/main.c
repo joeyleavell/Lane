@@ -1,0 +1,11 @@
+// main.c: the Lane bootstrap compiler, built as a single translation unit.
+//
+// Every .c file is included here exactly once, in dependency order. This
+// keeps a full rebuild of the compiler to one compiler invocation (about a
+// second) and needs no build system beyond build.bat.
+
+#include "base.h"
+#include "base.c"
+#include "diag.c"
+#include "lex.c"
+#include "driver.c"

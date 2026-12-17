@@ -1,0 +1,113 @@
+// diag.c: structured diagnostics.
+// Every diagnostic has a stable code (spec section 14). They are collected
+// first and printed at the end, as text or as JSON (--json).
+
+typedef enum DiagSeverity { DIAG_ERROR, DIAG_WARNING, DIAG_NOTE } DiagSeverity;
+
+typedef struct Diag {
+    DiagSeverity severity;
+    u16          code;       // printed as L%04u
+    u32          file;       // index into Diags.files
+    u32          offset;     // byte offset of the primary span
+    u32          length;
+    const char  *message;    // arena-owned
+} Diag;
+
+typedef struct SourceFile {
+    const char *path;
+    Str         text;
+} SourceFile;
+
+typedef struct Diags {
+    Arena      *arena;
+    Diag       *items;
+    u32         count, capacity;
+    SourceFile *files;
+    u32         file_count, file_capacity;
+    u32         error_count;
+} Diags;
+
+static u32 diags_add_file(Diags *d, const char *path, Str text) {
+    if (d->file_count == d->file_capacity) {
+        u32 cap = d->file_capacity ? d->file_capacity * 2 : 64;
+        SourceFile *n = arena_array(d->arena, SourceFile, cap);
+        if (d->file_count) memcpy(n, d->files, sizeof(SourceFile) * d->file_count);
+        d->files = n;
+        d->file_capacity = cap;
+    }
+    d->files[d->file_count] = (SourceFile){ path, text };
+    return d->file_count++;
+}
+
+static void diag_emit(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset, u32 length,
+                      const char *fmt, ...) {
+    if (d->count == d->capacity) {
+        u32 cap = d->capacity ? d->capacity * 2 : 64;
+        Diag *n = arena_array(d->arena, Diag, cap);
+        if (d->count) memcpy(n, d->items, sizeof(Diag) * d->count);
+        d->items = n;
+        d->capacity = cap;
+    }
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, args);
+    va_end(args);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+    char *msg = arena_array(d->arena, char, n + 1);
+    memcpy(msg, buf, (size_t)n);
+
+    d->items[d->count++] = (Diag){ sev, code, file, offset, length, msg };
+    if (sev == DIAG_ERROR) d->error_count++;
+}
+
+// Line and column are computed only when printing, so the lexer never tracks them.
+static void offset_to_line_col(Str text, u32 offset, u32 *line, u32 *col) {
+    u32 l = 1, c = 1;
+    for (u32 i = 0; i < offset && i < (u32)text.len; i++) {
+        if (text.ptr[i] == '\n') { l++; c = 1; } else { c++; }
+    }
+    *line = l;
+    *col = c;
+}
+
+static const char *severity_name(DiagSeverity s) {
+    return s == DIAG_ERROR ? "error" : s == DIAG_WARNING ? "warning" : "note";
+}
+
+static void json_write_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\') { fputc('\\', f); fputc(ch, f); }
+        else if (ch == '\n') fputs("\\n", f);
+        else if (ch < 0x20) fprintf(f, "\\u%04x", ch);
+        else fputc(ch, f);
+    }
+    fputc('"', f);
+}
+
+static void diags_print(Diags *d, bool json) {
+    FILE *f = json ? stdout : stderr;
+    if (json) fputs("[", f);
+    for (u32 i = 0; i < d->count; i++) {
+        Diag *g = &d->items[i];
+        SourceFile *src = &d->files[g->file];
+        u32 line, col;
+        offset_to_line_col(src->text, g->offset, &line, &col);
+        if (json) {
+            fprintf(f, "%s\n  {\"severity\":\"%s\",\"code\":\"L%04u\",\"file\":",
+                    i ? "," : "", severity_name(g->severity), g->code);
+            json_write_string(f, src->path);
+            fprintf(f, ",\"line\":%u,\"col\":%u,\"offset\":%u,\"length\":%u,\"message\":",
+                    line, col, g->offset, g->length);
+            json_write_string(f, g->message);
+            fputs("}", f);
+        } else {
+            fprintf(f, "%s:%u:%u: %s L%04u: %s\n", src->path, line, col,
+                    severity_name(g->severity), g->code, g->message);
+        }
+    }
+    if (json) fputs("\n]\n", f);
+}
