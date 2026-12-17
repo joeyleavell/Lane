@@ -1,0 +1,4 @@
+// expect: L0012
+fn f() {
+    let x = ;
+}

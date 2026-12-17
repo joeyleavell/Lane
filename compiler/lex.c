@@ -210,10 +210,10 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
             if (bad) {
                 diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_NUMBER, file, start, i - start,
                           "malformed number literal '%.*s'", (int)(i - start), src + start);
-                PUSH(TOK_ERROR, start);
-            } else {
-                PUSH(is_float ? TOK_FLOAT : TOK_INT, start);
             }
+            // Pushed as a literal even when malformed, so the parser does not
+            // report a second error for the same token.
+            PUSH(is_float ? TOK_FLOAT : TOK_INT, start);
             continue;
         }
 
@@ -241,10 +241,8 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
             if (!closed) {
                 diag_emit(diags, DIAG_ERROR, DIAG_LEX_UNTERMINATED_STRING, file, start, i - start,
                           "string literal is not terminated before the end of the line");
-                PUSH(TOK_ERROR, start);
-            } else {
-                PUSH(TOK_STRING, start);
             }
+            PUSH(TOK_STRING, start);
             continue;
         }
 
@@ -269,8 +267,7 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
             diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_CHAR, file, start, 1,
                       "unexpected character '%c'", c);
         }
-        i++;
-        PUSH(TOK_ERROR, start);
+        i++;   // dropped: the parser never sees it
     }
 
     out->kind[out->count] = TOK_EOF;

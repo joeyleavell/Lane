@@ -8,4 +8,6 @@
 #include "base.c"
 #include "diag.c"
 #include "lex.c"
+#include "ast.c"
+#include "parse.c"
 #include "driver.c"

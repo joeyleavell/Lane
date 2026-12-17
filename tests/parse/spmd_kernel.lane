@@ -1,0 +1,2 @@
+// expect: L0017
+spmd kernel k() grid(1) group(64) {}

@@ -1,0 +1,5 @@
+// Braces are required on every if/else/loop body.
+// expect: L0010
+fn f(x: bool) {
+    if (x) return;
+}

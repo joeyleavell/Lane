@@ -1,0 +1,3 @@
+// expect: L0010
+enum Op : u2 { add sub, mul }
+fn ok() {}

@@ -39,8 +39,8 @@ static u32 diags_add_file(Diags *d, const char *path, Str text) {
     return d->file_count++;
 }
 
-static void diag_emit(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset, u32 length,
-                      const char *fmt, ...) {
+static void diag_emitv(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset, u32 length,
+                       const char *fmt, va_list args) {
     if (d->count == d->capacity) {
         u32 cap = d->capacity ? d->capacity * 2 : 64;
         Diag *n = arena_array(d->arena, Diag, cap);
@@ -49,10 +49,7 @@ static void diag_emit(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset
         d->capacity = cap;
     }
     char buf[512];
-    va_list args;
-    va_start(args, fmt);
     int n = vsnprintf(buf, sizeof buf, fmt, args);
-    va_end(args);
     if (n < 0) n = 0;
     if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
     char *msg = arena_array(d->arena, char, n + 1);
@@ -60,6 +57,14 @@ static void diag_emit(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset
 
     d->items[d->count++] = (Diag){ sev, code, file, offset, length, msg };
     if (sev == DIAG_ERROR) d->error_count++;
+}
+
+static void diag_emit(Diags *d, DiagSeverity sev, u16 code, u32 file, u32 offset, u32 length,
+                      const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    diag_emitv(d, sev, code, file, offset, length, fmt, args);
+    va_end(args);
 }
 
 // Line and column are computed only when printing, so the lexer never tracks them.

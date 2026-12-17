@@ -1,0 +1,7 @@
+// A missing ';' is reported once, at the end of the line where it belongs,
+// and the next statement still parses.
+// expect: L0010
+fn f() {
+    let x = 1
+    let y = 2;
+}

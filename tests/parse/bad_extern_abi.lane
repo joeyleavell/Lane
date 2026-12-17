@@ -1,0 +1,2 @@
+// expect: L0016
+extern "Rust" fn f();

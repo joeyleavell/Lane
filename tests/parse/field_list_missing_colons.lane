@@ -1,0 +1,9 @@
+// The same mistake on every field of one struct is reported once.
+// The next declaration still parses and reports its own error.
+// expect: L0010 L0012
+struct P {
+    x u32,
+    y u32,
+    z u32,
+}
+fn f() { let a = ; }

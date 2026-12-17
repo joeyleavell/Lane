@@ -1,0 +1,10 @@
+// Errors in separate functions are each reported; nothing cascades.
+// expect: L0012 L0010
+fn a() {
+    let x = 1 + ;
+    let ok = 2;
+}
+fn b() {
+    foo(1, 2;
+}
+fn c() -> u32 { return 3; }

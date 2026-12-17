@@ -1,0 +1,5 @@
+// Struct literals use 'name = value', not 'name: value'.
+// expect: L0010
+fn f() {
+    let p = Point{ x: 1, y: 2 };
+}

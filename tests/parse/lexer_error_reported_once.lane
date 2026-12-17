@@ -1,0 +1,5 @@
+// A malformed literal is a lexer error only; the parser stays quiet.
+// expect: L0004
+fn f() {
+    let x = 0b102;
+}

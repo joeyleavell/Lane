@@ -1,0 +1,3 @@
+// expect: L0010
+fn f() {
+    let x = 1;

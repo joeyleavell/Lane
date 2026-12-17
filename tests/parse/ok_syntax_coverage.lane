@@ -1,0 +1,50 @@
+// Syntax not covered by the examples. Must parse with no diagnostics.
+import std.math as m;
+
+extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8;
+
+extern spirv fn read_clock(scope: uniform u32) -> uniform u64
+    = OpReadClockKHR [cap: ShaderClockKHR, ext: SPV_KHR_shader_clock];
+
+extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
+    = OpGroupNonUniformRotateKHR(scope: Subgroup) [cap: GroupNonUniformRotateKHR, ext: SPV_KHR_subgroup_rotate];
+
+pub var frame_counter: u64 = 0;
+
+enum Op : u3 { add, sub = 3, mul, }
+
+struct Wrapper {
+    inner: Holder<Holder<u32>>,
+    nested: [4][2]f32,
+    p: *const [8]u8,
+}
+
+resources Classic {
+    @binding(0, 1) cam: *const Camera,
+    out: rwtex2d<f32x4>,
+}
+
+fn max(comptime T: type, a: T, b: T) -> T { return select(a > b, a, b); }
+
+fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }
+
+@export("lane_tick") @inline fn tick(@alias dst: []u32, src: []const u32) {
+    let (q, r) = divmod(10, 3);
+    var acc: u32 = 0;
+    @unroll(4) for (i in 0..len(src) step 2) {
+        acc += src[i] ^ q;
+    }
+    switch (acc) {
+        case 0, 1: { acc = 2; }
+        default: { }
+    }
+    fast { acc *= 3; }
+    defer frame_counter += 1;
+    let t: Holder<u8>= h;
+    dst[0] = acc +| r;
+    dst[1..3] = src[..2];
+    while (acc > 0) { acc >>= 1; if (acc == 4) { break; } else { continue; } }
+}
+
+test "named" { expect(true != false); }
+bench "loop" { tick(undefined, undefined); }
