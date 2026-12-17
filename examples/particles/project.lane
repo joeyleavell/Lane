@@ -1,0 +1,14 @@
+// The build manifest is ordinary Lane code, evaluated at compile time.
+// There are no build scripts, no globbing and no second configuration language.
+
+import std.build;
+
+pub const project = build.Project{
+    name = "particles",
+    outputs = [
+        build.exe("particles", "."),         // host program and CPU kernel variants
+        build.spirv("particles-gpu", "."),   // SPIR-V for every kernel, plus reflection data
+    ],
+    cpu_targets = [build.sse4, build.avx2, build.avx512],   // chosen once at load by CPUID
+    gpu_lane_count = 32,                      // the required subgroup size
+};

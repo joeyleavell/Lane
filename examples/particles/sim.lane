@@ -1,0 +1,62 @@
+// Particle simulation: shared structs, bindless resources, packed flags, and
+// one kernel that is dispatched on the GPU or on the CPU.
+
+pub packed struct Flags : u8 {
+    alive: u1,
+    kind:  u3,
+    team:  u4,
+}
+
+pub struct Particle {                 // scalar layout: identical on host and GPU
+    pos:   f32x3,
+    life:  f32,
+    vel:   f32x3,
+    flags: Flags,
+    _pad:  [3]u8,                     // 32 bytes
+}
+
+pub struct SimParams {
+    gravity: f32x3,
+    drag:    f32,
+    bounds:  f32x3,
+    count:   u32,
+    seed:    u32,
+}
+
+// Buffers only, so the CPU path can run the same kernel on host memory.
+pub resources Sim {
+    particles: []Particle,            // rw: device address + length
+    params:    *const SimParams,      // ro
+}
+
+// Cheap per-particle jitter: integer hash, with no table and no texture.
+spmd fn hash3(x: varying u32) -> varying f32x3 {
+    var h = x * 0x9E3779B1;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    h = (h ^ (h >> 13)) * 0xC2B2AE3D;
+    h = h ^ (h >> 16);
+    let b = f32x3(f32(h.bits[0..10]), f32(h.bits[10..20]), f32(h.bits[20..30]));
+    return b / 1023.0 - 0.5;          // each component in [-0.5, 0.5]
+}
+
+pub kernel update(res: Sim, dt: f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i >= res.params.count) { return; }     // varying return turns lanes off
+
+    var p = res.particles[i];                  // contiguous load
+    let alive = p.flags.alive == 1;
+
+    // Branch-free update: compute for every lane and keep the result only where alive.
+    let jitter = hash3(i ^ res.params.seed);
+    let vel = (p.vel + (res.params.gravity + jitter) * dt) * (1.0 - res.params.drag * dt);
+    let pos = p.pos + vel * dt;
+
+    // Bounce off the bounds box (element-wise boolx3 mask).
+    let out = abs(pos) > res.params.bounds;
+    p.vel  = select(alive, select(out, -vel * 0.5, vel), p.vel);
+    p.pos  = select(alive, clamp(pos, -res.params.bounds, res.params.bounds), p.pos);
+    p.life = select(alive, p.life - dt, p.life);
+
+    p.flags.alive = u1(p.life > 0.0);
+    res.particles[i] = p;                      // contiguous store
+}

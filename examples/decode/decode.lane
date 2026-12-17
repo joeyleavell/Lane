@@ -1,0 +1,69 @@
+// Bit packing: decoding 32-bit RISC-V-style instructions, many per gang.
+// Every field width is checked at compile time.
+
+enum Opcode : u7 {
+    op_imm = 0b0010011,
+    op     = 0b0110011,
+    load   = 0b0000011,
+    store  = 0b0100011,
+    branch = 0b1100011,
+}
+
+packed struct RType : u32 {     // fields listed from the LSB up
+    opcode: u7,
+    rd:     u5,
+    funct3: u3,
+    rs1:    u5,
+    rs2:    u5,
+    funct7: u7,                 // 7+5+3+5+5+7 = 32, as the compiler checks
+}
+
+struct Decoded {
+    opcode: u8,
+    rd:     u8,
+    rs1:    u8,
+    rs2:    u8,
+    imm:    i32,
+}
+
+// The I-type immediate is bits [20, 32), sign-extended.
+spmd fn imm_i(w: varying u32) -> varying i32 {
+    let raw: u12 = w.bits[20..32];
+    return bitcast(i12, raw);               // i12 -> i32 widens implicitly (sign-extends)
+}
+
+// The S-type immediate is split: bits [25, 32) are high and [7, 12) are low.
+spmd fn imm_s(w: varying u32) -> varying i32 {
+    let raw: u12 = concat(w.bits[25..32], w.bits[7..12]);   // u7 ++ u5 = u12
+    return bitcast(i12, raw);
+}
+
+// B-type: imm[12|10:5] in [25,32), imm[4:1|11] in [7,12); bit 0 is always 0.
+spmd fn imm_b(w: varying u32) -> varying i32 {
+    let raw: u13 = concat(w.bits[31], w.bits[7], w.bits[25..31], w.bits[8..12], u1(0));
+    return bitcast(i13, raw);
+}
+
+pub kernel decode(words: []const u32, out: []Decoded) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(words)) {
+        let w = words[i];
+        let r = bitcast(RType, w);
+
+        // let bad: u4 = r.rd;            // error L0201: u5 does not fit in u4
+
+        // Compute every immediate, then pick one per lane: no real branches.
+        let op = bitcast(Opcode, r.opcode);   // u7 -> enum Opcode : u7
+        let imm = select(op == Opcode.store,  imm_s(w),
+                  select(op == Opcode.branch, imm_b(w),
+                                              imm_i(w)));
+
+        out[i] = Decoded{
+            opcode = r.opcode,            // u7 -> u8 widens implicitly
+            rd     = r.rd,
+            rs1    = r.rs1,
+            rs2    = r.rs2,
+            imm    = imm,
+        };
+    }
+}

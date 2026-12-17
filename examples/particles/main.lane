@@ -1,0 +1,72 @@
+// Host code: allocate everything once in setup, then run the frame loop.
+// Nothing allocates inside the loop: `frame` does not take an arena.
+
+import std.mem;
+import std.gpu;
+import std.cpu;
+
+const MAX_PARTICLES: u32 = 1 << 20;
+
+struct App {
+    dev:      gpu.Device,
+    frame:    gpu.FrameGraph,
+    gpu_sim:  Sim,                    // device-local particles
+    cpu_sim:  Sim,                    // host particles, for the CPU path
+    params:   *SimParams,             // in host-visible upload memory: CPU and GPU both read it
+    pool:     cpu.Pool,
+    use_gpu:  bool,
+}
+
+fn setup(arena: *mem.Arena) -> App {
+    let dev = gpu.create_device(gpu.DeviceDesc{ validation = true });
+
+    // One large allocation per memory kind; resources are sub-allocated linearly.
+    let heap = gpu.create_heap(dev, gpu.HeapDesc{ device_local = 512 << 20, upload = 64 << 20 });
+
+    let ps     = gpu.alloc_buffer(heap, Particle, MAX_PARTICLES);
+    let params = gpu.alloc_upload(heap, SimParams, 1);
+
+    // The frame graph is built once. Barriers are computed here, not every frame.
+    var fg = gpu.frame_graph(dev, arena);
+    gpu.compute_pass(&fg, "simulate", update, gpu.writes(ps), gpu.reads(params));
+    gpu.present_pass(&fg, "draw");
+
+    return App{
+        dev     = dev,
+        frame   = gpu.bake(fg),
+        gpu_sim = Sim{ particles = ps, params = params },
+        cpu_sim = Sim{ particles = mem.alloc(arena, Particle, MAX_PARTICLES), params = params },
+        params  = params,
+        pool    = cpu.create_pool(arena, cpu.PoolDesc{ threads = 0 }),   // 0: one per core
+        use_gpu = true,
+    };
+}
+
+fn frame(app: *App, dt: f32, frame_index: u32) {
+    app.params.gravity = f32x3(0.0, -9.8, 0.0);
+    app.params.drag    = 0.1;
+    app.params.bounds  = f32x3(50.0, 50.0, 50.0);
+    app.params.count   = MAX_PARTICLES;
+    app.params.seed    = frame_index;
+
+    // In both calls the arguments are type-checked against `kernel update(res: Sim, dt: f32)`.
+    if (app.use_gpu) {
+        gpu.run(&app.frame, "simulate", gpu.groups(MAX_PARTICLES, 64), app.gpu_sim, dt);
+        gpu.submit(&app.frame);
+    } else {
+        cpu.dispatch(&app.pool, update, MAX_PARTICLES, app.cpu_sim, dt);
+    }
+}
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(1 << 30);      // 1 GiB reserved; pages committed on demand
+    defer mem.arena_release(&arena);
+
+    var app = setup(&arena);
+    var n: u32 = 0;
+    while (gpu.poll_events(&app.dev)) {
+        frame(&app, gpu.frame_dt(&app.dev), n);
+        n += 1;
+    }
+    return 0;
+}
