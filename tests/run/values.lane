@@ -1,0 +1,113 @@
+// Structs, arrays, slices, tuples, vectors, matrices, generics, globals.
+
+struct Particle {
+    pos:   f32x3,
+    life:  f32,
+    flags: u8,
+}
+
+var counter: u32 = 40;
+const ORIGIN: f32x3 = f32x3(1.0, 2.0, 3.0);
+const NAME = "lane";
+
+fn bump() -> u32 {
+    counter += 2;
+    return counter;
+}
+
+fn max_of(comptime T: type, xs: []const T) -> T {
+    var best = xs[0];
+    for (i in 1..len(xs)) {
+        if (xs[i] > best) { best = xs[i]; }
+    }
+    return best;
+}
+
+fn swap(a: u32, b: u32) -> (u32, u32) { return (b, a); }
+
+fn fill(xs: []u32, v: u32) {
+    for (i in 0..len(xs)) { xs[i] = v; }
+}
+
+fn age(p: *Particle, dt: f32) {
+    p.life -= dt;
+    p.pos.y += 1.0;
+}
+
+test "structs and pointers" {
+    var p = Particle{ pos = ORIGIN, life = 2.0, flags = 7 };
+    age(&p, 0.5);
+    expect(p.life == 1.5 && p.pos.y == 3.0 && p.pos.x == 1.0 && p.flags == 7);
+    p.pos.xz = f32x2(9.0, 8.0);
+    expect(p.pos.x == 9.0 && p.pos.z == 8.0 && p.pos.y == 3.0);
+    expect(size_of(Particle) == 20);
+}
+
+test "arrays and slices" {
+    var xs: [8]u32 = undefined;
+    fill(xs[..], 3);
+    fill(xs[2..5], 9);
+    expect(xs[1] == 3 && xs[2] == 9 && xs[4] == 9 && xs[5] == 3);
+    let s = xs[2..];
+    expect(len(s) == 6 && s[0] == 9);
+    expect(max_of(u32, xs[..]) == 9);
+    let fs: []const f32 = [0.5, 4.5, -1.0];
+    expect(max_of(f32, fs) == 4.5);
+}
+
+test "tuples" {
+    let (a, b) = swap(1, 2);
+    expect(a == 2 && b == 1);
+}
+
+test "vectors and matrices" {
+    let v = f32x3(1.0, 2.0, 3.0);
+    let w = v * 2.0 + f32x3(1.0);
+    expect(w.x == 3.0 && w.y == 5.0 && w.z == 7.0);
+    expect(dot(v, v) == 14.0);
+    let c = cross(f32x3(1.0, 0.0, 0.0), f32x3(0.0, 1.0, 0.0));
+    expect(c.z == 1.0 && c.x == 0.0);
+    let m = f32x3x3(2.0);                  // 2 on the diagonal
+    let mv = m * v;
+    expect(mv.x == 2.0 && mv.y == 4.0 && mv.z == 6.0);
+    let t = f32x2x2(f32x2(1.0, 2.0), f32x2(3.0, 4.0));   // columns
+    let r = t * f32x2(1.0, 1.0);
+    expect(r.x == 4.0 && r.y == 6.0);
+    let mask = v > f32x3(1.5);
+    expect(!mask.x && mask.y && mask.z);
+    let picked = select(mask, v, f32x3(0.0));
+    expect(picked.x == 0.0 && picked.z == 3.0);
+    expect(length(f32x2(3.0, 4.0)) == 5.0);
+}
+
+test "globals and strings" {
+    expect(bump() == 42);
+    expect(bump() == 44);
+    expect(len(NAME) == 4 && NAME[0] == 108);   // 'l'
+}
+
+test "half precision" {
+    let h = f16(f32(1.0) / f32(3.0));
+    expect(f32(h) == 0.333251953125);
+    let big = f16(f32(70000.0));
+    expect(f32(big) > 65504.0);                  // overflows to infinity
+    let b = bf16(f32(3.14159));
+    expect(f32(b) == 3.140625);
+}
+
+test "defer runs at scope exit" {
+    var log: u32 = 0;
+    {
+        defer log = log * 10 + 1;
+        defer log = log * 10 + 2;
+        log = 5;
+    }
+    expect(log == 521);
+}
+
+test "float denormals flush to zero" {
+    let tiny = bitcast(f32, u32(1));             // the smallest denormal
+    expect(tiny == 0.0);
+    let x = f32(1.0e-30) * f32(1.0e-10);
+    expect(x == 0.0);
+}

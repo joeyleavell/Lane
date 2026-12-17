@@ -1,0 +1,85 @@
+// Bit ranges, packed structs and enums.
+
+enum Op : u3 { add, sub, mul = 5, div }
+
+packed struct Instr : u16 {
+    op:   Op,
+    dst:  u4,
+    src:  u4,
+    imm:  u5,
+}
+
+packed struct Flags : u8 {
+    alive: bool,
+    kind:  u3,
+    team:  u4,
+}
+
+test "bit ranges read" {
+    let w: u32 = 0xABCD1234;
+    expect(w.bits[0..8] == 0x34);
+    expect(w.bits[28..32] == 0xA);
+    expect(w.bits[31] == 1);
+    expect(w.bits[0] == 0);
+    var off: u32 = 4;
+    expect(w.bits[off +: 8] == 0x23);
+    off = 30;
+    expect(w.bits[off +: 4] == 0x2);          // bits past the width read as 0
+}
+
+test "bit ranges write" {
+    var w: u32 = 0;
+    w.bits[4..8] = 0xF;
+    expect(w == 0xF0);
+    w.bits[31] = 1;
+    expect(w == 0x800000F0);
+    let n: u3 = 5;
+    w.bits[0..3] = n;
+    expect(w == 0x800000F5);
+}
+
+test "concat" {
+    let hi: u4 = 0xA;
+    let lo: u4 = 0x5;
+    let x = concat(hi, lo, u1(1));
+    expect(x == 0x14B);
+    let y: u9 = x;
+    expect(y == 331);
+}
+
+test "packed structs" {
+    let i = Instr{ op = Op.mul, dst = 3, src = 9, imm = 31 };
+    let raw = bitcast(u16, i);
+    expect(raw == 5 | (3 << 3) | (9 << 7) | (31 << 11));
+    let back = bitcast(Instr, raw);
+    expect(back.op == Op.mul && back.dst == 3 && back.src == 9 && back.imm == 31);
+    var f = Flags{ alive = true, kind = 6, team = 15 };
+    expect(bitcast(u8, f) == 0xFD);
+    f.alive = false;
+    f.team = 2;
+    expect(bitcast(u8, f) == 0x2C);
+}
+
+test "enums" {
+    expect(bitcast(u3, Op.div) == 6);
+    expect(bitcast(Op, u3(1)) == Op.sub);
+    var r: u32 = 0;
+    switch (bitcast(Op, u3(5))) {
+        case Op.add: { r = 1; }
+        case Op.sub, Op.div: { r = 2; }
+        case Op.mul: { r = 3; }
+    }
+    expect(r == 3);
+}
+
+spmd fn imm_i(w: varying u32) -> varying i32 {
+    let raw: u12 = w.bits[20..32];
+    return bitcast(i12, raw);
+}
+
+spmd fn imm_min(w: uniform u32) -> uniform i32 { return reduce_min(imm_i(w)); }
+
+test "sign extension through spmd code" {
+    expect(imm_min(0xFFF00000) == -1);
+    expect(imm_min(0x7FF00000) == 2047);
+}

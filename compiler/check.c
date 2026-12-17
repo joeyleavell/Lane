@@ -83,6 +83,7 @@ typedef struct Field {
     TypeId type;
     u32    node;
     u32    bit_offset;   // packed structs
+    u64    offset;       // structs: byte offset (scalar block layout)
 } Field;
 
 typedef struct EnumValue {
@@ -131,6 +132,44 @@ typedef struct Symbol {
     u64      size, align;
 } Symbol;
 
+// What the checker learned about one syntax node, kept for lowering to IR.
+// Expressions record their type before and after implicit conversion, and
+// names and calls record what they resolved to.
+typedef struct NodeInfo {
+    TypeId type;       // the expression's own type
+    TypeId final;      // its type after implicit conversion (== type when none)
+    u16    flags;      // VF_* (check_expr.c)
+    u8     varying;
+    u8     pattern;    // PAT_*
+    u8     kind;       // NK_*: what the node resolved to
+    u8     deref;      // field or index went through a pointer
+    u32    ref;        // depends on kind (symbol, field index, builtin id, local kind)
+    u32    ref2;       // depends on kind (declaring node of a local, instance id + 1)
+    i64    cv;         // compile-time value when flags has VF_CONST
+} NodeInfo;
+
+enum {
+    NK_NONE,
+    NK_LOCAL,          // ident naming a local: ref = LK_*, ref2 = declaring node
+    NK_LOCAL_DECL,     // a declaring node (let, var, param, loop variable): type, varying
+    NK_SYMBOL,         // ident or module member naming a symbol: ref = symbol
+    NK_BUILTIN_VALUE,  // lane_id, global_id, ...: ref = BV_*
+    NK_FIELD,          // struct or packed struct field: ref = field index
+    NK_SWIZZLE,
+    NK_BITS,           // x.bits
+    NK_BITS_INDEX,     // x.bits[i]
+    NK_BITS_RANGE,     // x.bits[a..b]
+    NK_BITS_PART,      // x.bits[o +: n]
+    NK_INDEX,          // a[i] on an array, vector, slice or pointer to array
+    NK_SLICE,          // a[lo..hi]
+    NK_CALL_FN,        // ref = symbol, ref2 = instance id + 1 (0: not generic)
+    NK_CALL_BUILTIN,   // ref = builtin id, ref2 = symbol of the std declaration (0: none)
+    NK_CALL_CONVERT,   // T(x...)
+    NK_FIELD_INIT,     // struct literal field: ref = field index
+};
+
+enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID };
+
 typedef struct Unit {
     const char *path;
     Str         text;
@@ -138,6 +177,7 @@ typedef struct Unit {
     Tokens      toks;
     Ast         ast;
     u8         *node_varying;  // uniformity inference results, one byte per node
+    NodeInfo   *info;          // one per node, filled by checking
 } Unit;
 
 enum { MOD_NEW, MOD_COLLECTING, MOD_READY };
@@ -149,6 +189,7 @@ typedef struct Module {
     u32    unit_count;
     u8     state;
     bool   broken;             // has syntax errors: not collected or checked
+    bool   root;               // named on the command line (not only imported)
     u32   *table;              // symbol name hash table: symbol index + 1
     u32    table_cap;
     u32   *syms;               // every symbol, in declaration order
@@ -224,6 +265,7 @@ typedef struct Checker {
     u32       local_count, local_cap;
 
     char      std_root[1024];
+    struct IrModule *ir;       // when set, function bodies are lowered to IR as they are checked
 
     // Current context.
     u32       mod, unit;
@@ -247,6 +289,12 @@ typedef struct Checker {
 static Module *cur_module(Checker *c) { return c->modules[c->mod]; }
 static Unit *cur_unit(Checker *c) { return &c->modules[c->mod]->units[c->unit]; }
 static Ast *cur_ast(Checker *c) { return &cur_unit(c)->ast; }
+
+static NodeInfo *ninfo(Checker *c, u32 n) {
+    Unit *u = cur_unit(c);
+    if (!u->info) u->info = arena_array(c->arena, NodeInfo, u->ast.count + 1);
+    return &u->info[n];
+}
 
 static Str tok_str(Unit *u, u32 tok) {
     return (Str){ u->text.ptr + u->toks.offset[tok], u->toks.length[tok] };
@@ -375,6 +423,14 @@ static u32 push_local(Checker *c, Local l, u32 node) {
     }
     GROW(c, c->locals, c->local_count, c->local_cap);
     c->locals[c->local_count] = l;
+    if (node) {
+        NodeInfo *ni = ninfo(c, node);
+        ni->kind = NK_LOCAL_DECL;
+        ni->type = ni->final = l.type;
+        ni->varying = l.varying;
+        ni->pattern = l.pattern;
+        ni->ref = l.kind;
+    }
     return c->local_count++;
 }
 
@@ -731,6 +787,7 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
                 u64 fs, fa;
                 type_layout(c, s->fields[i].type, &fs, &fa);
                 sz = (sz + fa - 1) & ~(fa - 1);
+                s->fields[i].offset = sz;
                 sz += fs;
                 if (fa > al) al = fa;
             }
@@ -744,6 +801,25 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
         *size = 0; *align = 1;
         return;
     }
+}
+
+static u64 type_size(Checker *c, TypeId id) {
+    u64 s, a;
+    type_layout(c, id, &s, &a);
+    return s;
+}
+
+// Byte offset of element i of a tuple.
+static u64 tuple_offset(Checker *c, TypeId id, u32 index) {
+    u64 off = 0;
+    for (u32 i = 0; i <= index; i++) {
+        u64 s, a;
+        type_layout(c, type_tuple_elem(&c->types, id, i), &s, &a);
+        off = (off + a - 1) & ~(a - 1);
+        if (i == index) return off;
+        off += s;
+    }
+    return off;
 }
 
 // Width in bits for bitcast: scalars, vectors, enums and packed structs.

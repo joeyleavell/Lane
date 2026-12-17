@@ -14,4 +14,7 @@
 #include "check.c"
 #include "check_expr.c"
 #include "check_stmt.c"
+#include "ir.c"
+#include "lower.c"
+#include "interp.c"
 #include "driver.c"

@@ -1,7 +1,7 @@
 // driver.c: the `lane` command line.
 // `build`, `test`, `explain`, `fmt` and `serve` follow the roadmap.
 
-#define LANE_VERSION "0.0.3-bootstrap"
+#define LANE_VERSION "0.0.4-bootstrap"
 
 static void print_usage(void) {
     fputs(
@@ -13,7 +13,9 @@ static void print_usage(void) {
         "  lane parse <file>                   print the syntax tree of one file\n"
         "  lane check [--json] <files|dirs>    type-check modules (a directory of .lane files, or one file)\n"
         "  lane check --expect <files|dirs>    check each file alone; compare with '// expect: L0012' comments\n"
-        "  lane check --parse-only ...         stop after parsing\n",
+        "  lane check --parse-only ...         stop after parsing\n"
+        "  lane ir [--all] <files|dirs>        print the IR of the given modules (--all: and their imports)\n"
+        "  lane test [--lanes 4,8,16,64] <files|dirs>  run test blocks in the interpreter, once per lane count\n",
         stderr);
 }
 
@@ -306,6 +308,102 @@ static int cmd_check(Arena *arena, int argc, char **argv) {
     return diags.error_count ? 1 : 0;
 }
 
+// Checks the modules under the given paths with lowering on. Returns false
+// (after printing the diagnostics) when the program has errors.
+static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, PathList *paths) {
+    PathList roots = {0};
+    for (u32 i = 0; i < paths->count; i++) collect_module_roots(arena, paths->items[i], &roots);
+    qsort(roots.items, roots.count, sizeof(char *), compare_cstr);
+    checker_init(c, arena, diags);
+    memset(ir, 0, sizeof *ir);
+    ir->arena = arena;
+    c->ir = ir;
+    for (u32 r = 0; r < roots.count; r++) {
+        if (!checker_add_root(c, roots.items[r])) {
+            fprintf(stderr, "error: no .lane files in '%s'\n", roots.items[r]);
+            return false;
+        }
+    }
+    check_program(c);
+    if (diags->count) diags_print(diags, false);
+    return diags->error_count == 0;
+}
+
+static int cmd_ir(Arena *arena, int argc, char **argv) {
+    PathList paths = {0};
+    bool all = false;
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--all") == 0) { all = true; continue; }
+        path_list_add(arena, &paths, argv[a]);
+    }
+    Diags diags = { .arena = arena };
+    Checker c;
+    IrModule ir;
+    if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    for (u32 i = 0; i < ir.fn_count; i++) {
+        IrFunc *f = ir.fns[i];
+        if (!f->built || (!all && !c.modules[f->module]->root)) continue;
+        ir_print_func(stdout, &c, &ir, f);
+    }
+    return 0;
+}
+
+// Runs every test block of the given modules, once per lane count, so a
+// test also shows that its code does not depend on lane_count.
+static int cmd_test(Arena *arena, int argc, char **argv) {
+    PathList paths = {0};
+    u32 lane_counts[8] = { 4, 8, 16, 64 };
+    u32 nlanes = 4;
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) {
+            nlanes = 0;
+            for (char *p = argv[++a]; *p && nlanes < 8;) {
+                u32 v = (u32)strtoul(p, &p, 10);
+                if (v != 1 && v != 2 && v != 4 && v != 8 && v != 16 && v != 32 && v != 64) {
+                    fprintf(stderr, "error: lane counts are powers of two from 1 to 64\n");
+                    return 2;
+                }
+                lane_counts[nlanes++] = v;
+                if (*p == ',') p++;
+            }
+            continue;
+        }
+        path_list_add(arena, &paths, argv[a]);
+    }
+    Diags diags = { .arena = arena };
+    Checker c;
+    IrModule ir;
+    if (!load_program(arena, &diags, &c, &ir, &paths)) return 1;
+    u32 passed = 0, failed = 0;
+    u64 t0 = time_now_ns();
+    for (u32 i = 0; i < ir.fn_count; i++) {
+        IrFunc *f = ir.fns[i];
+        if (!f->is_test || !c.modules[f->module]->root) continue;
+        if (f->broken) {
+            printf("FAIL %.*s: could not be lowered\n", (int)f->name.len, f->name.ptr);
+            failed++;
+            continue;
+        }
+        bool ok = true;
+        for (u32 l = 0; l < nlanes && ok; l++) {
+            Interp I;
+            interp_init(&I, &c, &ir, lane_counts[l]);
+            if (!interp_run_test(&I, i)) {
+                printf("FAIL %.*s (lane_count %u)\n    %s\n", (int)f->name.len, f->name.ptr, lane_counts[l], I.message);
+                ok = false;
+            }
+            interp_free(&I);
+        }
+        if (ok) printf("PASS %.*s\n", (int)f->name.len, f->name.ptr);
+        ok ? passed++ : failed++;
+    }
+    double ms = (double)(time_now_ns() - t0) / 1e6;
+    printf("%u passed, %u failed (lane counts", passed, failed);
+    for (u32 l = 0; l < nlanes; l++) printf(" %u", lane_counts[l]);
+    printf("; %.1f ms)\n", ms);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
@@ -320,6 +418,10 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "test") == 0 && argc >= 3) {
+        rc = cmd_test(&arena, argc - 2, argv + 2);
+    } else if (strcmp(cmd, "ir") == 0 && argc >= 3) {
+        rc = cmd_ir(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "check") == 0 && argc >= 3) {
         rc = cmd_check(&arena, argc - 2, argv + 2);
     } else {

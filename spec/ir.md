@@ -1,0 +1,83 @@
+# Lane IR
+
+The compiler lowers checked code to one IR. Every backend starts from it: the
+interpreter today, then SPIR-V and the x86 SIMD targets. `lane ir <dir>` prints
+it. The code is in `compiler/ir.c`, `compiler/lower.c` and `compiler/interp.c`.
+
+## Shape
+
+- A function is a list of basic blocks in **SSA form**. Each instruction defines
+  at most one value.
+- Each value is **uniform** (one value for the gang) or **varying** (one per
+  lane). The printer writes `.v` after a varying instruction's name.
+- A uniform operand of a varying instruction is broadcast implicitly, so the IR
+  has no broadcast instruction.
+- Values keep the memory layout of their type (scalar block layout). An
+  aggregate is a value like any other: `extract`, `insert`, `make`.
+- `lane_count` is an instruction (`lane_count`), not a constant. One IR serves
+  every target, and the interpreter runs each test at several lane counts.
+
+```
+spmd fn escape(varying f32x2) -> varying u32 {
+b1:   ; preds b0 b3
+    %10 = phi.v u32 (b0: %8, b3: %41)          ; n
+    %13 = phi.v bool (b0: %1, b3: %43)         ; the execution mask
+    ...
+    %19 = and.v bool %13, %18                  ; lanes still in the loop
+    %20 = any bool %19
+    branch %20, b2, b4
+b2:
+    ...
+    %41 = select.v u32 %19, %40, %10           ; n += 1 only in active lanes
+```
+
+## Masks
+
+- SPMD code keeps its execution mask in an SSA variable. The function's
+  incoming mask is `entry_mask`.
+- Memory, bounds-check and cross-lane instructions take the mask as an operand.
+- Arithmetic does not take a mask. Inactive lanes compute values that are never
+  observed. Every operation is defined, so they cannot trap.
+
+| Source | IR |
+|---|---|
+| `if (c)` with uniform `c` | `branch` |
+| `if (c)` with varying `c` | no branch: then-side under `mask & c`, else-side under `mask & !c`, then the masks merge |
+| `while (c)` with varying `c` | the header branches on `any(mask & c)` |
+| `return` / `break` / `continue` under varying control flow | the current lanes are removed from the mask; they rejoin after the loop (`break`), at the latch (`continue`), or never (`return`) |
+| assigning a varying variable under a partial mask | `select(mask, new, old)` |
+| `foreach` | a uniform loop that steps by `lane_count`; the index is `base + lane_id`, and the tail is masked |
+
+## Memory
+
+- Locals live in SSA variables, except arrays and locals whose address is taken
+  or that are sliced. Those get an `alloca`.
+- Addressing is explicit: `slice_ptr`, `slice_len`, `elem_addr`, `field_addr`.
+  `load` and `store` record the access pattern from the type checker: scalar,
+  contiguous (`a[i]` where `i` is `foreach` or `global_id.x` plus a uniform
+  value), or gather.
+- `bounds` traps on an out-of-range index in an active lane.
+- Packed struct fields and bit ranges become `bits_get` / `bits_set` on the
+  backing integer.
+
+## Construction
+
+SSA is built during lowering with Braun et al.'s algorithm ("Simple and
+Efficient Construction of Static Single Assignment Form", CC 2013):
+
+- Variables are read and written per block.
+- Phis are created on demand, completed when their block is sealed, and removed
+  at the end when they are trivial.
+- Lowering runs right after a function body is type-checked, while the
+  checker's per-node results still describe that body. A generic function is
+  lowered once per instance.
+
+## Interpreter
+
+- `lane test <dirs>` runs every `test` block at lane counts 4, 8, 16 and 64.
+  A test that depends on the lane count fails at one of them.
+- `--lanes 8` picks one lane count.
+- Slices point into real host memory. `std.mem` arenas and `cpu.dispatch` work.
+- Kernels run one workgroup at a time, one gang after another.
+- Not yet supported: textures, the GPU frame graph, and `group_barrier` when a
+  workgroup holds more than one gang.

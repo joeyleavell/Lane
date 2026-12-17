@@ -3,6 +3,8 @@
 
 static void check_stmt(Checker *c, u32 n);
 static void check_block(Checker *c, u32 n);
+static void lower_function(Checker *c, struct IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body);
+static void lower_global_init(Checker *c, struct IrModule *m, u32 sym);
 
 static u8 *unit_varying(Checker *c) {
     Unit *u = cur_unit(c);
@@ -469,6 +471,7 @@ static void assign_to(Checker *c, Val lhs, Val rhs, u32 lhs_node) {
                 }
             } else {
                 unit_varying(c)[l->node] = 1;
+                ninfo(c, l->node)->varying = 1;
                 l->varying = 1;
                 c->fn->changed = true;
             }
@@ -676,6 +679,7 @@ static void check_stmt(Checker *c, u32 n) {
             for (u32 i = 0; i < ARRAY_COUNT(map); i++) if (map[i].assign == op) bin = map[i].op;
             Val r = check_value(c, ast->b[n], v_err(c, lhs) ? 0 : lhs.type);
             Val l = lhs;
+            l.node = 0;   // the left side keeps its type: recording a widening on it would be wrong
             l.flags &= (u16)~(VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_BITS | VF_BITFIELD | VF_CONST_MEM);
             rhs = check_binary_vals(c, bin, l, r, n, lhs.type);
             if (!v_err(c, lhs) && !v_err(c, rhs)) rhs = coerce(c, rhs, lhs.type, ast->b[n]);
@@ -825,6 +829,7 @@ static void check_fn_body(Checker *c, u32 sym, u32 instance) {
 
     FnCtx fc;
     c->fn = &fc;
+    u32 errors_before = c->diags->error_count;
     for (u32 iter = 0; iter < 64; iter++) {
         u32 diag_mark = c->diags->count, error_mark = c->diags->error_count;
         memset(&fc, 0, sizeof fc);
@@ -856,6 +861,12 @@ static void check_fn_body(Checker *c, u32 sym, u32 instance) {
         // pass may be wrong, so drop them and check the body again.
         c->diags->count = diag_mark;
         c->diags->error_count = error_mark;
+    }
+    // Lower now, while the per-node results describe this body (and, for a
+    // generic function, this instance).
+    if (c->ir && c->diags->error_count == errors_before) {
+        c->fn = NULL;
+        lower_function(c, c->ir, sym, instance, s->kind == SYM_TEST ? NULL : &sig, body);
     }
     ctx_leave(c, saved);
 }
@@ -955,6 +966,17 @@ static void check_program(Checker *c) {
     }
     for (u32 j = 0; j < c->job_count; j++) check_fn_body(c, c->jobs[j].sym, c->jobs[j].instance);
     check_recursion(c);
+    if (c->ir && !c->diags->error_count) {
+        for (u32 m = 0; m < module_count; m++) {
+            Module *mod = c->modules[m];
+            if (mod->broken) continue;
+            for (u32 i = 0; i < mod->sym_count; i++) {
+                Symbol *s = c->syms[mod->syms[i]];
+                bool needs = s->kind == SYM_GLOBAL || (s->kind == SYM_CONST && s->value.kind == CV_NONE);
+                if (needs) lower_global_init(c, c->ir, mod->syms[i]);
+            }
+        }
+    }
 }
 
 static void checker_init(Checker *c, Arena *arena, Diags *diags) {
@@ -983,6 +1005,7 @@ static void checker_init(Checker *c, Arena *arena, Diags *diags) {
 static bool checker_add_root(Checker *c, const char *path) {
     u32 m = load_module(c, path, path);
     if (m == UINT32_MAX) return false;
+    c->modules[m]->root = true;
     if (c->modules[m]->state == MOD_NEW) collect_module(c, m);
     return true;
 }

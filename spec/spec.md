@@ -55,6 +55,7 @@ Integers whose width is not a power of two are value types. In memory they occup
 - `f32x4`, `u8x16`, `i32x3` and so on: element type `x` count, with a count of 2–16. These are *small vectors*, one value holding several elements, as in shader languages. They are unrelated to SIMD lanes: a `varying f32x4` is `lane_count` separate 4-vectors.
 - `f32x4x4`: a 4×4 matrix, column-major, with `m[c]` giving column `c`. Matrix sizes run from 2×2 to 4×4.
 - Operators work element-wise on vectors. `*` between matrices, and between a matrix and a vector, is the linear-algebra product.
+- Constructors: `f32x3(x, y, z)`, `f32x4(v3, w)`; a single scalar fills every component (`f32x3(0.0)`). A matrix takes its columns (`f32x2x2(c0, c1)`) or all its elements column by column; a single scalar gives that value on the diagonal (`f32x4x4(1.0)` is the identity).
 - Swizzles: `.xyzw` and `.rgba`, for example `v.zyx` or `c.rgb`.
 
 ### 3.3 Aggregates and references
@@ -255,6 +256,8 @@ From lowest to highest. Binary operators are left-associative, except comparison
 Unlike C, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`.
 
 Assignment (`= += -= *= /= %= &= |= ^= <<= >>=`) is a statement, not an expression, so `a = b = c` and `if (x = y)` cannot be written.
+
+Operands and arguments are evaluated left to right. In an assignment, the target's address is evaluated before the value.
 
 ---
 
@@ -530,7 +533,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0102 | varying value where a uniform one is required |
   | L0103 | uniform local or return under varying control flow |
   | L0104 | varying value, `foreach` or lane built-in outside SPMD code |
-  | L0105 | `fn` code calls an `spmd fn` that has varying parameters |
+  | L0105 | `fn` code calls an `spmd fn` that has varying parameters or returns a varying value |
   | L0106 | kernel-only built-in (`global_id`, `group_barrier`, `group_shared`…) outside a kernel |
   | L0107 | `uniform`/`varying` nested inside a type |
   | L0200 | type mismatch |
@@ -569,6 +572,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - `lane check <dirs|files>` checks modules: each directory that holds `.lane` files is a module, and a single file is a module of its own. Diagnostics are printed in source order.
 - `lane check --expect <files|dirs>` checks each file as a module of its own and compares its diagnostics with the codes listed in its `// expect: L0010 L0012` comments. A file with no such comment must produce no diagnostics. `--parse-only` stops after parsing. The compiler's own tests in `tests/parse` and `tests/check` use this.
 - `lane check` only type-checks. `lane fmt` is the canonical formatter and has no options.
+- `lane test <dirs>` runs every `test` block in the interpreter, once each at lane counts 4, 8, 16 and 64, so a test also shows its code does not depend on `lane_count`. `--lanes 8` picks one. `lane ir <dirs>` prints the IR (`spec/ir.md`).
 - `lane explain <fn>` prints, per line: uniform or varying, masking, the access pattern (contiguous, gather or scalar), estimated instruction count, and spills.
 - `test "name" { ... }` and `bench "name" { ... }` blocks are built in. Tests use `expect(cond)`, which reports the expression and its operands when it fails. A benchmark pins its thread, uses `rdtsc`, and reports median, p99 and spread.
 

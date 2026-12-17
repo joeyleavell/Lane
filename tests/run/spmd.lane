@@ -1,0 +1,181 @@
+// Masks, varying control flow and cross-lane operations. Every test runs at
+// lane counts 4, 8, 16 and 64 and must give the same answer each time.
+
+spmd fn collatz_steps(n0: varying u32) -> varying u32 {
+    var n = n0;
+    var steps: u32 = 0;
+    while (n != 1) {                  // varying: each lane stops on its own
+        if (n % 2 == 0) { n = n / 2; } else { n = 3 * n + 1; }
+        steps += 1;
+    }
+    return steps;
+}
+
+spmd fn total_steps(xs: uniform []const u32) -> uniform u32 {
+    var acc: u32 = 0;
+    foreach (i in 0..len(xs)) {
+        acc += collatz_steps(xs[i]);
+    }
+    return reduce_add(acc);
+}
+
+test "varying while" {
+    let xs: [7]u32 = [1, 2, 3, 6, 7, 9, 27];
+    // 0 + 1 + 7 + 8 + 16 + 19 + 111
+    expect(total_steps(xs[..]) == 162);
+}
+
+spmd fn classify(x: varying i32) -> varying i32 {
+    if (x < 0) {
+        return -1;                    // these lanes are done
+    }
+    if (x == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+spmd fn sign_sum(xs: uniform []const i32) -> uniform i32 {
+    var acc: i32 = 0;
+    foreach (i in 0..len(xs)) {
+        acc += classify(xs[i]);
+    }
+    return reduce_add(acc);
+}
+
+test "varying returns" {
+    let xs: [9]i32 = [-5, 0, 3, -1, -2, 8, 0, 9, 4];
+    expect(sign_sum(xs[..]) == 1);    // 4 positive - 3 negative
+}
+
+spmd fn first_big(xs: uniform []const u32, limit: uniform u32) -> uniform u32 {
+    // Per lane: the first index in its column that is above the limit.
+    var found: u32 = 0xFFFFFFFF;
+    for (row in 0..u32(4)) {
+        let v = gather(xs, row * lane_count + lane_id);
+        if (v > limit) {
+            found = row;
+            break;                    // varying break: this lane leaves the loop
+        }
+    }
+    return reduce_min(found);
+}
+
+test "varying break" {
+    var xs: [256]u32 = undefined;
+    for (i in 0..u32(256)) { xs[i] = 0; }
+    xs[2 * 4 + 1] = 100;              // row 2 for lane 1 when lane_count is 4
+    xs[3 * 4 + 0] = 100;
+    let r = first_big(xs[..], 50);
+    expect(r <= 3);
+}
+
+spmd fn odd_sum(n: uniform u32) -> uniform u32 {
+    var acc: u32 = 0;
+    foreach (i in 0..n) {
+        if (i % 2 == 0) { continue; }
+        acc += i;
+    }
+    return reduce_add(acc);
+}
+
+test "continue in foreach" {
+    expect(odd_sum(10) == 25);
+    expect(odd_sum(1) == 0);
+    expect(odd_sum(0) == 0);
+}
+
+spmd fn count_grid(w: uniform u32, h: uniform u32) -> uniform u32 {
+    var cells: varying u32 = 0;          // varying: one count per lane
+    var weighted: u32 = 0;
+    foreach (x in 0..w, y in 0..h) {
+        cells += 1;
+        weighted += x + 10 * y;
+    }
+    return reduce_add(cells) * 1000 + reduce_add(weighted);
+}
+
+// A uniform variable in a foreach updates once per gang-iteration.
+spmd fn gang_iterations(n: uniform u32) -> uniform u32 {
+    var iterations: u32 = 0;
+    foreach (i in 0..n) { iterations += 1; }
+    return iterations;
+}
+
+spmd fn expected_iterations(n: uniform u32) -> uniform u32 { return (n + lane_count - 1) / lane_count; }
+
+test "uniform updates in foreach run once per gang-iteration" {
+    expect(gang_iterations(100) == expected_iterations(100));
+}
+
+test "2d foreach covers every cell once" {
+    // 3 x 5 = 15 cells; sum of x is 5 * (0+1+2) = 15, sum of 10y is 3 * 10 * (0+..+4) = 300
+    expect(count_grid(3, 5) == 15 * 1000 + 315);
+}
+
+spmd fn compact(xs: uniform []const f32, out: uniform []f32) -> uniform u32 {
+    var written: u32 = 0;
+    foreach (i in 0..len(xs)) {
+        let v = xs[i];
+        let keep = v > 0.0;
+        let slot = written + prefix_add(u32(u1(keep)));
+        if (keep) { scatter(out, slot, v); }
+        written += popcount(ballot(keep));
+    }
+    return written;
+}
+
+test "compaction keeps order" {
+    let xs: [10]f32 = [1.0, -1.0, 2.0, 3.0, -4.0, 5.0, -6.0, 7.0, 8.0, -9.0];
+    var out: [10]f32 = undefined;
+    let n = compact(xs[..], out[..]);
+    expect(n == 6);
+    expect(out[0] == 1.0 && out[1] == 2.0 && out[2] == 3.0 && out[3] == 5.0 && out[4] == 7.0 && out[5] == 8.0);
+}
+
+spmd fn cross_lane_checks() -> uniform bool {
+    let id = lane_id;
+    let all_ok = all(id < lane_count) && any(id == 0) && none(id == lane_count);
+    let first = broadcast_first(id + 5);
+    let third = extract(id * 3, 2);
+    let rot = rotate(id, 1);              // lane k gets lane k + 1
+    let back = shuffle(rot, id + lane_count - 1);
+    let ok_rot = all(rot == (id + 1) % lane_count) && all(back == id);
+    let scan = prefix_add(u32(1));
+    return all_ok && first == 5 && third == 6 && ok_rot && all(scan == id) && active_count() == lane_count;
+}
+
+test "cross-lane operations" {
+    expect(cross_lane_checks());
+}
+
+spmd fn masked_counts(x: varying u32) -> uniform u32 {
+    var r: u32 = 0;
+    if (x % 2 == 0) {
+        r = active_count() * 100 + first_active();
+    }
+    return reduce_max(r);
+}
+
+spmd fn masked() -> uniform u32 { return masked_counts(lane_id); }
+
+test "masks inside varying if" {
+    let n = masked();
+    expect(n >= 200 && n % 100 == 0);     // half the lanes, starting at lane 0
+}
+
+spmd fn switch_varying(x: varying u32) -> varying u32 {
+    var r: u32 = 0;
+    switch (x % 4) {
+        case 0: { r = 10; }
+        case 1, 2: { r = 20; }
+        default: { r = 30; }
+    }
+    return r;
+}
+
+spmd fn sum_switch() -> uniform u32 { return reduce_add(select(lane_id < 4, switch_varying(lane_id), 0)); }
+
+test "varying switch" {
+    expect(sum_switch() == 80);
+}

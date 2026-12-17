@@ -55,7 +55,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 
 - To call a per-lane helper from a kernel, declare it `spmd fn`.
 - `fn` code can call an `spmd fn` directly when all of its parameters are `uniform`; it runs on one gang.
-- `foreach` loops are uniform control flow, so uniform counters can be updated inside one.
+- `foreach` loops are uniform control flow, so uniform counters can be updated inside one. They update **once per gang-iteration**: `count += 1` with a uniform `count` counts gangs, not elements. Declare `var count: varying u32 = 0;` and `reduce_add` it to count elements.
 - `&&` and `||` on varying values evaluate both sides.
 - A `fn` called from SPMD code must get uniform arguments.
 - No recursion in `spmd fn` or `kernel`.
@@ -159,7 +159,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 | L0102 | varying value used where uniform is required | reduce it (`reduce_*`, `broadcast_first`) or make the target varying |
 | L0103 | assigning to a uniform under varying control flow | make the variable varying, or test with `if (any(c))` |
 | L0104 | `varying`, `foreach` or `lane_id` in a `fn` | make it an `spmd fn` |
-| L0105 | `fn` calls an `spmd fn` with varying parameters | dispatch a kernel instead, or make the caller SPMD |
+| L0105 | `fn` calls an `spmd fn` with varying parameters, or that returns varying | dispatch a kernel, reduce inside the spmd fn, or make the caller SPMD |
 | L0106 | `global_id`, `group_barrier`… outside a kernel | pass the value in as a parameter |
 | L0200 | type mismatch | convert explicitly (§ Conversions) |
 | L0201 | value of type uN does not fit in uM | `trunc(uM, x)` or `sat(uM, x)` |
@@ -182,5 +182,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - `lane check <dir>`: type-check a module (a directory of `.lane` files) and its imports. Run it after every edit.
 - `lane fmt`: the canonical formatter. Never hand-format.
 - `lane explain <fn>`: shows per line whether values are uniform or varying, whether access is contiguous or a gather, and the instruction cost. Use it when asked about performance.
-- `lane build`, `lane test`, `lane bench`.
+- `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
+- `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
+- `lane build`, `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

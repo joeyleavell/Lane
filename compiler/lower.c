@@ -1,0 +1,1621 @@
+// lower.c: from the checked syntax tree to IR.
+//
+// Lowering runs right after a function body is checked, while the checker's
+// per-node results (NodeInfo) still describe this body; for a generic
+// function that means once per instance.
+//
+// SPMD functions keep their execution mask in an SSA variable. A varying
+// `if` runs both sides, each under its own mask, with no branch. A loop with
+// a varying condition branches on any(mask). A varying `return`, `break` or
+// `continue` turns the current lanes off: they rejoin after the loop, or (for
+// return) never. Assigning a varying variable under a partial mask selects
+// between the new and the old value per lane.
+
+typedef struct LoopCtx {
+    u32  latch;          // continue target
+    u32  exit;           // break target
+    u32  vcf;            // varying control flow depth inside the loop body
+    u32  defer_depth;
+} LoopCtx;
+
+typedef struct LocalSlot {
+    u32     node;        // declaring node
+    u32     var;         // SSA variable + 1, or 0 when the local lives in memory
+    IrValue addr;        // memory-resident locals: their address
+    u8      resident;    // address taken or sliced: must live in memory
+} LocalSlot;
+
+typedef enum { ST_FIELD, ST_ELEM, ST_SWIZZLE, ST_BITS } StepKind;
+
+typedef struct Step {
+    u8      kind;
+    u32     index;       // ST_FIELD: member; ST_SWIZZLE: encoded components; ST_BITS: width
+    IrValue dyn;         // ST_ELEM: index; ST_BITS: offset
+    TypeId  type;        // the type after this step
+} Step;
+
+typedef enum { PL_VAR, PL_MEM, PL_VALUE } PlaceKind;
+
+typedef struct Place {
+    u8      kind;
+    u8      access;      // PL_MEM: ACC_*
+    u32     var;         // PL_VAR
+    IrValue addr;        // PL_MEM
+    IrValue value;       // PL_VALUE
+    TypeId  type;        // type of the root (the variable, the memory, or the value)
+    Step    steps[16];
+    u32     step_count;
+} Place;
+
+typedef struct Lower {
+    Checker  *c;
+    IrModule *m;
+    IrFunc   *f;
+    Ast      *ast;
+    NodeInfo *info;
+    Types    *t;
+    u32       block;
+    u32       node;           // the node being lowered, recorded on instructions
+    bool      spmd;
+    bool      static_memory;  // initializers: allocations outlive the function
+    IrValue   entry_mask;
+    u32       v_mask, v_ret_mask, v_ret_val, v_cont;
+    LocalSlot *slots;
+    u32       slot_cap, slot_count;
+    u32       vcf;
+    bool      varying_return;
+    LoopCtx   loops[64];
+    u32       loop_depth;
+    u32       defers[256];
+    u32       defer_count;
+    bool      failed;
+} Lower;
+
+static IrValue lv(Lower *L, u32 n);
+static IrValue lv_to(Lower *L, u32 n, TypeId to);
+static IrValue lv_natural(Lower *L, u32 n);
+static void lower_stmt(Lower *L, u32 n);
+static void lower_block(Lower *L, u32 n);
+static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance);
+static u32 ir_global_for(Checker *c, IrModule *m, u32 sym);
+
+static void lower_fail(Lower *L, const char *what) {
+    if (!L->failed) {
+        u32 tok = L->ast->token[L->node];
+        Unit *u = cur_unit(L->c);
+        diag_emit(L->c->diags, DIAG_ERROR, 900, u->file, u->toks.offset[tok], u->toks.length[tok],
+                  "internal: cannot lower %s yet", what);
+    }
+    L->failed = true;
+}
+
+// ---------------------------------------------------------------------------
+// Emitting
+
+static TypeKind tk(Lower *L, TypeId t) { return type_kind(L->t, t); }
+static bool vary(Lower *L, IrValue v) { return v && L->f->insts[v].varying; }
+static TypeId vtype(Lower *L, IrValue v) { return L->f->insts[v].type; }
+
+static IrValue emit(Lower *L, IrInst in) {
+    if (!in.node) in.node = L->node;
+    return ir_add(L->m, L->f, L->block, in);
+}
+
+static IrValue e_op(Lower *L, IrOp op, TypeId type, IrValue a, IrValue b, IrValue c) {
+    return emit(L, (IrInst){ .op = (u8)op, .type = type, .a = a, .b = b, .c = c,
+                             .varying = vary(L, a) || vary(L, b) || vary(L, c) });
+}
+
+static IrValue e_imm(Lower *L, IrOp op, TypeId type, IrValue a, IrValue b, u32 imm) {
+    return emit(L, (IrInst){ .op = (u8)op, .type = type, .a = a, .b = b, .imm = imm,
+                             .varying = vary(L, a) || vary(L, b) });
+}
+
+static IrValue e_list(Lower *L, IrOp op, TypeId type, const IrValue *vals, u32 n, u32 imm) {
+    bool varying = false;
+    for (u32 i = 0; i < n; i++) varying |= vary(L, vals[i]);
+    return emit(L, (IrInst){ .op = (u8)op, .type = type, .list = ir_list(L->m, L->f, vals, n), .imm = imm,
+                             .varying = varying });
+}
+
+static IrValue e_const_bits(Lower *L, TypeId type, u64 bits) {
+    return emit(L, (IrInst){ .op = IR_CONST, .type = type, .imm = ir_const_index(L->m, L->f, bits) });
+}
+
+static u64 float_bits(Lower *L, TypeId type, double d) {
+    const Type *ty = type_get(L->t, type);
+    if (ty->bits == 64) { u64 b; memcpy(&b, &d, 8); return b; }
+    float x = (float)d;
+    if (ty->bits == 32) { u32 b; memcpy(&b, &x, 4); return b; }
+    return (ty->flags & TF_BF16) ? f32_to_bf16(x) : f32_to_f16(x);
+}
+
+static IrValue e_splat(Lower *L, IrValue v, TypeId to) {
+    if (vtype(L, v) == to) return v;
+    return e_op(L, IR_SPLAT, to, v, 0, 0);
+}
+
+// A constant of any scalar type, or a scalar constant splatted into a vector.
+static IrValue e_const(Lower *L, TypeId type, i64 value, bool from_unsigned) {
+    TypeKind k = tk(L, type);
+    if (k == TY_VECTOR || k == TY_MATRIX) {
+        return e_splat(L, e_const(L, type_get(L->t, type)->elem, value, from_unsigned), type);
+    }
+    if (k == TY_FLOAT) {
+        double d = from_unsigned ? (double)(u64)value : (double)value;
+        return e_const_bits(L, type, float_bits(L, type, d));
+    }
+    if (k == TY_UNTYPED_INT) type = L->t->t_i32;
+    if (k == TY_UNTYPED_FLOAT) return e_const_bits(L, L->t->t_f32, float_bits(L, L->t->t_f32, (double)value));
+    u32 bits = k == TY_INT ? ty_bits(L->t, type) : 64;
+    bool sg = k == TY_INT && ty_is_signed(L->t, type);
+    if (k == TY_BOOL) value = value != 0;
+    return e_const_bits(L, type, (u64)(bits < 64 ? const_wrap(value, bits, sg) : value));
+}
+
+static IrValue e_int(Lower *L, TypeId type, i64 v) { return e_const(L, type, v, false); }
+static IrValue e_bool(Lower *L, bool v) { return e_const_bits(L, L->t->t_bool, v); }
+
+static IrValue e_alloca(Lower *L, TypeId type, bool varying) {
+    IrInst in = { .op = IR_ALLOCA, .type = type_ptr(L->t, type, false), .varying = varying,
+                  .flags = L->static_memory, .node = L->node };
+    return ir_add_entry(L->m, L->f, in);
+}
+
+static IrValue mask_now(Lower *L) { return L->spmd ? ir_read_var(L->m, L->f, L->v_mask, L->block) : 0; }
+static void mask_set(Lower *L, IrValue m) { ir_write_var(L->m, L->f, L->v_mask, L->block, m); }
+static IrValue read_var(Lower *L, u32 var) { return ir_read_var(L->m, L->f, var, L->block); }
+static void write_var(Lower *L, u32 var, IrValue v) { ir_write_var(L->m, L->f, var, L->block, v); }
+
+// Assigns a variable. A varying variable assigned under a partial mask keeps
+// its old value in the inactive lanes.
+static void assign_var(Lower *L, u32 var, IrValue v) {
+    if (L->spmd && L->f->vars[var].varying) {
+        IrValue m = mask_now(L);
+        if (m != L->entry_mask) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
+    }
+    write_var(L, var, v);
+}
+
+static u32 new_block(Lower *L) { return ir_new_block(L->m, L->f); }
+
+static void jump(Lower *L, u32 target) {
+    emit(L, (IrInst){ .op = IR_JUMP, .imm = target });
+    ir_add_pred(L->m, L->f, target, L->block);
+}
+
+static void branch(Lower *L, IrValue cond, u32 yes, u32 no) {
+    emit(L, (IrInst){ .op = IR_BRANCH, .a = cond, .imm = yes, .imm2 = no });
+    ir_add_pred(L->m, L->f, yes, L->block);
+    ir_add_pred(L->m, L->f, no, L->block);
+}
+
+static bool terminated(Lower *L) { return ir_terminated(L->f, L->block); }
+
+// Begins a block. A block nothing jumps to holds dead code: it is marked
+// unreachable so the statements after it are skipped.
+static void begin(Lower *L, u32 block) {
+    L->block = block;
+    if (!L->f->blocks[block].pred_count && L->f->blocks[block].sealed) emit(L, (IrInst){ .op = IR_UNREACHABLE });
+}
+
+// ---------------------------------------------------------------------------
+// Locals
+
+static LocalSlot *slot_find(Lower *L, u32 node, bool create) {
+    if ((L->slot_count + 1) * 2 > L->slot_cap) {
+        u32 cap = L->slot_cap ? L->slot_cap * 2 : 64;
+        LocalSlot *s = arena_array(L->c->arena, LocalSlot, cap);
+        for (u32 i = 0; i < L->slot_cap; i++) {
+            if (!L->slots[i].node) continue;
+            u32 j = (u32)(hash_mix(0, L->slots[i].node) & (cap - 1));
+            while (s[j].node) j = (j + 1) & (cap - 1);
+            s[j] = L->slots[i];
+        }
+        L->slots = s;
+        L->slot_cap = cap;
+    }
+    u32 j = (u32)(hash_mix(0, node) & (L->slot_cap - 1));
+    while (L->slots[j].node) {
+        if (L->slots[j].node == node) return &L->slots[j];
+        j = (j + 1) & (L->slot_cap - 1);
+    }
+    if (!create) return NULL;
+    L->slots[j].node = node;
+    L->slot_count++;
+    return &L->slots[j];
+}
+
+// Marks the local at the root of an access path as memory-resident.
+static void mark_root_resident(Lower *L, u32 n) {
+    for (;;) {
+        NodeInfo *ni = &L->info[n];
+        switch ((NodeKind)L->ast->kind[n]) {
+        case N_IDENT:
+            if (ni->kind == NK_LOCAL) slot_find(L, ni->ref2, true)->resident = 1;
+            return;
+        case N_FIELD:
+            if (ni->deref || ni->kind != NK_FIELD) return;
+            n = L->ast->a[n];
+            continue;
+        case N_INDEX:
+            if (ni->deref || tk(L, L->info[L->ast->a[n]].type) == TY_SLICE) return;
+            n = L->ast->a[n];
+            continue;
+        default:
+            return;
+        }
+    }
+}
+
+// Finds the locals that must live in memory: those whose address is taken or
+// that are sliced.
+static void scan_resident(Lower *L, u32 n) {
+    if (!n) return;
+    Ast *ast = L->ast;
+    u8 k = ast->kind[n];
+    if (k == N_UNARY && cur_unit(L->c)->toks.kind[ast->token[n]] == TOK_AMP) mark_root_resident(L, ast->a[n]);
+    if (k == N_SLICE && L->info[n].kind == NK_SLICE) mark_root_resident(L, ast->a[n]);
+    if (k == N_CALL && L->info[n].kind == NK_CALL_BUILTIN &&
+        (L->info[n].ref == B_GATHER || L->info[n].ref == B_SCATTER) && ast_list_count(ast, ast->b[n])) {
+        mark_root_resident(L, ast_list_items(ast, ast->b[n])[0]);
+    }
+    u32 slots[3] = { ast->a[n], ast->b[n], ast->c[n] };
+    for (u32 i = 0; i < 3; i++) {
+        u8 sk = node_slots[k][i];
+        if (sk == SLOT_NODE) scan_resident(L, slots[i]);
+        else if (sk == SLOT_LIST) {
+            u32 cnt = ast_list_count(ast, slots[i]);
+            for (u32 j = 0; j < cnt; j++) scan_resident(L, ast_list_items(ast, slots[i])[j]);
+        }
+    }
+}
+
+// Declares a local at its declaring node, with an initial value (0: undefined).
+static void declare(Lower *L, u32 node, TypeId type, bool varying, IrValue init) {
+    LocalSlot *s = slot_find(L, node, true);
+    if (s->resident || tk(L, type) == TY_ARRAY) {
+        s->resident = 1;
+        s->addr = e_alloca(L, type, varying);
+        if (init) e_op(L, IR_STORE, 0, s->addr, init, 0);
+        return;
+    }
+    s->var = ir_new_var(L->m, L->f, type, varying) + 1;
+    write_var(L, s->var - 1, init ? init : ir_undef(L->m, L->f, type));
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+
+static IrValue convert_implicit(Lower *L, IrValue v, TypeId to) {
+    TypeId from = vtype(L, v);
+    if (from == to || !to) return v;
+    TypeKind fk = tk(L, from), tk_ = tk(L, to);
+    if (fk == TY_INT && tk_ == TY_INT) return e_imm(L, IR_CONVERT, to, v, 0, CONV_EXACT);
+    if ((tk_ == TY_VECTOR || tk_ == TY_MATRIX) && fk != TY_VECTOR && fk != TY_MATRIX) {
+        TypeId elem = type_get(L->t, to)->elem;
+        return e_splat(L, convert_implicit(L, v, elem), to);
+    }
+    return v;   // *T -> *const T and []T -> []const T share a representation
+}
+
+static double parse_float_literal(Str s) {
+    char buf[128];
+    i64 n = 0;
+    for (i64 i = 0; i < s.len && n < (i64)sizeof buf - 1; i++) if (s.ptr[i] != '_') buf[n++] = s.ptr[i];
+    buf[n] = 0;
+    return strtod(buf, NULL);
+}
+
+// An untyped expression (a literal, or arithmetic on literals) evaluated at `to`.
+static IrValue lv_untyped(Lower *L, u32 n, TypeId to) {
+    NodeInfo *ni = &L->info[n];
+    TypeKind k = tk(L, to);
+    if (k == TY_UNTYPED_INT) to = L->t->t_i32;
+    if (k == TY_UNTYPED_FLOAT) to = L->t->t_f32;
+    if (k == TY_VECTOR || k == TY_MATRIX) return e_splat(L, lv_untyped(L, n, type_get(L->t, to)->elem), to);
+    if (ni->flags & VF_CONST) return e_const(L, to, ni->cv, false);
+    Ast *ast = L->ast;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_FLOAT:
+        return e_const_bits(L, to, float_bits(L, to, parse_float_literal(node_str(L->c, n))));
+    case N_BINARY: {
+        TokenKind op = (TokenKind)cur_unit(L->c)->toks.kind[ast->token[n]];
+        IrValue a = lv_untyped(L, ast->a[n], to), b = lv_untyped(L, ast->b[n], to);
+        IrOp o = op == TOK_PLUS ? IR_ADD : op == TOK_MINUS ? IR_SUB : op == TOK_STAR ? IR_MUL
+               : op == TOK_SLASH ? IR_DIV : op == TOK_PERCENT ? IR_REM : IR_NOP;
+        if (o == IR_NOP) { lower_fail(L, "this untyped operator"); return e_int(L, to, 0); }
+        return e_op(L, o, to, a, b, 0);
+    }
+    case N_UNARY:
+        return e_op(L, IR_NEG, to, lv_untyped(L, ast->a[n], to), 0, 0);
+    default:
+        return convert_implicit(L, lv_natural(L, n), to);
+    }
+}
+
+static IrValue lv_to(Lower *L, u32 n, TypeId to) {
+    NodeInfo *ni = &L->info[n];
+    u32 saved = L->node;
+    L->node = n;
+    IrValue v;
+    if (ni->flags & VF_UNDEF) {
+        v = ir_undef(L->m, L->f, to);
+    } else if ((ni->flags & VF_CONST) && to && tk(L, to) != TY_UNTYPED_FLOAT) {
+        bool uns = tk(L, ni->type) == TY_INT && !ty_is_signed(L->t, ni->type);
+        v = e_const(L, to, ni->cv, uns);
+    } else if (ty_is_untyped(L->t, ni->type)) {
+        v = lv_untyped(L, n, to ? to : ni->final);
+    } else {
+        v = convert_implicit(L, lv_natural(L, n), to);
+    }
+    L->node = saved;
+    return v;
+}
+
+static IrValue lv(Lower *L, u32 n) { return lv_to(L, n, L->info[n].final); }
+
+// ---------------------------------------------------------------------------
+// Places: variables, memory and values with a path of field, element,
+// swizzle and bit steps.
+
+static TypeId place_type(Place *p) { return p->step_count ? p->steps[p->step_count - 1].type : p->type; }
+
+static void place_step(Lower *L, Place *p, Step s) {
+    if (p->step_count == ARRAY_COUNT(p->steps)) { lower_fail(L, "an access path this long"); return; }
+    p->steps[p->step_count++] = s;
+}
+
+static u8 access_of_index(Lower *L, u32 index_node, IrValue base) {
+    NodeInfo *ni = &L->info[index_node];
+    if (!ni->varying && !vary(L, base)) return ACC_SCALAR;
+    if (!vary(L, base) && ni->pattern == PAT_LINEAR) return ACC_CONTIGUOUS;
+    return ACC_GATHER;
+}
+
+static Place place_mem(Lower *L, IrValue addr, TypeId type, u8 access) {
+    (void)L;
+    Place p = { .kind = PL_MEM, .addr = addr, .type = type, .access = access };
+    return p;
+}
+
+static Place place_value(IrValue v, TypeId type) {
+    Place p = { .kind = PL_VALUE, .value = v, .type = type };
+    return p;
+}
+
+static Place lower_place(Lower *L, u32 n);
+
+static Place place_of_symbol(Lower *L, u32 sym, u32 n) {
+    Symbol *s = L->c->syms[sym];
+    if (s->kind == SYM_GLOBAL || s->kind == SYM_CONST) {
+        u32 g = ir_global_for(L->c, L->m, sym);
+        IrValue addr = emit(L, (IrInst){ .op = IR_GLOBAL_ADDR, .type = type_ptr(L->t, s->type, false), .imm = g });
+        return place_mem(L, addr, s->type, ACC_SCALAR);
+    }
+    lower_fail(L, "this name as a value");
+    return place_value(e_int(L, L->t->t_u32, 0), L->info[n].type);
+}
+
+static IrValue bounds_check(Lower *L, IrValue index, IrValue len) {
+    return emit(L, (IrInst){ .op = IR_BOUNDS, .a = index, .b = len, .c = mask_now(L) });
+}
+
+// Index into a place: memory arrays become addresses, values become steps.
+static void place_index(Lower *L, Place *p, u32 index_node) {
+    TypeId bt = place_type(p);
+    const Type ty = *type_get(L->t, bt);
+    IrValue idx = lv(L, index_node);
+    if (ty.kind == TY_ARRAY && !(L->info[index_node].flags & VF_CONST)) bounds_check(L, idx, e_int(L, L->t->t_u64, (i64)ty.count));
+    TypeId elem = ty.kind == TY_MATRIX ? type_vector(L->t, ty.elem, ty.bits) : ty.elem;
+    if (p->kind == PL_MEM && !p->step_count && ty.kind == TY_ARRAY) {
+        u8 acc = access_of_index(L, index_node, p->addr);
+        p->addr = e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), p->addr, idx, 0);
+        p->type = elem;
+        p->access = p->access == ACC_GATHER ? ACC_GATHER : acc;
+        return;
+    }
+    place_step(L, p, (Step){ .kind = ST_ELEM, .dyn = idx, .type = elem });
+}
+
+static u32 swizzle_code(Str name) {
+    u32 code = (u32)name.len;
+    for (i64 i = 0; i < name.len; i++) code |= (u32)swizzle_index(name.ptr[i]) << (4 + 2 * i);
+    return code;
+}
+
+static Place lower_place(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    u32 saved = L->node;
+    L->node = n;
+    Place p;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_IDENT:
+        if (ni->kind == NK_LOCAL) {
+            LocalSlot *s = slot_find(L, ni->ref2, false);
+            if (!s) { lower_fail(L, "a local declared outside this function"); p = place_value(0, ni->type); break; }
+            if (s->resident) { p = place_mem(L, s->addr, ni->type, vary(L, s->addr) ? ACC_GATHER : ACC_SCALAR); break; }
+            p = (Place){ .kind = PL_VAR, .var = s->var - 1, .type = L->f->vars[s->var - 1].type };
+            break;
+        }
+        if (ni->kind == NK_SYMBOL) { p = place_of_symbol(L, ni->ref, n); break; }
+        p = place_value(lv_natural(L, n), ni->type);
+        break;
+    case N_FIELD: {
+        if (ni->kind == NK_SYMBOL) { p = place_of_symbol(L, ni->ref, n); break; }
+        u32 base = ast->a[n];
+        if (ni->kind == NK_BITS) { p = lower_place(L, base); break; }
+        if (ni->deref) {
+            IrValue ptr = lv(L, base);
+            TypeId pointee = type_get(L->t, vtype(L, ptr))->elem;
+            p = place_mem(L, ptr, pointee, vary(L, ptr) ? ACC_GATHER : ACC_SCALAR);
+        } else {
+            p = lower_place(L, base);
+        }
+        TypeId bt = place_type(&p);
+        if (ni->kind == NK_SWIZZLE) {
+            Str name = node_str(L->c, n);
+            if (name.len == 1) place_step(L, &p, (Step){ .kind = ST_FIELD, .index = (u32)swizzle_index(name.ptr[0]), .type = ni->type });
+            else place_step(L, &p, (Step){ .kind = ST_SWIZZLE, .index = swizzle_code(name), .type = ni->type });
+            break;
+        }
+        if (ni->kind != NK_FIELD) { lower_fail(L, "this field access"); break; }
+        type_size(L->c, bt);   // field offsets are computed with the layout
+        Symbol *s = L->c->syms[type_get(L->t, bt)->decl];
+        Field *fd = &s->fields[ni->ref];
+        if (tk(L, bt) == TY_PACKED) {
+            place_step(L, &p, (Step){ .kind = ST_BITS, .dyn = e_int(L, L->t->t_u32, fd->bit_offset),
+                                      .index = type_bit_width(L->c, fd->type), .type = fd->type });
+        } else if (p.kind == PL_MEM && !p.step_count) {
+            p.addr = e_imm(L, IR_FIELD_ADDR, type_ptr(L->t, fd->type, false), p.addr, 0, (u32)fd->offset);
+            p.type = fd->type;
+        } else {
+            place_step(L, &p, (Step){ .kind = ST_FIELD, .index = ni->ref, .type = fd->type });
+        }
+    } break;
+    case N_INDEX: {
+        u32 base = ast->a[n], index = ast->b[n];
+        if (ni->kind == NK_BITS_INDEX) {
+            p = lower_place(L, base);
+            place_step(L, &p, (Step){ .kind = ST_BITS, .dyn = lv(L, index), .index = 1, .type = ni->type });
+            break;
+        }
+        TypeId bt = L->info[base].type;
+        if (ni->deref) {
+            IrValue ptr = lv(L, base);
+            p = place_mem(L, ptr, type_get(L->t, vtype(L, ptr))->elem, vary(L, ptr) ? ACC_GATHER : ACC_SCALAR);
+            place_index(L, &p, index);
+            break;
+        }
+        if (tk(L, bt) == TY_SLICE) {
+            IrValue s = lv(L, base);
+            TypeId elem = type_get(L->t, vtype(L, s))->elem;
+            IrValue ptr = e_op(L, IR_SLICE_PTR, type_ptr(L->t, elem, false), s, 0, 0);
+            IrValue len = e_op(L, IR_SLICE_LEN, L->t->t_u64, s, 0, 0);
+            IrValue idx = lv(L, index);
+            bounds_check(L, idx, len);
+            u8 acc = access_of_index(L, index, ptr);
+            p = place_mem(L, e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), ptr, idx, 0), elem, acc);
+            break;
+        }
+        p = lower_place(L, base);
+        place_index(L, &p, index);
+    } break;
+    case N_SLICE:
+        if (ni->kind == NK_BITS_RANGE) {
+            u32 range = ast->b[n];
+            i64 lo = L->info[ast->a[range]].cv, hi = L->info[ast->b[range]].cv;
+            p = lower_place(L, ast->a[n]);
+            place_step(L, &p, (Step){ .kind = ST_BITS, .dyn = e_int(L, L->t->t_u32, lo), .index = (u32)(hi - lo),
+                                      .type = ni->type });
+            break;
+        }
+        p = place_value(lv_natural(L, n), ni->type);
+        break;
+    case N_PART_SELECT:
+        p = lower_place(L, ast->a[n]);
+        place_step(L, &p, (Step){ .kind = ST_BITS, .dyn = lv(L, ast->b[n]), .index = (u32)L->info[ast->c[n]].cv,
+                                  .type = ni->type });
+        break;
+    default:
+        p = place_value(lv_natural(L, n), ni->type);
+        break;
+    }
+    L->node = saved;
+    return p;
+}
+
+static IrValue step_get(Lower *L, IrValue v, Step *s) {
+    switch ((StepKind)s->kind) {
+    case ST_FIELD:   return e_imm(L, IR_EXTRACT, s->type, v, 0, s->index);
+    case ST_ELEM:    return e_op(L, IR_EXTRACT_DYN, s->type, v, s->dyn, 0);
+    case ST_SWIZZLE: return e_imm(L, IR_SWIZZLE, s->type, v, 0, s->index);
+    case ST_BITS: {
+        TypeId u = type_int(L->t, s->index, false);
+        IrValue r = e_imm(L, IR_BITS_GET, u, v, s->dyn, s->index);
+        return s->type == u ? r : e_op(L, IR_BITCAST, s->type, r, 0, 0);
+    }
+    }
+    return v;
+}
+
+static IrValue step_set(Lower *L, IrValue agg, Step *s, IrValue x) {
+    TypeId at = vtype(L, agg);
+    switch ((StepKind)s->kind) {
+    case ST_FIELD: return e_imm(L, IR_INSERT, at, agg, x, s->index);
+    case ST_ELEM:  return e_op(L, IR_INSERT_DYN, at, agg, s->dyn, x);
+    case ST_SWIZZLE: {
+        u32 count = s->index & 15;
+        TypeId elem = type_get(L->t, at)->elem;
+        for (u32 i = 0; i < count; i++) {
+            u32 comp = (s->index >> (4 + 2 * i)) & 3;
+            agg = e_imm(L, IR_INSERT, at, agg, e_imm(L, IR_EXTRACT, elem, x, 0, i), comp);
+        }
+        return agg;
+    }
+    case ST_BITS: {
+        TypeId u = type_int(L->t, s->index, false);
+        if (vtype(L, x) != u) x = tk(L, vtype(L, x)) == TY_INT ? e_imm(L, IR_CONVERT, u, x, 0, CONV_EXACT)
+                                                                : e_op(L, IR_BITCAST, u, x, 0, 0);
+        IrInst in = { .op = IR_BITS_SET, .type = at, .a = agg, .b = x, .c = s->dyn, .imm = s->index,
+                      .varying = vary(L, agg) || vary(L, x) || vary(L, s->dyn) };
+        return emit(L, in);
+    }
+    }
+    return agg;
+}
+
+static IrValue place_root(Lower *L, Place *p) {
+    switch ((PlaceKind)p->kind) {
+    case PL_VAR: return read_var(L, p->var);
+    case PL_MEM: {
+        IrInst in = { .op = IR_LOAD, .type = p->type, .a = p->addr, .c = mask_now(L), .flags = p->access,
+                      .varying = vary(L, p->addr) };
+        return emit(L, in);
+    }
+    case PL_VALUE: return p->value;
+    }
+    return 0;
+}
+
+static IrValue place_read(Lower *L, Place *p) {
+    IrValue v = place_root(L, p);
+    for (u32 i = 0; i < p->step_count; i++) v = step_get(L, v, &p->steps[i]);
+    return v;
+}
+
+static IrValue place_update(Lower *L, IrValue v, Place *p, u32 i, IrValue x) {
+    if (i == p->step_count) return x;
+    IrValue inner = step_get(L, v, &p->steps[i]);
+    return step_set(L, v, &p->steps[i], place_update(L, inner, p, i + 1, x));
+}
+
+static void place_write(Lower *L, Place *p, IrValue x) {
+    if (p->step_count) x = place_update(L, place_root(L, p), p, 0, x);
+    if (p->kind == PL_VAR) {
+        assign_var(L, p->var, x);
+    } else if (p->kind == PL_MEM) {
+        emit(L, (IrInst){ .op = IR_STORE, .a = p->addr, .b = x, .c = mask_now(L), .flags = p->access });
+    } else {
+        lower_fail(L, "an assignment to a value");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+static IrOp binary_op(TokenKind op) {
+    switch (op) {
+    case TOK_PLUS: return IR_ADD;     case TOK_MINUS: return IR_SUB;     case TOK_STAR: return IR_MUL;
+    case TOK_SLASH: return IR_DIV;    case TOK_PERCENT: return IR_REM;   case TOK_SAT_ADD: return IR_SAT_ADD;
+    case TOK_SAT_SUB: return IR_SAT_SUB; case TOK_SAT_MUL: return IR_SAT_MUL;
+    case TOK_AMP: return IR_AND;      case TOK_PIPE: return IR_OR;       case TOK_CARET: return IR_XOR;
+    case TOK_LSHIFT: return IR_SHL;   case TOK_RSHIFT: return IR_SHR;
+    case TOK_EQ_EQ: return IR_EQ;     case TOK_NOT_EQ: return IR_NE;     case TOK_LT: return IR_LT;
+    case TOK_LT_EQ: return IR_LE;     case TOK_GT: return IR_GT;         case TOK_GT_EQ: return IR_GE;
+    case TOK_PLUS_EQ: return IR_ADD;  case TOK_MINUS_EQ: return IR_SUB;  case TOK_STAR_EQ: return IR_MUL;
+    case TOK_SLASH_EQ: return IR_DIV; case TOK_PERCENT_EQ: return IR_REM; case TOK_AMP_EQ: return IR_AND;
+    case TOK_PIPE_EQ: return IR_OR;   case TOK_CARET_EQ: return IR_XOR;  case TOK_LSHIFT_EQ: return IR_SHL;
+    case TOK_RSHIFT_EQ: return IR_SHR;
+    default: return IR_NOP;
+    }
+}
+
+// The common type of two operands of a comparison.
+static TypeId operand_type(Lower *L, u32 a, u32 b) {
+    TypeId fa = L->info[a].final, fb = L->info[b].final;
+    bool ua = ty_is_untyped(L->t, fa), ub = ty_is_untyped(L->t, fb);
+    if (ua && ub) {
+        return (tk(L, fa) == TY_UNTYPED_FLOAT || tk(L, fb) == TY_UNTYPED_FLOAT) ? L->t->t_f32 : L->t->t_i32;
+    }
+    if (ua) return fb;
+    if (ub) return fa;
+    TypeKind ka = tk(L, fa), kb = tk(L, fb);
+    if ((ka == TY_VECTOR || ka == TY_MATRIX) && kb != ka) return fa;
+    if ((kb == TY_VECTOR || kb == TY_MATRIX) && ka != kb) return fb;
+    if (ka == TY_INT && kb == TY_INT && fa != fb) return int_widens_to(L->t, fa, fb) ? fb : fa;
+    return fa;
+}
+
+static IrValue lower_logical(Lower *L, u32 n, bool is_and) {
+    Ast *ast = L->ast;
+    IrValue a = lv_to(L, ast->a[n], L->t->t_bool);
+    if (vary(L, a)) {
+        IrValue b = lv_to(L, ast->b[n], L->t->t_bool);
+        return e_op(L, is_and ? IR_AND : IR_OR, L->t->t_bool, a, b, 0);
+    }
+    // A uniform left side short-circuits.
+    u32 tmp = ir_new_var(L->m, L->f, L->t->t_bool, L->info[n].varying);
+    write_var(L, tmp, a);
+    u32 rhs = new_block(L), merge = new_block(L);
+    if (is_and) branch(L, a, rhs, merge);
+    else branch(L, a, merge, rhs);
+    ir_seal(L->m, L->f, rhs);
+    begin(L, rhs);
+    write_var(L, tmp, lv_to(L, ast->b[n], L->t->t_bool));
+    jump(L, merge);
+    ir_seal(L->m, L->f, merge);
+    begin(L, merge);
+    return read_var(L, tmp);
+}
+
+static IrValue lower_binary(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    TokenKind tok = (TokenKind)cur_unit(L->c)->toks.kind[ast->token[n]];
+    u32 an = ast->a[n], bn = ast->b[n];
+    TypeId R = ni->type;
+    if (tok == TOK_AND_AND || tok == TOK_OR_OR) return lower_logical(L, n, tok == TOK_AND_AND);
+    IrOp op = binary_op(tok);
+    if (op >= IR_EQ && op <= IR_GE) {
+        TypeId U = operand_type(L, an, bn);
+        IrValue a = lv_to(L, an, U), b = lv_to(L, bn, U);
+        return e_op(L, op, R, a, b, 0);
+    }
+    if (op == IR_SHL || op == IR_SHR) {
+        IrValue a = lv_to(L, an, R), b = lv(L, bn);
+        return e_op(L, op, R, a, b, 0);
+    }
+    TypeKind fa = tk(L, L->info[an].final), fb = tk(L, L->info[bn].final);
+    if (op == IR_MUL && ((fa == TY_MATRIX && (fb == TY_MATRIX || fb == TY_VECTOR)) || (fa == TY_VECTOR && fb == TY_MATRIX))) {
+        return e_op(L, IR_MATMUL, R, lv(L, an), lv(L, bn), 0);
+    }
+    IrValue a = lv_to(L, an, R), b = lv_to(L, bn, R);
+    return e_op(L, op, R, a, b, 0);
+}
+
+static IrValue lower_string(Lower *L, u32 n) {
+    Str s = node_str(L->c, n);
+    IrModule *m = L->m;
+    u64 start = m->data_size;
+    for (i64 i = 1; i + 1 < s.len; i++) {
+        char ch = s.ptr[i];
+        if (ch == '\\' && i + 2 < s.len) {
+            char e = s.ptr[++i];
+            ch = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == '0' ? '\0' : e;
+            if (e == 'x' && i + 2 < s.len) {
+                char hex[3] = { s.ptr[i + 1], s.ptr[i + 2], 0 };
+                ch = (char)strtol(hex, NULL, 16);
+                i += 2;
+            }
+        }
+        if (m->data_size == m->data_cap) {
+            u64 cap = m->data_cap ? m->data_cap * 2 : 4096;
+            u8 *d = arena_array(m->arena, u8, cap);
+            if (m->data_size) memcpy(d, m->data, m->data_size);
+            m->data = d;
+            m->data_cap = cap;
+        }
+        m->data[m->data_size++] = (u8)ch;
+    }
+    TypeId t = L->t->t_string;
+    IrValue addr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, L->t->t_u8, true), .imm = (u32)start });
+    return e_op(L, IR_SLICE_MAKE, t, addr, e_int(L, L->t->t_u64, (i64)(m->data_size - start)), 0);
+}
+
+static IrValue lower_builtin_value(Lower *L, u32 n) {
+    static const IrOp ops[] = { [BV_LANE_ID] = IR_LANE_ID, [BV_LANE_COUNT] = IR_LANE_COUNT,
+        [BV_GLOBAL_ID] = IR_GLOBAL_ID, [BV_LOCAL_ID] = IR_LOCAL_ID, [BV_GROUP_ID] = IR_GROUP_ID,
+        [BV_GROUP_COUNT] = IR_GROUP_COUNT, [BV_SUBGROUP_ID] = IR_SUBGROUP_ID };
+    NodeInfo *ni = &L->info[n];
+    IrOp op = ops[ni->ref];
+    bool varying = op == IR_LANE_ID || op == IR_GLOBAL_ID || op == IR_LOCAL_ID;
+    return emit(L, (IrInst){ .op = (u8)op, .type = ni->type, .varying = varying });
+}
+
+static IrValue lower_struct_lit(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    TypeId T = L->info[n].type;
+    Symbol *s = L->c->syms[type_get(L->t, T)->decl];
+    u32 inits = ast->b[n];
+    u32 count = ast_list_count(ast, inits);
+    if (tk(L, T) == TY_PACKED) {
+        IrValue v = e_int(L, s->backing, 0);
+        v = e_op(L, IR_BITCAST, T, v, 0, 0);
+        for (u32 i = 0; i < count; i++) {
+            u32 fi = ast_list_items(ast, inits)[i];
+            Field *fd = &s->fields[L->info[fi].ref];
+            Step st = { .kind = ST_BITS, .dyn = e_int(L, L->t->t_u32, fd->bit_offset),
+                        .index = type_bit_width(L->c, fd->type), .type = fd->type };
+            v = step_set(L, v, &st, lv_to(L, ast->a[fi], fd->type));
+        }
+        return v;
+    }
+    IrValue members[256] = {0};
+    if (s->field_count > 256) { lower_fail(L, "a struct this large"); return 0; }
+    for (u32 i = 0; i < count; i++) {
+        u32 fi = ast_list_items(ast, inits)[i];
+        u32 f = L->info[fi].ref;
+        members[f] = lv_to(L, ast->a[fi], s->fields[f].type);
+    }
+    return e_list(L, IR_MAKE, T, members, s->field_count, 0);
+}
+
+static IrValue lower_array_lit(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    TypeId F = L->info[n].final;
+    u32 items = ast->a[n];
+    u32 count = ast_list_count(ast, items);
+    TypeId elem = type_get(L->t, F)->elem;
+    IrValue vals[1024];
+    if (count > 1024) { lower_fail(L, "an array literal this long"); return 0; }
+    for (u32 i = 0; i < count; i++) vals[i] = lv_to(L, ast_list_items(ast, items)[i], elem);
+    TypeId at = type_array(L->t, elem, count);
+    IrValue arr = e_list(L, IR_MAKE, at, vals, count, 0);
+    if (tk(L, F) != TY_SLICE) return arr;
+    IrValue addr = e_alloca(L, at, vary(L, arr));
+    e_op(L, IR_STORE, 0, addr, arr, 0);
+    IrValue ptr = e_op(L, IR_BITCAST, type_ptr(L->t, elem, true), addr, 0, 0);
+    return e_op(L, IR_SLICE_MAKE, F, ptr, e_int(L, L->t->t_u64, count), 0);
+}
+
+static IrValue lower_tuple_lit(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    TypeId F = L->info[n].final;
+    u32 items = ast->a[n];
+    u32 count = ast_list_count(ast, items);
+    IrValue vals[32];
+    for (u32 i = 0; i < count && i < 32; i++) vals[i] = lv_to(L, ast_list_items(ast, items)[i], type_tuple_elem(L->t, F, i));
+    return e_list(L, IR_MAKE, F, vals, count < 32 ? count : 32, 0);
+}
+
+static IrValue lower_conversion(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    TypeId T = L->info[n].type;
+    u32 args = ast->b[n];
+    u32 count = ast_list_count(ast, args);
+    const u32 *a = ast_list_items(ast, args);
+    TypeKind k = tk(L, T);
+    if (k == TY_INT || k == TY_FLOAT || k == TY_BOOL) {
+        IrValue x = lv(L, a[0]);
+        if (vtype(L, x) == T) return x;
+        return e_imm(L, IR_CONVERT, T, x, 0, CONV_EXACT);
+    }
+    const Type vt = *type_get(L->t, T);
+    if (k == TY_VECTOR && count == 1 && tk(L, L->info[a[0]].final) == TY_VECTOR) {
+        IrValue x = lv(L, a[0]);
+        return vtype(L, x) == T ? x : e_imm(L, IR_CONVERT, T, x, 0, CONV_EXACT);
+    }
+    if (count == 1 && tk(L, L->info[a[0]].final) != TY_VECTOR) {
+        IrValue x = lv_to(L, a[0], vt.elem);
+        if (k == TY_VECTOR) return e_splat(L, x, T);
+        // A matrix from one scalar is that scalar on the diagonal.
+        TypeId col = type_vector(L->t, vt.elem, vt.bits);
+        IrValue zero = e_int(L, vt.elem, 0);
+        IrValue cols[4];
+        for (u32 cidx = 0; cidx < vt.count; cidx++) {
+            IrValue comps[4];
+            for (u32 r = 0; r < vt.bits; r++) comps[r] = r == cidx ? x : zero;
+            cols[cidx] = e_list(L, IR_MAKE, col, comps, vt.bits, 0);
+        }
+        return e_list(L, IR_MAKE, T, cols, (u32)vt.count, 0);
+    }
+    IrValue comps[16];
+    u32 nc = 0;
+    TypeId col = k == TY_MATRIX ? type_vector(L->t, vt.elem, vt.bits) : 0;
+    IrValue cols[4];
+    u32 ncols = 0;
+    for (u32 i = 0; i < count; i++) {
+        TypeId ft = L->info[a[i]].final;
+        if (k == TY_MATRIX && ft == col) { cols[ncols++] = lv(L, a[i]); continue; }
+        if (tk(L, ft) == TY_VECTOR) {
+            IrValue v = lv(L, a[i]);
+            for (u32 e = 0; e < type_get(L->t, ft)->count && nc < 16; e++) {
+                comps[nc++] = e_imm(L, IR_EXTRACT, vt.elem, v, 0, e);
+            }
+        } else if (nc < 16) {
+            comps[nc++] = lv_to(L, a[i], vt.elem);
+        }
+    }
+    if (k == TY_VECTOR) return e_list(L, IR_MAKE, T, comps, nc, 0);
+    for (u32 i = 0; i + vt.bits <= nc && ncols < 4; i += vt.bits) cols[ncols++] = e_list(L, IR_MAKE, col, &comps[i], vt.bits, 0);
+    return e_list(L, IR_MAKE, T, cols, ncols, 0);
+}
+
+static IrValue lower_user_call(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    u32 sym = ni->ref;
+    Symbol *s = L->c->syms[sym];
+    FnSig sig = ni->ref2 ? L->c->instances[ni->ref2 - 1]->sig : s->sig;
+    u32 args = ast->b[n];
+    IrValue vals[64];
+    u32 nv = 0;
+    for (u32 i = 0; i < sig.param_count && nv < 64; i++) {
+        if (sig.params[i].comptime) continue;
+        vals[nv++] = lv_to(L, ast_list_items(ast, args)[i], sig.params[i].type);
+    }
+    TypeId ret = sig.ret ? sig.ret : L->t->t_void;
+    if (s->is_extern) {
+        IrInst in = { .op = IR_CALL_EXTERN, .type = ret, .imm = sym, .list = ir_list(L->m, L->f, vals, nv) };
+        return emit(L, in);
+    }
+    u32 fn = ir_fn_for(L->c, L->m, sym, ni->ref2);
+    IrValue mask = 0;
+    if (s->fn_kind == FK_SPMD) mask = L->spmd ? mask_now(L) : e_bool(L, true);
+    IrInst in = { .op = IR_CALL, .type = ret, .imm = fn, .list = ir_list(L->m, L->f, vals, nv), .c = mask,
+                  .varying = s->fn_kind == FK_SPMD && sig.ret_varying };
+    return emit(L, in);
+}
+
+// gather(a, i) and scatter(a, i, v): an address per lane.
+static IrValue element_address(Lower *L, u32 base_node, u32 index_node, TypeId *elem_out, IrValue *value_out) {
+    TypeId bt = L->info[base_node].final;
+    IrValue idx = lv(L, index_node);
+    if (tk(L, bt) == TY_SLICE) {
+        IrValue s = lv(L, base_node);
+        TypeId elem = type_get(L->t, bt)->elem;
+        IrValue ptr = e_op(L, IR_SLICE_PTR, type_ptr(L->t, elem, false), s, 0, 0);
+        bounds_check(L, idx, e_op(L, IR_SLICE_LEN, L->t->t_u64, s, 0, 0));
+        *elem_out = elem;
+        return e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), ptr, idx, 0);
+    }
+    Place p = lower_place(L, base_node);
+    TypeId elem = type_get(L->t, place_type(&p))->elem;
+    *elem_out = elem;
+    bounds_check(L, idx, e_int(L, L->t->t_u64, (i64)type_get(L->t, place_type(&p))->count));
+    if (p.kind == PL_MEM && !p.step_count) return e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), p.addr, idx, 0);
+    *value_out = e_op(L, IR_EXTRACT_DYN, elem, place_read(L, &p), idx, 0);
+    return 0;
+}
+
+static IrValue lower_builtin(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    u16 b = (u16)ni->ref;
+    u32 args = ast->b[n];
+    u32 count = ast_list_count(ast, args);
+    const u32 *a = ast_list_items(ast, args);
+    TypeId T = ni->type;
+    Types *t = L->t;
+    IrValue mask = mask_now(L);
+
+    switch (b) {
+    case B_LEN: {
+        IrValue s = lv(L, a[0]);
+        return e_op(L, IR_SLICE_LEN, t->t_u64, s, 0, 0);
+    }
+    case B_SELECT: {
+        IrValue m = lv(L, a[0]);
+        IrValue x = lv_to(L, a[1], T), y = lv_to(L, a[2], T);
+        return e_op(L, IR_SELECT, T, m, x, y);
+    }
+    case B_ANY: case B_ALL: case B_NONE: case B_BALLOT: {
+        IrOp op = b == B_ANY ? IR_ANY : b == B_ALL ? IR_ALL : b == B_NONE ? IR_NONE : IR_BALLOT;
+        IrValue v = lv_to(L, a[0], t->t_bool);
+        return emit(L, (IrInst){ .op = (u8)op, .type = T, .a = v, .c = mask });
+    }
+    case B_REDUCE_ADD: case B_REDUCE_MIN: case B_REDUCE_MAX: case B_REDUCE_AND: case B_REDUCE_OR: {
+        u32 kind = b == B_REDUCE_ADD ? RED_ADD : b == B_REDUCE_MIN ? RED_MIN : b == B_REDUCE_MAX ? RED_MAX
+                 : b == B_REDUCE_AND ? RED_AND : RED_OR;
+        IrValue v = lv_to(L, a[0], T);
+        return emit(L, (IrInst){ .op = IR_REDUCE, .type = T, .a = v, .c = mask, .imm = kind });
+    }
+    case B_PREFIX_ADD:
+        return emit(L, (IrInst){ .op = IR_PREFIX_ADD, .type = T, .a = lv_to(L, a[0], T), .c = mask, .varying = 1 });
+    case B_BROADCAST_FIRST:
+        return emit(L, (IrInst){ .op = IR_BROADCAST_FIRST, .type = T, .a = lv_to(L, a[0], T), .c = mask });
+    case B_EXTRACT:
+        return emit(L, (IrInst){ .op = IR_EXTRACT_LANE, .type = T, .a = lv_to(L, a[0], T), .b = lv_to(L, a[1], t->t_u32) });
+    case B_SHUFFLE: case B_ROTATE:
+        return emit(L, (IrInst){ .op = (u8)(b == B_SHUFFLE ? IR_SHUFFLE : IR_ROTATE), .type = T,
+                                 .a = lv_to(L, a[0], T), .b = lv_to(L, a[1], t->t_u32), .varying = 1 });
+    case B_ACTIVE_COUNT: case B_FIRST_ACTIVE:
+        return emit(L, (IrInst){ .op = (u8)(b == B_ACTIVE_COUNT ? IR_ACTIVE_COUNT : IR_FIRST_ACTIVE), .type = T, .c = mask });
+    case B_GATHER: {
+        TypeId elem;
+        IrValue value = 0;
+        IrValue addr = element_address(L, a[0], a[1], &elem, &value);
+        if (!addr) return value;
+        return emit(L, (IrInst){ .op = IR_LOAD, .type = elem, .a = addr, .c = mask, .flags = ACC_GATHER,
+                                 .varying = vary(L, addr) });
+    }
+    case B_SCATTER: {
+        TypeId elem;
+        IrValue value = 0;
+        IrValue addr = element_address(L, a[0], a[1], &elem, &value);
+        if (!addr) { lower_fail(L, "scatter into an array value"); return 0; }
+        IrValue v = lv_to(L, a[2], elem);
+        return emit(L, (IrInst){ .op = IR_STORE, .a = addr, .b = v, .c = mask, .flags = ACC_GATHER });
+    }
+    case B_POPCOUNT: case B_CLZ: case B_CTZ: case B_BIT_REVERSE: case B_BYTE_SWAP: {
+        u32 kind = b == B_POPCOUNT ? MATH_POPCOUNT : b == B_CLZ ? MATH_CLZ : b == B_CTZ ? MATH_CTZ
+                 : b == B_BIT_REVERSE ? MATH_BIT_REVERSE : MATH_BYTE_SWAP;
+        return e_imm(L, IR_MATH, T, lv(L, a[0]), 0, kind);
+    }
+    case B_ROTL: case B_ROTR:
+        return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), lv_to(L, a[1], t->t_u32), b == B_ROTL ? MATH_ROTL : MATH_ROTR);
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_CROSS: {
+        u32 kind = b == B_FMA ? MATH_FMA : b == B_MIN ? MATH_MIN : b == B_MAX ? MATH_MAX : b == B_CLAMP ? MATH_CLAMP
+                 : b == B_POW ? MATH_POW : MATH_CROSS;
+        IrValue x = lv_to(L, a[0], T), y = lv_to(L, a[1], T), z = count > 2 ? lv_to(L, a[2], T) : 0;
+        IrInst in = { .op = IR_MATH, .type = T, .a = x, .b = y, .c = z, .imm = kind,
+                      .varying = vary(L, x) || vary(L, y) || vary(L, z) };
+        return emit(L, in);
+    }
+    case B_DOT: {
+        TypeId V = operand_type(L, a[0], a[1]);
+        IrValue x = lv_to(L, a[0], V), y = lv_to(L, a[1], V);
+        return e_imm(L, IR_MATH, T, x, y, MATH_DOT);
+    }
+    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_EXP:
+    case B_LOG: case B_NORMALIZE: {
+        u32 kind = b == B_ABS ? MATH_ABS : b == B_SQRT ? MATH_SQRT : b == B_FLOOR ? MATH_FLOOR : b == B_CEIL ? MATH_CEIL
+                 : b == B_ROUND ? MATH_ROUND : b == B_SIN ? MATH_SIN : b == B_COS ? MATH_COS : b == B_EXP ? MATH_EXP
+                 : b == B_LOG ? MATH_LOG : MATH_NORMALIZE;
+        return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), 0, kind);
+    }
+    case B_LENGTH:
+        return e_imm(L, IR_MATH, T, lv(L, a[0]), 0, MATH_LENGTH);
+    case B_TRUNC: case B_SAT:
+        return e_imm(L, IR_CONVERT, T, lv(L, a[1]), 0, b == B_TRUNC ? CONV_TRUNC : CONV_SAT);
+    case B_BITCAST: case B_PTR_CAST:
+        return e_op(L, IR_BITCAST, T, lv(L, a[1]), 0, 0);
+    case B_CONCAT: {
+        IrValue vals[64];
+        for (u32 i = 0; i < count && i < 64; i++) vals[i] = lv(L, a[i]);
+        return e_list(L, IR_CONCAT, T, vals, count < 64 ? count : 64, 0);
+    }
+    case B_SLICE:
+        return e_op(L, IR_SLICE_MAKE, T, lv(L, a[0]), lv_to(L, a[1], t->t_u64), 0);
+    case B_EXPECT:
+        return emit(L, (IrInst){ .op = IR_EXPECT, .a = lv_to(L, a[0], t->t_bool), .c = mask, .node = n });
+    case B_STATIC_ASSERT:
+        return 0;
+    case B_GROUP_BARRIER:
+        return emit(L, (IrInst){ .op = IR_BARRIER });
+    case B_CPU_DISPATCH: {
+        NodeInfo *ki = &L->info[a[1]];
+        if (ki->kind != NK_SYMBOL) { lower_fail(L, "a dispatch of a kernel value"); return 0; }
+        Symbol *ks = L->c->syms[ki->ref];
+        IrValue vals[64];
+        u32 nv = 0;
+        lv(L, a[0]);
+        vals[nv++] = lv_to(L, a[2], t->t_u32);
+        for (u32 i = 3; i < count && nv < 64; i++) vals[nv++] = lv_to(L, a[i], ks->sig.params[i - 3].type);
+        return emit(L, (IrInst){ .op = IR_DISPATCH, .type = t->t_void, .imm = ir_fn_for(L->c, L->m, ki->ref, 0),
+                                 .list = ir_list(L->m, L->f, vals, nv) });
+    }
+    default: {
+        // Builtins the interpreter cannot run yet (textures, the GPU frame graph):
+        // recorded with their value arguments.
+        IrValue vals[64];
+        u32 nv = 0;
+        for (u32 i = 0; i < count && nv < 64; i++) {
+            u16 fl = L->info[a[i]].flags;
+            if (fl & (VF_FN | VF_TYPE | VF_MODULE | VF_BUILTIN)) continue;
+            vals[nv++] = lv(L, a[i]);
+        }
+        return emit(L, (IrInst){ .op = IR_INTRINSIC, .type = T ? T : t->t_void, .imm = b,
+                                 .list = ir_list(L->m, L->f, vals, nv), .varying = ni->varying });
+    }
+    }
+}
+
+static IrValue lv_natural(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    u32 saved = L->node;
+    L->node = n;
+    IrValue v = 0;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_IDENT:
+        if (ni->kind == NK_BUILTIN_VALUE) { v = lower_builtin_value(L, n); break; }
+        {
+            Place p = lower_place(L, n);
+            v = place_read(L, &p);
+        }
+        break;
+    case N_FIELD: case N_INDEX: case N_PART_SELECT: {
+        Place p = lower_place(L, n);
+        v = place_read(L, &p);
+    } break;
+    case N_SLICE: {
+        if (ni->kind != NK_SLICE) {
+            Place p = lower_place(L, n);
+            v = place_read(L, &p);
+            break;
+        }
+        u32 base = ast->a[n], range = ast->b[n];
+        TypeId bt = L->info[base].type;
+        TypeId elem = type_get(L->t, bt)->elem;
+        IrValue ptr, len;
+        if (tk(L, bt) == TY_SLICE) {
+            IrValue s = lv(L, base);
+            ptr = e_op(L, IR_SLICE_PTR, type_ptr(L->t, elem, false), s, 0, 0);
+            len = e_op(L, IR_SLICE_LEN, L->t->t_u64, s, 0, 0);
+        } else {
+            Place p = lower_place(L, base);
+            if (p.kind != PL_MEM || p.step_count) { lower_fail(L, "slicing an array that is not in memory"); break; }
+            ptr = e_op(L, IR_BITCAST, type_ptr(L->t, elem, false), p.addr, 0, 0);
+            len = e_int(L, L->t->t_u64, (i64)type_get(L->t, bt)->count);
+        }
+        IrValue lo = ast->a[range] ? lv_to(L, ast->a[range], L->t->t_u64) : 0;
+        IrValue hi = ast->b[range] ? lv_to(L, ast->b[range], L->t->t_u64) : len;
+        if (ast->b[range]) bounds_check(L, hi, e_op(L, IR_ADD, L->t->t_u64, len, e_int(L, L->t->t_u64, 1), 0));
+        if (lo) {
+            bounds_check(L, lo, e_op(L, IR_ADD, L->t->t_u64, hi, e_int(L, L->t->t_u64, 1), 0));
+            ptr = e_op(L, IR_ELEM_ADDR, vtype(L, ptr), ptr, lo, 0);
+            len = e_op(L, IR_SUB, L->t->t_u64, hi, lo, 0);
+        } else {
+            len = hi;
+        }
+        v = e_op(L, IR_SLICE_MAKE, ni->type, ptr, len, 0);
+    } break;
+    case N_STRING: v = lower_string(L, n); break;
+    case N_BINARY: v = lower_binary(L, n); break;
+    case N_UNARY: {
+        TokenKind op = (TokenKind)cur_unit(L->c)->toks.kind[ast->token[n]];
+        if (op == TOK_AMP) {
+            Place p = lower_place(L, ast->a[n]);
+            if (p.kind != PL_MEM || p.step_count) { lower_fail(L, "taking this address"); break; }
+            v = p.addr;
+            if (vtype(L, v) != ni->type) v = e_op(L, IR_BITCAST, ni->type, v, 0, 0);
+            break;
+        }
+        IrValue x = lv_to(L, ast->a[n], ni->type);
+        v = e_op(L, op == TOK_MINUS ? IR_NEG : IR_NOT, ni->type, x, 0, 0);
+    } break;
+    case N_CALL:
+        switch (ni->kind) {
+        case NK_CALL_FN:      v = lower_user_call(L, n); break;
+        case NK_CALL_CONVERT: v = lower_conversion(L, n); break;
+        case NK_CALL_BUILTIN: v = lower_builtin(L, n); break;
+        default: lower_fail(L, "this call"); break;
+        }
+        break;
+    case N_STRUCT_LIT: v = lower_struct_lit(L, n); break;
+    case N_ARRAY_LIT:  v = lower_array_lit(L, n); break;
+    case N_TUPLE_LIT:  v = lower_tuple_lit(L, n); break;
+    default:
+        lower_fail(L, "this expression");
+        break;
+    }
+    if (!v) v = ir_undef(L->m, L->f, ni->type ? ni->type : L->t->t_void);
+    L->node = saved;
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+static void emit_defers(Lower *L, u32 down_to) {
+    for (u32 i = L->defer_count; i > down_to; i--) lower_stmt(L, L->defers[i - 1]);
+}
+
+static void lower_block(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    if (ast->kind[n] != N_BLOCK) { lower_stmt(L, n); return; }
+    u32 mark = L->defer_count;
+    u32 list = ast->a[n];
+    u32 count = ast_list_count(ast, list);
+    for (u32 i = 0; i < count; i++) {
+        if (terminated(L)) break;
+        lower_stmt(L, ast_list_items(ast, list)[i]);
+    }
+    if (!terminated(L)) emit_defers(L, mark);
+    L->defer_count = mark;
+}
+
+static void lower_decl(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    if (ast->flags[n] & NF_GROUP_SHARED) {
+        u64 size, align;
+        type_layout(L->c, ni->type, &size, &align);
+        L->f->shared_size = (L->f->shared_size + align - 1) & ~(align - 1);
+        LocalSlot *s = slot_find(L, n, true);
+        s->resident = 1;
+        s->addr = emit(L, (IrInst){ .op = IR_SHARED_ADDR, .type = type_ptr(L->t, ni->type, false),
+                                    .imm = (u32)L->f->shared_size });
+        L->f->shared_size += size;
+        return;
+    }
+    IrValue init = 0;
+    if (ast->b[n] && !(L->info[ast->b[n]].flags & VF_UNDEF)) init = lv_to(L, ast->b[n], ni->type);
+    declare(L, n, ni->type, L->spmd && ni->varying, init);
+}
+
+static void lower_assign(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    TokenKind op = (TokenKind)cur_unit(L->c)->toks.kind[ast->token[n]];
+    Place p = lower_place(L, ast->a[n]);
+    TypeId lt = L->info[ast->a[n]].type;
+    if (op == TOK_EQ) {
+        place_write(L, &p, lv_to(L, ast->b[n], lt));
+        return;
+    }
+    IrOp bop = binary_op(op);
+    IrValue old = place_read(L, &p);
+    IrValue rhs = (bop == IR_SHL || bop == IR_SHR) ? lv(L, ast->b[n]) : lv_to(L, ast->b[n], lt);
+    place_write(L, &p, e_op(L, bop, lt, old, rhs, 0));
+}
+
+static void loop_push(Lower *L, u32 latch, u32 exit) {
+    if (L->loop_depth == ARRAY_COUNT(L->loops)) { lower_fail(L, "loops nested this deep"); return; }
+    L->loops[L->loop_depth++] = (LoopCtx){ latch, exit, L->vcf, L->defer_count };
+}
+
+// The lanes active after a loop: those active before it that have not returned.
+static void restore_mask_after(Lower *L, IrValue before) {
+    if (!L->spmd) return;
+    IrValue ret = read_var(L, L->v_ret_mask);
+    mask_set(L, e_op(L, IR_AND, L->t->t_bool, before, e_op(L, IR_NOT, L->t->t_bool, ret, 0, 0), 0));
+}
+
+// Shared by while and for: the header evaluates `cond` (a callback through
+// the node), then branches on it, or on any(mask & cond) when it is varying.
+static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 body, u32 step_var_unused, IrValue step) {
+    (void)step_var_unused;
+    IrValue before = mask_now(L);
+    u32 header = new_block(L), body_b = new_block(L), latch = new_block(L), exit = new_block(L);
+    jump(L, header);
+    begin(L, header);
+    IrValue cond;
+    if (cond_node) cond = lv_to(L, cond_node, L->t->t_bool);
+    else cond = e_op(L, IR_LT, L->t->t_bool, read_var(L, range_var), hi, 0);
+    bool varying = L->spmd && vary(L, cond);
+    IrValue inside = 0;
+    if (varying) {
+        inside = e_op(L, IR_AND, L->t->t_bool, mask_now(L), cond, 0);
+        branch(L, emit(L, (IrInst){ .op = IR_ANY, .type = L->t->t_bool, .a = inside }), body_b, exit);
+    } else {
+        branch(L, cond, body_b, exit);
+    }
+    ir_seal(L->m, L->f, body_b);
+    begin(L, body_b);
+    if (varying) { mask_set(L, inside); L->vcf++; }
+    if (L->spmd) write_var(L, L->v_cont, e_bool(L, false));
+    loop_push(L, latch, exit);
+    lower_block(L, body);
+    L->loop_depth--;
+    if (!terminated(L)) jump(L, latch);
+    ir_seal(L->m, L->f, latch);
+    begin(L, latch);
+    if (L->spmd) mask_set(L, e_op(L, IR_OR, L->t->t_bool, mask_now(L), read_var(L, L->v_cont), 0));
+    if (range_var != UINT32_MAX) {
+        IrValue i = read_var(L, range_var);
+        write_var(L, range_var, e_op(L, IR_ADD, vtype(L, i), i, step, 0));
+    }
+    jump(L, header);
+    ir_seal(L->m, L->f, header);
+    if (varying) L->vcf--;
+    ir_seal(L->m, L->f, exit);
+    begin(L, exit);
+    restore_mask_after(L, before);
+}
+
+static void lower_for(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    u32 range = ast->a[n];
+    TypeId T = ni->type;
+    IrValue lo = lv_to(L, ast->a[range], T), hi = lv_to(L, ast->b[range], T);
+    IrValue step = ast->c[n] ? lv_to(L, ast->c[n], T) : e_int(L, T, 1);
+    bool varying = L->spmd && (vary(L, lo) || vary(L, hi) || vary(L, step));
+    LocalSlot *s = slot_find(L, n, true);
+    s->var = ir_new_var(L->m, L->f, T, varying) + 1;
+    write_var(L, s->var - 1, lo);
+    lower_loop(L, 0, s->var - 1, hi, ast->b[n], 0, step);
+}
+
+static void lower_foreach(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    Types *t = L->t;
+    u32 dims = ast->a[n];
+    u32 nd = ast_list_count(ast, dims);
+    IrValue lo[8], count[8];
+    if (nd > 8) { lower_fail(L, "foreach with this many dimensions"); return; }
+    IrValue total = 0;
+    for (u32 i = 0; i < nd; i++) {
+        u32 d = ast_list_items(ast, dims)[i];
+        u32 range = ast->a[d];
+        TypeId T = L->info[d].type;
+        lo[i] = lv_to(L, ast->a[range], T);
+        IrValue hi = lv_to(L, ast->b[range], T);
+        IrValue diff = e_op(L, IR_SUB, T, hi, lo[i], 0);
+        IrValue neg = e_op(L, IR_LT, t->t_bool, hi, lo[i], 0);   // an empty range has no iterations
+        diff = e_op(L, IR_SELECT, T, neg, e_int(L, T, 0), diff);
+        count[i] = e_imm(L, IR_CONVERT, t->t_u64, diff, 0, CONV_EXACT);
+        total = total ? e_op(L, IR_MUL, t->t_u64, total, count[i], 0) : count[i];
+    }
+    IrValue before = mask_now(L);
+    u32 base = ir_new_var(L->m, L->f, t->t_u64, false);
+    write_var(L, base, e_int(L, t->t_u64, 0));
+    IrValue lanes = e_imm(L, IR_CONVERT, t->t_u64, emit(L, (IrInst){ .op = IR_LANE_COUNT, .type = t->t_u32 }), 0, CONV_EXACT);
+
+    u32 header = new_block(L), body_b = new_block(L), latch = new_block(L), exit = new_block(L);
+    jump(L, header);
+    begin(L, header);
+    branch(L, e_op(L, IR_LT, t->t_bool, read_var(L, base), total, 0), body_b, exit);
+    ir_seal(L->m, L->f, body_b);
+    begin(L, body_b);
+    IrValue lane = e_imm(L, IR_CONVERT, t->t_u64, emit(L, (IrInst){ .op = IR_LANE_ID, .type = t->t_u32, .varying = 1 }),
+                         0, CONV_EXACT);
+    IrValue idx = e_op(L, IR_ADD, t->t_u64, read_var(L, base), lane, 0);
+    IrValue live = e_op(L, IR_AND, t->t_bool, before,
+                        e_op(L, IR_NOT, t->t_bool, read_var(L, L->v_ret_mask), 0, 0), 0);
+    mask_set(L, e_op(L, IR_AND, t->t_bool, live, e_op(L, IR_LT, t->t_bool, idx, total, 0), 0));
+    IrValue rest = idx;
+    for (u32 i = 0; i < nd; i++) {
+        u32 d = ast_list_items(ast, dims)[i];
+        TypeId T = L->info[d].type;
+        IrValue coord = rest;
+        if (i + 1 < nd) {
+            coord = e_op(L, IR_REM, t->t_u64, rest, count[i], 0);
+            rest = e_op(L, IR_DIV, t->t_u64, rest, count[i], 0);
+        }
+        IrValue v = e_op(L, IR_ADD, T, lo[i], e_imm(L, IR_CONVERT, T, coord, 0, CONV_TRUNC), 0);
+        declare(L, d, T, true, v);
+    }
+    write_var(L, L->v_cont, e_bool(L, false));
+    loop_push(L, latch, exit);
+    lower_block(L, ast->b[n]);
+    L->loop_depth--;
+    if (!terminated(L)) jump(L, latch);
+    ir_seal(L->m, L->f, latch);
+    begin(L, latch);
+    write_var(L, base, e_op(L, IR_ADD, t->t_u64, read_var(L, base), lanes, 0));
+    jump(L, header);
+    ir_seal(L->m, L->f, header);
+    ir_seal(L->m, L->f, exit);
+    begin(L, exit);
+    restore_mask_after(L, before);
+}
+
+static void lower_if(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    IrValue cond = lv_to(L, ast->a[n], L->t->t_bool);
+    if (!L->spmd || !vary(L, cond)) {
+        u32 then_b = new_block(L), else_b = ast->c[n] ? new_block(L) : 0, merge = new_block(L);
+        branch(L, cond, then_b, else_b ? else_b : merge);
+        ir_seal(L->m, L->f, then_b);
+        begin(L, then_b);
+        lower_block(L, ast->b[n]);
+        if (!terminated(L)) jump(L, merge);
+        if (else_b) {
+            ir_seal(L->m, L->f, else_b);
+            begin(L, else_b);
+            lower_block(L, ast->c[n]);
+            if (!terminated(L)) jump(L, merge);
+        }
+        ir_seal(L->m, L->f, merge);
+        begin(L, merge);
+        return;
+    }
+    // Varying: both sides run, each under its own mask.
+    Types *t = L->t;
+    IrValue m0 = mask_now(L);
+    IrValue not_cond = e_op(L, IR_NOT, t->t_bool, cond, 0, 0);
+    L->vcf++;
+    mask_set(L, e_op(L, IR_AND, t->t_bool, m0, cond, 0));
+    lower_block(L, ast->b[n]);
+    IrValue then_end = mask_now(L);
+    IrValue else_end;
+    if (ast->c[n]) {
+        mask_set(L, e_op(L, IR_AND, t->t_bool, m0, not_cond, 0));
+        lower_block(L, ast->c[n]);
+        else_end = mask_now(L);
+    } else {
+        else_end = e_op(L, IR_AND, t->t_bool, m0, not_cond, 0);
+    }
+    L->vcf--;
+    mask_set(L, e_op(L, IR_OR, t->t_bool, then_end, else_end, 0));
+}
+
+static void lower_switch(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    Types *t = L->t;
+    IrValue v = lv(L, ast->a[n]);
+    TypeId vt = vtype(L, v);
+    u32 cases = ast->b[n];
+    u32 count = ast_list_count(ast, cases);
+    bool varying = L->spmd && vary(L, v);
+    u32 default_case = 0;
+    if (!varying) {
+        u32 merge = new_block(L);
+        for (u32 i = 0; i < count; i++) {
+            u32 cs = ast_list_items(ast, cases)[i];
+            u32 vals = ast->a[cs];
+            u32 nv = ast_list_count(ast, vals);
+            if (!nv) { default_case = cs; continue; }
+            IrValue match = 0;
+            for (u32 j = 0; j < nv; j++) {
+                IrValue eq = e_op(L, IR_EQ, t->t_bool, v, lv_to(L, ast_list_items(ast, vals)[j], vt), 0);
+                match = match ? e_op(L, IR_OR, t->t_bool, match, eq, 0) : eq;
+            }
+            u32 body = new_block(L), next = new_block(L);
+            branch(L, match, body, next);
+            ir_seal(L->m, L->f, body);
+            begin(L, body);
+            lower_block(L, ast->b[cs]);
+            if (!terminated(L)) jump(L, merge);
+            ir_seal(L->m, L->f, next);
+            begin(L, next);
+        }
+        if (default_case) lower_block(L, ast->b[default_case]);
+        if (!terminated(L)) jump(L, merge);
+        ir_seal(L->m, L->f, merge);
+        begin(L, merge);
+        return;
+    }
+    IrValue m0 = mask_now(L);
+    IrValue matched = e_bool(L, false);
+    IrValue ends = 0;
+    L->vcf++;
+    for (u32 i = 0; i < count; i++) {
+        u32 cs = ast_list_items(ast, cases)[i];
+        u32 vals = ast->a[cs];
+        u32 nv = ast_list_count(ast, vals);
+        if (!nv) { default_case = cs; continue; }
+        IrValue match = 0;
+        for (u32 j = 0; j < nv; j++) {
+            IrValue eq = e_op(L, IR_EQ, t->t_bool, v, lv_to(L, ast_list_items(ast, vals)[j], vt), 0);
+            match = match ? e_op(L, IR_OR, t->t_bool, match, eq, 0) : eq;
+        }
+        IrValue here = e_op(L, IR_AND, t->t_bool, e_op(L, IR_AND, t->t_bool, m0, match, 0),
+                            e_op(L, IR_NOT, t->t_bool, matched, 0, 0), 0);
+        matched = e_op(L, IR_OR, t->t_bool, matched, match, 0);
+        mask_set(L, here);
+        lower_block(L, ast->b[cs]);
+        ends = ends ? e_op(L, IR_OR, t->t_bool, ends, mask_now(L), 0) : mask_now(L);
+    }
+    IrValue rest = e_op(L, IR_AND, t->t_bool, m0, e_op(L, IR_NOT, t->t_bool, matched, 0, 0), 0);
+    if (default_case) {
+        mask_set(L, rest);
+        lower_block(L, ast->b[default_case]);
+        rest = mask_now(L);
+    }
+    L->vcf--;
+    mask_set(L, ends ? e_op(L, IR_OR, t->t_bool, ends, rest, 0) : rest);
+}
+
+static void lower_return(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    IrFunc *f = L->f;
+    IrValue v = ast->a[n] ? lv_to(L, ast->a[n], f->ret) : 0;
+    if (L->spmd && L->vcf > 0) {
+        // Under varying control flow, the current lanes return; the others go on.
+        IrValue m = mask_now(L);
+        if (v) write_var(L, L->v_ret_val, e_op(L, IR_SELECT, f->ret, m, v, read_var(L, L->v_ret_val)));
+        write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
+        mask_set(L, e_bool(L, false));
+        L->varying_return = true;
+        return;
+    }
+    if (L->spmd && v && L->varying_return && f->ret_varying) {
+        v = e_op(L, IR_SELECT, f->ret, mask_now(L), v, read_var(L, L->v_ret_val));
+    }
+    emit_defers(L, 0);
+    emit(L, (IrInst){ .op = IR_RETURN, .a = v });
+}
+
+static void lower_break_continue(Lower *L, u32 n, bool is_break) {
+    if (!L->loop_depth) { lower_fail(L, "break outside a loop"); return; }
+    LoopCtx *lp = &L->loops[L->loop_depth - 1];
+    if (!L->spmd || L->vcf == lp->vcf) {
+        emit_defers(L, lp->defer_depth);
+        jump(L, is_break ? lp->exit : lp->latch);
+        return;
+    }
+    (void)n;
+    // Under varying control flow, the current lanes leave the loop (break) or
+    // this iteration (continue); they rejoin after the loop or at the latch.
+    if (!is_break) write_var(L, L->v_cont, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_cont), mask_now(L), 0));
+    mask_set(L, e_bool(L, false));
+}
+
+static void lower_stmt(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    u32 saved = L->node;
+    L->node = n;
+    switch ((NodeKind)ast->kind[n]) {
+    case N_ATTRS:     lower_stmt(L, ast->b[n]); break;
+    case N_BLOCK:     lower_block(L, n); break;
+    case N_LET: case N_VAR: lower_decl(L, n); break;
+    case N_CONST:     break;   // folded at every use
+    case N_LET_TUPLE: {
+        IrValue v = lv(L, ast->b[n]);
+        u32 names = ast->a[n];
+        u32 cnt = ast_list_count(ast, names);
+        for (u32 i = 0; i < cnt; i++) {
+            u32 nn = ast_list_items(ast, names)[i];
+            NodeInfo *ni = &L->info[nn];
+            declare(L, nn, ni->type, L->spmd && ni->varying, e_imm(L, IR_EXTRACT, ni->type, v, 0, i));
+        }
+    } break;
+    case N_ASSIGN:    lower_assign(L, n); break;
+    case N_EXPR_STMT: lv_natural(L, ast->a[n]); break;
+    case N_IF:        lower_if(L, n); break;
+    case N_WHILE:     lower_loop(L, ast->a[n], UINT32_MAX, 0, ast->b[n], 0, 0); break;
+    case N_FOR:       lower_for(L, n); break;
+    case N_FOREACH:   lower_foreach(L, n); break;
+    case N_SWITCH:    lower_switch(L, n); break;
+    case N_RETURN:    lower_return(L, n); break;
+    case N_BREAK:     lower_break_continue(L, n, true); break;
+    case N_CONTINUE:  lower_break_continue(L, n, false); break;
+    case N_DEFER:
+        if (L->defer_count == ARRAY_COUNT(L->defers)) lower_fail(L, "this many defers");
+        else L->defers[L->defer_count++] = ast->a[n];
+        break;
+    default:
+        lower_fail(L, "this statement");
+        break;
+    }
+    L->node = saved;
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+
+static Str instance_name(Checker *c, Symbol *s, u32 instance) {
+    if (!instance) return s->name;
+    Instance *in = c->instances[instance - 1];
+    char buf[256];
+    StrBuf b = { buf, sizeof buf, 0 };
+    buf[0] = 0;
+    sb_put(&b, s->name.ptr, (size_t)s->name.len);
+    sb_puts(&b, "<");
+    for (u32 i = 0; i < in->binding_count; i++) {
+        if (i) sb_puts(&b, ", ");
+        char tn[96];
+        if (in->bindings[i].is_type) sb_puts(&b, TN(c, in->bindings[i].type, tn));
+        else sb_putf(&b, "%lld", (long long)in->bindings[i].value.i);
+    }
+    sb_puts(&b, ">");
+    char *copy = arena_array(c->arena, char, b.len + 1);
+    memcpy(copy, buf, b.len);
+    return (Str){ copy, (i64)b.len };
+}
+
+// The IR function for a declaration (and generic instance), created on first use.
+static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance) {
+    for (u32 i = 0; i < m->fn_count; i++) {
+        if (m->fns[i]->sym == sym && m->fns[i]->instance == instance && !m->fns[i]->is_init) return i;
+    }
+    Symbol *s = c->syms[sym];
+    IrFunc *f = ir_new_func(m, s->kind == SYM_TEST ? s->name : instance_name(c, s, instance));
+    f->sym = sym;
+    f->instance = instance;
+    f->module = s->module;
+    f->unit = s->unit;
+    f->kind = s->kind == SYM_TEST ? FK_FN : s->fn_kind;
+    f->is_test = s->kind == SYM_TEST;
+    if (s->kind == SYM_FN) {
+        FnSig sig = instance ? c->instances[instance - 1]->sig : s->sig;
+        f->ret = sig.ret ? sig.ret : c->types.t_void;
+        f->ret_varying = sig.ret_varying;
+        f->param_types = arena_array(c->arena, TypeId, sig.param_count + 1);
+        f->param_varying = arena_array(c->arena, u8, sig.param_count + 1);
+        for (u32 i = 0; i < sig.param_count; i++) {
+            if (sig.params[i].comptime) continue;
+            f->param_types[f->param_count] = sig.params[i].type;
+            f->param_varying[f->param_count] = sig.params[i].varying;
+            f->param_count++;
+        }
+        f->grid_dims = s->grid_dims;
+    } else {
+        f->ret = c->types.t_void;
+    }
+    return m->fn_count - 1;
+}
+
+static u32 ir_global_for(Checker *c, IrModule *m, u32 sym) {
+    for (u32 i = 0; i < m->global_count; i++) if (m->globals[i].sym == sym) return i;
+    IR_GROW(m->arena, m->globals, m->global_count, m->global_cap, 1);
+    m->globals[m->global_count] = (IrGlobal){ .sym = sym, .type = c->syms[sym]->type };
+    return m->global_count++;
+}
+
+static void lower_init(Lower *L, IrFunc *f) {
+    L->f = f;
+    L->ast = cur_ast(L->c);
+    L->info = cur_unit(L->c)->info;
+    L->t = &L->c->types;
+    L->block = ir_new_block(L->m, f);
+    ir_seal(L->m, f, L->block);
+    if (L->spmd) {
+        Types *t = L->t;
+        L->entry_mask = ir_add(L->m, f, L->block, (IrInst){ .op = IR_ENTRY_MASK, .type = t->t_bool, .varying = 1 });
+        L->v_mask = ir_new_var(L->m, f, t->t_bool, true);
+        L->v_ret_mask = ir_new_var(L->m, f, t->t_bool, true);
+        L->v_cont = ir_new_var(L->m, f, t->t_bool, true);
+        write_var(L, L->v_mask, L->entry_mask);
+        write_var(L, L->v_ret_mask, e_bool(L, false));
+        if (f->ret && f->ret != t->t_void) {
+            L->v_ret_val = ir_new_var(L->m, f, f->ret, f->ret_varying);
+            write_var(L, L->v_ret_val, ir_undef(L->m, f, f->ret));
+        }
+    }
+}
+
+// Lowers one checked function body (or test). Called in the body's unit.
+static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body) {
+    u32 id = ir_fn_for(c, m, sym, instance);
+    IrFunc *f = m->fns[id];
+    if (f->built) return;
+    f->built = true;
+    Symbol *s = c->syms[sym];
+    Lower L = { .c = c, .m = m, .spmd = f->kind != FK_FN, .node = s->node };
+    lower_init(&L, f);
+    if (f->kind == FK_KERNEL) {
+        FnExtra fe = ast_fn(L.ast, s->node);
+        u32 attrs = fe.attrs;
+        for (u32 i = 0; i < ast_list_count(L.ast, attrs); i++) {
+            u32 at = ast_list_items(L.ast, attrs)[i];
+            if (!str_eq(node_str(c, at), STR("group"))) continue;
+            u32 args = L.ast->a[at];
+            for (u32 j = 0; j < ast_list_count(L.ast, args) && j < 3; j++) {
+                f->group[j] = (u32)L.info[ast_list_items(L.ast, args)[j]].cv;
+            }
+        }
+        for (u32 j = 0; j < 3; j++) if (!f->group[j]) f->group[j] = 1;
+    }
+    scan_resident(&L, body);
+    if (sig) {
+        u32 pi = 0;
+        for (u32 i = 0; i < sig->param_count; i++) {
+            Param *p = &sig->params[i];
+            if (p->comptime) continue;
+            L.node = p->node;
+            IrValue v = ir_add(m, f, L.block, (IrInst){ .op = IR_PARAM, .type = p->type, .imm = pi,
+                                                        .varying = L.spmd && p->varying, .node = p->node });
+            declare(&L, p->node, p->type, L.spmd && p->varying, v);
+            pi++;
+        }
+    }
+    lower_block(&L, body);
+    if (!terminated(&L)) {
+        if (L.varying_return && f->ret != c->types.t_void) emit(&L, (IrInst){ .op = IR_RETURN, .a = read_var(&L, L.v_ret_val) });
+        else if (f->ret == c->types.t_void) emit(&L, (IrInst){ .op = IR_RETURN });
+        else emit(&L, (IrInst){ .op = IR_UNREACHABLE });
+    }
+    ir_finish(m, f);
+    f->broken = L.failed;
+}
+
+// A module-level variable, or a constant that is not a number, gets an
+// initializer function the interpreter runs on first use.
+static void lower_global_init(Checker *c, IrModule *m, u32 sym) {
+    Symbol *s = c->syms[sym];
+    u32 g = ir_global_for(c, m, sym);
+    if (m->globals[g].init) return;
+    SavedCtx saved = ctx_enter(c, s->module, s->unit);
+    char name[160];
+    snprintf(name, sizeof name, "init.%.*s", (int)s->name.len, s->name.ptr);
+    IrFunc *f = ir_new_func(m, (Str){ arena_strdup(c->arena, name), (i64)strlen(name) });
+    f->is_init = true;
+    f->built = true;
+    f->module = s->module;
+    f->unit = s->unit;
+    f->ret = s->type;
+    m->globals[g].init = m->fn_count;
+    Lower L = { .c = c, .m = m, .static_memory = true, .node = s->node };
+    lower_init(&L, f);
+    IrValue v = lv_to(&L, L.ast->b[s->node], s->type);
+    emit(&L, (IrInst){ .op = IR_RETURN, .a = v });
+    ir_finish(m, f);
+    f->broken = L.failed;
+    ctx_leave(c, saved);
+}

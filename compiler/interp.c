@@ -1,0 +1,1283 @@
+// interp.c: runs IR directly.
+//
+// It runs `test` blocks today, and will run comptime code and project.lane.
+// Values are kept in their memory layout (the same scalar block layout the
+// CPU and GPU use), so loads and stores are plain copies and slices point
+// into real host memory. A varying value is lane_count copies, one per lane.
+// The lane count is chosen per run, so tests can show that code does not
+// depend on it.
+
+typedef struct FnLayout {
+    u64 *offset;      // per instruction: byte offset of its value in the frame
+    u32 *size;        // per instruction: bytes per lane
+    u64  frame_size;
+    bool ready;
+} FnLayout;
+
+typedef struct KernelCtx {
+    u32  group_id[3], group_count[3], group_size[3];
+    u32  subgroup;
+    u32  gangs;
+    u8  *shared;
+} KernelCtx;
+
+typedef struct Interp {
+    Checker  *c;
+    IrModule *m;
+    Types    *t;
+    u32       lanes;
+    FnLayout *layouts;
+    u8       *stack;
+    u64       stack_size, stack_top;
+    u8      **global_mem;
+    u8       *global_state;   // 0 = not initialized, 1 = initializing, 2 = ready
+    KernelCtx *kernel;
+    u32       depth;
+    bool      failed;
+    char      message[1024];
+} Interp;
+
+typedef struct Frame {
+    IrFunc   *f;
+    FnLayout *lay;
+    u8       *base;
+} Frame;
+
+static void interp_fail_at(Interp *I, IrFunc *f, u32 node, const char *fmt, ...) {
+    if (I->failed) return;
+    I->failed = true;
+    char loc[512] = "";
+    if (f && node && f->module < I->c->module_count) {
+        Unit *u = &I->c->modules[f->module]->units[f->unit];
+        u32 tok = u->ast.token[node];
+        u32 line, col;
+        offset_to_line_col(u->text, u->toks.offset[tok], &line, &col);
+        snprintf(loc, sizeof loc, "%s:%u:%u: ", u->path, line, col);
+    }
+    char msg[768];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof msg, fmt, args);
+    va_end(args);
+    snprintf(I->message, sizeof I->message, "%s%s", loc, msg);
+}
+
+// ---------------------------------------------------------------------------
+// Scalars
+
+enum { SC_INT, SC_FLOAT, SC_BOOL, SC_OTHER };
+
+typedef struct Sc {
+    u8  k;
+    u8  sg;
+    u8  bf16;
+    u8  size;
+    u16 bits;
+} Sc;
+
+static Sc scalar_of(Interp *I, TypeId id) {
+    const Type *ty = type_get(I->t, id);
+    switch ((TypeKind)ty->kind) {
+    case TY_INT: {
+        u32 b = ty->bits;
+        return (Sc){ SC_INT, (ty->flags & TF_SIGNED) != 0, 0, (u8)(b <= 8 ? 1 : b <= 16 ? 2 : b <= 32 ? 4 : 8), (u16)b };
+    }
+    case TY_FLOAT: return (Sc){ SC_FLOAT, 1, (ty->flags & TF_BF16) != 0, (u8)(ty->bits / 8), ty->bits };
+    case TY_BOOL:  return (Sc){ SC_BOOL, 0, 0, 1, 1 };
+    case TY_ENUM: case TY_PACKED: return scalar_of(I, I->c->syms[ty->decl]->backing);
+    case TY_PTR:   return (Sc){ SC_INT, 0, 0, 8, 64 };
+    default:       return (Sc){ SC_OTHER, 0, 0, 0, 0 };
+    }
+}
+
+static TypeId elem_of(Interp *I, TypeId id) {
+    TypeKind k = type_kind(I->t, id);
+    return (k == TY_VECTOR || k == TY_MATRIX) ? type_get(I->t, id)->elem : id;
+}
+
+static u32 count_of(Interp *I, TypeId id) {
+    const Type *ty = type_get(I->t, id);
+    if (ty->kind == TY_VECTOR) return (u32)ty->count;
+    if (ty->kind == TY_MATRIX) return (u32)ty->count * ty->bits;
+    return 1;
+}
+
+static u64 tsize(Interp *I, TypeId id) {
+    if (!id || id == I->t->t_void) return 0;
+    return type_size(I->c, id);
+}
+
+static i64 norm_int(u64 v, u32 bits, bool sg) {
+    if (bits >= 64) return (i64)v;
+    u64 mask = (1ull << bits) - 1;
+    v &= mask;
+    if (sg && (v >> (bits - 1)) & 1) v |= ~mask;
+    return (i64)v;
+}
+
+static i64 rd_int(const u8 *p, Sc s) {
+    u64 v = 0;
+    memcpy(&v, p, s.size);
+    return norm_int(v, s.bits, s.sg);
+}
+
+static void wr_int(u8 *p, Sc s, i64 v) {
+    u64 x = (u64)norm_int((u64)v, s.bits, s.sg);
+    memcpy(p, &x, s.size);
+}
+
+static float ftz(float x) {
+    u32 b;
+    memcpy(&b, &x, 4);
+    if ((b & 0x7f800000) == 0 && (b & 0x007fffff)) b &= 0x80000000;   // denormal -> signed zero
+    memcpy(&x, &b, 4);
+    return x;
+}
+
+static double rd_float(const u8 *p, Sc s) {
+    if (s.bits == 64) { double d; memcpy(&d, p, 8); return d; }
+    if (s.bits == 32) { float x; memcpy(&x, p, 4); return (double)ftz(x); }
+    u16 h;
+    memcpy(&h, p, 2);
+    return (double)(s.bf16 ? bf16_to_f32(h) : f16_to_f32(h));
+}
+
+static void wr_float(u8 *p, Sc s, double d) {
+    if (s.bits == 64) { memcpy(p, &d, 8); return; }
+    float x = ftz((float)d);
+    if (s.bits == 32) { memcpy(p, &x, 4); return; }
+    u16 h = s.bf16 ? f32_to_bf16(x) : f32_to_f16(x);
+    if (!s.bf16 && (h & 0x7c00) == 0) h &= 0x8000;   // f16 denormals flush too
+    memcpy(p, &h, 2);
+}
+
+static i64 int_min(u32 bits, bool sg) { return sg ? (bits >= 64 ? INT64_MIN : -(i64)(1ull << (bits - 1))) : 0; }
+static i64 int_max_s(u32 bits) { return bits >= 64 ? INT64_MAX : (i64)((1ull << (bits - 1)) - 1); }
+static u64 int_max_u(u32 bits) { return bits >= 64 ? UINT64_MAX : (1ull << bits) - 1; }
+
+// ---------------------------------------------------------------------------
+// Frames
+
+static FnLayout *layout_of(Interp *I, u32 fi) {
+    FnLayout *L = &I->layouts[fi];
+    if (L->ready) return L;
+    IrFunc *f = I->m->fns[fi];
+    L->offset = arena_array(I->c->arena, u64, f->inst_count + 1);
+    L->size = arena_array(I->c->arena, u32, f->inst_count + 1);
+    u64 off = 0;
+    for (IrValue v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        u64 s = tsize(I, in->type);
+        L->size[v] = (u32)s;
+        u64 total = s * (in->varying ? I->lanes : 1);
+        if (in->op == IR_ALLOCA && !in->flags) {
+            // The value is the address; the memory follows it.
+            total += tsize(I, type_get(I->t, in->type)->elem) * (in->varying ? I->lanes : 1) + 16;
+        }
+        off = (off + 15) & ~15ull;
+        L->offset[v] = off;
+        off += total;
+    }
+    L->frame_size = (off + 15) & ~15ull;
+    L->ready = true;
+    return L;
+}
+
+typedef struct VRef {
+    u8  *p;
+    u64  stride;   // 0 for uniform values: every lane reads the same bytes
+} VRef;
+
+static VRef vref(Frame *fr, IrValue v) {
+    IrInst *in = &fr->f->insts[v];
+    return (VRef){ fr->base + fr->lay->offset[v], in->varying ? fr->lay->size[v] : 0 };
+}
+
+static u8 *lane_ptr(VRef r, u32 lane) { return r.p + r.stride * lane; }
+
+static bool lane_on(Frame *fr, IrValue mask, u32 lane) {
+    if (!mask) return true;
+    return *lane_ptr(vref(fr, mask), lane) != 0;
+}
+
+static u32 lanes_of(Interp *I, IrInst *in) { return in->varying ? I->lanes : 1; }
+
+static bool any_on(Interp *I, Frame *fr, IrValue mask) {
+    for (u32 k = 0; k < I->lanes; k++) if (lane_on(fr, mask, k)) return true;
+    return false;
+}
+
+// Copies a value, broadcasting a uniform source into a varying destination.
+static void copy_value(Interp *I, u8 *dst, bool dst_varying, VRef src, u64 size) {
+    u32 n = dst_varying ? I->lanes : 1;
+    for (u32 k = 0; k < n; k++) memcpy(dst + size * k, lane_ptr(src, k), size);
+}
+
+// ---------------------------------------------------------------------------
+// Element-wise operations
+
+static void exec_binary(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    IrFunc *f = fr->f;
+    TypeId at = f->insts[in->a].type, bt = f->insts[in->b].type;
+    Sc sa = scalar_of(I, elem_of(I, at)), sb = scalar_of(I, elem_of(I, bt)), sr = scalar_of(I, elem_of(I, in->type));
+    u32 E = count_of(I, at);
+    u32 bstride = count_of(I, bt) > 1 ? sb.size : 0;
+    VRef A = vref(fr, in->a), B = vref(fr, in->b);
+    u32 rsize = (u32)tsize(I, in->type);
+    for (u32 k = 0; k < lanes_of(I, in); k++) {
+        for (u32 e = 0; e < E; e++) {
+            const u8 *pa = lane_ptr(A, k) + e * sa.size, *pb = lane_ptr(B, k) + e * bstride;
+            u8 *pr = out + (u64)rsize * k + e * sr.size;
+            u8 op = in->op;
+            if (sa.k == SC_FLOAT) {
+                double x = rd_float(pa, sa), y = rd_float(pb, sb), r = 0;
+                switch (op) {
+                case IR_ADD: r = x + y; break;
+                case IR_SUB: r = x - y; break;
+                case IR_MUL: r = x * y; break;
+                case IR_DIV: r = x / y; break;
+                case IR_REM: r = fmod(x, y); break;
+                case IR_EQ: *pr = x == y; continue;
+                case IR_NE: *pr = x != y; continue;
+                case IR_LT: *pr = x < y; continue;
+                case IR_LE: *pr = x <= y; continue;
+                case IR_GT: *pr = x > y; continue;
+                case IR_GE: *pr = x >= y; continue;
+                }
+                if (sa.bits == 32) r = (double)(float)r;
+                wr_float(pr, sr, r);
+                continue;
+            }
+            if (sa.k == SC_BOOL) {
+                bool x = *pa != 0, y = *pb != 0;
+                switch (op) {
+                case IR_AND: *pr = x && y; break;
+                case IR_OR:  *pr = x || y; break;
+                case IR_XOR: case IR_NE: *pr = x != y; break;
+                case IR_EQ:  *pr = x == y; break;
+                default:     *pr = 0; break;
+                }
+                continue;
+            }
+            i64 x = rd_int(pa, sa), y = rd_int(pb, sb);
+            u64 ux = (u64)x, uy = (u64)y;
+            bool sg = sa.sg;
+            u32 bits = sa.bits;
+            i64 r = 0;
+            switch (op) {
+            case IR_ADD: r = (i64)(ux + uy); break;
+            case IR_SUB: r = (i64)(ux - uy); break;
+            case IR_MUL: r = (i64)(ux * uy); break;
+            case IR_DIV:
+                if (y == 0) r = 0;
+                else if (sg) r = (x == INT64_MIN && y == -1) ? x : x / y;
+                else r = (i64)(ux / uy);
+                break;
+            case IR_REM:
+                if (y == 0) r = x;
+                else if (sg) r = y == -1 ? 0 : x % y;
+                else r = (i64)((u64)x % (u64)y);
+                break;
+            case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: {
+                if (sg) {
+                    i64 res;
+                    bool ovf = op == IR_SAT_ADD ? __builtin_add_overflow(x, y, &res)
+                             : op == IR_SAT_SUB ? __builtin_sub_overflow(x, y, &res) : __builtin_mul_overflow(x, y, &res);
+                    i64 lo = int_min(bits, true), hi = int_max_s(bits);
+                    if (ovf) res = ((op == IR_SAT_MUL) ? ((x < 0) != (y < 0)) : (op == IR_SAT_ADD ? x < 0 : x < y)) ? lo : hi;
+                    r = res < lo ? lo : res > hi ? hi : res;
+                } else {
+                    u64 res;
+                    bool ovf = op == IR_SAT_ADD ? __builtin_add_overflow(ux, uy, &res)
+                             : op == IR_SAT_SUB ? __builtin_sub_overflow(ux, uy, &res) : __builtin_mul_overflow(ux, uy, &res);
+                    u64 hi = int_max_u(bits);
+                    if (op == IR_SAT_SUB && ux < uy) res = 0;
+                    else if (ovf || res > hi) res = hi;
+                    r = (i64)res;
+                }
+            } break;
+            case IR_AND: r = x & y; break;
+            case IR_OR:  r = x | y; break;
+            case IR_XOR: r = x ^ y; break;
+            case IR_SHL: r = (uy >= bits) ? 0 : (i64)(ux << uy); break;
+            case IR_SHR:
+                if (sg) r = (uy >= bits) ? (x < 0 ? -1 : 0) : x >> uy;
+                else r = (uy >= bits) ? 0 : (i64)((u64)x >> uy);
+                break;
+            case IR_EQ: *pr = x == y; continue;
+            case IR_NE: *pr = x != y; continue;
+            case IR_LT: *pr = sg ? x < y : ux < uy; continue;
+            case IR_LE: *pr = sg ? x <= y : ux <= uy; continue;
+            case IR_GT: *pr = sg ? x > y : ux > uy; continue;
+            case IR_GE: *pr = sg ? x >= y : ux >= uy; continue;
+            }
+            wr_int(pr, sr, r);
+        }
+    }
+}
+
+static void exec_unary(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    TypeId at = fr->f->insts[in->a].type;
+    Sc s = scalar_of(I, elem_of(I, at));
+    u32 E = count_of(I, at);
+    VRef A = vref(fr, in->a);
+    u32 rsize = (u32)tsize(I, in->type);
+    for (u32 k = 0; k < lanes_of(I, in); k++) {
+        for (u32 e = 0; e < E; e++) {
+            const u8 *pa = lane_ptr(A, k) + e * s.size;
+            u8 *pr = out + (u64)rsize * k + e * s.size;
+            if (s.k == SC_FLOAT) wr_float(pr, s, -rd_float(pa, s));
+            else if (s.k == SC_BOOL) *pr = !*pa;
+            else wr_int(pr, s, in->op == IR_NEG ? (i64)(0 - (u64)rd_int(pa, s)) : ~rd_int(pa, s));
+        }
+    }
+}
+
+static void convert_scalar_value(const u8 *src, Sc fs, u8 *dst, Sc ts, u32 mode) {
+    if (ts.k == SC_FLOAT) {
+        double d = fs.k == SC_FLOAT ? rd_float(src, fs)
+                 : fs.k == SC_BOOL ? (double)(*src != 0)
+                 : fs.sg ? (double)rd_int(src, fs) : (double)(u64)rd_int(src, fs);
+        wr_float(dst, ts, d);
+        return;
+    }
+    if (ts.k == SC_BOOL) { *dst = fs.k == SC_FLOAT ? rd_float(src, fs) != 0 : rd_int(src, fs) != 0; return; }
+    i64 v;
+    if (fs.k == SC_FLOAT) {
+        double d = rd_float(src, fs);
+        double lo = ts.sg ? (double)int_min(ts.bits, true) : 0.0;
+        double hi = ts.sg ? (double)int_max_s(ts.bits) : (double)int_max_u(ts.bits);
+        if (d != d) v = 0;
+        else if (d <= lo) v = ts.sg ? int_min(ts.bits, true) : 0;
+        else if (d >= hi) v = ts.sg ? int_max_s(ts.bits) : (i64)int_max_u(ts.bits);
+        else v = ts.sg ? (i64)d : (i64)(u64)d;
+        wr_int(dst, ts, v);
+        return;
+    }
+    v = fs.k == SC_BOOL ? (*src != 0) : rd_int(src, fs);
+    if (mode == CONV_SAT) {
+        bool neg = fs.sg && v < 0;
+        if (ts.sg) {
+            i64 lo = int_min(ts.bits, true), hi = int_max_s(ts.bits);
+            if (!fs.sg && (u64)v > (u64)hi) v = hi;
+            else if (v < lo) v = lo;
+            else if (v > hi) v = hi;
+        } else {
+            u64 hi = int_max_u(ts.bits);
+            if (neg) v = 0;
+            else if ((u64)v > hi) v = (i64)hi;
+        }
+    }
+    wr_int(dst, ts, v);
+}
+
+static void exec_convert(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    TypeId at = fr->f->insts[in->a].type;
+    Sc fs = scalar_of(I, elem_of(I, at)), ts = scalar_of(I, elem_of(I, in->type));
+    u32 E = count_of(I, in->type);
+    VRef A = vref(fr, in->a);
+    u32 rsize = (u32)tsize(I, in->type);
+    for (u32 k = 0; k < lanes_of(I, in); k++) {
+        for (u32 e = 0; e < E; e++) {
+            convert_scalar_value(lane_ptr(A, k) + e * fs.size, fs, out + (u64)rsize * k + e * ts.size, ts, in->imm);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggregates
+
+static void member_of(Interp *I, TypeId agg, u32 index, u64 *off, TypeId *mt) {
+    const Type ty = *type_get(I->t, agg);
+    if (ty.kind == TY_STRUCT || ty.kind == TY_RESOURCES) type_size(I->c, agg);   // computes field offsets
+    switch ((TypeKind)ty.kind) {
+    case TY_STRUCT: case TY_RESOURCES: {
+        Symbol *s = I->c->syms[ty.decl];
+        *off = s->fields[index].offset;
+        *mt = s->fields[index].type;
+        return;
+    }
+    case TY_TUPLE:
+        *off = tuple_offset(I->c, agg, index);
+        *mt = type_tuple_elem(I->t, agg, index);
+        return;
+    case TY_ARRAY: case TY_VECTOR:
+        *mt = ty.elem;
+        *off = tsize(I, ty.elem) * index;
+        return;
+    case TY_MATRIX:
+        *mt = type_vector(I->t, ty.elem, ty.bits);
+        *off = tsize(I, *mt) * index;
+        return;
+    default:
+        *off = 0;
+        *mt = agg;
+        return;
+    }
+}
+
+static u32 member_count(Interp *I, TypeId agg) {
+    const Type *ty = type_get(I->t, agg);
+    switch ((TypeKind)ty->kind) {
+    case TY_STRUCT: case TY_RESOURCES: return I->c->syms[ty->decl]->field_count;
+    case TY_TUPLE: return type_tuple_count(I->t, agg);
+    case TY_ARRAY: case TY_VECTOR: case TY_MATRIX: return (u32)ty->count;
+    default: return 0;
+    }
+}
+
+static u64 rd_index(Interp *I, Frame *fr, IrValue v, u32 lane, bool *negative) {
+    Sc s = scalar_of(I, fr->f->insts[v].type);
+    i64 x = rd_int(lane_ptr(vref(fr, v), lane), s);
+    *negative = s.sg && x < 0;
+    return (u64)x;
+}
+
+// ---------------------------------------------------------------------------
+// Math
+
+static double math1(u32 kind, double x, bool is_f32) {
+    switch (kind) {
+    case MATH_SQRT:  return sqrt(x);
+    case MATH_FLOOR: return floor(x);
+    case MATH_CEIL:  return ceil(x);
+    case MATH_ROUND: return nearbyint(x);   // ties to even
+    case MATH_SIN:   return is_f32 ? (double)sinf((float)x) : sin(x);
+    case MATH_COS:   return is_f32 ? (double)cosf((float)x) : cos(x);
+    case MATH_EXP:   return is_f32 ? (double)expf((float)x) : exp(x);
+    case MATH_LOG:   return is_f32 ? (double)logf((float)x) : log(x);
+    case MATH_ABS:   return fabs(x);
+    default:         return x;
+    }
+}
+
+static i64 bitop(u32 kind, i64 v, Sc s, u32 amount) {
+    u32 bits = s.bits;
+    u64 x = (u64)v & int_max_u(bits);
+    switch (kind) {
+    case MATH_POPCOUNT: return __builtin_popcountll(x);
+    case MATH_CLZ:      return x ? __builtin_clzll(x) - (64 - (i64)bits) : bits;
+    case MATH_CTZ:      return x ? __builtin_ctzll(x) : bits;
+    case MATH_BIT_REVERSE: {
+        u64 r = 0;
+        for (u32 i = 0; i < bits; i++) if (x >> i & 1) r |= 1ull << (bits - 1 - i);
+        return (i64)r;
+    }
+    case MATH_BYTE_SWAP: {
+        u64 r = 0;
+        u32 bytes = (bits + 7) / 8;
+        for (u32 i = 0; i < bytes; i++) r |= ((x >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
+        return (i64)r;
+    }
+    case MATH_ROTL: case MATH_ROTR: {
+        amount %= bits;
+        if (!amount) return (i64)x;
+        u64 l = kind == MATH_ROTL ? (x << amount) | (x >> (bits - amount)) : (x >> amount) | (x << (bits - amount));
+        return (i64)(l & int_max_u(bits));
+    }
+    }
+    return v;
+}
+
+static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    IrFunc *f = fr->f;
+    TypeId at = f->insts[in->a].type;
+    Sc s = scalar_of(I, elem_of(I, at)), sr = scalar_of(I, elem_of(I, in->type));
+    u32 E = count_of(I, at);
+    VRef A = vref(fr, in->a);
+    VRef B = in->b ? vref(fr, in->b) : A, C = in->c ? vref(fr, in->c) : A;
+    Sc sb = in->b ? scalar_of(I, elem_of(I, f->insts[in->b].type)) : s;
+    u32 rsize = (u32)tsize(I, in->type);
+    bool f32 = s.k == SC_FLOAT && s.bits == 32;
+    for (u32 k = 0; k < lanes_of(I, in); k++) {
+        const u8 *pa = lane_ptr(A, k), *pb = lane_ptr(B, k), *pc = lane_ptr(C, k);
+        u8 *pr = out + (u64)rsize * k;
+        switch (in->imm) {
+        case MATH_DOT: case MATH_LENGTH: {
+            double acc = 0;
+            for (u32 e = 0; e < E; e++) {
+                double x = rd_float(pa + e * s.size, s), y = in->imm == MATH_DOT ? rd_float(pb + e * s.size, s) : x;
+                acc = f32 ? (double)(float)(acc + (double)(float)(x * y)) : acc + x * y;
+            }
+            wr_float(pr, sr, in->imm == MATH_LENGTH ? sqrt(acc) : acc);
+            continue;
+        }
+        case MATH_NORMALIZE: {
+            double acc = 0;
+            for (u32 e = 0; e < E; e++) { double x = rd_float(pa + e * s.size, s); acc += x * x; }
+            double len = f32 ? (double)(float)sqrt((double)(float)acc) : sqrt(acc);
+            for (u32 e = 0; e < E; e++) wr_float(pr + e * s.size, s, rd_float(pa + e * s.size, s) / len);
+            continue;
+        }
+        case MATH_CROSS: {
+            double a[3], b[3];
+            for (u32 e = 0; e < 3; e++) { a[e] = rd_float(pa + e * s.size, s); b[e] = rd_float(pb + e * s.size, s); }
+            double r[3] = { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+            for (u32 e = 0; e < 3; e++) wr_float(pr + e * s.size, s, r[e]);
+            continue;
+        }
+        }
+        for (u32 e = 0; e < E; e++) {
+            const u8 *xa = pa + e * s.size, *xb = pb + e * s.size, *xc = pc + e * s.size;
+            u8 *xr = pr + e * sr.size;
+            u32 kind = in->imm;
+            if (kind >= MATH_POPCOUNT) {
+                u32 amount = (kind == MATH_ROTL || kind == MATH_ROTR) ? (u32)rd_int(pb, sb) : 0;
+                wr_int(xr, sr, bitop(kind, rd_int(xa, s), s, amount));
+                continue;
+            }
+            if (s.k == SC_FLOAT) {
+                double x = rd_float(xa, s), r;
+                if (kind == MATH_FMA) r = f32 ? (double)fmaf((float)x, (float)rd_float(xb, s), (float)rd_float(xc, s))
+                                              : fma(x, rd_float(xb, s), rd_float(xc, s));
+                else if (kind == MATH_MIN) { double y = rd_float(xb, s); r = y < x ? y : x; }
+                else if (kind == MATH_MAX) { double y = rd_float(xb, s); r = y > x ? y : x; }
+                else if (kind == MATH_CLAMP) { double lo = rd_float(xb, s), hi = rd_float(xc, s); r = x < lo ? lo : x > hi ? hi : x; }
+                else if (kind == MATH_POW) r = f32 ? (double)powf((float)x, (float)rd_float(xb, s)) : pow(x, rd_float(xb, s));
+                else r = math1(kind, x, f32);
+                wr_float(xr, sr, r);
+                continue;
+            }
+            i64 x = rd_int(xa, s), r = x;
+            bool lt;
+            switch (kind) {
+            case MATH_ABS: r = (s.sg && x < 0) ? (i64)(0 - (u64)x) : x; break;
+            case MATH_MIN: { i64 y = rd_int(xb, s); lt = s.sg ? y < x : (u64)y < (u64)x; r = lt ? y : x; } break;
+            case MATH_MAX: { i64 y = rd_int(xb, s); lt = s.sg ? y > x : (u64)y > (u64)x; r = lt ? y : x; } break;
+            case MATH_CLAMP: {
+                i64 lo = rd_int(xb, s), hi = rd_int(xc, s);
+                if (s.sg) r = x < lo ? lo : x > hi ? hi : x;
+                else r = (u64)x < (u64)lo ? lo : (u64)x > (u64)hi ? hi : x;
+            } break;
+            }
+            wr_int(xr, sr, r);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-lane operations
+
+static void reduce_combine(u32 kind, Sc s, u8 *acc, const u8 *x) {
+    if (s.k == SC_FLOAT) {
+        double a = rd_float(acc, s), b = rd_float(x, s), r;
+        r = kind == RED_ADD ? a + b : kind == RED_MIN ? (b < a ? b : a) : (b > a ? b : a);
+        if (s.bits == 32) r = (double)(float)r;
+        wr_float(acc, s, r);
+        return;
+    }
+    if (s.k == SC_BOOL) { *acc = kind == RED_AND ? (*acc && *x) : (*acc || *x); return; }
+    i64 a = rd_int(acc, s), b = rd_int(x, s), r;
+    switch (kind) {
+    case RED_ADD: r = (i64)((u64)a + (u64)b); break;
+    case RED_MIN: r = (s.sg ? b < a : (u64)b < (u64)a) ? b : a; break;
+    case RED_MAX: r = (s.sg ? b > a : (u64)b > (u64)a) ? b : a; break;
+    case RED_AND: r = a & b; break;
+    default:      r = a | b; break;
+    }
+    wr_int(acc, s, r);
+}
+
+static void reduce_identity(u32 kind, Sc s, u8 *p) {
+    if (s.k == SC_FLOAT) {
+        wr_float(p, s, kind == RED_ADD ? 0.0 : kind == RED_MIN ? INFINITY : -INFINITY);
+    } else if (s.k == SC_BOOL) {
+        *p = kind == RED_AND;
+    } else {
+        i64 v = kind == RED_ADD || kind == RED_OR ? 0 : kind == RED_AND ? -1
+              : kind == RED_MIN ? (s.sg ? int_max_s(s.bits) : (i64)int_max_u(s.bits)) : int_min(s.bits, s.sg);
+        wr_int(p, s, v);
+    }
+}
+
+// Reduces across lanes in a fixed tree order (pairs, then pairs of pairs),
+// so the result does not depend on which target runs it, only on lane_count.
+static void exec_reduce(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    TypeId t = in->type;
+    Sc s = scalar_of(I, elem_of(I, t));
+    u32 E = count_of(I, t);
+    VRef A = vref(fr, in->a);
+    u8 tmp[64][8];
+    for (u32 e = 0; e < E; e++) {
+        for (u32 k = 0; k < I->lanes; k++) {
+            if (lane_on(fr, in->c, k)) memcpy(tmp[k], lane_ptr(A, k) + e * s.size, s.size);
+            else reduce_identity(in->imm, s, tmp[k]);
+        }
+        for (u32 stride = 1; stride < I->lanes; stride *= 2) {
+            for (u32 k = 0; k + stride < I->lanes; k += 2 * stride) reduce_combine(in->imm, s, tmp[k], tmp[k + stride]);
+        }
+        memcpy(out + e * s.size, tmp[0], s.size);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Externs the interpreter provides (std.mem, std.cpu)
+
+static void *arena_param_ptr(Interp *I, Frame *fr, IrValue v) {
+    u64 p;
+    memcpy(&p, lane_ptr(vref(fr, v), 0), 8);
+    (void)I;
+    return (void *)(uintptr_t)p;
+}
+
+typedef struct HostArena { u64 base, reserved, committed, used; } HostArena;
+
+static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    Symbol *s = I->c->syms[in->imm];
+    u32 *args = ir_list_items(fr->f, in->list);
+    u32 n = ir_list_count(fr->f, in->list);
+    if (str_eq(s->name, STR("lane_arena_reserve")) && n == 1) {
+        u64 size;
+        memcpy(&size, lane_ptr(vref(fr, args[0]), 0), 8);
+        HostArena a = { (u64)(uintptr_t)VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE), size, 0, 0 };
+        if (!a.base) { interp_fail_at(I, fr->f, in->node, "cannot reserve %llu bytes", (unsigned long long)size); return; }
+        memcpy(out, &a, sizeof a);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_arena_push")) && n == 3) {
+        HostArena *a = arena_param_ptr(I, fr, args[0]);
+        u64 size, align;
+        memcpy(&size, lane_ptr(vref(fr, args[1]), 0), 8);
+        memcpy(&align, lane_ptr(vref(fr, args[2]), 0), 8);
+        if (!align) align = 1;
+        u64 start = (a->used + align - 1) & ~(align - 1);
+        if (start + size > a->reserved) { interp_fail_at(I, fr->f, in->node, "arena is out of reserved space"); return; }
+        if (start + size > a->committed) {
+            u64 commit = ((start + size + 0xffff) & ~0xffffull) - a->committed;
+            if (a->committed + commit > a->reserved) commit = a->reserved - a->committed;
+            VirtualAlloc((void *)(uintptr_t)(a->base + a->committed), commit, MEM_COMMIT, PAGE_READWRITE);
+            a->committed += commit;
+        }
+        a->used = start + size;
+        u64 p = a->base + start;
+        memcpy(out, &p, 8);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_arena_release")) && n == 1) {
+        HostArena *a = arena_param_ptr(I, fr, args[0]);
+        if (a->base) VirtualFree((void *)(uintptr_t)a->base, 0, MEM_RELEASE);
+        memset(a, 0, sizeof *a);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_pool_create")) && n == 2) {
+        memset(out, 0, tsize(I, in->type));   // the interpreter runs dispatches on the calling thread
+        return;
+    }
+    interp_fail_at(I, fr->f, in->node, "extern function '%.*s' is not available in the interpreter",
+                   (int)s->name.len, s->name.ptr);
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_out);
+
+static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
+    u32 g = in->imm;
+    IrGlobal *gl = &I->m->globals[g];
+    if (I->global_state[g] == 2) return I->global_mem[g];
+    if (I->global_state[g] == 1) {
+        interp_fail_at(I, fr->f, in->node, "this global is initialized in terms of itself");
+        return I->global_mem[g];
+    }
+    I->global_state[g] = 1;
+    u64 size = tsize(I, gl->type);
+    I->global_mem[g] = calloc(1, size ? size : 1);
+    if (gl->init) {
+        VRef none = { 0 };
+        interp_call(I, gl->init - 1, NULL, none, I->global_mem[g]);
+    }
+    I->global_state[g] = 2;
+    return I->global_mem[g];
+}
+
+static void exec_dispatch(Interp *I, Frame *fr, IrInst *in) {
+    u32 *args = ir_list_items(fr->f, in->list);
+    u32 n = ir_list_count(fr->f, in->list);
+    IrFunc *k = I->m->fns[in->imm];
+    u32 count = (u32)rd_int(lane_ptr(vref(fr, args[0]), 0), scalar_of(I, fr->f->insts[args[0]].type));
+    VRef vals[64];
+    for (u32 i = 1; i < n && i < 65; i++) vals[i - 1] = vref(fr, args[i]);
+    KernelCtx ctx = {0};
+    for (u32 d = 0; d < 3; d++) { ctx.group_size[d] = k->group[d] ? k->group[d] : 1; ctx.group_count[d] = 1; }
+    ctx.group_count[0] = (count + ctx.group_size[0] - 1) / ctx.group_size[0];
+    u32 group_lanes = ctx.group_size[0] * ctx.group_size[1] * ctx.group_size[2];
+    ctx.gangs = (group_lanes + I->lanes - 1) / I->lanes;
+    ctx.shared = k->shared_size ? calloc(1, k->shared_size) : NULL;
+    KernelCtx *saved = I->kernel;
+    I->kernel = &ctx;
+    u8 mask[64];
+    for (u32 gx = 0; gx < ctx.group_count[0] && !I->failed; gx++) {
+        ctx.group_id[0] = gx;
+        if (ctx.shared) memset(ctx.shared, 0, k->shared_size);
+        for (u32 g = 0; g < ctx.gangs && !I->failed; g++) {
+            ctx.subgroup = g;
+            for (u32 l = 0; l < I->lanes; l++) mask[l] = g * I->lanes + l < group_lanes;
+            VRef m = { mask, 1 };
+            interp_call(I, in->imm, vals, m, NULL);
+        }
+    }
+    I->kernel = saved;
+    free(ctx.shared);
+}
+
+static void kernel_id(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    KernelCtx *k = I->kernel;
+    if (!k) { interp_fail_at(I, fr->f, in->node, "kernel built-ins need a dispatch"); return; }
+    for (u32 l = 0; l < lanes_of(I, in); l++) {
+        u32 v[3] = { 0, 0, 0 };
+        u32 linear = k->subgroup * I->lanes + l;
+        u32 local[3] = { linear % k->group_size[0], (linear / k->group_size[0]) % k->group_size[1],
+                         linear / (k->group_size[0] * k->group_size[1]) };
+        for (u32 d = 0; d < 3; d++) {
+            switch (in->op) {
+            case IR_LOCAL_ID:    v[d] = local[d]; break;
+            case IR_GLOBAL_ID:   v[d] = k->group_id[d] * k->group_size[d] + local[d]; break;
+            case IR_GROUP_ID:    v[d] = k->group_id[d]; break;
+            case IR_GROUP_COUNT: v[d] = k->group_count[d]; break;
+            }
+        }
+        memcpy(out + 12 * l, v, 12);
+    }
+}
+
+// Moves control from block `from` to block `to`: assigns the target's phis
+// from the edge's values, all at once.
+static void enter_block(Interp *I, Frame *fr, u32 from, u32 to) {
+    IrFunc *f = fr->f;
+    IrBlock *b = &f->blocks[to];
+    if (!b->phi_count) return;
+    u32 pred = 0;
+    while (pred < b->pred_count && b->preds[pred] != from) pred++;
+    u64 total = 0;
+    for (u32 i = 0; i < b->phi_count; i++) {
+        IrValue p = b->insts[i];
+        total += (u64)fr->lay->size[p] * (f->insts[p].varying ? I->lanes : 1);
+    }
+    u8 *tmp = I->stack + I->stack_top;
+    if (I->stack_top + total > I->stack_size) { interp_fail_at(I, f, 0, "interpreter stack overflow"); return; }
+    u64 off = 0;
+    for (u32 i = 0; i < b->phi_count; i++) {
+        IrValue p = b->insts[i];
+        IrValue src = ir_list_items(f, f->insts[p].list)[pred];
+        u64 sz = fr->lay->size[p];
+        copy_value(I, tmp + off, f->insts[p].varying, vref(fr, src), sz);
+        off += sz * (f->insts[p].varying ? I->lanes : 1);
+    }
+    off = 0;
+    for (u32 i = 0; i < b->phi_count; i++) {
+        IrValue p = b->insts[i];
+        u64 sz = (u64)fr->lay->size[p] * (f->insts[p].varying ? I->lanes : 1);
+        memcpy(fr->base + fr->lay->offset[p], tmp + off, sz);
+        off += sz;
+    }
+}
+
+static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) {
+    IrFunc *f = fr->f;
+    u32 block = 0;
+    for (;;) {
+        IrBlock *b = &f->blocks[block];
+        u32 next = UINT32_MAX;
+        for (u32 i = b->phi_count; i < b->count && next == UINT32_MAX; i++) {
+            if (I->failed) return;
+            IrValue v = b->insts[i];
+            IrInst *in = &f->insts[v];
+            u8 *out = fr->base + fr->lay->offset[v];
+            u32 size = fr->lay->size[v];
+            u32 nl = lanes_of(I, in);
+            switch ((IrOp)in->op) {
+            case IR_NOP: case IR_UNDEF: case IR_PHI: case IR_BARRIER:
+                if (in->op == IR_BARRIER && I->kernel && I->kernel->gangs > 1) {
+                    interp_fail_at(I, f, in->node, "group_barrier with more than one gang per workgroup is not "
+                                   "supported by the interpreter yet (lane_count %u)", I->lanes);
+                }
+                break;
+            case IR_CONST:
+                for (u32 k = 0; k < nl; k++) memcpy(out + (u64)size * k, &f->consts[in->imm], size);
+                break;
+            case IR_PARAM:
+                copy_value(I, out, in->varying, args[in->imm], size);
+                break;
+            case IR_ENTRY_MASK:
+                if (mask.p) copy_value(I, out, true, mask, 1);
+                else memset(out, 1, I->lanes);
+                break;
+            case IR_LANE_ID:
+                for (u32 k = 0; k < nl; k++) { u32 x = k; memcpy(out + 4 * k, &x, 4); }
+                break;
+            case IR_LANE_COUNT: memcpy(out, &I->lanes, 4); break;
+            case IR_SUBGROUP_ID:
+                if (!I->kernel) { interp_fail_at(I, f, in->node, "kernel built-ins need a dispatch"); break; }
+                memcpy(out, &I->kernel->subgroup, 4);
+                break;
+            case IR_GLOBAL_ID: case IR_LOCAL_ID: case IR_GROUP_ID: case IR_GROUP_COUNT:
+                kernel_id(I, fr, in, out);
+                break;
+            case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_SAT_ADD: case IR_SAT_SUB:
+            case IR_SAT_MUL: case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR: case IR_EQ: case IR_NE:
+            case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+                exec_binary(I, fr, in, out);
+                break;
+            case IR_NEG: case IR_NOT:
+                exec_unary(I, fr, in, out);
+                break;
+            case IR_MATMUL: {
+                TypeId at = f->insts[in->a].type, bt = f->insts[in->b].type;
+                const Type ta = *type_get(I->t, at), tb = *type_get(I->t, bt);
+                Sc s = scalar_of(I, ta.elem);
+                // A vector on the left is one row; on the right, one column.
+                u32 a_rows = ta.kind == TY_MATRIX ? ta.bits : 1, a_cols = (u32)ta.count;
+                u32 b_rows = tb.kind == TY_MATRIX ? tb.bits : (u32)tb.count, b_cols = tb.kind == TY_MATRIX ? (u32)tb.count : 1;
+                VRef A = vref(fr, in->a), B = vref(fr, in->b);
+                u32 rsize = (u32)tsize(I, in->type);
+                for (u32 k = 0; k < nl; k++) {
+                    const u8 *pa = lane_ptr(A, k), *pb = lane_ptr(B, k);
+                    u8 *pr = out + (u64)rsize * k;
+                    // Column-major: element (row r, column c) of an R-row matrix is at c * R + r.
+                    for (u32 c = 0; c < b_cols; c++) {
+                        for (u32 r = 0; r < a_rows; r++) {
+                            double acc = 0;
+                            for (u32 j = 0; j < a_cols; j++) {
+                                double x = rd_float(pa + (u64)(j * a_rows + r) * s.size, s);
+                                double y = rd_float(pb + (u64)(c * b_rows + j) * s.size, s);
+                                acc += x * y;
+                                if (s.bits == 32) acc = (double)(float)acc;
+                            }
+                            wr_float(pr + (u64)(c * a_rows + r) * s.size, s, acc);
+                        }
+                    }
+                }
+            } break;
+            case IR_CONVERT:
+                exec_convert(I, fr, in, out);
+                break;
+            case IR_BITCAST: {
+                TypeId at = f->insts[in->a].type;
+                Sc fs = scalar_of(I, at), ts = scalar_of(I, in->type);
+                VRef A = vref(fr, in->a);
+                bool int_like = (fs.k == SC_INT || fs.k == SC_BOOL) && (ts.k == SC_INT || ts.k == SC_BOOL);
+                for (u32 k = 0; k < nl; k++) {
+                    if (int_like) {
+                        u64 raw = (u64)rd_int(lane_ptr(A, k), fs) & int_max_u(fs.bits);
+                        if (ts.k == SC_BOOL) out[k] = raw != 0;
+                        else wr_int(out + (u64)size * k, ts, (i64)raw);
+                    } else {
+                        u64 n = tsize(I, at);
+                        memset(out + (u64)size * k, 0, size);
+                        memcpy(out + (u64)size * k, lane_ptr(A, k), n < size ? n : size);
+                    }
+                }
+            } break;
+            case IR_SPLAT: {
+                VRef A = vref(fr, in->a);
+                u64 es = tsize(I, f->insts[in->a].type);
+                u32 E = count_of(I, in->type);
+                for (u32 k = 0; k < nl; k++) for (u32 e = 0; e < E; e++) memcpy(out + (u64)size * k + es * e, lane_ptr(A, k), es);
+            } break;
+            case IR_BITS_GET: case IR_BITS_SET: {
+                Sc sb = scalar_of(I, f->insts[in->a].type);
+                VRef A = vref(fr, in->a);
+                IrValue offv = in->op == IR_BITS_GET ? in->b : in->c;
+                Sc so = scalar_of(I, f->insts[offv].type);
+                VRef O = vref(fr, offv);
+                u64 wmask = int_max_u(in->imm);
+                Sc sr = scalar_of(I, in->type);
+                for (u32 k = 0; k < nl; k++) {
+                    u64 base = (u64)rd_int(lane_ptr(A, k), sb) & int_max_u(sb.bits);
+                    u64 off = (u64)rd_int(lane_ptr(O, k), so);
+                    if (in->op == IR_BITS_GET) {
+                        u64 r = off >= 64 ? 0 : (base >> off) & wmask;
+                        wr_int(out + (u64)size * k, sr, (i64)r);
+                    } else {
+                        Sc sx = scalar_of(I, f->insts[in->b].type);
+                        u64 x = (u64)rd_int(lane_ptr(vref(fr, in->b), k), sx) & wmask;
+                        u64 m = off >= 64 ? 0 : wmask << off;
+                        u64 r = (base & ~m) | ((off >= 64 ? 0 : x << off) & m);
+                        wr_int(out + (u64)size * k, sr, (i64)r);
+                    }
+                }
+            } break;
+            case IR_CONCAT: {
+                u32 *items = ir_list_items(f, in->list);
+                u32 n = ir_list_count(f, in->list);
+                Sc sr = scalar_of(I, in->type);
+                for (u32 k = 0; k < nl; k++) {
+                    u64 r = 0;
+                    for (u32 j = 0; j < n; j++) {
+                        Sc s = scalar_of(I, f->insts[items[j]].type);
+                        u64 x = (u64)rd_int(lane_ptr(vref(fr, items[j]), k), s) & int_max_u(s.bits);
+                        r = (s.bits >= 64 ? 0 : r << s.bits) | x;
+                    }
+                    wr_int(out + (u64)size * k, sr, (i64)r);
+                }
+            } break;
+            case IR_EXTRACT: case IR_INSERT: {
+                TypeId agg = f->insts[in->a].type;
+                u64 off;
+                TypeId mt;
+                member_of(I, agg, in->imm, &off, &mt);
+                u64 ms = tsize(I, mt);
+                VRef A = vref(fr, in->a);
+                for (u32 k = 0; k < nl; k++) {
+                    if (in->op == IR_EXTRACT) {
+                        memcpy(out + (u64)size * k, lane_ptr(A, k) + off, ms);
+                    } else {
+                        memcpy(out + (u64)size * k, lane_ptr(A, k), size);
+                        memcpy(out + (u64)size * k + off, lane_ptr(vref(fr, in->b), k), ms);
+                    }
+                }
+            } break;
+            case IR_EXTRACT_DYN: case IR_INSERT_DYN: {
+                TypeId agg = f->insts[in->a].type;
+                u32 count = member_count(I, agg);
+                VRef A = vref(fr, in->a);
+                u64 aggsize = tsize(I, agg);
+                for (u32 k = 0; k < nl; k++) {
+                    bool neg;
+                    u64 idx = rd_index(I, fr, in->b, k, &neg);
+                    u64 off;
+                    TypeId mt;
+                    member_of(I, agg, 0, &off, &mt);
+                    u64 ms = tsize(I, mt);
+                    bool ok = !neg && idx < count;
+                    if (in->op == IR_EXTRACT_DYN) {
+                        if (ok) memcpy(out + (u64)size * k, lane_ptr(A, k) + idx * ms, ms);
+                        else memset(out + (u64)size * k, 0, ms);
+                    } else {
+                        memcpy(out + (u64)size * k, lane_ptr(A, k), aggsize);
+                        if (ok) memcpy(out + (u64)size * k + idx * ms, lane_ptr(vref(fr, in->c), k), ms);
+                    }
+                }
+            } break;
+            case IR_MAKE: {
+                u32 *items = ir_list_items(f, in->list);
+                u32 n = ir_list_count(f, in->list);
+                for (u32 k = 0; k < nl; k++) {
+                    memset(out + (u64)size * k, 0, size);
+                    for (u32 j = 0; j < n; j++) {
+                        u64 off;
+                        TypeId mt;
+                        member_of(I, in->type, j, &off, &mt);
+                        if (items[j]) memcpy(out + (u64)size * k + off, lane_ptr(vref(fr, items[j]), k), tsize(I, mt));
+                    }
+                }
+            } break;
+            case IR_SWIZZLE: {
+                TypeId at = f->insts[in->a].type;
+                u64 es = tsize(I, type_get(I->t, at)->elem);
+                u32 count = in->imm & 15;
+                VRef A = vref(fr, in->a);
+                for (u32 k = 0; k < nl; k++) {
+                    for (u32 j = 0; j < count; j++) {
+                        u32 comp = (in->imm >> (4 + 2 * j)) & 3;
+                        memcpy(out + (u64)size * k + es * j, lane_ptr(A, k) + es * comp, es);
+                    }
+                }
+            } break;
+            case IR_SELECT: {
+                TypeId mt = f->insts[in->a].type;
+                VRef M = vref(fr, in->a), X = vref(fr, in->b), Y = vref(fr, in->c);
+                bool elementwise = type_kind(I->t, mt) == TY_VECTOR;
+                u64 es = elementwise ? tsize(I, elem_of(I, in->type)) : size;
+                u32 E = elementwise ? count_of(I, mt) : 1;
+                for (u32 k = 0; k < nl; k++) {
+                    for (u32 e = 0; e < E; e++) {
+                        bool m = lane_ptr(M, k)[e] != 0;
+                        memcpy(out + (u64)size * k + es * e, (m ? lane_ptr(X, k) : lane_ptr(Y, k)) + es * e, es);
+                    }
+                }
+            } break;
+            case IR_SLICE_MAKE: {
+                VRef P = vref(fr, in->a), N = vref(fr, in->b);
+                for (u32 k = 0; k < nl; k++) {
+                    memcpy(out + 16 * k, lane_ptr(P, k), 8);
+                    memcpy(out + 16 * k + 8, lane_ptr(N, k), 8);
+                }
+            } break;
+            case IR_SLICE_PTR: case IR_SLICE_LEN: {
+                VRef S = vref(fr, in->a);
+                for (u32 k = 0; k < nl; k++) memcpy(out + 8 * k, lane_ptr(S, k) + (in->op == IR_SLICE_LEN ? 8 : 0), 8);
+            } break;
+            case IR_ELEM_ADDR: {
+                u64 es = tsize(I, type_get(I->t, in->type)->elem);
+                VRef P = vref(fr, in->a);
+                for (u32 k = 0; k < nl; k++) {
+                    bool neg;
+                    u64 idx = rd_index(I, fr, in->b, k, &neg);
+                    u64 p;
+                    memcpy(&p, lane_ptr(P, k), 8);
+                    p += idx * es;
+                    memcpy(out + 8 * k, &p, 8);
+                }
+            } break;
+            case IR_FIELD_ADDR: {
+                VRef P = vref(fr, in->a);
+                for (u32 k = 0; k < nl; k++) {
+                    u64 p;
+                    memcpy(&p, lane_ptr(P, k), 8);
+                    p += in->imm;
+                    memcpy(out + 8 * k, &p, 8);
+                }
+            } break;
+            case IR_LOAD: {
+                VRef P = vref(fr, in->a);
+                if (!in->varying) {
+                    if (in->c && !any_on(I, fr, in->c)) break;
+                    u64 p;
+                    memcpy(&p, P.p, 8);
+                    memcpy(out, (void *)(uintptr_t)p, size);
+                    break;
+                }
+                for (u32 k = 0; k < nl; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    u64 p;
+                    memcpy(&p, lane_ptr(P, k), 8);
+                    memcpy(out + (u64)size * k, (void *)(uintptr_t)p, size);
+                }
+            } break;
+            case IR_STORE: {
+                VRef P = vref(fr, in->a), X = vref(fr, in->b);
+                u64 vs = tsize(I, f->insts[in->b].type);
+                bool per_lane = f->insts[in->a].varying || f->insts[in->b].varying;
+                if (!per_lane) {
+                    if (in->c && !any_on(I, fr, in->c)) break;
+                    u64 p;
+                    memcpy(&p, P.p, 8);
+                    memcpy((void *)(uintptr_t)p, X.p, vs);
+                    break;
+                }
+                for (u32 k = 0; k < I->lanes; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    u64 p;
+                    memcpy(&p, lane_ptr(P, k), 8);
+                    memcpy((void *)(uintptr_t)p, lane_ptr(X, k), vs);
+                }
+            } break;
+            case IR_ALLOCA: {
+                u64 es = tsize(I, type_get(I->t, in->type)->elem);
+                u8 *mem;
+                if (in->flags) mem = calloc(nl, es ? es : 1);   // initializers: outlives the call
+                else mem = (u8 *)(((uintptr_t)(out + 8 * nl) + 15) & ~(uintptr_t)15);
+                for (u32 k = 0; k < nl; k++) {
+                    u64 p = (u64)(uintptr_t)(mem + es * k);
+                    memcpy(out + 8 * k, &p, 8);
+                }
+            } break;
+            case IR_GLOBAL_ADDR: {
+                u64 p = (u64)(uintptr_t)global_address(I, fr, in);
+                memcpy(out, &p, 8);
+            } break;
+            case IR_DATA_ADDR: {
+                u64 p = (u64)(uintptr_t)(I->m->data + in->imm);
+                memcpy(out, &p, 8);
+            } break;
+            case IR_SHARED_ADDR: {
+                if (!I->kernel || !I->kernel->shared) { interp_fail_at(I, f, in->node, "group_shared memory needs a dispatch"); break; }
+                u64 p = (u64)(uintptr_t)(I->kernel->shared + in->imm);
+                memcpy(out, &p, 8);
+            } break;
+            case IR_BOUNDS: {
+                for (u32 k = 0; k < I->lanes; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    bool neg;
+                    u64 idx = rd_index(I, fr, in->a, k, &neg);
+                    u64 len;
+                    memcpy(&len, lane_ptr(vref(fr, in->b), k), 8);
+                    if (neg || idx >= len) {
+                        char lane[32] = "";
+                        if (f->kind != FK_FN) snprintf(lane, sizeof lane, " (lane %u)", k);
+                        if (neg) interp_fail_at(I, f, in->node, "index %lld is negative%s", (long long)idx, lane);
+                        else interp_fail_at(I, f, in->node, "index %llu is out of range for length %llu%s",
+                                            (unsigned long long)idx, (unsigned long long)len, lane);
+                        break;
+                    }
+                    if (!f->insts[in->a].varying && !f->insts[in->b].varying) break;
+                }
+            } break;
+            case IR_MATH:
+                exec_math(I, fr, in, out);
+                break;
+            case IR_ANY: case IR_ALL: case IR_NONE: case IR_BALLOT: {
+                VRef A = vref(fr, in->a);
+                u64 bits = 0;
+                bool all = true;
+                for (u32 k = 0; k < I->lanes; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    bool x = *lane_ptr(A, k) != 0;
+                    if (x) bits |= 1ull << k;
+                    else all = false;
+                }
+                if (in->op == IR_BALLOT) memcpy(out, &bits, 8);
+                else *out = in->op == IR_ANY ? bits != 0 : in->op == IR_ALL ? all : bits == 0;
+            } break;
+            case IR_REDUCE:
+                exec_reduce(I, fr, in, out);
+                break;
+            case IR_PREFIX_ADD: {
+                Sc s = scalar_of(I, elem_of(I, in->type));
+                u32 E = count_of(I, in->type);
+                VRef A = vref(fr, in->a);
+                for (u32 e = 0; e < E; e++) {
+                    u8 run_[8];
+                    reduce_identity(RED_ADD, s, run_);
+                    for (u32 k = 0; k < I->lanes; k++) {
+                        memcpy(out + (u64)size * k + e * s.size, run_, s.size);
+                        if (lane_on(fr, in->c, k)) reduce_combine(RED_ADD, s, run_, lane_ptr(A, k) + e * s.size);
+                    }
+                }
+            } break;
+            case IR_BROADCAST_FIRST: {
+                u32 first = 0;
+                while (first < I->lanes && !lane_on(fr, in->c, first)) first++;
+                if (first == I->lanes) first = 0;
+                memcpy(out, lane_ptr(vref(fr, in->a), first), size);
+            } break;
+            case IR_EXTRACT_LANE: {
+                u32 lane = (u32)rd_int(lane_ptr(vref(fr, in->b), 0), scalar_of(I, f->insts[in->b].type)) % I->lanes;
+                memcpy(out, lane_ptr(vref(fr, in->a), lane), size);
+            } break;
+            case IR_SHUFFLE: case IR_ROTATE: {
+                VRef A = vref(fr, in->a), B = vref(fr, in->b);
+                Sc sb = scalar_of(I, f->insts[in->b].type);
+                for (u32 k = 0; k < I->lanes; k++) {
+                    u64 x = (u64)rd_int(lane_ptr(B, k), sb);
+                    u32 src = in->op == IR_SHUFFLE ? (u32)(x % I->lanes) : (u32)((k + x) % I->lanes);
+                    memcpy(out + (u64)size * k, lane_ptr(A, src), size);
+                }
+            } break;
+            case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {
+                u32 n = 0, first = I->lanes;
+                for (u32 k = 0; k < I->lanes; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    if (first == I->lanes) first = k;
+                    n++;
+                }
+                u32 r = in->op == IR_ACTIVE_COUNT ? n : first;
+                memcpy(out, &r, 4);
+            } break;
+            case IR_CALL: {
+                u32 *items = ir_list_items(f, in->list);
+                u32 n = ir_list_count(f, in->list);
+                VRef vals[64];
+                for (u32 j = 0; j < n && j < 64; j++) vals[j] = vref(fr, items[j]);
+                VRef m = in->c ? vref(fr, in->c) : (VRef){ 0 };
+                interp_call(I, in->imm, vals, m, size ? out : NULL);
+            } break;
+            case IR_CALL_EXTERN:
+                exec_extern(I, fr, in, out);
+                break;
+            case IR_DISPATCH:
+                exec_dispatch(I, fr, in);
+                break;
+            case IR_INTRINSIC:
+                interp_fail_at(I, f, in->node, "%s is not supported by the interpreter yet", builtin_info[in->imm].name);
+                break;
+            case IR_EXPECT: {
+                VRef A = vref(fr, in->a);
+                for (u32 k = 0; k < I->lanes; k++) {
+                    if (!lane_on(fr, in->c, k) || *lane_ptr(A, k)) continue;
+                    // The source text of the call: from `expect` to its matching ')'.
+                    Unit *u = &I->c->modules[f->module]->units[f->unit];
+                    Ast *ast = &u->ast;
+                    u32 t0 = ast->token[ast->a[in->node]], t = t0, depth = 0;
+                    for (; t < u->toks.count; t++) {
+                        if (u->toks.kind[t] == TOK_LPAREN) depth++;
+                        if (u->toks.kind[t] == TOK_RPAREN && --depth == 0) break;
+                    }
+                    if (t >= u->toks.count) t = t0;
+                    u32 start = u->toks.offset[t0];
+                    Str call = { u->text.ptr + start, (i64)(u->toks.offset[t] + u->toks.length[t] - start) };
+                    if (f->kind != FK_FN) {
+                        interp_fail_at(I, f, ast->a[in->node], "%.*s failed in lane %u", (int)call.len, call.ptr, k);
+                    } else {
+                        interp_fail_at(I, f, ast->a[in->node], "%.*s failed", (int)call.len, call.ptr);
+                    }
+                    break;
+                }
+            } break;
+            case IR_JUMP:
+                next = in->imm;
+                break;
+            case IR_BRANCH:
+                next = fr->base[fr->lay->offset[in->a]] ? in->imm : in->imm2;
+                break;
+            case IR_RETURN:
+                if (in->a && ret_out) {
+                    copy_value(I, ret_out, f->ret_varying && f->kind != FK_FN, vref(fr, in->a), tsize(I, f->ret));
+                }
+                return;
+            case IR_UNREACHABLE:
+                interp_fail_at(I, f, in->node, "reached code that should be unreachable");
+                return;
+            case IR_COUNT:
+                break;
+            }
+        }
+        if (next == UINT32_MAX) {
+            interp_fail_at(I, f, 0, "block b%u has no terminator", block);
+            return;
+        }
+        enter_block(I, fr, block, next);
+        block = next;
+    }
+}
+
+static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_out) {
+    IrFunc *f = I->m->fns[fi];
+    if (!f->built || f->broken) {
+        interp_fail_at(I, f, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr);
+        return;
+    }
+    if (++I->depth > 1000) {
+        interp_fail_at(I, f, 0, "calls nested more than 1000 deep");
+        I->depth--;
+        return;
+    }
+    FnLayout *lay = layout_of(I, fi);
+    u64 saved = I->stack_top;
+    if (I->stack_top + lay->frame_size > I->stack_size) {
+        interp_fail_at(I, f, 0, "interpreter stack overflow");
+        I->depth--;
+        return;
+    }
+    Frame fr = { f, lay, I->stack + I->stack_top };
+    I->stack_top += lay->frame_size;
+    memset(fr.base, 0, lay->frame_size);
+    run(I, &fr, args, mask, ret_out);
+    I->stack_top = saved;
+    I->depth--;
+}
+
+static void interp_init(Interp *I, Checker *c, IrModule *m, u32 lanes) {
+    memset(I, 0, sizeof *I);
+    I->c = c;
+    I->m = m;
+    I->t = &c->types;
+    I->lanes = lanes;
+    I->layouts = arena_array(c->arena, FnLayout, m->fn_count + 1);
+    I->stack_size = 64ull << 20;
+    I->stack = VirtualAlloc(NULL, I->stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    I->global_mem = arena_array(c->arena, u8 *, m->global_count + 1);
+    I->global_state = arena_array(c->arena, u8, m->global_count + 1);
+}
+
+static void interp_free(Interp *I) {
+    VirtualFree(I->stack, 0, MEM_RELEASE);
+    for (u32 g = 0; g < I->m->global_count; g++) free(I->global_mem[g]);
+}
+
+// Runs one test. Returns true when it passes; otherwise I->message says why.
+static bool interp_run_test(Interp *I, u32 fi) {
+    I->failed = false;
+    I->message[0] = 0;
+    I->stack_top = 0;
+    I->depth = 0;
+    VRef none = { 0 };
+    __try {
+        interp_call(I, fi, NULL, none, NULL);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        interp_fail_at(I, I->m->fns[fi], 0, "invalid memory access");
+    }
+    return !I->failed;
+}

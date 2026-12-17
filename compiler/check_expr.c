@@ -1,6 +1,7 @@
 // check_expr.c: expression checking, conversions and builtins.
 
 typedef struct Val {
+    u32      node;         // the expression this value came from (0: none)
     TypeId   type;
     u8       varying;
     u8       pattern;      // PAT_*: how a varying integer relates to the lane index
@@ -134,7 +135,22 @@ static bool v_is_value(Checker *c, Val v, u32 n) {
 
 // Implicit conversion of `v` to `to` (spec §5.3). Reports and still returns a
 // value of type `to`, so one mistake produces one diagnostic.
+static Val coerce_inner(Checker *c, Val v, TypeId to, u32 n);
+
+// Implicit conversion; also records the converted type on the value's node,
+// which tells lowering where to convert.
 static Val coerce(Checker *c, Val v, TypeId to, u32 n) {
+    Val r = coerce_inner(c, v, to, n);
+    if (v.node && to && !v_err(c, r)) ninfo(c, v.node)->final = r.type;
+    return r;
+}
+
+static void retype(Checker *c, Val *v, TypeId to) {
+    v->type = to;
+    if (v->node) ninfo(c, v->node)->final = to;
+}
+
+static Val coerce_inner(Checker *c, Val v, TypeId to, u32 n) {
     Types *t = &c->types;
     if (!to) return v;
     if (ty_is_error(t, to) || v_err(c, v)) { v.type = t->t_error; return v; }
@@ -235,8 +251,8 @@ static TypeId unify(Checker *c, Val *a, Val *b, u32 n, bool broadcast) {
         if ((kb == TY_VECTOR || kb == TY_MATRIX) && type_get(t, tb)->elem == ta) return tb;
     }
     if (ty_is_int(t, ta) && ty_is_int(t, tb)) {
-        if (int_widens_to(t, ta, tb)) { a->type = tb; return tb; }
-        if (int_widens_to(t, tb, ta)) { b->type = ta; return ta; }
+        if (int_widens_to(t, ta, tb)) { retype(c, a, tb); return tb; }
+        if (int_widens_to(t, tb, ta)) { retype(c, b, ta); return ta; }
     }
     char x[96], y[96];
     error_at(c, n, DIAG_MIXED_OPERANDS, "mixed operand types %s and %s; convert one side explicitly",
@@ -472,9 +488,13 @@ static Val check_ident(Checker *c, u32 n) {
     Types *t = &c->types;
     Str name = node_str(c, n);
 
+    NodeInfo *ni = ninfo(c, n);
     i64 li = find_local(c, name);
     if (li >= 0) {
         Local *l = &c->locals[li];
+        ni->kind = NK_LOCAL;
+        ni->ref = l->kind;
+        ni->ref2 = l->node;
         if (l->kind == LK_TYPE) { Val v = v_rvalue(l->type, false); v.flags |= VF_TYPE; return v; }
         Val v = v_rvalue(l->type, l->varying);
         v.pattern = l->pattern;
@@ -491,35 +511,48 @@ static Val check_ident(Checker *c, u32 n) {
     }
 
     u32 s = module_lookup(c, cur_module(c), name);
-    if (s) return val_of_symbol(c, s - 1, n);
+    if (s) {
+        ni->kind = NK_SYMBOL;
+        ni->ref = s - 1;
+        return val_of_symbol(c, s - 1, n);
+    }
 
     u16 b = builtin_lookup(name, false);
     if (b) { Val v = v_rvalue(t->t_void, false); v.flags |= VF_BUILTIN; v.ref = b; return v; }
 
+    ni->kind = NK_BUILTIN_VALUE;
     if (str_eq(name, STR("lane_count"))) {
         if (!spmd_only(c, n, "lane_count")) return v_error(c);
+        ni->ref = BV_LANE_COUNT;
         return v_rvalue(t->t_u32, false);
     }
     if (str_eq(name, STR("lane_id"))) {
         if (!spmd_only(c, n, "lane_id")) return v_error(c);
+        ni->ref = BV_LANE_ID;
         Val v = v_rvalue(t->t_u32, true);
         v.pattern = PAT_LINEAR;
         return v;
     }
     if (str_eq(name, STR("global_id")) || str_eq(name, STR("local_id"))) {
-        if (!kernel_only(c, n, str_eq(name, STR("global_id")) ? "global_id" : "local_id")) return v_error(c);
+        bool global = str_eq(name, STR("global_id"));
+        if (!kernel_only(c, n, global ? "global_id" : "local_id")) return v_error(c);
+        ni->ref = global ? BV_GLOBAL_ID : BV_LOCAL_ID;
         Val v = v_rvalue(t->t_u32x3, true);
         if (c->fn->grid_dims == 1) v.pattern = PAT_LINEAR_X;
         return v;
     }
     if (str_eq(name, STR("group_id")) || str_eq(name, STR("group_count"))) {
-        if (!kernel_only(c, n, str_eq(name, STR("group_id")) ? "group_id" : "group_count")) return v_error(c);
+        bool id = str_eq(name, STR("group_id"));
+        if (!kernel_only(c, n, id ? "group_id" : "group_count")) return v_error(c);
+        ni->ref = id ? BV_GROUP_ID : BV_GROUP_COUNT;
         return v_rvalue(t->t_u32x3, false);
     }
     if (str_eq(name, STR("subgroup_id"))) {
         if (!kernel_only(c, n, "subgroup_id")) return v_error(c);
+        ni->ref = BV_SUBGROUP_ID;
         return v_rvalue(t->t_u32, false);
     }
+    ni->kind = NK_NONE;
 
     TypeId bt = builtin_type_from_name(t, name);
     if (bt) { Val v = v_rvalue(bt, false); v.flags |= VF_TYPE; return v; }
@@ -561,6 +594,8 @@ static Val check_field(Checker *c, u32 n) {
             return v_error(c);
         }
         Symbol *sym = c->syms[s - 1];
+        ninfo(c, n)->kind = NK_SYMBOL;
+        ninfo(c, n)->ref = s - 1;
         if (!sym->is_pub) {
             error_at(c, n, DIAG_NOT_PUBLIC, "'%.*s' is not public in module '%s'; mark it 'pub' to use it here",
                      (int)name.len, name.ptr, m->display);
@@ -597,6 +632,7 @@ static Val check_field(Checker *c, u32 n) {
         bt = pt.elem;
         lv = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
         root = 0;
+        ninfo(c, n)->deref = 1;
     }
 
     TypeKind k = type_kind(t, bt);
@@ -608,6 +644,8 @@ static Val check_field(Checker *c, u32 n) {
             error_at(c, n, DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, bt, x), (int)name.len, name.ptr);
             return v_error(c);
         }
+        ninfo(c, n)->kind = NK_FIELD;
+        ninfo(c, n)->ref = (u32)f;
         Val v = v_rvalue(s->fields[f].type, base.varying);
         v.flags = lv;
         if (k == TY_PACKED) v.flags |= VF_BITFIELD;
@@ -625,6 +663,7 @@ static Val check_field(Checker *c, u32 n) {
             if (seen & (1u << idx)) dup = true;
             seen |= 1u << idx;
         }
+        ninfo(c, n)->kind = NK_SWIZZLE;
         Val v = v_rvalue(name.len == 1 ? vt.elem : type_vector(t, vt.elem, (u32)name.len), base.varying);
         v.flags = dup ? 0 : lv;
         v.local = root;
@@ -636,6 +675,7 @@ static Val check_field(Checker *c, u32 n) {
         return v_error(c);
     }
     if (k == TY_INT && str_eq(name, STR("bits"))) {
+        ninfo(c, n)->kind = NK_BITS;
         Val v = base;
         v.type = bt;
         v.flags = (u16)(lv | VF_BITS);
@@ -684,6 +724,7 @@ static Val check_index(Checker *c, u32 n) {
             error_at(c, ast->b[n], DIAG_OUT_OF_RANGE, "bit %lld is out of range for %s (bits 0..%u)",
                      (long long)idx.cv.i, TN(c, base.type, x), width - 1);
         }
+        ninfo(c, n)->kind = NK_BITS_INDEX;
         Val v = v_rvalue(t->t_u1, base.varying || idx.varying);
         v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
         v.local = base.local;
@@ -703,7 +744,9 @@ static Val check_index(Checker *c, u32 n) {
         bt = pt.elem;
         lv = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
         root = 0;
+        ninfo(c, n)->deref = 1;
     }
+    ninfo(c, n)->kind = NK_INDEX;
     const Type ty = *type_get(t, bt);
     TypeId elem;
     switch ((TypeKind)ty.kind) {
@@ -770,6 +813,7 @@ static Val check_slice_expr(Checker *c, u32 n) {
             return v_error(c);
         }
         u32 w = (u32)(hi.cv.i - lo.cv.i);
+        ninfo(c, n)->kind = NK_BITS_RANGE;
         Val v = v_rvalue(type_int(t, w, false), base.varying);
         v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
         v.local = base.local;
@@ -782,6 +826,7 @@ static Val check_slice_expr(Checker *c, u32 n) {
     }
 
     if (!v_is_value(c, base, ast->a[n])) return v_error(c);
+    ninfo(c, n)->kind = NK_SLICE;
     const Type ty = *type_get(t, base.type);
     TypeId result;
     if (ty.kind == TY_ARRAY) {
@@ -829,6 +874,7 @@ static Val check_part_select(Checker *c, u32 n) {
                  TN(c, base.type, x), width);
         return v_error(c);
     }
+    ninfo(c, n)->kind = NK_BITS_PART;
     Val v = v_rvalue(type_int(t, (u32)w.cv.i, false), base.varying || off.varying);
     v.flags = (u16)((base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM)) | VF_BITFIELD);
     v.local = base.local;
@@ -869,6 +915,8 @@ static Val check_struct_lit(Checker *c, u32 n) {
             error_at(c, fi, DIAG_STRUCT_LIT_FIELDS, "field '%.*s' is given twice", (int)fname.len, fname.ptr);
         }
         if (f < 256) given[f] = true;
+        ninfo(c, fi)->kind = NK_FIELD_INIT;
+        ninfo(c, fi)->ref = (u32)f;
         Val v = check_value(c, ast->a[fi], s->fields[f].type);
         v = coerce(c, v, s->fields[f].type, ast->a[fi]);
         varying |= v.varying;
@@ -1065,11 +1113,15 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
     }
 
     FnSig sig = s->sig;
+    u32 inst = 0;
     if (s->is_generic) {
-        u32 inst = instantiate(c, sym, n, args);
+        inst = instantiate(c, sym, n, args);
         if (!inst) return v_error(c);
         sig = c->instances[inst - 1]->sig;
     }
+    ninfo(c, n)->kind = NK_CALL_FN;
+    ninfo(c, n)->ref = sym;
+    ninfo(c, n)->ref2 = inst;
 
     bool caller_spmd = in_spmd(c);
     bool callee_spmd = s->fn_kind == FK_SPMD;
@@ -1098,6 +1150,11 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
     }
     record_call(c, sym);
     (void)x;
+    if (callee_spmd && !caller_spmd && sig.ret && sig.ret_varying && !reported_scalar_caller) {
+        error_at(c, n, DIAG_SPMD_FROM_SCALAR,
+                 "'%.*s' returns a varying value, which fn code cannot hold; reduce it inside the spmd fn and "
+                 "return a uniform value", (int)s->name.len, s->name.ptr);
+    }
     if (!sig.ret) return v_rvalue(t->t_void, false);
     return v_rvalue(sig.ret, callee_spmd ? sig.ret_varying : false);
 }
@@ -1123,12 +1180,23 @@ static Val check_call(Checker *c, u32 n, TypeId want) {
     if (f.flags & VF_BUILTIN) {
         if (builtin_info[f.ref].flags & BF_SPMD && !spmd_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
         if (builtin_info[f.ref].flags & BF_KERNEL && !kernel_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
+        ninfo(c, n)->kind = NK_CALL_BUILTIN;
+        ninfo(c, n)->ref = f.ref;
+        ninfo(c, n)->ref2 = 0;
         return check_builtin(c, (u16)f.ref, n, args, want, 0);
     }
-    if (f.flags & VF_TYPE) return check_conversion(c, f.type, n, args);
+    if (f.flags & VF_TYPE) {
+        ninfo(c, n)->kind = NK_CALL_CONVERT;
+        return check_conversion(c, f.type, n, args);
+    }
     if (f.flags & VF_FN) {
         Symbol *s = c->syms[f.ref];
-        if (s->builtin) return check_builtin(c, s->builtin, n, args, want, f.ref);
+        if (s->builtin) {
+            ninfo(c, n)->kind = NK_CALL_BUILTIN;
+            ninfo(c, n)->ref = s->builtin;
+            ninfo(c, n)->ref2 = f.ref;
+            return check_builtin(c, s->builtin, n, args, want, f.ref);
+        }
         return check_user_call(c, f.ref, n, args);
     }
     error_at(c, callee, DIAG_NOT_CALLABLE, "this is not a function, so it cannot be called");
@@ -1715,7 +1783,16 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
 
 static Val check_expr(Checker *c, u32 n, TypeId want) {
     if (!n) return v_error(c);
-    return check_expr_inner(c, n, want);
+    Val v = check_expr_inner(c, n, want);
+    v.node = n;
+    NodeInfo *ni = ninfo(c, n);
+    ni->type = ni->final = v.type;
+    ni->flags = v.flags;
+    ni->varying = v.varying;
+    ni->pattern = v.pattern;
+    ni->cv = (v.flags & VF_CONST) ? v.cv.i : 0;
+    if (v.flags & VF_MODULE) ni->ref = v.ref;
+    return v;
 }
 
 // ---------------------------------------------------------------------------
