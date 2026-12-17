@@ -414,6 +414,13 @@ static Place lower_place(Lower *L, u32 n);
 
 static Place place_of_symbol(Lower *L, u32 sym, u32 n) {
     Symbol *s = L->c->syms[sym];
+    // A float constant is an immediate, like an integer one (the checker folds
+    // integers; floats come from the value computed when the constant was checked).
+    if (s->kind == SYM_CONST && tk(L, s->type) == TY_FLOAT && s->const_bytes) {
+        u64 bits = 0;
+        memcpy(&bits, s->const_bytes, (size_t)type_size(L->c, s->type));
+        return place_value(e_const_bits(L, s->type, bits), s->type);
+    }
     if (s->kind == SYM_GLOBAL || s->kind == SYM_CONST) {
         u32 g = ir_global_for(L->c, L->m, sym);
         IrValue addr = emit(L, (IrInst){ .op = IR_GLOBAL_ADDR, .type = type_ptr(L->t, s->type, false), .imm = g });

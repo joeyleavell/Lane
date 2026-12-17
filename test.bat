@@ -46,6 +46,7 @@ for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe
     call :exe_check "%%~P" || exit /b 1
 )
 call :args_check || exit /b 1
+call :image_check || exit /b 1
 call :crash_check || exit /b 1
 set "PDBUTIL="
 where llvm-pdbutil >nul 2>nul && set "PDBUTIL=llvm-pdbutil"
@@ -102,6 +103,21 @@ if not "%RC1%"=="0" (echo files: exit code %RC1% & exit /b 1)
 if not "%RC2%"=="0" (echo files: the executable exits with %RC2% & exit /b 1)
 findstr /c:"same as written: yes" "%P%\lane-out\exe.txt" >nul || (echo files: the file did not read back as written & exit /b 1)
 echo exe: files reads and writes files, with arguments, as lane run does
+exit /b 0
+
+rem examples\raytracer renders a small image as an executable and with lane run:
+rem the two files must be the same, byte for byte.
+:image_check
+set "P=%ROOT%examples\raytracer"
+"%ROOT%bin\lane.exe" build "%P%" >nul
+if errorlevel 1 (echo lane build %P% failed & exit /b 1)
+"%P%\lane-out\raytracer\raytracer.exe" "%P%\scenes\spheres.scene" "%P%\lane-out\exe.ppm" 64 36 2 >nul
+if errorlevel 1 (echo raytracer: the executable failed & exit /b 1)
+"%ROOT%bin\lane.exe" run "%P%" -- "%P%\scenes\spheres.scene" "%P%\lane-out\run.ppm" 64 36 2 >nul
+if errorlevel 1 (echo raytracer: lane run failed & exit /b 1)
+fc /b "%P%\lane-out\exe.ppm" "%P%\lane-out\run.ppm" >nul
+if errorlevel 1 (echo raytracer: the executable and lane run render different images & exit /b 1)
+echo exe: raytracer renders the same image as lane run
 exit /b 0
 
 rem tests\exe\overflow recurses until its stack overflows: the executable must

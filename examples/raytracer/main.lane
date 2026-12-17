@@ -1,0 +1,133 @@
+// A ray tracer: reads a scene file, renders it on every core, writes a PPM.
+//
+//   lane build examples/raytracer
+//   examples\raytracer\lane-out\raytracer\raytracer.exe examples\raytracer\scenes\spheres.scene out.ppm 1280 720 16
+//
+// The image depends only on the scene and the arguments: the executable,
+// lane run and the GPU (lane test --gpu) compute the same pixels.
+
+import std.mem;
+import std.cpu;
+import std.io;
+import std.fs;
+import std.os;
+import std.time;
+
+const NL: u8 = "\n"[0];
+const SP: u8 = " "[0];
+
+fn usage() -> i32 {
+    io.print("usage: raytracer <scene file> <output .ppm> [width height samples]\n");
+    return 2;
+}
+
+fn parse_count(w: []const u8) -> (u32, bool) {
+    if (len(w) == 0 || len(w) > 9) { return (0, false); }
+    var v: u32 = 0;
+    for (i in 0..len(w)) {
+        if (w[i] < "0"[0] || w[i] > "9"[0]) { return (0, false); }
+        v = v * 10 + u32(w[i] - "0"[0]);
+    }
+    return (v, true);
+}
+
+// Writes text at buf[at..]; returns the new end.
+fn put(buf: []u8, at: u64, text: []const u8) -> u64 {
+    for (i in 0..len(text)) { buf[at + i] = text[i]; }
+    return at + len(text);
+}
+
+fn put_uint(buf: []u8, at: u64, v: u64) -> u64 {
+    var digits: [20]u8 = undefined;
+    var n: u64 = 0;
+    var rest = v;
+    while (true) {
+        digits[n] = trunc(u8, rest % 10) + "0"[0];
+        n += 1;
+        rest /= 10;
+        if (rest == 0) { break; }
+    }
+    for (i in 0..n) { buf[at + i] = digits[n - 1 - i]; }
+    return at + n;
+}
+
+pub fn main() -> i32 {
+    var arena = mem.arena_reserve(u64(1) << 34);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    if (len(args) != 2 && len(args) != 5) { return usage(); }
+    var view = View{ width = 640, height = 360, samples = 4 };
+    if (len(args) == 5) {
+        let (w, ok_w) = parse_count(args[2]);
+        let (h, ok_h) = parse_count(args[3]);
+        let (s, ok_s) = parse_count(args[4]);
+        if (!ok_w || !ok_h || !ok_s || w == 0 || h == 0 || s == 0) { return usage(); }
+        view = View{ width = w, height = h, samples = s };
+    }
+
+    let (text, err) = fs.read_file(&arena, args[0]);
+    if (err != fs.Error.ok) {
+        io.print("cannot read ");
+        io.print(args[0]);
+        io.print(": ");
+        io.print(fs.describe(err));
+        io.print("\n");
+        return 1;
+    }
+    let (scene, problem) = parse_scene(&arena, text);
+    if (problem.line != 0) {
+        io.print(args[0]);
+        io.print(":");
+        io.print_uint(u64(problem.line));
+        io.print(": ");
+        io.print(problem.message);
+        io.print("\n");
+        return 1;
+    }
+
+    let count = u64(view.width) * u64(view.height);
+    let colors = mem.alloc(&arena, f32x4, count);
+    let pixels = mem.alloc(&arena, u32, count);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    let t0 = time.now_ns();
+    cpu.dispatch(&pool, shade, view.width * view.height, colors, scene, view);
+    cpu.dispatch(&pool, encode, view.width * view.height, pixels, colors);
+    let ms = f64(time.now_ns() - t0) / 1.0e6;
+
+    // A binary PPM: "P6\n<width> <height>\n255\n", then RGB bytes.
+    let file = mem.alloc(&arena, u8, 64 + count * 3);
+    var at = put(file, 0, "P6\n");
+    at = put_uint(file, at, u64(view.width));
+    at = put(file, at, " ");
+    at = put_uint(file, at, u64(view.height));
+    at = put(file, at, "\n255\n");
+    for (i in 0..count) {
+        let p = pixels[i];
+        file[at] = trunc(u8, p);
+        file[at + 1] = trunc(u8, p >> 8);
+        file[at + 2] = trunc(u8, p >> 16);
+        at += 3;
+    }
+    let werr = fs.write_file(args[1], file[0..at]);
+    if (werr != fs.Error.ok) {
+        io.print("cannot write ");
+        io.print(args[1]);
+        io.print(": ");
+        io.print(fs.describe(werr));
+        io.print("\n");
+        return 1;
+    }
+    io.print_uint(u64(view.width));
+    io.print("x");
+    io.print_uint(u64(view.height));
+    io.print(", ");
+    io.print_uint(u64(view.samples));
+    io.print(" samples, ");
+    io.print_uint(len(scene.spheres));
+    io.print(" spheres: ");
+    io.print_float(ms);
+    io.print(" ms -> ");
+    io.print(args[1]);
+    io.print("\n");
+    return 0;
+}

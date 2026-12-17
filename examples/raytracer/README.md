@@ -1,0 +1,54 @@
+# raytracer
+
+A ray tracer written in Lane: it reads a scene file, renders it on every core
+and writes a PPM image.
+
+![spheres.scene at 1280x720, 16 samples per pixel](spheres.png)
+
+```
+lane build examples/raytracer
+examples\raytracer\lane-out\raytracer\raytracer.exe examples\raytracer\scenes\spheres.scene out.ppm 1280 720 16
+```
+
+- `scene.lane`: the scene format (see the comment at its top) and its parser,
+  plain `fn` code.
+- `render.lane`: the `shade` kernel, one lane per pixel. Each lane traces
+  jittered rays through its pixel; a ray bounces up to 4 times off reflective
+  surfaces, and every hit is lit by the sun (with a shadow ray) and the sky.
+  `encode` turns linear colors into bytes.
+- `main.lane`: arguments, the scene file, the dispatches, the PPM.
+
+On a Ryzen 9 5900X (24 threads) the image above takes about 150 ms.
+
+The image depends only on the scene and the arguments. `test.bat` renders a
+small one as an executable and with `lane run` and requires the same bytes,
+and the `test` block in `render.lane` runs `shade` at lane counts 4 to 64,
+natively (`lane test --native`, bit for bit) and on the GPU (`lane test
+--gpu`, within 1e-3).
+
+## What writing it showed
+
+The first program of this size written in Lane (about 450 lines, written from
+`spec/SKILL.md`). It type-checked on the first `lane check`, and the
+executable rendered correctly the first time. What got in the way:
+
+1. **Float constants were not constants.** `const EPS: f32 = 0.001;` was
+   loaded from a module variable on every use, and so failed in GPU kernels
+   (L0601). Fixed in the compiler: a float constant is now an immediate, like
+   an integer one.
+2. **No character literals.** `const HASH: u8 = "#"[0];` works (it is
+   evaluated at compile time), but a literal like `'#'` would read better.
+3. **No string building or number formatting.** The PPM header needed
+   hand-written `put` and `put_uint` into a byte buffer, and one status line
+   takes 15 `io.print` calls. Wanted: a small `std.str` (an arena-backed
+   builder, `append_uint`, `append_float`, equality, `split`, `trim`).
+4. **No number parsing.** `parse_number` (decimal floats with exponents) and
+   `parse_count` are hand-written in `scene.lane`; they belong in `std.str`.
+5. **Testing on the GPU wants float outputs.** The first kernel wrote packed
+   bytes; GPU results within 1e-3 of the CPU can still round a byte
+   differently, so the kernel was split into `shade` (compared within the
+   tolerance) and `encode`.
+6. **Smaller things:** tuple returns with an error enum work well but each
+   error message is several calls; no shadowing means names like `ok_w`,
+   `ok_h`; `if (none(alive)) { break; }` is a good idiom for leaving a
+   uniform bounce loop when every lane is done.

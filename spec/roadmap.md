@@ -81,6 +81,11 @@ Milestones are ordered so that each one produces something that runs.
 - Multiple ISAs per binary with CPUID patching at load
 - **Milestone demo:** the same kernel dispatched on the CPU and the GPU, with identical results
 
+## From the first real program (examples/raytracer)
+- [x] Float constants lowered as immediates (they were module-variable loads, and failed on the GPU)
+- `std.str`: an arena-backed string builder, number formatting and parsing, equality, `split`, `trim`
+- Character literals
+
 ## M5: Tooling
 - `lane serve` daemon: build cache, LSP, hot reload
 - FastIDE integration

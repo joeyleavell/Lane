@@ -1,0 +1,11 @@
+// A ray tracer: lane build examples/raytracer, then run
+// lane-out\raytracer\raytracer.exe <scene> <out.ppm> [width height samples].
+
+import std.build;
+
+pub const project = build.Project{
+    name = "raytracer",
+    outputs = [build.exe("raytracer", "."), build.spirv("raytracer-gpu", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};
