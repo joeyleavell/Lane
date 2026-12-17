@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")   // CommandLineToArgvW (lane run arguments)
 
 #define ARENA_COMMIT_CHUNK MB(1)
 

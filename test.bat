@@ -45,6 +45,7 @@ if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32,
 for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
+call :args_check || exit /b 1
 call :crash_check || exit /b 1
 set "PDBUTIL="
 where llvm-pdbutil >nul 2>nul && set "PDBUTIL=llvm-pdbutil"
@@ -74,6 +75,33 @@ fc /b "%P%\lane-out\run.txt" "%P%\lane-out\exe.txt" >nul
 if errorlevel 1 (echo %N%: the executable and lane run print different output & exit /b 1)
 if not "%RC1%"=="%RC2%" (echo %N%: the executable exits with %RC2%, lane run with %RC1% & exit /b 1)
 echo exe: %N% prints what lane run prints, exit code %RC2%
+exit /b 0
+
+rem tests\exe\files uses std.fs and std.os: run with arguments (one not ASCII) and an
+rem environment variable, the executable and lane run must print the same.
+:args_check
+rem UTF-8 for the arguments (restored after: the code page outlives the script)
+for /f "tokens=2 delims=:." %%c in ('chcp') do set "OLDCP=%%c"
+chcp 65001 >nul
+set "P=%ROOT%tests\exe\files"
+"%ROOT%bin\lane.exe" build "%P%" >nul
+if errorlevel 1 (echo lane build %P% failed & exit /b 1)
+set "LANE_FILES_TEST=from the environment"
+"%P%\lane-out\files\files.exe" "%P%\lane-out" alpha βeta gamma > "%P%\lane-out\exe.txt" 2>&1
+set "RC2=%ERRORLEVEL%"
+"%ROOT%bin\lane.exe" run "%P%" -- "%P%\lane-out" alpha βeta gamma > "%P%\lane-out\run.txt" 2>&1
+set "RC1=%ERRORLEVEL%"
+set "LANE_FILES_TEST="
+set "NAMED=yes"
+if not exist "%P%\lane-out\wörds.txt" set "NAMED=no"
+chcp %OLDCP% >nul
+if "%NAMED%"=="no" (echo files: no file named words.txt with an o-umlaut: UTF-8 names are not converted & exit /b 1)
+fc /b "%P%\lane-out\run.txt" "%P%\lane-out\exe.txt" >nul
+if errorlevel 1 (echo files: the executable and lane run print different output & exit /b 1)
+if not "%RC1%"=="0" (echo files: exit code %RC1% & exit /b 1)
+if not "%RC2%"=="0" (echo files: the executable exits with %RC2% & exit /b 1)
+findstr /c:"same as written: yes" "%P%\lane-out\exe.txt" >nul || (echo files: the file did not read back as written & exit /b 1)
+echo exe: files reads and writes files, with arguments, as lane run does
 exit /b 0
 
 rem tests\exe\overflow recurses until its stack overflows: the executable must

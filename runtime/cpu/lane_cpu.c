@@ -18,6 +18,9 @@
 #include <string.h>
 
 #include "lane_cpu_helpers.h"
+#include "lane_os.h"
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")   // CommandLineToArgvW
 #include <immintrin.h>
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
@@ -79,6 +82,46 @@ u8 *lane_arena_push(LaneArena *a, u64 size, u64 align) {
     }
     a->used = start + size;
     return (u8 *)(uintptr_t)(a->base + start);
+}
+
+// Like lane_arena_push, but NULL when the arena is full (std.fs reports too_large).
+static void *lane_arena_try_push(void *ctx, u64 size) {
+    LaneArena *a = ctx;
+    u64 start = (a->used + 15) & ~15ull;
+    if (start + size > a->reserved || start + size < start) return NULL;
+    return lane_arena_push(a, size, 16);
+}
+
+// ---------------------------------------------------------------------------
+// std.fs and std.os (lane_os.h)
+
+typedef struct LaneSlice {
+    uint8_t *ptr;
+    u64      len;
+} LaneSlice;
+
+u32 lane_fs_read(LaneArena *a, LaneSlice *path, LaneSlice *out) {
+    return lane_os_read_file((const char *)path->ptr, path->len, lane_arena_try_push, a, &out->ptr, &out->len);
+}
+
+u32 lane_fs_write(LaneSlice *path, LaneSlice *data) {
+    return lane_os_write_file((const char *)path->ptr, path->len, data->ptr, data->len);
+}
+
+LaneSlice lane_os_args(LaneArena *a) {
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    LaneOsStr *list = NULL;
+    u64 n = 0;
+    if (argv) {
+        if (!lane_os_args_from(argv, argc, lane_arena_try_push, a, &list, &n)) { list = NULL; n = 0; }
+        LocalFree(argv);
+    }
+    return (LaneSlice){ (uint8_t *)list, n };
+}
+
+u32 lane_os_env(LaneArena *a, LaneSlice *name, LaneSlice *out) {
+    return (u32)lane_os_env_get((const char *)name->ptr, name->len, lane_arena_try_push, a, &out->ptr, &out->len);
 }
 
 // ---------------------------------------------------------------------------

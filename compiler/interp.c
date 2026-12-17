@@ -652,6 +652,36 @@ static void *arena_param_ptr(Interp *I, Frame *fr, IrValue v) {
 
 typedef struct HostArena { u64 base, reserved, committed, used; } HostArena;
 
+// Allocates from an arena (the GPU heap for --gpu arenas); NULL when full.
+static u8 *host_arena_push(Interp *I, HostArena *a, u64 size, u64 align) {
+    if (!align) align = 1;
+    if (!a->base) return gpu_heap_alloc(I, size, align);
+    u64 start = (a->used + align - 1) & ~(align - 1);
+    if (start + size > a->reserved || start + size < start) return NULL;
+    if (start + size > a->committed) {
+        u64 commit = ((start + size + 0xffff) & ~0xffffull) - a->committed;
+        if (a->committed + commit > a->reserved) commit = a->reserved - a->committed;
+        VirtualAlloc((void *)(uintptr_t)(a->base + a->committed), commit, MEM_COMMIT, PAGE_READWRITE);
+        a->committed += commit;
+    }
+    a->used = start + size;
+    return (u8 *)(uintptr_t)(a->base + start);
+}
+
+typedef struct HostAlloc {
+    Interp    *I;
+    HostArena *a;
+} HostAlloc;
+
+static void *host_alloc(void *ctx, u64 size) {
+    HostAlloc *h = ctx;
+    return host_arena_push(h->I, h->a, size, 16);
+}
+
+// lane run's program arguments (after --), as UTF-16; std.os.args skips the first.
+static wchar_t **g_run_argv;
+static int g_run_argc;
+
 static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
     Symbol *s = I->c->syms[in->imm];
     u32 *args = ir_list_items(fr->f, in->list);
@@ -671,25 +701,60 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         u64 size, align;
         memcpy(&size, lane_ptr(vref(fr, args[1]), 0), 8);
         memcpy(&align, lane_ptr(vref(fr, args[2]), 0), 8);
-        if (!align) align = 1;
-        if (!a->base) {
-            void *p = gpu_heap_alloc(I, size, align);
-            if (!p) { interp_fail_at(I, fr->f, in->node, "the GPU heap is full"); return; }
-            u64 addr = (u64)(uintptr_t)p;
-            memcpy(out, &addr, 8);
-            return;
-        }
-        u64 start = (a->used + align - 1) & ~(align - 1);
-        if (start + size > a->reserved) { interp_fail_at(I, fr->f, in->node, "arena is out of reserved space"); return; }
-        if (start + size > a->committed) {
-            u64 commit = ((start + size + 0xffff) & ~0xffffull) - a->committed;
-            if (a->committed + commit > a->reserved) commit = a->reserved - a->committed;
-            VirtualAlloc((void *)(uintptr_t)(a->base + a->committed), commit, MEM_COMMIT, PAGE_READWRITE);
-            a->committed += commit;
-        }
-        a->used = start + size;
-        u64 p = a->base + start;
-        memcpy(out, &p, 8);
+        u8 *p = host_arena_push(I, a, size, align);
+        if (!p) { interp_fail_at(I, fr->f, in->node, a->base ? "arena is out of reserved space" : "the GPU heap is full"); return; }
+        u64 addr = (u64)(uintptr_t)p;
+        memcpy(out, &addr, 8);
+        return;
+    }
+    // std.fs and std.os: runtime/cpu/lane_os.h, as executables run them.
+    bool is_fs = str_eq(s->name, STR("lane_fs_read")) || str_eq(s->name, STR("lane_fs_write"));
+    bool is_os = str_eq(s->name, STR("lane_os_args")) || str_eq(s->name, STR("lane_os_env"));
+    if ((is_fs || is_os) && I->comptime) {
+        interp_fail_at(I, fr->f, in->node, "std.fs and std.os are not available at compile time");
+        return;
+    }
+    if (str_eq(s->name, STR("lane_fs_read")) && n == 3) {
+        HostAlloc ha = { I, arena_param_ptr(I, fr, args[0]) };
+        u64 path[2], dst;
+        memcpy(path, lane_ptr(vref(fr, args[1]), 0), 16);
+        memcpy(&dst, lane_ptr(vref(fr, args[2]), 0), 8);
+        u8 *data;
+        u64 len;
+        u32 e = lane_os_read_file((const char *)(uintptr_t)path[0], path[1], host_alloc, &ha, &data, &len);
+        u64 sl[2] = { (u64)(uintptr_t)data, len };
+        memcpy((void *)(uintptr_t)dst, sl, 16);
+        memcpy(out, &e, 4);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_fs_write")) && n == 2) {
+        u64 path[2], data[2];
+        memcpy(path, lane_ptr(vref(fr, args[0]), 0), 16);
+        memcpy(data, lane_ptr(vref(fr, args[1]), 0), 16);
+        u32 e = lane_os_write_file((const char *)(uintptr_t)path[0], path[1], (const u8 *)(uintptr_t)data[0], data[1]);
+        memcpy(out, &e, 4);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_os_args")) && n == 1) {
+        HostAlloc ha = { I, arena_param_ptr(I, fr, args[0]) };
+        LaneOsStr *list = NULL;
+        u64 count = 0;
+        if (!lane_os_args_from(g_run_argv, g_run_argc, host_alloc, &ha, &list, &count)) { list = NULL; count = 0; }
+        u64 sl[2] = { (u64)(uintptr_t)list, count };
+        memcpy(out, sl, 16);
+        return;
+    }
+    if (str_eq(s->name, STR("lane_os_env")) && n == 3) {
+        HostAlloc ha = { I, arena_param_ptr(I, fr, args[0]) };
+        u64 name[2], dst;
+        memcpy(name, lane_ptr(vref(fr, args[1]), 0), 16);
+        memcpy(&dst, lane_ptr(vref(fr, args[2]), 0), 8);
+        u8 *value;
+        u64 len;
+        u32 found = (u32)lane_os_env_get((const char *)(uintptr_t)name[0], name[1], host_alloc, &ha, &value, &len);
+        u64 sl[2] = { (u64)(uintptr_t)value, len };
+        memcpy((void *)(uintptr_t)dst, sl, 16);
+        memcpy(out, &found, 4);
         return;
     }
     if (str_eq(s->name, STR("lane_arena_release")) && n == 1) {

@@ -7,6 +7,8 @@
 #include "base.h"
 #include "base.c"
 #include "diag.c"
+#define LANE_HELPER static
+#include "../runtime/cpu/lane_os.h"
 #include "lex.c"
 #include "ast.c"
 #include "parse.c"
@@ -29,7 +31,6 @@
 #endif
 #include "gpu_run.c"
 #include "../runtime/cpu/lane_cpu.h"
-#define LANE_HELPER static
 #include "../runtime/cpu/lane_cpu_helpers.h"
 #include "x86.c"
 #include "native.c"

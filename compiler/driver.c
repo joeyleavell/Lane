@@ -23,7 +23,7 @@ static void print_usage(void) {
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
         "  lane build [--debug] [dir]          build project.lane's outputs: executables (AVX2) and SPIR-V kernels;\n"
         "                                      --debug keeps every local visible in a debugger (a little slower)\n"
-        "  lane run [dir]                      run the module's main in the interpreter\n"
+        "  lane run [dir] [-- args]            run the module's main in the interpreter, with arguments\n"
         "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
 }
@@ -351,6 +351,14 @@ static u32 find_main(Checker *c, IrModule *ir, const char *module_dir) {
 
 // lane run <dir>: runs the module's main in the interpreter; its result is the exit code.
 static int cmd_run(Arena *arena, int argc, char **argv) {
+    // lane run <dir> [-- args...]: the program's arguments come from the UTF-16
+    // command line (std.os.args skips the first entry, standing in for the name).
+    for (int a = 0; a < argc; a++) if (strcmp(argv[a], "--") == 0) { argc = a; break; }
+    int wargc = 0;
+    wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    for (int a = 0; wargv && a < wargc; a++) {
+        if (wcscmp(wargv[a], L"--") == 0) { g_run_argv = wargv + a; g_run_argc = wargc - a; break; }
+    }
     const char *dir = argc > 0 ? argv[0] : ".";
     char full[1200];
     if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);

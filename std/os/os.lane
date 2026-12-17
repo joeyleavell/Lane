@@ -1,0 +1,19 @@
+// std.os: the program's command line and environment.
+
+import std.mem;
+
+extern "C" fn lane_os_args(a: *mem.Arena) -> []const []const u8;
+extern "C" fn lane_os_env(a: *mem.Arena, name: []const u8, out: *[]const u8) -> u32;
+
+// The arguments the program was started with, after its own name, as UTF-8
+// (in the arena). `lane run <dir> -- a b` gives the same as `program a b`.
+pub fn args(a: *mem.Arena) -> []const []const u8 {
+    return lane_os_args(a);
+}
+
+// An environment variable's value (in the arena), and whether it is set.
+pub fn env(a: *mem.Arena, name: []const u8) -> ([]const u8, bool) {
+    var value: []const u8 = undefined;
+    let found = lane_os_env(a, name, &value);
+    return (value, found != 0);
+}

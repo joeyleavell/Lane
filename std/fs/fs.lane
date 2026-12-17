@@ -1,0 +1,43 @@
+// std.fs: files.
+//
+// A file is read whole into an arena and written whole. Paths are UTF-8,
+// relative to the current directory unless absolute. Failures are an
+// Error value, never a crash.
+
+import std.mem;
+
+pub enum Error : u8 {
+    ok,
+    not_found,        // no such file, or no such directory on the way
+    access_denied,
+    is_directory,
+    too_large,        // more than the arena has room for
+    other,
+}
+
+extern "C" fn lane_fs_read(a: *mem.Arena, path: []const u8, out: *[]u8) -> u32;
+extern "C" fn lane_fs_write(path: []const u8, data: []const u8) -> u32;
+
+// Reads the whole file into the arena. On failure the slice is empty.
+pub fn read_file(a: *mem.Arena, path: []const u8) -> ([]u8, Error) {
+    var data: []u8 = undefined;
+    let e = lane_fs_read(a, path, &data);
+    return (data, bitcast(Error, trunc(u8, e)));
+}
+
+// Creates the file, or replaces what it holds, with `data`.
+pub fn write_file(path: []const u8, data: []const u8) -> Error {
+    return bitcast(Error, trunc(u8, lane_fs_write(path, data)));
+}
+
+// The error as words, for messages.
+pub fn describe(e: Error) -> []const u8 {
+    switch (e) {
+        case Error.ok: { return "ok"; }
+        case Error.not_found: { return "not found"; }
+        case Error.access_denied: { return "access denied"; }
+        case Error.is_directory: { return "is a directory"; }
+        case Error.too_large: { return "too large for the arena"; }
+        default: { return "failed"; }
+    }
+}

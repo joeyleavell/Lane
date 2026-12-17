@@ -1,0 +1,12 @@
+// expect: L0229
+// Builds are hermetic: files and the environment are not read at compile time.
+import std.mem;
+import std.fs;
+
+fn size_of_file() -> u64 {
+    var arena = mem.arena_reserve(1 << 16);
+    let (data, e) = fs.read_file(&arena, "project.lane");
+    return len(data);
+}
+
+const SIZE: u64 = size_of_file();

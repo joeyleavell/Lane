@@ -530,7 +530,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 @export("lane_update") fn update(...) { ... }
 ```
 
-- Structs, enums with a backing type, pointers and slices passed as (ptr, len) pairs cross the boundary using the Win64 ABI.
+- Structs, enums with a backing type, pointers and slices cross the boundary with the Win64 ABI: a slice is a 16-byte struct (pointer, `u64` length), so it is passed by reference to a copy, and returned through a hidden pointer.
 - The standard library declares operations that need special checking (for example `cpu.dispatch`, which checks its arguments against a kernel) as body-less functions marked `@builtin("cpu.dispatch")`. Only names the compiler knows are accepted (L0030). Any other function without a body must be `extern` (L0031).
 - C headers are never parsed by the compiler. Bindings are generated offline (`tools/vkgen` reads `vk.xml`; a libclang-based tool covers other headers) and checked into the repository.
 
@@ -569,7 +569,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - A crash (a stack overflow from runaway recursion, or a fault) prints the Lane frames of the crashed thread with their lines, from the PDB, and exits with 101.
   - A module variable starts with the value its initializer has at build time: the compiler runs the initializer in the interpreter (L0703 if it cannot, or if the value holds a pointer known only at run time).
   - A failed bounds check, `expect` or `unreachable` prints the same message as `lane run` and exits with code 101.
-  - `lane run <dir>` runs `main` in the interpreter: an executable prints exactly what `lane run` prints, and `test.bat` checks this.
+  - `lane run <dir> [-- args]` runs `main` in the interpreter: an executable prints exactly what `lane run` prints, and `test.bat` checks this.
+  - `std.fs` (whole files) and `std.os` (arguments, environment) behave the same in executables and `lane run` (one implementation, `runtime/cpu/lane_os.h`). They are not available at compile time (L0229): builds do not depend on the files or the environment around them.
   - Not in executables yet: textures and the `std.gpu` host API (an output that uses them is skipped with warning L0705), extern functions other than the runtime's (L0702), extern calls with more than four parameters.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
