@@ -34,7 +34,6 @@ pub struct Scene {
     floor_a:       f32x3,
     floor_b:       f32x3,
     floor_reflect: f32,
-    spheres:       []const Sphere,
 }
 
 pub struct View {
@@ -70,7 +69,7 @@ spmd fn sky(scene: uniform Scene, d: varying f32x3) -> varying f32x3 {
     return scene.horizon + (scene.zenith - scene.horizon) * t;
 }
 
-spmd fn intersect(scene: uniform Scene, o: varying f32x3, d: varying f32x3) -> varying Hit {
+spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: varying f32x3, d: varying f32x3) -> varying Hit {
     var hit = Hit{ t = FAR, normal = f32x3(0.0, 1.0, 0.0), color = f32x3(0.0), reflect = 0.0 };
     // The floor: the plane y = floor_y, checkered in 1-unit squares.
     if (d.y < -0.0001) {
@@ -85,8 +84,8 @@ spmd fn intersect(scene: uniform Scene, o: varying f32x3, d: varying f32x3) -> v
         }
     }
     // Spheres: the same one for every lane at a time (a uniform loop).
-    for (k in 0..len(scene.spheres)) {
-        let s = scene.spheres[k];
+    for (k in 0..len(spheres)) {
+        let s = spheres[k];
         let oc = o - s.center;
         let b = dot(oc, d);
         let c = dot(oc, oc) - s.radius * s.radius;
@@ -105,10 +104,10 @@ spmd fn intersect(scene: uniform Scene, o: varying f32x3, d: varying f32x3) -> v
 }
 
 // 1 when nothing stands between p and the sun, else 0.
-spmd fn sunlit(scene: uniform Scene, p: varying f32x3) -> varying f32 {
+spmd fn sunlit(scene: uniform Scene, spheres: uniform []const Sphere, p: varying f32x3) -> varying f32 {
     var lit: f32 = 1.0;
-    for (k in 0..len(scene.spheres)) {
-        let s = scene.spheres[k];
+    for (k in 0..len(spheres)) {
+        let s = spheres[k];
         let oc = p - s.center;
         let b = dot(oc, scene.sun_dir);
         let c = dot(oc, oc) - s.radius * s.radius;
@@ -118,7 +117,7 @@ spmd fn sunlit(scene: uniform Scene, p: varying f32x3) -> varying f32 {
     return lit;
 }
 
-spmd fn trace(scene: uniform Scene, origin: varying f32x3, dir: varying f32x3) -> varying f32x3 {
+spmd fn trace(scene: uniform Scene, spheres: uniform []const Sphere, origin: varying f32x3, dir: varying f32x3) -> varying f32x3 {
     var color = f32x3(0.0);
     var weight = f32x3(1.0);
     var o = origin;
@@ -126,7 +125,7 @@ spmd fn trace(scene: uniform Scene, origin: varying f32x3, dir: varying f32x3) -
     var alive = true;
     for (bounce in 0..MAX_BOUNCES) {
         if (none(alive)) { break; }
-        let hit = intersect(scene, o, d);
+        let hit = intersect(scene, spheres, o, d);
         if (alive) {
             if (hit.t == FAR) {
                 color += weight * sky(scene, d);
@@ -134,7 +133,7 @@ spmd fn trace(scene: uniform Scene, origin: varying f32x3, dir: varying f32x3) -
             } else {
                 let p = o + d * hit.t;
                 let n = hit.normal;
-                let diffuse = max(dot(n, scene.sun_dir), 0.0) * sunlit(scene, p + n * EPS);
+                let diffuse = max(dot(n, scene.sun_dir), 0.0) * sunlit(scene, spheres, p + n * EPS);
                 let ambient = sky(scene, n) * 0.35;
                 color += weight * hit.color * (scene.sun_color * diffuse + ambient) * (1.0 - hit.reflect);
                 // A mirror bounce for what the surface reflects.
@@ -157,8 +156,9 @@ spmd fn to_byte(c: varying f32) -> varying u32 {
     return u32(clamp(sqrt(mapped) * 255.0 + 0.5, 0.0, 255.0));
 }
 
-// One lane per pixel: its linear color (w = 1).
-pub kernel shade(out: []f32x4, scene: Scene, view: View) grid(1) group(64) {
+// One lane per pixel: its linear color (w = 1). The spheres are a parameter
+// of their own: on the GPU they are a buffer (gpu.lane).
+pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View) grid(1) group(64) {
     let i = global_id.x;
     if (i < len(out)) {
         let x = i % view.width;
@@ -170,7 +170,7 @@ pub kernel shade(out: []f32x4, scene: Scene, view: View) grid(1) group(64) {
             let u = ((f32(x) + random(i, s, 0)) / f32(view.width) * 2.0 - 1.0) * cam.tan_half * aspect;
             let v = (1.0 - (f32(y) + random(i, s, 1)) / f32(view.height) * 2.0) * cam.tan_half;
             let d = normalize(cam.forward + cam.right * u + cam.up * v);
-            acc += trace(scene, cam.eye, d);
+            acc += trace(scene, spheres, cam.eye, d);
         }
         out[i] = f32x4(acc / f32(view.samples), 1.0);
     }
@@ -204,11 +204,10 @@ test "a small render" {
         floor_a = f32x3(0.9, 0.9, 0.9),
         floor_b = f32x3(0.2, 0.2, 0.25),
         floor_reflect = 0.1,
-        spheres = spheres,
     };
     let view = View{ width = 32, height = 18, samples = 2 };
     let colors = mem.alloc(&arena, f32x4, 32 * 18);
-    cpu.dispatch(&pool, shade, 32 * 18, colors, scene, view);
+    cpu.dispatch(&pool, shade, 32 * 18, colors, spheres, scene, view);
     let sky_px = colors[0];              // top left: sky, bluer than red
     let ball = colors[9 * 32 + 16];      // the middle: the red sphere
     expect(sky_px.z > sky_px.x);

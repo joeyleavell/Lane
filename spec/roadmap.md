@@ -47,7 +47,12 @@ Milestones are ordered so that each one produces something that runs.
 - A correctly rounded f32 division on the GPU
 - Generated C headers
 - `runtime/gpu`: Vulkan 1.3, bindless, a few large memory blocks, static frame graph, timeline semaphores
-- `tools/vkgen`: bindings generated from vk.xml
+- [x] `tools/vkgen`: `std.vk` generated from vk.xml (1.0-1.3 core, surface, swapchain, win32 surface); every
+      struct's layout checked against C
+- [x] Explicit Vulkan from Lane: `gpu.spirv` (SPIR-V built into the program), `gpu.kernel_info`,
+      `gpu.push_constants` (checked against the kernel), `gpu.Buffer`; the ray tracer renders through it (`--gpu`)
+- Element-typed device buffers; extension functions through function-pointer values
+- A frame-graph library over `std.vk` (barriers computed once), replacing the built-in frame-graph API
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU
 
 ## M4: x86-64 backend
@@ -61,7 +66,9 @@ Milestones are ordered so that each one produces something that runs.
       `runtime/cpu` (entry, arenas, `std.io`, helpers); module variables start with build-time values; failures print
       what `lane run` prints; tests/exe and examples/stats print exactly what `lane run` prints
 - [x] CPU `dispatch` thread pool; `group_shared` and barriers with gangs as fibers
-- Textures and the GPU host API in executables; user extern libraries; extern calls with more than 4 parameters
+- [x] C functions from DLLs (`@link`) in executables and `lane run` (a generic Win64 call in the interpreter);
+      extern calls with up to 20 arguments
+- Textures in executables
 - [x] Unwind data (`.pdata`/`.xdata`) for native frames; CodeView debug info (functions, lines) and a PDB per executable;
       crash reports with a Lane backtrace
 - [x] Local variables in debug info: types (memory and slot layouts, varying as lanes), locations over register and
@@ -87,6 +94,11 @@ Milestones are ordered so that each one produces something that runs.
       correctly rounded, whole-text only), `equal`, `find`, `trim`, `split`, `lines`, `words`; the ray tracer uses it
 - [x] Slice, array and pointer types as arguments (`mem.alloc(a, []const u8, n)` did not parse)
 - [x] Character literals: `'a'` and escapes, integer constants, ASCII only (L0006 otherwise)
+- [x] For C and Vulkan: `type` aliases, `null`, `*void`, field defaults, `..` in struct literals, `s.ptr`,
+      NUL-terminated string literals; a struct can point to itself; values of more than 256 register-sized parts
+- Integer loop counters take the range's type only from a typed bound (`0..8` is i32, so `b[at + i]` needs a
+  conversion when `at` is u64)
+- Large aggregates (Vulkan's property structs) are copied part by part in native code; keep them in memory
 
 ## M5: Tooling
 - `lane serve` daemon: build cache, LSP, hot reload

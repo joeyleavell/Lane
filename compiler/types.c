@@ -325,6 +325,7 @@ static const char *type_name(const Types *t, TypeId id, char *buf, size_t size) 
 // sampler, accel, and vectors/matrices of those (f32x4, u8x16, f32x4x4).
 static TypeId builtin_type_from_name(Types *t, Str s) {
     if (str_eq(s, STR("sampler"))) return t->t_sampler;
+    if (str_eq(s, STR("void"))) return t->t_void;   // for *void and *const void (C's void *)
     if (str_eq(s, STR("accel"))) return t->t_accel;
 
     const char *p = s.ptr, *end = s.ptr + s.len;

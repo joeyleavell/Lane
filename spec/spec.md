@@ -24,7 +24,7 @@ These rules decide every question the spec does not answer directly.
 - Integer literals: `123`, `0x7F`, `0b1010`, `0o17`, with `_` allowed as a separator (`1_000_000`). A literal has no fixed type: it takes the type it is used as, and the compiler checks it fits. With nothing to take a type from (`let n = 5;`), an integer literal is `i32` and a float literal is `f32`. An integer literal can also become a float (`let x: f32 = 1;`).
 - Float literals: `1.0`, `1e-3`, `0x1.8p3`. A float literal must contain `.`, `e` or `p`.
 - Character literals: `'a'`, `'#'`, `'\n'`. A character literal is an integer literal whose value is the character's code (`'A'` is 65), so it compares with a byte of text: `if (s[i] == ',')`. It holds one ASCII character or an escape: `\n \t \r \0 \\ \' \"` or `\xNN` (any byte). Anything else is L0006: text is UTF-8, so a non-ASCII character is several bytes and has no single-byte literal; use a string.
-- String literals: `"text"`, with the same escapes, are `[]const u8` (UTF-8).
+- String literals: `"text"`, with the same escapes, are `[]const u8` (UTF-8). A NUL follows each one in memory without being counted by `len`, so `"text".ptr` is a C string.
 - Statements end with `;`. Braces are required on every `if`, `else`, `for`, `while` and `switch` body.
 
 **Keywords**
@@ -32,7 +32,7 @@ These rules decide every question the spec does not answer directly.
 ```
 fn spmd kernel struct packed enum resources const let var
 if else for while foreach in switch case default break continue return defer
-uniform varying comptime import pub extern group_shared true false type
+uniform varying comptime import pub extern group_shared true false type null
 ```
 
 The grammar is LL(1) and context-free. A declaration never needs name lookup to parse; C's `a * b;` ambiguity does not exist.
@@ -77,6 +77,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
+- For C: `*void` and `*const void` are C's `void *` and `const void *`. Any pointer converts to `*const void`, and a writable one to `*void`; `ptr_cast(T, p)` converts back. `null` is the null pointer of any pointer type (`let p: *u8 = null;`, `p == null`). `s.ptr` is a slice's pointer.
 
 ### 3.4 Uniformity
 
@@ -111,6 +112,7 @@ let y = x * 2.0;                    // type inferred from the initializer
 ```
 
 - Locals must be initialized. `var buf: [64]u8 = undefined;` is allowed, but it is the only way to get uninitialized memory and it shows up in `--explain`.
+- `type Name = T;` names a type: `Name` and `T` are the same type, as with C's `typedef` (`type VkBuffer = u64;`).
 - Module-level mutable state uses `pub var` or `var`, must be initialized at compile time, and is uniform.
 
 ### 4.1 Functions
@@ -172,7 +174,9 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - The field widths of a `packed struct` must add up to exactly the width of its backing type. Unused bits are named `_`: `_: u3`.
 - A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
 - An enum has an explicit backing type, and every listed value must fit in it.
-- A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213; there are no default values. Padding fields named `_` in a packed struct may be left out.
+- A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213. Padding fields named `_` in a packed struct may be left out.
+- A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
+- A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 
 ### 4.4 Imports and modules
 
@@ -460,6 +464,27 @@ How a kernel runs on the GPU:
 
   Bounds checks are not performed on the GPU yet.
 
+### 9.2 Vulkan, explicitly
+
+A program can drive the GPU itself: `std.vk` is Vulkan 1.3, called directly, and `std.gpu` gives that code what the compiler knows about a kernel. Nothing is cached, allocated or waited on for the program; pipelines, memory, command buffers, barriers and synchronization are its own (`examples/raytracer/vulkan.lane` does all of it).
+
+- **`std.vk`** is generated from `vk.xml` by `tools/vkgen` (1.0 to 1.3 core, `VK_KHR_surface`, `VK_KHR_swapchain`, `VK_KHR_win32_surface`). Names are C's: `vk.vkCreateBuffer`, `vk.VkBufferCreateInfo`, `vk.VK_FORMAT_R8G8B8A8_UNORM`; a member named like a Lane keyword ends in `_` (`type_`).
+  - Handles are `u64` (`VK_NULL_HANDLE` is 0); enums and flags are integer types with constants, combined with `|`.
+  - Structs have C's layout (`tests/run/vk_layout.lane` checks every size and alignment). `sType` defaults to the struct's own value, so a literal ends with `..` for the rest: `vk.VkBufferCreateInfo{ size = n, usage = u, .. }`.
+  - Unions are a struct holding the largest member; function pointers are `*const void`.
+  - Commands are `@link("vulkan-1")` externs: executables link `vulkan-1.lib` from the SDK in `VULKAN_SDK`, and `lane run` loads `vulkan-1.dll`.
+- **`gpu.spirv(kernel)`** is the kernel's SPIR-V (`[]const u32`) at the project's `gpu_lane_count`, built into the program: the `pCode` of `vkCreateShaderModule`. Executables carry it in their constant data; there is no file to load.
+- **`gpu.kernel_info(kernel)`** is a `gpu.KernelInfo`, all known at compile time:
+  - `name`, the entry point (`name.ptr` is the `pName`);
+  - `group`, the workgroup size;
+  - `push_size`, the push-constant bytes (a multiple of 4);
+  - `lanes`, the `requiredSubgroupSize` (with `VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT`).
+- **`gpu.push_constants(kernel, args...)`** packs the arguments as the kernel reads them (§9.1) into a `[push_size]u8` for `vkCmdPushConstants`, checked against the kernel's parameters.
+  - A slice or pointer parameter takes a `gpu.Buffer { address, size }`: a device address (`vkGetBufferDeviceAddress`) and a size in bytes. A slice's length is `size / size_of(T)`.
+  - Other parameters take their own type, and must hold no slices or pointers (L0200): CPU addresses mean nothing on the GPU, so GPU memory is always a parameter of its own.
+- The device needs what kernels use: `shaderInt64`, `bufferDeviceAddress`, `scalarBlockLayout`, `subgroupSizeControl` and `computeFullSubgroups` (plus 8- and 16-bit storage for those types).
+- **Open:** element-typed device buffers (`gpu.Buffer` holds bytes), extension functions (needs function-pointer values), and a frame-graph library that computes barriers once.
+
 ---
 
 ## 10. SPIR-V and atomics
@@ -534,6 +559,9 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 ```
 
 - Structs, enums with a backing type, pointers and slices cross the boundary with the Win64 ABI: a slice is a 16-byte struct (pointer, `u64` length), so it is passed by reference to a copy, and returned through a hidden pointer.
+- `@link("kernel32")` names the library a C function comes from: executables link `kernel32.lib` (found on the linker's path, or in `VULKAN_SDK\Lib`), and `lane run` loads `kernel32.dll`. An extern without `@link` must be one of the runtime's (L0702). `@link` takes one library name (L0032). C functions are not called at compile time.
+- A call passes up to 20 arguments: the first four in registers, the rest on the stack (each frame has room for 16).
+- For C's shapes: `*void`, `null`, `s.ptr`, NUL-terminated string literals (§2, §3.3), `type` aliases (§4), and field defaults and `..` in struct literals (§4.3).
 - The standard library declares operations that need special checking (for example `cpu.dispatch`, which checks its arguments against a kernel) as body-less functions marked `@builtin("cpu.dispatch")`. Only names the compiler knows are accepted (L0030). Any other function without a body must be `extern` (L0031).
 - C headers are never parsed by the compiler. Bindings are generated offline (`tools/vkgen` reads `vk.xml`; a libclang-based tool covers other headers) and checked into the repository.
 
@@ -574,7 +602,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - A failed bounds check, `expect` or `unreachable` prints the same message as `lane run` and exits with code 101.
   - `lane run <dir> [-- args]` runs `main` in the interpreter: an executable prints exactly what `lane run` prints, and `test.bat` checks this.
   - `std.fs` (whole files) and `std.os` (arguments, environment) behave the same in executables and `lane run` (one implementation, `runtime/cpu/lane_os.h`). They are not available at compile time (L0229): builds do not depend on the files or the environment around them.
-  - Not in executables yet: textures and the `std.gpu` host API (an output that uses them is skipped with warning L0705), extern functions other than the runtime's (L0702), extern calls with more than four parameters.
+  - C functions from DLLs (`@link`, §12) and Vulkan (`std.vk`, §9.2) work in executables and `lane run` alike.
+  - Not in executables yet: textures and the frame-graph part of `std.gpu` (an output that uses them is skipped with warning L0705).
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
@@ -621,6 +650,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0029 | not `pub` in the imported module |
   | L0030 | unknown or malformed `@builtin` |
   | L0031 | function needs a body |
+  | L0032 | malformed `@link`, or `@link` on something other than an `extern "C"` function |
   | L0101 | `spmd fn` parameter or return type without `uniform`/`varying` |
   | L0102 | varying value where a uniform one is required |
   | L0103 | uniform local or return under varying control flow |
@@ -717,7 +747,7 @@ This EBNF matches `compiler/parse.c`. `{ x }` means zero or more, `[ x ]` means 
 file          = { decl } EOF ;
 decl          = { attr } [ "pub" ] decl_body ;
 decl_body     = import | const_decl | var_decl | fn_decl | extern_decl
-              | struct_decl | packed_decl | resources_decl | enum_decl | test_decl ;
+              | struct_decl | packed_decl | resources_decl | enum_decl | type_alias | test_decl ;
 attr          = "@" IDENT [ "(" [ expr_list ] ")" ] ;
 
 import        = "import" name_path [ "as" IDENT ] ";" ;
@@ -738,7 +768,8 @@ struct_decl   = "struct" IDENT fields ;
 packed_decl   = "packed" "struct" IDENT ":" type fields ;
 resources_decl= "resources" IDENT fields ;
 fields        = "{" [ field { "," field } [ "," ] ] "}" ;
-field         = { attr } IDENT ":" type ;
+field         = { attr } IDENT ":" type [ "=" expr ] ;
+type_alias    = "type" IDENT "=" type ";" ;
 enum_decl     = "enum" IDENT ":" type "{" [ enum_value { "," enum_value } [ "," ] ] "}" ;
 enum_value    = IDENT [ "=" expr ] ;
 test_decl     = ( "test" | "bench" ) STRING block ;
@@ -779,10 +810,10 @@ unary         = ( "-" | "!" | "~" | "&" ) unary | postfix ;
 postfix       = primary { "(" [ expr_list ] ")"
                         | "[" index "]"
                         | "." IDENT
-                        | "{" [ field_init { "," field_init } [ "," ] ] "}" } ;  (* only after a name_path *)
+                        | "{" [ field_init { "," field_init } [ "," ] ] [ ".." ] "}" } ;  (* only after a name_path *)
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;
-primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined"
+primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined" | "null"
               | texture_type                       (* tex2d<T> and the like: a type argument *)
               | "(" expr ")" | "(" expr "," expr { "," expr } ")"
               | "[" [ expr_list ] "]" ;

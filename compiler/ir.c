@@ -97,6 +97,7 @@ typedef u32 IrValue;   // instruction index; 0 = none
     X(CALL,            "call",            "Flc") /* function, arguments, mask */ \
     X(CALL_EXTERN,     "call_extern",     "Sl")  \
     X(DISPATCH,        "dispatch",        "Fl")  /* kernel; count, arguments */ \
+    X(GPU_SPIRV,       "gpu_spirv",       "F")   /* the kernel's SPIR-V words: []const u32 */ \
     X(INTRINSIC,       "intrinsic",       "Pl")  /* a builtin the interpreter cannot run yet */ \
     X(EXPECT,          "expect",          "ac")  \
     X(BARRIER,         "barrier",         "")    \
@@ -235,6 +236,9 @@ typedef struct IrFunc {
     u32      param_count;
     u32      grid_dims, group[3];
     u64      shared_size;    // workgroup memory, bytes
+    const u32 *spv_words;    // kernels: SPIR-V for gpu.spirv, at spv_lanes lanes (made once)
+    u32      spv_count, spv_lanes;
+    u32      spv_data_at;    // native builds: where those words are in the module's data, + 1
 
     IrInst  *insts;          // insts[0] is unused, so 0 means "no value"
     u32      inst_count, inst_cap;

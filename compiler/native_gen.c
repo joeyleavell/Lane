@@ -5,6 +5,7 @@ static u32 native_fn_label(NGen *G, u32 fi) {
     if (!G->fn_labels[fi]) {
         G->fn_labels[fi] = x_label(&G->x) + 1;
         if (G->queue_count < ARRAY_COUNT(G->queue)) G->queue[G->queue_count++] = fi;
+        else ng_fail(G, 0, "more than %u functions in one program", (unsigned)ARRAY_COUNT(G->queue));
     }
     return G->fn_labels[fi] - 1;
 }
@@ -150,19 +151,25 @@ static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
     for (u32 i = 0; i < n; i++) if (vy(G, items[i])) { ng_fail(G, in->node, "extern calls with varying values"); return; }
     bool has_ret = in->type && in->type != G->t->t_void;
     bool big_ret = has_ret && !is_float_scalar(G, in->type) && !win64_in_reg(G, in->type);
-    if (n + big_ret > 4) { ng_fail(G, in->node, "extern functions with more than 4 parameters"); return; }
-    // Copies in memory layout: register-sized values at scratch + 16*i, larger
-    // ones after them; the result at scratch + 256.
-    enum { RET = F_SCRATCH + 256 };
-    u32 big_off = F_SCRATCH + 64;
-    i32 at[4];
+    if (n + big_ret > 4 + F_OUT_ARGS) { ng_fail(G, in->node, "extern functions with more than %d parameters", 4 + F_OUT_ARGS); return; }
+    // Copies in memory layout: register-sized values at scratch + 8*i, larger
+    // ones after them; the result at scratch + 448. Arguments 5 on go in the
+    // frame's outgoing area at rsp + 8*position.
+    enum { RET = F_SCRATCH + 448 };
+    u32 big_off = F_SCRATCH + 192;
+    i32 at[4 + F_OUT_ARGS];
     for (u32 i = 0; i < n; i++) {
         TypeId t = vt_(G, items[i]);
-        if (is_float_scalar(G, t)) { at[i] = 0; continue; }
+        u32 pos = i + big_ret;
+        if (is_float_scalar(G, t)) {
+            at[i] = 0;
+            if (pos >= 4) lane_to_mem(G, items[i], 0, RSP, (i32)(8 * pos));
+            continue;
+        }
         u64 size = type_size(G->c, t);
-        if (win64_in_reg(G, t)) at[i] = F_SCRATCH + (i32)(16 * i);
+        if (win64_in_reg(G, t)) at[i] = F_SCRATCH + (i32)(8 * i);
         else {
-            if (big_off + size > F_SCRATCH + 256) { ng_fail(G, in->node, "extern arguments this large"); return; }
+            if (big_off + size > F_SCRATCH + 448) { ng_fail(G, in->node, "extern arguments this large"); return; }
             at[i] = (i32)big_off;
             big_off += (u32)((size + 15) & ~15ull);
         }
@@ -170,10 +177,19 @@ static void ng_call_extern(NGen *G, IrValue v, IrInst *in) {
         x_mov_store64(x, xm(RSP, at[i]), RAX);
         lane_to_mem(G, items[i], 0, RSP, at[i]);
     }
+    for (u32 i = 0; i < n; i++) {
+        u32 pos = i + big_ret;
+        TypeId t = vt_(G, items[i]);
+        if (pos < 4 || is_float_scalar(G, t)) continue;
+        if (win64_in_reg(G, t)) x_mov_load64(x, RAX, xm(RSP, at[i]));
+        else x_lea(x, RAX, xm(RSP, at[i]));
+        x_mov_store64(x, xm(RSP, (i32)(8 * pos)), RAX);
+    }
     static const int gpr[4] = { RCX, RDX, R8, R9 };
     if (big_ret) x_lea(x, RCX, xm(RSP, RET));
     for (u32 i = 0; i < n; i++) {
         u32 pos = i + big_ret;
+        if (pos >= 4) break;
         TypeId t = vt_(G, items[i]);
         if (is_float_scalar(G, t)) ld_f(G, (int)pos, items[i], 0, 0);
         else if (win64_in_reg(G, t)) x_mov_load64(x, gpr[pos], xm(RSP, at[i]));
@@ -928,6 +944,27 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         x_mov_store64(x, S(G, v, 0, 0), RAX);
         return;
     case IR_CALL_EXTERN: ng_call_extern(G, v, in); return;
+    case IR_GPU_SPIRV: {
+        // The words go in the object's constant data, once per kernel.
+        if (!G->obj) { ng_fail(G, node, "gpu.spirv inside a kernel"); return; }
+        IrFunc *k = G->m->fns[in->imm];
+        if (!k->spv_data_at) {
+            u32 errors = G->c->diags->error_count;
+            if (!kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, G->f->module))) {
+                if (G->c->diags->error_count == errors) ng_fail(G, node, "this kernel as SPIR-V");
+                G->failed = true;
+                return;
+            }
+            u64 at = data_reserve(G->m, (u64)k->spv_count * 4, 4);
+            memcpy(G->m->data + at, k->spv_words, (size_t)k->spv_count * 4);
+            k->spv_data_at = (u32)at + 1;
+        }
+        ng_addr(G, RAX, ng_sym(G, NSYM_DATA, G->m->data), (i64)(k->spv_data_at - 1));
+        x_mov_store64(x, S(G, v, 0, 0), RAX);
+        x_mov_imm64(x, RAX, k->spv_count);
+        x_mov_store64(x, S(G, v, 1, 0), RAX);
+        return;
+    }
     case IR_DISPATCH: {
         if (!G->obj) { ng_fail(G, node, "cpu.dispatch inside a kernel"); return; }
         if (in->varying) { ng_fail(G, node, "cpu.dispatch from SPMD code"); return; }

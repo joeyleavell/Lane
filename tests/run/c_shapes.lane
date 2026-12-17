@@ -1,0 +1,53 @@
+// Shapes C APIs need: type aliases, null and *void, field defaults, '..' in
+// struct literals (the rest take their defaults, or zero), s.ptr, and string
+// literals with a NUL after them.
+
+type Kind = i32;
+type Handle = u64;
+const KIND_B: Kind = 7;
+
+struct Inner { a: u32, b: [3]f32 }
+
+struct Info {
+    kind: Kind = KIND_B,
+    next: *const void = null,
+    scale: f32 = 1.5,
+    on: bool = true,
+    count: u32,
+    inner: Inner,
+    name: *const u8,
+    handle: Handle,
+}
+
+fn first_byte(p: *const u8) -> u8 {
+    let s = slice(p, 1);
+    return s[0];
+}
+
+
+test "defaults and zeros" {
+    let i = Info{ count = 3, .. };
+    expect(i.kind == KIND_B && i.scale == 1.5 && i.on);
+    expect(i.count == 3 && i.inner.a == 0 && i.inner.b[2] == 0.0 && i.handle == 0);
+    expect(i.next == null && i.name == null && null == i.name);
+    let z = Inner{ .. };
+    expect(z.a == 0 && z.b[0] == 0.0);
+}
+
+test "pointers" {
+    let x: u32 = 9;
+    let j = Info{ count = 1, next = &x, inner = Inner{ a = 2, .. }, name = "hey".ptr, kind = 1, .. };
+    expect(j.next != null && j.kind == 1 && j.inner.a == 2);
+    expect(first_byte(j.name) == 'h');
+    let s: []const u8 = "hello";
+    expect(first_byte(s.ptr) == 'h');
+    // A string literal ends in a NUL that its length does not count.
+    let c = slice("ab".ptr, 3);
+    expect(len("ab") == 2 && c[2] == 0);
+    var arr: [3]u32 = [5, 6, 7];
+    let a: []u32 = arr[..];
+    let p: *u32 = a.ptr;
+    let v: *void = p;
+    let cv: *const void = v;
+    expect(cv != null);
+}

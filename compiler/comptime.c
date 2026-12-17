@@ -312,6 +312,24 @@ static const u8 *const_value_bytes(Checker *c, Symbol *s) {
     return b;
 }
 
+static const u8 *field_bytes(Checker *c, TypeId type, const u8 *p, const char *name, TypeId *ftype);
+
+// The GPU lane count of the program a module is in: its project's
+// gpu_lane_count (the `project` constant beside it), else 32.
+static u32 module_gpu_lanes(Checker *c, u32 mod) {
+    Module *m = c->modules[mod];
+    u32 s = module_lookup(c, m, STR("project"));
+    if (!s || c->syms[s - 1]->kind != SYM_CONST) return 32;
+    Symbol *ps = c->syms[s - 1];
+    resolve_symbol(c, s - 1);
+    const u8 *pb = const_value_bytes(c, ps);
+    TypeId ft;
+    const u8 *f = pb ? field_bytes(c, ps->type, pb, "gpu_lane_count", &ft) : NULL;
+    u32 lanes = 32;
+    if (f && type_size(c, ft) == 4) memcpy(&lanes, f, 4);
+    return lanes >= 4 && lanes <= 64 && !(lanes & (lanes - 1)) ? lanes : 32;
+}
+
 // Finds a field of a struct value by name. Returns NULL when there is none.
 static const u8 *field_bytes(Checker *c, TypeId type, const u8 *p, const char *name, TypeId *ftype) {
     const Type *ty = type_get(&c->types, type);

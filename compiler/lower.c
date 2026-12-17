@@ -79,6 +79,7 @@ static void lower_stmt(Lower *L, u32 n);
 static void lower_block(Lower *L, u32 n);
 static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance);
 static u32 ir_global_for(Checker *c, IrModule *m, u32 sym);
+static void kernel_group(Checker *c, Symbol *ks, u32 group[3]);
 
 static void lower_fail(Lower *L, const char *what) {
     if (!L->failed) {
@@ -411,6 +412,7 @@ static Place place_value(IrValue v, TypeId type) {
 }
 
 static Place lower_place(Lower *L, u32 n);
+static IrValue place_read(Lower *L, Place *p);
 
 static Place place_of_symbol(Lower *L, u32 sym, u32 n) {
     Symbol *s = L->c->syms[sym];
@@ -479,6 +481,18 @@ static Place lower_place(Lower *L, u32 n) {
         if (ni->kind == NK_SYMBOL) { p = place_of_symbol(L, ni->ref, n); break; }
         u32 base = ast->a[n];
         if (ni->kind == NK_BITS) { p = lower_place(L, base); break; }
+        if (ni->kind == NK_SLICE_PTR) {   // s.ptr
+            IrValue sv;
+            if (ni->deref) {
+                IrValue ptr = lv(L, base);
+                Place q = place_mem(L, ptr, type_get(L->t, vtype(L, ptr))->elem, vary(L, ptr) ? ACC_GATHER : ACC_SCALAR);
+                sv = place_read(L, &q);
+            } else {
+                sv = lv(L, base);
+            }
+            p = place_value(e_op(L, IR_SLICE_PTR, ni->type, sv, 0, 0), ni->type);
+            break;
+        }
         if (ni->deref) {
             IrValue ptr = lv(L, base);
             TypeId pointee = type_get(L->t, vtype(L, ptr))->elem;
@@ -737,9 +751,20 @@ static IrValue lower_string(Lower *L, u32 n) {
         u64 at = data_reserve(m, 1, 1);   // may move m->data: read it after
         m->data[at] = (u8)ch;
     }
+    u64 length = m->data_size - start;
+    data_reserve(m, 1, 1);   // a NUL after the text (not counted): s.ptr is a C string
     TypeId t = L->t->t_string;
     IrValue addr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, L->t->t_u8, true), .imm = (u32)start });
-    return e_op(L, IR_SLICE_MAKE, t, addr, e_int(L, L->t->t_u64, (i64)(m->data_size - start)), 0);
+    return e_op(L, IR_SLICE_MAKE, t, addr, e_int(L, L->t->t_u64, (i64)length), 0);
+}
+
+// A []const u8 of the given bytes, in the module's data with a NUL after them.
+static IrValue e_text(Lower *L, const char *p, u64 n) {
+    IrModule *m = L->m;
+    u64 start = data_reserve(m, n + 1, 1);
+    memcpy(m->data + start, p, (size_t)n);
+    IrValue addr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, L->t->t_u8, true), .imm = (u32)start });
+    return e_op(L, IR_SLICE_MAKE, L->t->t_string, addr, e_int(L, L->t->t_u64, (i64)n), 0);
 }
 
 static IrValue lower_builtin_value(Lower *L, u32 n) {
@@ -750,6 +775,53 @@ static IrValue lower_builtin_value(Lower *L, u32 n) {
     IrOp op = ops[ni->ref];
     bool varying = op == IR_LANE_ID || op == IR_GLOBAL_ID || op == IR_LOCAL_ID;
     return emit(L, (IrInst){ .op = (u8)op, .type = ni->type, .varying = varying });
+}
+
+// The zero value of a type: every bit 0.
+static IrValue e_zero(Lower *L, TypeId T) {
+    const Type ty = *type_get(L->t, T);
+    switch ((TypeKind)ty.kind) {
+    case TY_INT: case TY_BOOL: case TY_ENUM: case TY_FLOAT: case TY_PTR:
+        return e_const_bits(L, T, 0);
+    case TY_VECTOR: case TY_MATRIX:
+        return e_const(L, T, 0, false);
+    case TY_PACKED:
+        return e_op(L, IR_BITCAST, T, e_int(L, L->c->syms[ty.decl]->backing, 0), 0, 0);
+    case TY_SLICE:
+        return e_op(L, IR_SLICE_MAKE, T, e_const_bits(L, type_ptr(L->t, ty.elem, true), 0), e_int(L, L->t->t_u64, 0), 0);
+    case TY_STRUCT: {
+        Symbol *s = L->c->syms[ty.decl];
+        IrValue members[256];
+        if (s->field_count > 256) break;
+        for (u32 i = 0; i < s->field_count; i++) members[i] = e_zero(L, s->fields[i].type);
+        return e_list(L, IR_MAKE, T, members, s->field_count, 0);
+    }
+    case TY_ARRAY: {
+        if (ty.count > 1024) break;
+        IrValue z = e_zero(L, ty.elem);
+        IrValue *vals = arena_array(L->c->arena, IrValue, ty.count + 1);
+        for (u32 i = 0; i < ty.count; i++) vals[i] = z;
+        return e_list(L, IR_MAKE, T, vals, (u32)ty.count, 0);
+    }
+    case TY_TUPLE: {
+        u32 count = type_tuple_count(L->t, T);
+        IrValue vals[64];
+        if (count > 64) break;
+        for (u32 i = 0; i < count; i++) vals[i] = e_zero(L, type_tuple_elem(L->t, T, i));
+        return e_list(L, IR_MAKE, T, vals, count, 0);
+    }
+    default: break;
+    }
+    lower_fail(L, "a zero value of this type");
+    return e_int(L, L->t->t_u32, 0);
+}
+
+// A field the literal does not give: its default, or zero.
+static IrValue field_fill(Lower *L, Field *fd) {
+    if (!fd->has_def) return e_zero(L, fd->type);
+    TypeKind k = tk(L, fd->type);
+    if (k == TY_FLOAT || k == TY_PTR) return e_const_bits(L, fd->type, fd->def_bits);
+    return e_const(L, fd->type, (i64)fd->def_bits, false);
 }
 
 static IrValue lower_struct_lit(Lower *L, u32 n) {
@@ -777,6 +849,7 @@ static IrValue lower_struct_lit(Lower *L, u32 n) {
         u32 f = L->info[fi].ref;
         members[f] = lv_to(L, ast->a[fi], s->fields[f].type);
     }
+    for (u32 f = 0; f < s->field_count; f++) if (!members[f]) members[f] = field_fill(L, &s->fields[f]);
     return e_list(L, IR_MAKE, T, members, s->field_count, 0);
 }
 
@@ -1064,6 +1137,82 @@ static IrValue lower_builtin(Lower *L, u32 n) {
         return 0;
     case B_GROUP_BARRIER:
         return emit(L, (IrInst){ .op = IR_BARRIER });
+    case B_GPU_SPIRV: {
+        NodeInfo *ki = &L->info[a[0]];
+        if (ki->kind != NK_SYMBOL) { lower_fail(L, "gpu.spirv of a kernel value"); return 0; }
+        return emit(L, (IrInst){ .op = IR_GPU_SPIRV, .type = T, .imm = ir_fn_for(L->c, L->m, ki->ref, 0) });
+    }
+    case B_GPU_KERNEL_INFO: {
+        // Everything known now: the entry point's name, the group size, the
+        // push-constant size, the lane count.
+        NodeInfo *ki = &L->info[a[0]];
+        if (ki->kind != NK_SYMBOL) { lower_fail(L, "gpu.kernel_info of a kernel value"); return 0; }
+        Symbol *ks = L->c->syms[ki->ref];
+        Symbol *info = L->c->syms[type_get(L->t, T)->decl];
+        u32 group[3];
+        kernel_group(L->c, ks, group);
+        u64 push = 0;
+        for (u32 i = 0; i < ks->sig.param_count; i++) {
+            u64 size, align;
+            type_layout(L->c, ks->sig.params[i].type, &size, &align);
+            push = ((push + align - 1) & ~(align - 1)) + size;
+        }
+        push = (push + 3) & ~3ull;   // Vulkan pushes multiples of 4 bytes
+        IrValue members[8];
+        if (info->field_count > 8) { lower_fail(L, "this gpu.KernelInfo"); return 0; }
+        for (u32 i = 0; i < info->field_count; i++) {
+            Field *fd = &info->fields[i];
+            if (str_eq(fd->name, STR("name"))) members[i] = e_text(L, ks->name.ptr, (u64)ks->name.len);
+            else if (str_eq(fd->name, STR("group"))) {
+                IrValue g[3] = { e_int(L, t->t_u32, group[0]), e_int(L, t->t_u32, group[1]), e_int(L, t->t_u32, group[2]) };
+                members[i] = e_list(L, IR_MAKE, fd->type, g, 3, 0);
+            } else if (str_eq(fd->name, STR("push_size"))) members[i] = e_int(L, fd->type, (i64)push);
+            else if (str_eq(fd->name, STR("lanes"))) members[i] = e_int(L, fd->type, module_gpu_lanes(L->c, L->f->module));
+            else members[i] = e_zero(L, fd->type);
+        }
+        return e_list(L, IR_MAKE, T, members, info->field_count, 0);
+    }
+    case B_GPU_PUSH_CONSTANTS: {
+        // The kernel's parameters as one push-constant block (the CPU layout,
+        // which is the GPU's scalar block layout): a gpu.Buffer gives a slice
+        // parameter its device address and length, a pointer its address.
+        NodeInfo *ki = &L->info[a[0]];
+        if (ki->kind != NK_SYMBOL) { lower_fail(L, "gpu.push_constants of a kernel value"); return 0; }
+        Symbol *ks = L->c->syms[ki->ref];
+        IrValue mem = e_alloca(L, T, false);
+        e_op(L, IR_STORE, 0, mem, e_zero(L, T), 0);
+        TypeId u8p = type_ptr(t, t->t_u8, false), u64p = type_ptr(t, t->t_u64, false);
+        u64 off = 0;
+        for (u32 i = 0; i < ks->sig.param_count && i + 1 < count; i++) {
+            TypeId P = ks->sig.params[i].type;
+            u64 size, align;
+            type_layout(L->c, P, &size, &align);
+            off = (off + align - 1) & ~(align - 1);
+            IrValue at = e_op(L, IR_ELEM_ADDR, u8p, mem, e_int(L, t->t_u64, (i64)off), 0);
+            TypeKind pk = tk(L, P);
+            if (pk == TY_SLICE || pk == TY_PTR) {
+                TypeId BT = L->info[a[i + 1]].final;
+                IrValue buf = lv_to(L, a[i + 1], BT);
+                Symbol *bs = L->c->syms[type_get(t, BT)->decl];
+                u32 fa = (u32)find_field(bs, STR("address")), fs = (u32)find_field(bs, STR("size"));
+                IrValue address = e_imm(L, IR_EXTRACT, t->t_u64, buf, 0, fa);
+                e_op(L, IR_STORE, 0, e_op(L, IR_BITCAST, u64p, at, 0, 0), address, 0);
+                if (pk == TY_SLICE) {
+                    u64 es, ea;
+                    type_layout(L->c, type_get(t, P)->elem, &es, &ea);
+                    IrValue bytes = e_imm(L, IR_EXTRACT, t->t_u64, buf, 0, fs);
+                    IrValue n = e_op(L, IR_DIV, t->t_u64, bytes, e_int(L, t->t_u64, (i64)(es ? es : 1)), 0);
+                    IrValue at8 = e_op(L, IR_ELEM_ADDR, u8p, mem, e_int(L, t->t_u64, (i64)(off + 8)), 0);
+                    e_op(L, IR_STORE, 0, e_op(L, IR_BITCAST, u64p, at8, 0, 0), n, 0);
+                }
+            } else {
+                IrValue v = lv_to(L, a[i + 1], P);
+                e_op(L, IR_STORE, 0, e_op(L, IR_BITCAST, type_ptr(t, P, false), at, 0, 0), v, 0);
+            }
+            off += size;
+        }
+        return e_op(L, IR_LOAD, T, mem, 0, 0);
+    }
     case B_CPU_DISPATCH: {
         NodeInfo *ki = &L->info[a[1]];
         if (ki->kind != NK_SYMBOL) { lower_fail(L, "a dispatch of a kernel value"); return 0; }
@@ -1143,6 +1292,7 @@ static IrValue lv_natural(Lower *L, u32 n) {
         v = e_op(L, IR_SLICE_MAKE, ni->type, ptr, len, 0);
     } break;
     case N_STRING: v = lower_string(L, n); break;
+    case N_NULL_LIT: v = e_const_bits(L, L->info[n].type, 0); break;
     case N_BINARY: v = lower_binary(L, n); break;
     case N_UNARY: {
         TokenKind op = (TokenKind)cur_unit(L->c)->toks.kind[ast->token[n]];
@@ -1661,6 +1811,23 @@ static void lower_init(Lower *L, IrFunc *f) {
     }
 }
 
+// A kernel's group(...) sizes (1 where not given), read in the kernel's unit.
+static void kernel_group(Checker *c, Symbol *ks, u32 group[3]) {
+    group[0] = group[1] = group[2] = 0;
+    SavedCtx saved = ctx_enter(c, ks->module, ks->unit);
+    Ast *ast = cur_ast(c);
+    NodeInfo *info = cur_unit(c)->info;
+    u32 attrs = ast_fn(ast, ks->node).attrs;
+    for (u32 i = 0; i < ast_list_count(ast, attrs); i++) {
+        u32 at = ast_list_items(ast, attrs)[i];
+        if (!str_eq(node_str(c, at), STR("group"))) continue;
+        u32 args = ast->a[at];
+        for (u32 j = 0; j < ast_list_count(ast, args) && j < 3; j++) group[j] = (u32)info[ast_list_items(ast, args)[j]].cv;
+    }
+    ctx_leave(c, saved);
+    for (u32 j = 0; j < 3; j++) if (!group[j]) group[j] = 1;
+}
+
 // Lowers one checked function body (or test). Called in the body's unit.
 static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body) {
     u32 id = ir_fn_for(c, m, sym, instance);
@@ -1670,19 +1837,7 @@ static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig
     Symbol *s = c->syms[sym];
     Lower L = { .c = c, .m = m, .spmd = f->kind != FK_FN, .node = s->node };
     lower_init(&L, f);
-    if (f->kind == FK_KERNEL) {
-        FnExtra fe = ast_fn(L.ast, s->node);
-        u32 attrs = fe.attrs;
-        for (u32 i = 0; i < ast_list_count(L.ast, attrs); i++) {
-            u32 at = ast_list_items(L.ast, attrs)[i];
-            if (!str_eq(node_str(c, at), STR("group"))) continue;
-            u32 args = L.ast->a[at];
-            for (u32 j = 0; j < ast_list_count(L.ast, args) && j < 3; j++) {
-                f->group[j] = (u32)L.info[ast_list_items(L.ast, args)[j]].cv;
-            }
-        }
-        for (u32 j = 0; j < 3; j++) if (!f->group[j]) f->group[j] = 1;
-    }
+    if (f->kind == FK_KERNEL) kernel_group(c, s, f->group);
     scan_resident(&L, body);
     if (sig) {
         u32 pi = 0;

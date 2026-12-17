@@ -1,0 +1,12 @@
+// expect: L0200 L0200 L0028 L0200
+import std.gpu;
+
+struct Holder { data: []const f32 }
+
+kernel k(out: []f32, h: Holder) grid(1) group(32) { }
+
+fn f(host: []f32) {
+    let a = gpu.push_constants(k, host, Holder{ .. });
+    let b = gpu.push_constants(k, gpu.Buffer{ .. });
+    let c = gpu.spirv(f);
+}

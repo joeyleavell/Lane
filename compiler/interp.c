@@ -682,6 +682,98 @@ static void *host_alloc(void *ctx, u64 size) {
 static wchar_t **g_run_argv;
 static int g_run_argc;
 
+// Calling C: an extern "C" fn with @link("lib") is loaded from lib.dll and
+// called with the Windows x64 convention. Each argument is one 8-byte slot (a
+// value of 1, 2, 4 or 8 bytes, else a pointer to a copy) and goes to C as a
+// variadic double: for variadic arguments the caller puts a double in both
+// the integer and the float register (and in its stack slot), so whichever
+// the callee reads holds the bits. A float result comes back in xmm0.
+enum { FFI_MAX = 20 };
+typedef u64 (*FfiInt)(u64, ...);
+typedef u64 (*FfiIntF)(double, ...);
+typedef double (*FfiFlt)(u64, ...);
+typedef double (*FfiFltF)(double, ...);
+
+static double ffi_d(u64 bits) { double d; memcpy(&d, &bits, 8); return d; }
+
+#define FFI_REST(a) ffi_d(a[1]), ffi_d(a[2]), ffi_d(a[3]), ffi_d(a[4]), ffi_d(a[5]), ffi_d(a[6]), ffi_d(a[7]), \
+    ffi_d(a[8]), ffi_d(a[9]), ffi_d(a[10]), ffi_d(a[11]), ffi_d(a[12]), ffi_d(a[13]), ffi_d(a[14]), ffi_d(a[15]), \
+    ffi_d(a[16]), ffi_d(a[17]), ffi_d(a[18]), ffi_d(a[19])
+
+static void exec_ffi(Interp *I, Frame *fr, IrInst *in, Symbol *s, u8 *out) {
+    if (I->comptime) {
+        interp_fail_at(I, fr->f, in->node, "C functions (@link) are not called at compile time");
+        return;
+    }
+    if (!s->ffi) {
+        char lib[80], name[256];
+        snprintf(lib, sizeof lib, "%.*s.dll", (int)s->link.len, s->link.ptr);
+        snprintf(name, sizeof name, "%.*s", (int)s->name.len, s->name.ptr);
+        HMODULE h = LoadLibraryA(lib);
+        if (!h) { interp_fail_at(I, fr->f, in->node, "cannot load %s (for '%s')", lib, name); return; }
+        s->ffi = (void *)GetProcAddress(h, name);
+        if (!s->ffi) { interp_fail_at(I, fr->f, in->node, "%s has no function '%s'", lib, name); return; }
+    }
+    u32 *args = ir_list_items(fr->f, in->list);
+    u32 n = ir_list_count(fr->f, in->list);
+    TypeId rt = in->type;
+    bool has_ret = rt && rt != I->c->types.t_void;
+    u64 rsize = has_ret ? tsize(I, rt) : 0;
+    bool float_ret = has_ret && type_kind(&I->c->types, rt) == TY_FLOAT;
+    bool big_ret = has_ret && !float_ret && rsize != 1 && rsize != 2 && rsize != 4 && rsize != 8;
+    if (n + big_ret > FFI_MAX) { interp_fail_at(I, fr->f, in->node, "C calls with more than %d arguments", FFI_MAX); return; }
+    u64 a[FFI_MAX] = { 0 };
+    u8 copies[FFI_MAX][256];
+    u8 big[512];
+    u32 at = 0;
+    if (big_ret) {
+        if (rsize > sizeof big) { interp_fail_at(I, fr->f, in->node, "a C result this large"); return; }
+        a[at++] = (u64)(uintptr_t)big;
+    }
+    bool first_float = false;
+    for (u32 i = 0; i < n; i++) {
+        if (vref(fr, args[i]).stride) { interp_fail_at(I, fr->f, in->node, "C calls with varying values"); return; }
+        TypeId t = fr->f->insts[args[i]].type;
+        u64 size = tsize(I, t);
+        const u8 *p = lane_ptr(vref(fr, args[i]), 0);
+        if (at == 0) first_float = type_kind(&I->c->types, t) == TY_FLOAT;
+        if (size == 1 || size == 2 || size == 4 || size == 8) {
+            memcpy(&a[at], p, (size_t)size);
+        } else {
+            if (size > sizeof copies[0]) { interp_fail_at(I, fr->f, in->node, "a C argument this large"); return; }
+            memcpy(copies[i], p, (size_t)size);
+            a[at] = (u64)(uintptr_t)copies[i];
+        }
+        at++;
+    }
+    u64 r = 0;
+    if (float_ret) {
+        double d = first_float ? ((FfiFltF)s->ffi)(ffi_d(a[0]), FFI_REST(a)) : ((FfiFlt)s->ffi)(a[0], FFI_REST(a));
+        memcpy(&r, &d, 8);
+    } else {
+        r = first_float ? ((FfiIntF)s->ffi)(ffi_d(a[0]), FFI_REST(a)) : ((FfiInt)s->ffi)(a[0], FFI_REST(a));
+    }
+    if (!has_ret) return;
+    if (big_ret) memcpy(out, big, (size_t)rsize);
+    else memcpy(out, &r, (size_t)rsize);
+}
+
+static bool kernel_spirv(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes);   // spirv_gen.c
+
+// gpu.spirv(kernel): the words, made at the program's GPU lane count.
+static void exec_gpu_spirv(Interp *I, Frame *fr, IrInst *in, u8 *out) {
+    if (I->comptime) { interp_fail_at(I, fr->f, in->node, "gpu.spirv is not available at compile time"); return; }
+    IrFunc *k = I->m->fns[in->imm];
+    u32 errors = I->c->diags->error_count;
+    if (!kernel_spirv(I->c, I->m, in->imm, module_gpu_lanes(I->c, fr->f->module))) {
+        if (I->c->diags->error_count > errors) diags_print(I->c->diags, false);
+        interp_fail_at(I, fr->f, in->node, "kernel '%.*s' does not compile to SPIR-V", (int)k->name.len, k->name.ptr);
+        return;
+    }
+    u64 s[2] = { (u64)(uintptr_t)k->spv_words, k->spv_count };
+    memcpy(out, s, 16);
+}
+
 static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
     Symbol *s = I->c->syms[in->imm];
     u32 *args = ir_list_items(fr->f, in->list);
@@ -818,8 +910,9 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         memset(out, 0, tsize(I, in->type));   // the interpreter runs dispatches on the calling thread
         return;
     }
-    interp_fail_at(I, fr->f, in->node, "extern function '%.*s' is not available in the interpreter",
-                   (int)s->name.len, s->name.ptr);
+    if (s->link.len) { exec_ffi(I, fr, in, s, out); return; }
+    interp_fail_at(I, fr->f, in->node, "extern function '%.*s' is not available in the interpreter "
+                   "(a C function needs @link(\"library\") to say where it is)", (int)s->name.len, s->name.ptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -1650,6 +1743,9 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
             } break;
             case IR_CALL_EXTERN:
                 exec_extern(I, fr, in, out);
+                break;
+            case IR_GPU_SPIRV:
+                exec_gpu_spirv(I, fr, in, out);
                 break;
             case IR_DISPATCH:
                 if (I->gpu) gpu_dispatch(I, fr, in);

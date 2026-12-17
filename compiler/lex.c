@@ -11,7 +11,7 @@
     X(CONTINUE, "continue") X(RETURN, "return") X(DEFER, "defer") X(UNIFORM, "uniform") \
     X(VARYING, "varying") X(COMPTIME, "comptime") X(IMPORT, "import") X(AS, "as") X(PUB, "pub") \
     X(EXTERN, "extern") X(GROUP_SHARED, "group_shared") X(TRUE, "true") X(FALSE, "false") \
-    X(TYPE, "type") X(UNDEFINED, "undefined") X(FAST, "fast") X(TEST, "test") X(BENCH, "bench")
+    X(TYPE, "type") X(UNDEFINED, "undefined") X(NULLPTR, "null") X(FAST, "fast") X(TEST, "test") X(BENCH, "bench")
 
 // Ordered longest-first within each leading character: the lexer tries them in order.
 #define LANE_PUNCT(X) \

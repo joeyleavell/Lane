@@ -14,7 +14,8 @@ rem      4, 32 and 64, and pass spirv-val (when the Vulkan SDK is on PATH)
 rem   7. executables: tests\exe\* and examples\stats build with lane build, and each
 rem      executable prints exactly what lane run prints and exits with the same code
 rem   8. with a Vulkan GPU: every dispatch in tests\spirv\ and examples\ runs on the GPU too
-rem      and must match the interpreter (lane test --gpu)
+rem      and must match the interpreter (lane test --gpu); std.vk programs (tests\exe\vkinfo,
+rem      the ray tracer's --gpu-check) run as executables and under lane run
 setlocal
 set "ROOT=%~dp0"
 
@@ -42,7 +43,7 @@ for %%L in (4 32 64) do (
     )
 )
 if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
-for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%examples\stats") do (
+for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
 call :args_check || exit /b 1
@@ -57,8 +58,21 @@ if errorlevel 1 (
     echo GPU: no Vulkan GPU, skipping lane test --gpu
 ) else (
     "%ROOT%bin\lane.exe" test --gpu "%ROOT%tests\spirv" "%ROOT%tests\run\textures.lane" "%ROOT%examples" || exit /b 1
+    call :exe_check "%ROOT%tests\exe\vkinfo" || exit /b 1
+    call :vulkan_check || exit /b 1
 )
 echo all tests passed
+exit /b 0
+
+rem The ray tracer through explicit Vulkan (std.vk): the executable and lane run
+rem render on the GPU, and the image must match the CPU's within rounding.
+:vulkan_check
+set "P=%ROOT%examples\raytracer"
+"%P%\lane-out\raytracer\raytracer.exe" "%P%\scenes\spheres.scene" "%P%\lane-out\gpu.ppm" 64 36 2 --gpu-check >nul
+if errorlevel 1 (echo raytracer --gpu-check: the executable's GPU image differs from the CPU's & exit /b 1)
+"%ROOT%bin\lane.exe" run "%P%" -- "%P%\scenes\spheres.scene" "%P%\lane-out\gpu.ppm" 64 36 2 --gpu-check >nul
+if errorlevel 1 (echo raytracer --gpu-check: under lane run, the GPU image differs from the CPU's & exit /b 1)
+echo Vulkan: the ray tracer renders on the GPU through std.vk and matches the CPU (executable and lane run)
 exit /b 0
 
 rem Builds the project in %1, then runs its executable and lane run: the output

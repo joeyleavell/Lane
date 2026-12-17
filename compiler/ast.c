@@ -31,9 +31,10 @@ typedef enum SlotKind {
     X(STRUCT,        "struct",        LIST, NONE, NONE) /* tok: name, a: fields */ \
     X(PACKED_STRUCT, "packed_struct", LIST, NODE, NONE) /* tok: name, a: fields, b: backing type */ \
     X(RESOURCES,     "resources",     LIST, NONE, NONE) /* tok: name, a: fields */ \
-    X(FIELD_DECL,    "field",         NODE, NONE, NONE) /* tok: name, a: type */ \
+    X(FIELD_DECL,    "field",         NODE, NODE, NONE) /* tok: name, a: type, b: default value */ \
     X(ENUM,          "enum",          NODE, LIST, NONE) /* tok: name, a: backing type, b: values */ \
     X(ENUM_VALUE,    "enum_value",    NODE, NONE, NONE) /* tok: name, a: explicit value */ \
+    X(TYPE_ALIAS,    "type_alias",    NODE, NONE, NONE) /* tok: name, a: the aliased type */ \
     X(TEST,          "test",          NODE, NONE, NONE) /* tok: name string, a: block */ \
     X(BENCH,         "bench",         NODE, NONE, NONE) /* tok: name string, a: block */ \
     X(ATTRS,         "attrs",         LIST, NODE, NONE) /* a: attributes, b: the attributed node */ \
@@ -70,6 +71,7 @@ typedef enum SlotKind {
     X(STRING,        "string",        NONE, NONE, NONE) \
     X(BOOL,          "bool",          NONE, NONE, NONE) \
     X(UNDEFINED,     "undefined",     NONE, NONE, NONE) \
+    X(NULL_LIT,      "null",          NONE, NONE, NONE) \
     X(BINARY,        "binary",        NODE, NODE, NONE) /* tok: operator */ \
     X(UNARY,         "unary",         NODE, NONE, NONE) /* tok: operator */ \
     X(CALL,          "call",          NODE, LIST, NONE) /* a: callee, b: args */ \
@@ -117,11 +119,12 @@ typedef enum NodeFlags {
     NF_DEFAULT      = 1 << 9,   // switch default case
     NF_EXTERN_C     = 1 << 10,
     NF_EXTERN_SPIRV = 1 << 11,
+    NF_REST         = 1 << 12,  // struct literal ending in '..': the rest take their defaults, or zero
 } NodeFlags;
 
 static const char *node_flag_names[] = {
     "pub", "spmd", "kernel", "const", "comptime", "uniform", "varying",
-    "group_shared", "fast", "default", "extern_c", "extern_spirv",
+    "group_shared", "fast", "default", "extern_c", "extern_spirv", "rest",
 };
 
 // Function records are too wide for three slots, so they live in extra.

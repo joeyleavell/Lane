@@ -150,7 +150,7 @@ static bool is_stmt_keyword(TokenKind k) {
 static bool is_decl_start(TokenKind k) {
     switch (k) {
     case TOK_KW_FN: case TOK_KW_SPMD: case TOK_KW_KERNEL: case TOK_KW_STRUCT: case TOK_KW_PACKED:
-    case TOK_KW_ENUM: case TOK_KW_RESOURCES: case TOK_KW_CONST: case TOK_KW_VAR: case TOK_KW_IMPORT:
+    case TOK_KW_ENUM: case TOK_KW_RESOURCES: case TOK_KW_CONST: case TOK_KW_VAR: case TOK_KW_IMPORT: case TOK_KW_TYPE:
     case TOK_KW_PUB: case TOK_KW_EXTERN: case TOK_KW_TEST: case TOK_KW_BENCH: case TOK_AT:
         return true;
     default:
@@ -329,8 +329,10 @@ static u32 parse_struct_literal(Parser *p, u32 type_name) {
     u32 open = advance(p);   // '{'
     ListRecovery r = list_recovery_begin(p);
     u32 mark = list_begin(p);
+    bool rest = false;
     while (peek(p) != TOK_RBRACE && peek(p) != TOK_EOF) {
         u32 before = p->pos;
+        if (accept(p, TOK_DOTDOT)) { rest = true; break; }   // T{ a = 1, .. }: the rest default
         list_recovery_item_start(p, &r);
         u32 name = expect_ident(p, "for the field in the struct literal");
         expect(p, TOK_EQ, "after the field name (struct literals use 'name = value')");
@@ -341,8 +343,10 @@ static u32 parse_struct_literal(Parser *p, u32 type_name) {
         if (p->pos == before) advance(p);
     }
     list_recovery_end(p, &r);
-    expect(p, TOK_RBRACE, "to close the struct literal");
-    return node(p, N_STRUCT_LIT, open, type_name, list_end(p, mark), 0);
+    expect(p, TOK_RBRACE, rest ? "after '..' (it ends a struct literal)" : "to close the struct literal");
+    u32 lit = node(p, N_STRUCT_LIT, open, type_name, list_end(p, mark), 0);
+    if (rest) p->ast->flags[lit] |= NF_REST;
+    return lit;
 }
 
 static u32 parse_primary(Parser *p) {
@@ -364,6 +368,7 @@ static u32 parse_primary(Parser *p) {
     case TOK_KW_TRUE:
     case TOK_KW_FALSE:      advance(p); return node(p, N_BOOL, t, 0, 0, 0);
     case TOK_KW_UNDEFINED:  advance(p); return node(p, N_UNDEFINED, t, 0, 0, 0);
+    case TOK_KW_NULLPTR:    advance(p); return node(p, N_NULL_LIT, t, 0, 0, 0);
     case TOK_LPAREN: {
         advance(p);
         u32 e = parse_expr(p);
@@ -972,7 +977,8 @@ static u32 parse_field_list(Parser *p) {
         u32 name = expect_ident(p, "for the field");
         expect(p, TOK_COLON, "after the field name (fields are written 'name: type')");
         u32 type = parse_type(p);
-        list_push(p, wrap_attrs(p, attrs, node(p, N_FIELD_DECL, name, type, 0, 0)));
+        u32 def = accept(p, TOK_EQ) ? parse_expr(p) : 0;   // name: T = default
+        list_push(p, wrap_attrs(p, attrs, node(p, N_FIELD_DECL, name, type, def, 0)));
         if (peek(p) != TOK_COMMA && peek(p) != TOK_RBRACE) expect(p, TOK_COMMA, "between fields");
         list_recovery_item_end(p, &r);
         if (!accept(p, TOK_COMMA)) break;
@@ -1041,6 +1047,16 @@ static u32 parse_import(Parser *p) {
     return node(p, N_IMPORT, kw, path, alias, 0);
 }
 
+// type Name = T;   another name for T (the same type, as a C typedef)
+static u32 parse_type_alias(Parser *p) {
+    advance(p);
+    u32 name = expect(p, TOK_IDENT, "naming the type");
+    expect(p, TOK_EQ, "before the aliased type");
+    u32 aliased = parse_type(p);
+    expect_semi(p, "after the type alias");
+    return node(p, N_TYPE_ALIAS, name, aliased, 0, 0);
+}
+
 static u32 parse_test(Parser *p, NodeKind kind) {
     advance(p);
     u32 name = expect(p, TOK_STRING, kind == N_TEST ? "naming the test" : "naming the benchmark");
@@ -1064,6 +1080,7 @@ static u32 parse_decl(Parser *p) {
     case TOK_KW_PACKED:    d = parse_struct(p); break;
     case TOK_KW_RESOURCES: d = parse_resources(p); break;
     case TOK_KW_ENUM:      d = parse_enum(p); break;
+    case TOK_KW_TYPE:      d = parse_type_alias(p); break;
     case TOK_KW_TEST:      d = parse_test(p, N_TEST); break;
     case TOK_KW_BENCH:     d = parse_test(p, N_BENCH); break;
     default: {

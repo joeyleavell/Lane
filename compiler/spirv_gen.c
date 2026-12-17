@@ -774,6 +774,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return 0;
     case IR_CALL_EXTERN: spv_fail(G, node, "extern functions in GPU code"); return 0;
     case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
+    case IR_GPU_SPIRV:   spv_fail(G, node, "gpu.spirv in GPU code"); return 0;
     case IR_INTRINSIC: return gen_texture(G, v, in);
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
         return 0;
@@ -1061,5 +1062,17 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     }
     out->words = all.w;
     out->count = all.n;
+    return true;
+}
+
+// gpu.spirv: a kernel's SPIR-V at `lanes` lanes, made once and kept with it.
+static bool kernel_spirv(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes) {
+    IrFunc *k = m->fns[kernel_fi];
+    if (k->spv_words && k->spv_lanes == lanes) return true;
+    SpvResult r;
+    if (!spirv_kernel(c, m, kernel_fi, lanes, &r)) return false;
+    k->spv_words = r.words;
+    k->spv_count = r.count;
+    k->spv_lanes = lanes;
     return true;
 }

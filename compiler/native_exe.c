@@ -17,6 +17,17 @@ static const char *const native_runtime_externs[] = {
     "lane_fs_read", "lane_fs_write", "lane_os_args", "lane_os_env", "lane_fmt_f64", "lane_parse_f64",
 };
 
+// The libraries extern "C" functions name with @link, for the linker.
+static char native_libs[32][72];
+static u32 native_lib_count;
+
+static void native_add_lib(Str name) {
+    for (u32 i = 0; i < native_lib_count; i++) {
+        if (strlen(native_libs[i]) == (size_t)name.len + 4 && memcmp(native_libs[i], name.ptr, (size_t)name.len) == 0) return;
+    }
+    if (native_lib_count < ARRAY_COUNT(native_libs)) snprintf(native_libs[native_lib_count++], 72, "%.*s.lib", (int)name.len, name.ptr);
+}
+
 static bool native_runtime_has(Str name) {
     for (u32 i = 0; i < ARRAY_COUNT(native_runtime_externs); i++) {
         if (str_eq(name, (Str){ native_runtime_externs[i], (i64)strlen(native_runtime_externs[i]) })) return true;
@@ -743,6 +754,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     for (u32 i = 0; i < G->extern_count; i++) {
         Symbol *s = c->syms[G->externs[i]];
         if (native_runtime_has(s->name)) continue;
+        if (s->link.len) { native_add_lib(s->link); continue; }
         Unit *u = &c->modules[s->module]->units[s->unit];
         u32 tok = u->ast.token[s->node];
         bool gpu = s->name.len > 9 && memcmp(s->name.ptr, "lane_gpu_", 9) == 0;
@@ -753,7 +765,8 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
             G->gpu_host = true;
         } else {
             diag_emit(c->diags, DIAG_ERROR, 702, u->file, u->toks.offset[tok], u->toks.length[tok],
-                      "extern function '%.*s' has no implementation in the CPU runtime", (int)s->name.len, s->name.ptr);
+                      "extern function '%.*s' has no implementation in the CPU runtime (a C function needs "
+                      "@link(\"library\"))", (int)s->name.len, s->name.ptr);
         }
         G->failed = true;
     }
@@ -967,8 +980,14 @@ static bool native_link(Checker *c, const char *obj_path, const char *exe_path) 
     snprintf(pdb, sizeof pdb, "%s", exe_path);
     char *dot = strrchr(pdb, '.');
     if (dot) strcpy(dot, ".pdb");
-    snprintf(cmd, sizeof cmd, "\"%s\" /nologo /subsystem:console /stack:0x1000000 /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
-             lld, pdb, exe_path, obj_path, rt);
+    int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo /subsystem:console /stack:0x1000000 /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
+                       lld, pdb, exe_path, obj_path, rt);
+    // @link libraries: import libraries on the linker's path, or the Vulkan SDK's.
+    const char *sdk = getenv("VULKAN_SDK");
+    if (native_lib_count && sdk && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " /libpath:\"%s\\Lib\"", sdk);
+    for (u32 i = 0; i < native_lib_count && len > 0 && (size_t)len < sizeof cmd; i++) {
+        len += snprintf(cmd + len, sizeof cmd - (size_t)len, " %s", native_libs[i]);
+    }
     char out[8192];
     int code = run_capture(cmd, out, sizeof out);
     if (code != 0) {

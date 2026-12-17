@@ -56,7 +56,7 @@ typedef struct NGen {
     NLeaves  *leaf_cache;
     u32       leaf_cap;
     u32      *fn_labels;     // per IR function: label + 1
-    u32       queue[256], queue_count;
+    u32       queue[4096], queue_count;
     bool      failed;
     // The function being generated.
     IrFunc   *f;
@@ -90,7 +90,7 @@ typedef struct NGen {
     bool      mem_only;      // the current result goes to memory only (then into its register)
     bool      regs_on;       // the second pass: registers are assigned
     bool      called;        // the current instruction called a function
-    u8        reg_written[256];   // per leaf of the current result: written to its register
+    u8        reg_written[4096];  // per leaf of the current result: written to its register
     u32       save_area;     // frame offset: callee-saved GPRs (7 x 8 bytes), then xmm6-15
     u32       used_gprs;     // bit per GPR the function uses
     u32       used_ymm;      // bit per ymm register allocation assigned (8-15)
@@ -185,7 +185,10 @@ static void ng_mark_line(NGen *G, u32 node) {
 // The data blocks of an object file.
 static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals", NSYM_STRINGS[] = "__lane_strings";
 
-enum { F_ARGS = 32, F_RET = 40, F_CTX = 48, F_MASK = 56, F_SCRATCH = 64, SCRATCH_SIZE = 512 };
+// The frame, from rsp: the callee home area (32 bytes) and stack arguments
+// 5 to 20 of extern "C" calls (128), then the frame's own slots.
+enum { F_OUT_ARGS = 16, F_ARGS = 32 + 8 * F_OUT_ARGS, F_RET = F_ARGS + 8, F_CTX = F_ARGS + 16, F_MASK = F_ARGS + 24,
+       F_SCRATCH = F_ARGS + 32, SCRATCH_SIZE = 512 };
 
 static void ng_fail(NGen *G, u32 node, const char *fmt, ...) {
     char msg[512];
@@ -331,7 +334,7 @@ static NLeaves *leaves(NGen *G, TypeId id) {
     }
     NLeaves *e = &G->leaf_cache[id];
     if (e->l || e->n || e->ok) return e;
-    NLeaf tmp[256];
+    NLeaf tmp[4096];
     u32 n = 0;
     e->ok = id != G->t->t_void && leaves_into(G, id, tmp, &n, ARRAY_COUNT(tmp), 0);
     e->l = arena_array(G->arena, NLeaf, n + 1);

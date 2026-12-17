@@ -25,6 +25,7 @@ enum {
     DIAG_NOT_PUBLIC          = 29,
     DIAG_BAD_BUILTIN         = 30,
     DIAG_NEEDS_BODY          = 31,
+    DIAG_BAD_LINK            = 32,
 
     DIAG_MISSING_QUALIFIER   = 101,
     DIAG_VARYING_TO_UNIFORM  = 102,
@@ -86,6 +87,8 @@ typedef struct Field {
     u32    node;
     u32    bit_offset;   // packed structs
     u64    offset;       // structs: byte offset (scalar block layout)
+    bool   has_def;      // declared with a default: name: T = value
+    u64    def_bits;     // the default's bits (a scalar or null)
 } Field;
 
 typedef struct EnumValue {
@@ -117,6 +120,8 @@ typedef struct Symbol {
     u8       kind, state, is_pub, fn_kind;
     u8       is_extern, is_generic, layout_state;
     u16      builtin;          // @builtin("...") id
+    Str      link;             // extern "C" fn: @link("library"), the DLL (and import library) it comes from
+    void    *ffi;              // the interpreter: the function, once loaded from `link`
     Str      name;
     u32      module, unit;
     u32      node;             // the declaration, with any ATTRS wrapper removed
@@ -174,6 +179,7 @@ enum {
     NK_CALL_BUILTIN,   // ref = builtin id, ref2 = symbol of the std declaration (0: none)
     NK_CALL_CONVERT,   // T(x...)
     NK_FIELD_INIT,     // struct literal field: ref = field index
+    NK_SLICE_PTR,      // s.ptr
 };
 
 enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID };
@@ -419,6 +425,8 @@ static void error_at(Checker *c, u32 node, u16 code, const char *fmt, ...) {
 // Compile-time evaluation (comptime.c): runs a checked expression in the
 // interpreter and writes its value, in memory layout, to `out`.
 static bool comptime_eval(Checker *c, u32 node, TypeId type, u8 *out);
+static u32 module_gpu_lanes(Checker *c, u32 mod);   // comptime.c
+static bool type_has_pointers(Checker *c, TypeId id);   // comptime.c
 static u32 comptime_blocker(Checker *c, u32 node);   // the first runtime value an expression uses, or 0
 
 #define TN(c, ty, buf) type_name(&(c)->types, (ty), (buf), sizeof(buf))
@@ -703,7 +711,7 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     case N_CONST:         sk = SYM_CONST; break;
     case N_VAR:           sk = SYM_GLOBAL; break;
     case N_FN:            sk = SYM_FN; break;
-    case N_STRUCT: case N_PACKED_STRUCT: case N_ENUM: case N_RESOURCES:
+    case N_STRUCT: case N_PACKED_STRUCT: case N_ENUM: case N_RESOURCES: case N_TYPE_ALIAS:
         sk = SYM_TYPE; break;
     case N_TEST: case N_BENCH:
         sk = SYM_TEST; break;
@@ -715,7 +723,7 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     Symbol *sym = c->syms[s];
     sym->is_pub = is_pub;
 
-    if (sk == SYM_TYPE) {
+    if (sk == SYM_TYPE && k != N_TYPE_ALIAS) {   // an alias's type comes when it is resolved
         TypeKind tk = k == N_STRUCT ? TY_STRUCT : k == N_PACKED_STRUCT ? TY_PACKED : k == N_ENUM ? TY_ENUM : TY_RESOURCES;
         sym->type = type_nominal(&c->types, tk, s, name);
     }
@@ -738,6 +746,24 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
             }
         } else if (!sym->is_extern && !ast_fn(ast, decl).body) {
             error_at(c, decl, DIAG_NEEDS_BODY, "function '%.*s' needs a body", (int)name.len, name.ptr);
+        }
+        u32 lk = attr_list_find(c, attrs, "link");
+        if (lk) {
+            u32 args = ast->a[lk];
+            if (!(f & NF_EXTERN_C)) {
+                error_at(c, lk, DIAG_BAD_LINK, "@link is for extern \"C\" functions");
+            } else if (ast_list_count(ast, args) == 1 && ast->kind[ast_list_items(ast, args)[0]] == N_STRING) {
+                Str lit = node_str(c, ast_list_items(ast, args)[0]);
+                sym->link = (Str){ lit.ptr + 1, lit.len - 2 };
+                bool ok = sym->link.len > 0 && sym->link.len < 64;
+                for (i64 i = 0; i < sym->link.len; i++) {
+                    char ch = sym->link.ptr[i];
+                    ok &= (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+                }
+                if (!ok) error_at(c, lk, DIAG_BAD_LINK, "@link names a library: letters, digits, '_', '-' and '.', like @link(\"vulkan-1\")");
+            } else {
+                error_at(c, lk, DIAG_BAD_LINK, "@link takes one string, the library: @link(\"vulkan-1\")");
+            }
         }
     }
 

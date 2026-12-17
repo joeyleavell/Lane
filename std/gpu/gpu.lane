@@ -120,3 +120,36 @@ pub enum Wrap : u8 { repeat, clamp, mirror }
 
 // gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp)
 @builtin("gpu.sampler") pub fn sampler();
+
+// ---------------------------------------------------------------------------
+// Explicit Vulkan (std.vk): what the compiler knows about a kernel, for code
+// that creates its own pipelines, records its own command buffers and places
+// its own barriers. Nothing here allocates, caches or waits.
+
+// A kernel's entry point and shape, all known at compile time.
+pub struct KernelInfo {
+    name:      []const u8,   // the SPIR-V entry point (name.ptr is a C string, for pName)
+    group:     [3]u32,       // the workgroup size, group(...)
+    push_size: u32,          // bytes of push constants (a multiple of 4): the VkPushConstantRange size
+    lanes:     u32,          // the project's gpu_lane_count: the requiredSubgroupSize
+}
+
+// GPU memory: a device address (vkGetBufferDeviceAddress) and a size in
+// bytes. A kernel's slice and pointer parameters take one in push_constants.
+pub struct Buffer {
+    address: u64,
+    size:    u64,
+}
+
+// gpu.spirv(kernel) -> []const u32: the kernel compiled for the project's
+// gpu_lane_count, built into the program (pCode for vkCreateShaderModule).
+@builtin("gpu.spirv") pub fn spirv();
+
+// gpu.kernel_info(kernel) -> gpu.KernelInfo
+@builtin("gpu.kernel_info") pub fn kernel_info();
+
+// gpu.push_constants(kernel, args...) -> [push_size]u8: the arguments packed
+// as the kernel reads them (checked against its parameters). Slices and
+// pointers take a gpu.Buffer; other parameters must hold no slices or
+// pointers. Record it with vkCmdPushConstants.
+@builtin("gpu.push_constants") pub fn push_constants();

@@ -198,6 +198,38 @@ static void resolve_kernel_attrs(Checker *c, Symbol *s) {
     s->grid_dims = grid ? grid : 1;
 }
 
+// name: T = value: a scalar (number, bool, enum) or null, known at compile time.
+static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resources) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    if (resources || ast->kind[s->node] != N_STRUCT) {
+        error_at(c, def, DIAG_TYPE_MISMATCH, "only struct fields can have defaults");
+        return;
+    }
+    if (ty_is_error(t, f->type)) return;
+    TypeKind k = type_kind(t, f->type);
+    Val v = check_value(c, def, f->type);
+    v = coerce(c, v, f->type, def);
+    if (v_err(c, v)) return;
+    if (ast->kind[def] == N_NULL_LIT) { f->has_def = true; return; }
+    if (k == TY_FLOAT) {
+        u8 b[8] = { 0 };
+        if (comptime_eval(c, def, f->type, b)) { memcpy(&f->def_bits, b, 8); f->has_def = true; }
+        return;
+    }
+    if (k != TY_INT && k != TY_BOOL && k != TY_ENUM) {
+        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default must be a number, bool, enum value or null");
+        return;
+    }
+    v = comptime_value(c, v);
+    if (!(v.flags & VF_CONST)) {
+        error_at(c, def, DIAG_NOT_CONST, "a field's default must be known at compile time");
+        return;
+    }
+    f->def_bits = (u64)v.cv.i;
+    f->has_def = true;
+}
+
 static void resolve_fields(Checker *c, Symbol *s, u32 list, bool resources) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -211,6 +243,12 @@ static void resolve_fields(Checker *c, Symbol *s, u32 list, bool resources) {
         f->name = node_str(c, fn);
         f->node = fn;
         f->type = resolve_type(c, ast->a[fn]);
+        // A struct held by value must be complete first (this finds A { b: B } B { a: A }).
+        TypeId held = f->type;
+        while (type_kind(t, held) == TY_ARRAY) held = type_get(t, held)->elem;
+        TypeKind hk = type_kind(t, held);
+        if (hk == TY_STRUCT || hk == TY_RESOURCES || hk == TY_PACKED) resolve_symbol(c, type_get(t, held)->decl);
+        if (ast->b[fn]) field_default(c, s, f, ast->b[fn], resources);
         bool underscore = f->name.len == 1 && f->name.ptr[0] == '_';
         if (!underscore) {
             for (u32 j = 0; j < s->field_count; j++) {
@@ -237,6 +275,7 @@ static void resolve_type_decl(Checker *c, Symbol *s) {
     char x[96];
     u32 n = s->node;
     switch ((NodeKind)ast->kind[n]) {
+    case N_TYPE_ALIAS: s->type = resolve_type(c, ast->a[n]); break;
     case N_STRUCT:    resolve_fields(c, s, ast->a[n], false); break;
     case N_RESOURCES: resolve_fields(c, s, ast->a[n], true); break;
     case N_PACKED_STRUCT: {
@@ -324,7 +363,7 @@ static void resolve_symbol(Checker *c, u32 sym) {
         SavedCtx saved = ctx_enter(c, s->module, s->unit);
         error_at(c, s->node, DIAG_RECURSIVE_DEF, "'%.*s' is defined in terms of itself", (int)s->name.len, s->name.ptr);
         ctx_leave(c, saved);
-        if (s->kind == SYM_CONST || s->kind == SYM_GLOBAL) s->type = c->types.t_error;
+        if (s->kind == SYM_CONST || s->kind == SYM_GLOBAL || !s->type) s->type = c->types.t_error;
         return;
     }
     s->state = RES_ACTIVE;

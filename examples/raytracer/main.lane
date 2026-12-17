@@ -1,10 +1,12 @@
-// A ray tracer: reads a scene file, renders it on every core, writes a PPM.
+// A ray tracer: reads a scene file, renders it on every core (or, with --gpu,
+// on the GPU through Vulkan: vulkan.lane), writes a PPM.
 //
 //   lane build examples/raytracer
 //   examples\raytracer\lane-out\raytracer\raytracer.exe examples\raytracer\scenes\spheres.scene out.ppm 1280 720 16
 //
-// The image depends only on the scene and the arguments: the executable,
-// lane run and the GPU (lane test --gpu) compute the same pixels.
+// The image depends only on the scene and the arguments: the executable and
+// lane run compute the same pixels, and the GPU the same within rounding
+// (--gpu-check renders both and compares them).
 
 import std.mem;
 import std.cpu;
@@ -15,9 +17,11 @@ import std.time;
 import std.str;
 
 fn usage() -> i32 {
-    io.print("usage: raytracer <scene file> <output .ppm> [width height samples]\n");
+    io.print("usage: raytracer <scene file> <output .ppm> [width height samples] [--gpu | --gpu-check]\n");
     return 2;
 }
+
+enum Mode : u8 { cpu, gpu, check }
 
 // A positive count that fits a u32.
 fn parse_count(w: []const u8) -> (u32, bool) {
@@ -28,7 +32,11 @@ fn parse_count(w: []const u8) -> (u32, bool) {
 pub fn main() -> i32 {
     var arena = mem.arena_reserve(u64(1) << 34);
     defer mem.arena_release(&arena);
-    let args = os.args(&arena);
+    let all = os.args(&arena);
+    var mode = Mode.cpu;
+    var args = all;
+    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu")) { mode = Mode.gpu; args = all[0..len(all) - 1]; }
+    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu-check")) { mode = Mode.check; args = all[0..len(all) - 1]; }
     if (len(args) != 2 && len(args) != 5) { return usage(); }
     var view = View{ width = 640, height = 360, samples = 4 };
     if (len(args) == 5) {
@@ -50,7 +58,7 @@ pub fn main() -> i32 {
         io.print(str.text(&msg));
         return 1;
     }
-    let (scene, problem) = parse_scene(&arena, text);
+    let (scene, spheres, problem) = parse_scene(&arena, text);
     if (problem.line != 0) {
         str.append(&msg, args[0]);
         str.append(&msg, ":");
@@ -67,7 +75,41 @@ pub fn main() -> i32 {
     let pixels = mem.alloc(&arena, u32, count);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let t0 = time.now_ns();
-    cpu.dispatch(&pool, shade, view.width * view.height, colors, scene, view);
+    if (mode == Mode.cpu) {
+        cpu.dispatch(&pool, shade, view.width * view.height, colors, spheres, scene, view);
+    } else {
+        let (times, ok) = render_gpu(spheres, scene, view, colors);
+        if (!ok) { return 1; }
+        str.append(&msg, "GPU: setup ");
+        str.append_fixed(&msg, times.setup_ms, 1);
+        str.append(&msg, " ms, render ");
+        str.append_fixed(&msg, times.render_ms, 1);
+        str.append(&msg, " ms\n");
+    }
+    if (mode == Mode.check) {
+        // The same image on the CPU: the GPU must match it within rounding.
+        let cpu_colors = mem.alloc(&arena, f32x4, count);
+        cpu.dispatch(&pool, shade, view.width * view.height, cpu_colors, spheres, scene, view);
+        var worst: f32 = 0.0;
+        var off: u64 = 0;
+        for (i in 0..count) {
+            let d = abs(colors[i] - cpu_colors[i]);
+            let m = max(max(d.x, d.y), max(d.z, d.w));
+            worst = max(worst, m);
+            if (m > 0.01) { off += 1; }
+        }
+        str.append(&msg, "GPU vs CPU: largest difference ");
+        str.append_float(&msg, f64(worst));
+        str.append(&msg, ", ");
+        str.append_uint(&msg, off);
+        str.append(&msg, " of ");
+        str.append_uint(&msg, count);
+        str.append(&msg, " pixels differ by more than 0.01\n");
+        io.print(str.text(&msg));
+        // Rounding moves only edges (a ray grazing a sphere, a shadow boundary):
+        // more than 1% of the pixels is a real difference.
+        return select(off * 100 > count, 1, 0);
+    }
     cpu.dispatch(&pool, encode, view.width * view.height, pixels, colors);
     let ms = f64(time.now_ns() - t0) / 1.0e6;
 
@@ -100,7 +142,7 @@ pub fn main() -> i32 {
     str.append(&msg, ", ");
     str.append_uint(&msg, u64(view.samples));
     str.append(&msg, " samples, ");
-    str.append_uint(&msg, len(scene.spheres));
+    str.append_uint(&msg, len(spheres));
     str.append(&msg, " spheres: ");
     str.append_fixed(&msg, ms, 1);
     str.append(&msg, " ms -> ");

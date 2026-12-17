@@ -1,0 +1,211 @@
+// The GPU path (--gpu): `shade` through Vulkan, every step explicit.
+//
+//   setup:  instance, device (with the features Lane kernels use), one
+//           host-visible allocation holding one buffer, the pipeline
+//   frame:  copy the spheres in, record push constants, the dispatch and a
+//           barrier, submit, wait on a timeline semaphore, read the colors
+//
+// Nothing is created behind the program's back and nothing is cached:
+// gpu.spirv, gpu.kernel_info and gpu.push_constants only tell this code what
+// the compiler knows about the kernel.
+
+import std.vk;
+import std.gpu;
+import std.io;
+import std.time;
+
+// Fails with the call's name and VkResult.
+fn ok(r: vk.VkResult, what: []const u8) -> bool {
+    if (r == vk.VK_SUCCESS) { return true; }
+    io.print("vulkan: "); io.print(what); io.print(" failed (VkResult "); io.print_int(i64(r)); io.print(")\n");
+    return false;
+}
+
+fn align_up(v: u64, a: u64) -> u64 { return (v + a - 1) / a * a; }
+
+// The first memory type allowed by `bits` with every flag in `want`.
+fn memory_type(props: *const vk.VkPhysicalDeviceMemoryProperties, bits: u32, want: u32) -> (u32, bool) {
+    for (i in 0..props.memoryTypeCount) {
+        let flags = props.memoryTypes[i].propertyFlags;
+        if (((bits >> i) & 1) != 0 && (flags & want) == want) { return (i, true); }
+    }
+    return (0, false);
+}
+
+pub struct GpuTimes {
+    setup_ms:  f64,   // instance to pipeline
+    render_ms: f64,   // submit to the semaphore's signal
+}
+
+// Renders view.width x view.height pixels of the scene into `colors`.
+pub fn render_gpu(spheres: []const Sphere, scene: Scene, view: View, colors: []f32x4) -> (GpuTimes, bool) {
+    var times = GpuTimes{ setup_ms = 0.0, render_ms = 0.0 };
+    let t0 = time.now_ns();
+
+    // The instance and the first GPU.
+    let app = vk.VkApplicationInfo{ pApplicationName = "raytracer".ptr, apiVersion = vk.VK_API_VERSION_1_3, .. };
+    let instance_info = vk.VkInstanceCreateInfo{ pApplicationInfo = &app, .. };
+    var instance: vk.VkInstance = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateInstance(&instance_info, null, &instance), "vkCreateInstance")) { return (times, false); }
+    defer vk.vkDestroyInstance(instance, null);
+    var device_count: u32 = 1;
+    var physical: vk.VkPhysicalDevice = vk.VK_NULL_HANDLE;
+    vk.vkEnumeratePhysicalDevices(instance, &device_count, &physical);
+    if (device_count == 0) { io.print("vulkan: no GPU\n"); return (times, false); }
+
+    // A queue family that runs compute.
+    var families: [16]vk.VkQueueFamilyProperties = undefined;
+    var family_count: u32 = 16;
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, &families[0]);
+    var family: u32 = 0xFFFFFFFF;
+    for (i in 0..family_count) {
+        if (family == 0xFFFFFFFF && (families[i].queueFlags & vk.VK_QUEUE_COMPUTE_BIT) != 0) { family = i; }
+    }
+    if (family == 0xFFFFFFFF) { io.print("vulkan: no compute queue\n"); return (times, false); }
+
+    // What Lane kernels need: 64-bit integers and buffer device addresses (slices
+    // are addresses), scalar block layout (the CPU layout), and full subgroups of
+    // the project's lane count.
+    var has13 = vk.VkPhysicalDeviceVulkan13Features{ .. };
+    var has12 = vk.VkPhysicalDeviceVulkan12Features{ pNext = &has13, .. };
+    var has = vk.VkPhysicalDeviceFeatures2{ pNext = &has12, .. };
+    vk.vkGetPhysicalDeviceFeatures2(physical, &has);
+    if (has.features.shaderInt64 == 0 || has12.bufferDeviceAddress == 0 || has12.scalarBlockLayout == 0 ||
+        has12.timelineSemaphore == 0 || has13.subgroupSizeControl == 0 || has13.computeFullSubgroups == 0) {
+        io.print("vulkan: the GPU lacks a feature Lane kernels need\n");
+        return (times, false);
+    }
+    var want13 = vk.VkPhysicalDeviceVulkan13Features{ subgroupSizeControl = vk.VK_TRUE, computeFullSubgroups = vk.VK_TRUE, .. };
+    var want12 = vk.VkPhysicalDeviceVulkan12Features{
+        pNext = &want13, bufferDeviceAddress = vk.VK_TRUE, scalarBlockLayout = vk.VK_TRUE, timelineSemaphore = vk.VK_TRUE, ..
+    };
+    let want = vk.VkPhysicalDeviceFeatures2{
+        pNext = &want12, features = vk.VkPhysicalDeviceFeatures{ shaderInt64 = vk.VK_TRUE, .. },
+    };
+    let priority: f32 = 1.0;
+    let queue_info = vk.VkDeviceQueueCreateInfo{ queueFamilyIndex = family, queueCount = 1, pQueuePriorities = &priority, .. };
+    let device_info = vk.VkDeviceCreateInfo{ pNext = &want, queueCreateInfoCount = 1, pQueueCreateInfos = &queue_info, .. };
+    var device: vk.VkDevice = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateDevice(physical, &device_info, null, &device), "vkCreateDevice")) { return (times, false); }
+    defer vk.vkDestroyDevice(device, null);
+    var queue: vk.VkQueue = vk.VK_NULL_HANDLE;
+    vk.vkGetDeviceQueue(device, family, 0, &queue);
+
+    // One buffer over one allocation, carved up by offset: the spheres, then the colors.
+    let sphere_bytes = len(spheres) * size_of(Sphere);
+    let colors_at = align_up(sphere_bytes, 256);
+    let total = colors_at + len(colors) * size_of(f32x4);
+    let buffer_info = vk.VkBufferCreateInfo{
+        size = total,
+        usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        sharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
+        ..
+    };
+    var buffer: vk.VkBuffer = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateBuffer(device, &buffer_info, null, &buffer), "vkCreateBuffer")) { return (times, false); }
+    defer vk.vkDestroyBuffer(device, buffer, null);
+    var needs = vk.VkMemoryRequirements{ .. };
+    vk.vkGetBufferMemoryRequirements(device, buffer, &needs);
+    var memory_props = vk.VkPhysicalDeviceMemoryProperties{ .. };
+    vk.vkGetPhysicalDeviceMemoryProperties(physical, &memory_props);
+    // Host-visible and coherent, cached if possible: the CPU reads the colors back.
+    let visible = vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    let (cached, has_cached) = memory_type(&memory_props, needs.memoryTypeBits, visible | vk.VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    let (plain, has_plain) = memory_type(&memory_props, needs.memoryTypeBits, visible);
+    if (!has_cached && !has_plain) { io.print("vulkan: no host-visible memory for the buffer\n"); return (times, false); }
+    let type_index = select(has_cached, cached, plain);
+    let flags_info = vk.VkMemoryAllocateFlagsInfo{ flags = vk.VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, .. };
+    let alloc_info = vk.VkMemoryAllocateInfo{ pNext = &flags_info, allocationSize = needs.size, memoryTypeIndex = type_index, .. };
+    var memory: vk.VkDeviceMemory = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkAllocateMemory(device, &alloc_info, null, &memory), "vkAllocateMemory")) { return (times, false); }
+    defer vk.vkFreeMemory(device, memory, null);
+    if (!ok(vk.vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory")) { return (times, false); }
+    var mapped: *void = null;
+    if (!ok(vk.vkMapMemory(device, memory, 0, vk.VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory")) { return (times, false); }
+    let bytes = slice(ptr_cast(u8, mapped), total);
+    let address_info = vk.VkBufferDeviceAddressInfo{ buffer = buffer, .. };
+    let base = vk.vkGetBufferDeviceAddress(device, &address_info);
+
+    // The pipeline, from what the compiler knows about `shade`.
+    let code = gpu.spirv(shade);
+    let info = gpu.kernel_info(shade);
+    let module_info = vk.VkShaderModuleCreateInfo{ codeSize = len(code) * 4, pCode = code.ptr, .. };
+    var shader: vk.VkShaderModule = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateShaderModule(device, &module_info, null, &shader), "vkCreateShaderModule")) { return (times, false); }
+    defer vk.vkDestroyShaderModule(device, shader, null);
+    let range = vk.VkPushConstantRange{ stageFlags = vk.VK_SHADER_STAGE_COMPUTE_BIT, offset = 0, size = info.push_size };
+    let layout_info = vk.VkPipelineLayoutCreateInfo{ pushConstantRangeCount = 1, pPushConstantRanges = &range, .. };
+    var layout: vk.VkPipelineLayout = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreatePipelineLayout(device, &layout_info, null, &layout), "vkCreatePipelineLayout")) { return (times, false); }
+    defer vk.vkDestroyPipelineLayout(device, layout, null);
+    let subgroup = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{ requiredSubgroupSize = info.lanes, .. };
+    let pipeline_info = vk.VkComputePipelineCreateInfo{
+        stage = vk.VkPipelineShaderStageCreateInfo{
+            pNext = &subgroup,
+            flags = vk.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+            stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
+            module = shader,
+            pName = info.name.ptr,
+            ..
+        },
+        layout = layout,
+        ..
+    };
+    var pipeline: vk.VkPipeline = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateComputePipelines(device, vk.VK_NULL_HANDLE, 1, &pipeline_info, null, &pipeline), "vkCreateComputePipelines")) {
+        return (times, false);
+    }
+    defer vk.vkDestroyPipeline(device, pipeline, null);
+
+    // A command buffer and a timeline semaphore.
+    let pool_info = vk.VkCommandPoolCreateInfo{ queueFamilyIndex = family, .. };
+    var pool: vk.VkCommandPool = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateCommandPool(device, &pool_info, null, &pool), "vkCreateCommandPool")) { return (times, false); }
+    defer vk.vkDestroyCommandPool(device, pool, null);
+    let cmd_info = vk.VkCommandBufferAllocateInfo{ commandPool = pool, level = vk.VK_COMMAND_BUFFER_LEVEL_PRIMARY, commandBufferCount = 1, .. };
+    var cmd: vk.VkCommandBuffer = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkAllocateCommandBuffers(device, &cmd_info, &cmd), "vkAllocateCommandBuffers")) { return (times, false); }
+    let timeline = vk.VkSemaphoreTypeCreateInfo{ semaphoreType = vk.VK_SEMAPHORE_TYPE_TIMELINE, initialValue = 0, .. };
+    let semaphore_info = vk.VkSemaphoreCreateInfo{ pNext = &timeline, .. };
+    var done: vk.VkSemaphore = vk.VK_NULL_HANDLE;
+    if (!ok(vk.vkCreateSemaphore(device, &semaphore_info, null, &done), "vkCreateSemaphore")) { return (times, false); }
+    defer vk.vkDestroySemaphore(device, done, null);
+    let t1 = time.now_ns();
+    times.setup_ms = f64(t1 - t0) / 1.0e6;
+
+    // The spheres in; then record: push constants, the dispatch, and a barrier
+    // that makes the shader's writes visible to the host.
+    let gpu_spheres = slice(ptr_cast(Sphere, bytes[0..].ptr), len(spheres));
+    for (i in 0..len(spheres)) { gpu_spheres[i] = spheres[i]; }
+    var push = gpu.push_constants(shade,
+        gpu.Buffer{ address = base + colors_at, size = len(colors) * size_of(f32x4) },
+        gpu.Buffer{ address = base, size = sphere_bytes },
+        scene, view);
+    let begin = vk.VkCommandBufferBeginInfo{ flags = vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, .. };
+    vk.vkBeginCommandBuffer(cmd, &begin);
+    vk.vkCmdBindPipeline(cmd, vk.VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk.vkCmdPushConstants(cmd, layout, vk.VK_SHADER_STAGE_COMPUTE_BIT, 0, info.push_size, &push[0]);
+    let pixels = trunc(u32, len(colors));
+    vk.vkCmdDispatch(cmd, (pixels + info.group[0] - 1) / info.group[0], 1, 1);
+    let to_host = vk.VkMemoryBarrier{ srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT, dstAccessMask = vk.VK_ACCESS_HOST_READ_BIT, .. };
+    vk.vkCmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT, 0,
+                            1, &to_host, 0, null, 0, null);
+    if (!ok(vk.vkEndCommandBuffer(cmd), "vkEndCommandBuffer")) { return (times, false); }
+
+    // Submit; the semaphore reaches 1 when the dispatch is done.
+    let signal: u64 = 1;
+    let timeline_submit = vk.VkTimelineSemaphoreSubmitInfo{ signalSemaphoreValueCount = 1, pSignalSemaphoreValues = &signal, .. };
+    let submit = vk.VkSubmitInfo{
+        pNext = &timeline_submit, commandBufferCount = 1, pCommandBuffers = &cmd,
+        signalSemaphoreCount = 1, pSignalSemaphores = &done, ..
+    };
+    if (!ok(vk.vkQueueSubmit(queue, 1, &submit, vk.VK_NULL_HANDLE), "vkQueueSubmit")) { return (times, false); }
+    let wait = vk.VkSemaphoreWaitInfo{ semaphoreCount = 1, pSemaphores = &done, pValues = &signal, .. };
+    if (!ok(vk.vkWaitSemaphores(device, &wait, 0xFFFFFFFFFFFFFFFF), "vkWaitSemaphores")) { return (times, false); }
+    times.render_ms = f64(time.now_ns() - t1) / 1.0e6;
+
+    // The colors out.
+    let gpu_colors = slice(ptr_cast(f32x4, bytes[colors_at..].ptr), len(colors));
+    for (i in 0..len(colors)) { colors[i] = gpu_colors[i]; }
+    return (times, true);
+}

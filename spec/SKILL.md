@@ -41,7 +41,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - Functions are free functions only: no methods, no overloading, no default arguments.
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
-- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name **every** field. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
 - Constants can call functions: `const TABLE: [256]u32 = make_table();` runs `make_table` at compile time. So can array lengths, `bits` bounds, comptime arguments and `static_assert`. They cannot use parameters, locals or module variables.
 - Every local is initialized; `var buf: [64]u8 = undefined;` is the explicit opt-out. No shadowing: a name can be declared once per function.
 - Untyped literals with no context default to `i32` / `f32`: `let n = 5;` is `i32`. Write `let n: u32 = 5;` when you mean `u32`.
@@ -139,6 +139,24 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - Workgroup memory is `group_shared var tile: [256]f32;` together with `group_barrier();`.
 - Raw SPIR-V: `extern spirv fn name(...) -> T = OpXxx [cap: …, ext: …];`
 
+## C and Vulkan
+
+```lane
+type DWORD = u32;                                            // an alias: the same type
+@link("kernel32") extern "C" fn lstrlenA(s: *const u8) -> i32;
+let n = lstrlenA("text".ptr);                                // literals end in a NUL; s.ptr is a slice's pointer
+
+import std.vk;                                               // Vulkan 1.3, C's names (tools/vkgen)
+let info = vk.VkBufferCreateInfo{ size = 1024, usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .. };  // sType is filled in
+var buffer: vk.VkBuffer = vk.VK_NULL_HANDLE;                 // handles are u64
+let r = vk.vkCreateBuffer(device, &info, null, &buffer);     // null: any pointer type
+```
+
+- `@link("lib")` on every C function: executables link `lib.lib`, `lane run` loads `lib.dll`. Up to 20 arguments.
+- `*void` / `*const void` take any pointer; `ptr_cast(T, p)` converts back. A writable `*void` needs a `var`'s address.
+- From a kernel: `gpu.spirv(k)` (pCode), `gpu.kernel_info(k)` (`name`, `group`, `push_size`, `lanes` for `requiredSubgroupSize`), `gpu.push_constants(k, args...)` (bytes for `vkCmdPushConstants`). GPU memory goes in as `gpu.Buffer{ address, size }`; struct parameters must not hold slices or pointers, so pass GPU arrays as their own `[]T` parameters.
+- Full example: `examples/raytracer/vulkan.lane`.
+
 ## Textures
 
 ```lane
@@ -182,7 +200,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0204 | mixed operand types | convert one side explicitly; there are no implicit narrowing or sign changes |
 | L0207 | missing return | return on every path, or end with `return` |
 | L0208 | condition is not bool | compare: `if (x != 0)`; for vectors use `any`/`all` |
-| L0213 | struct literal misses a field | name every field |
+| L0213 | struct literal misses a field | name it, or end the literal with `..` (the rest are zero or their defaults) |
 | L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
 | L0221 | switch misses an enum value | add the `case` or a `default` |
 | L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
@@ -192,6 +210,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |
 | L0303 | write through `[]const` / `*const` | take a `[]T` / `*T` parameter instead |
 | L0401 | call to an allocating function without an arena | pass an `*Arena`, or allocate in setup |
+| L0702 | extern function has no implementation | add `@link("library")` (C functions come from a DLL) |
 
 ## Tools
 
@@ -206,7 +225,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 - Type arguments can be any type: `mem.alloc(&arena, []const u8, n)`, `mem.alloc(&arena, [4]f32, n)`.
 - Executables come with a PDB: debug them in Visual Studio, WinDbg or lldb (breakpoints on Lane lines, call stacks, locals; varying locals show their 8 lanes). Build with `lane build --debug` to keep every local visible (lldb cannot read values in vector registers otherwise). A crash prints a Lane backtrace.
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
-- `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: extern functions, `cpu.dispatch` inside a kernel (L0701).
+- `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: extern functions and `cpu.dispatch` inside a kernel (L0701).
 - `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane bench` (planned).

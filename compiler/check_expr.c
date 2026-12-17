@@ -67,7 +67,9 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4 };
     X(GPU_COMPUTE_PASS, "gpu.compute_pass", BF_ATTR) X(GPU_READS, "gpu.reads", BF_ATTR) \
     X(GPU_WRITES, "gpu.writes", BF_ATTR) \
     X(GPU_TEXTURE1D, "gpu.texture1d", BF_ATTR) X(GPU_TEXTURE2D, "gpu.texture2d", BF_ATTR) \
-    X(GPU_TEXTURE3D, "gpu.texture3d", BF_ATTR) X(GPU_SAMPLER, "gpu.sampler", BF_ATTR)
+    X(GPU_TEXTURE3D, "gpu.texture3d", BF_ATTR) X(GPU_SAMPLER, "gpu.sampler", BF_ATTR) \
+    X(GPU_SPIRV, "gpu.spirv", BF_ATTR) X(GPU_KERNEL_INFO, "gpu.kernel_info", BF_ATTR) \
+    X(GPU_PUSH_CONSTANTS, "gpu.push_constants", BF_ATTR)
 
 enum {
     B_INVALID,
@@ -211,6 +213,12 @@ static Val coerce_inner(Checker *c, Val v, TypeId to, u32 n) {
     }
     if ((fk == TY_PTR || fk == TY_SLICE) && fk == tk && type_get(t, v.type)->elem == type_get(t, to)->elem &&
         (type_get(t, to)->flags & TF_CONST)) {
+        v.type = to;
+        return v;
+    }
+    // Any pointer is a *const void (C's const void *); a writable one is also a *void.
+    if (fk == TY_PTR && tk == TY_PTR && type_kind(t, type_get(t, to)->elem) == TY_VOID &&
+        ((type_get(t, to)->flags & TF_CONST) || !(type_get(t, v.type)->flags & TF_CONST))) {
         v.type = to;
         return v;
     }
@@ -481,7 +489,9 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
 
 static Val val_of_symbol(Checker *c, u32 sym, u32 n) {
     Symbol *s = c->syms[sym];
-    resolve_symbol(c, sym);
+    // A struct or enum is a type from its declaration: naming it (in *S, say)
+    // does not need its fields, so a struct can point to itself.
+    if (!(s->kind == SYM_TYPE && s->type)) resolve_symbol(c, sym);
     switch ((SymKind)s->kind) {
     case SYM_CONST: {
         Val v = v_rvalue(s->type, false);
@@ -717,6 +727,11 @@ static Val check_field(Checker *c, u32 n) {
         error_at(c, n, DIAG_NO_FIELD, "'%.*s' is not a valid swizzle of %s (use x y z w or r g b a)",
                  (int)name.len, name.ptr, TN(c, bt, x));
         return v_error(c);
+    }
+    if (k == TY_SLICE && str_eq(name, STR("ptr"))) {   // s.ptr: the slice's pointer (for C)
+        ninfo(c, n)->kind = NK_SLICE_PTR;
+        const Type st = *type_get(t, bt);
+        return v_rvalue(type_ptr(t, st.elem, (st.flags & TF_CONST) != 0), base.varying);
     }
     if (k == TY_INT && str_eq(name, STR("bits"))) {
         ninfo(c, n)->kind = NK_BITS;
@@ -970,14 +985,15 @@ static Val check_struct_lit(Checker *c, u32 n) {
     StrBuf mb = { missing, sizeof missing, 0 };
     missing[0] = 0;
     u32 nmissing = 0;
+    bool rest = (ast->flags[n] & NF_REST) != 0;
     for (u32 f = 0; f < s->field_count && f < 256; f++) {
-        if (given[f]) continue;
+        if (given[f] || rest || s->fields[f].has_def) continue;
         if (k == TY_PACKED && str_eq(s->fields[f].name, STR("_"))) continue;
         if (nmissing++) sb_puts(&mb, ", ");
         sb_put(&mb, s->fields[f].name.ptr, (size_t)s->fields[f].name.len);
     }
     if (nmissing) {
-        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "%s literal is missing field%s: %s (every field must be given)",
+        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "%s literal is missing field%s: %s (give every field, or end with '..' for zeros)",
                  TN(c, tv.type, x), nmissing > 1 ? "s" : "", missing);
     }
     return v_rvalue(tv.type, varying);
@@ -1695,6 +1711,58 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         for (u32 i = 3; i < count && m < 64; i++) reordered[m++] = a[i];
         return kernel_args(c, n, reordered, m, 0, name);
     }
+    case B_GPU_SPIRV: case B_GPU_KERNEL_INFO: case B_GPU_PUSH_CONSTANTS: {
+        // gpu.spirv(kernel), gpu.kernel_info(kernel), gpu.push_constants(kernel, args...)
+        if (count < 1 || (b != B_GPU_PUSH_CONSTANTS && count != 1)) {
+            arg_count(c, n, count, 1, b == B_GPU_PUSH_CONSTANTS ? 64 : 1, name);
+            return v_error(c);
+        }
+        Val k = check_expr(c, a[0], 0);
+        if (v_err(c, k)) return v_error(c);
+        if (!(k.flags & VF_FN) || c->syms[k.ref]->fn_kind != FK_KERNEL) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes a kernel", name);
+            return v_error(c);
+        }
+        Symbol *ks = c->syms[k.ref];
+        resolve_symbol(c, k.ref);
+        if (b == B_GPU_SPIRV) return v_rvalue(type_slice(t, t->t_u32, true), false);
+        if (b == B_GPU_KERNEL_INFO) return v_rvalue(std_type(c, decl_sym, "KernelInfo"), false);
+        if (count - 1 != ks->sig.param_count) {
+            error_at(c, n, DIAG_ARG_COUNT, "kernel '%.*s' takes %u argument%s, found %u", (int)ks->name.len, ks->name.ptr,
+                     ks->sig.param_count, ks->sig.param_count == 1 ? "" : "s", count - 1);
+            return v_error(c);
+        }
+        TypeId buffer = std_type(c, decl_sym, "Buffer");
+        u64 off = 0;
+        bool bad = false;
+        for (u32 i = 0; i < ks->sig.param_count; i++) {
+            Param *p = &ks->sig.params[i];
+            u64 size, align;
+            type_layout(c, p->type, &size, &align);
+            off = ((off + align - 1) & ~(align - 1)) + size;
+            TypeKind pk = type_kind(t, p->type);
+            if (pk == TY_SLICE || pk == TY_PTR) {
+                Val v = check_value(c, a[i + 1], buffer);
+                if (v_err(c, v)) { bad = true; continue; }
+                if (v.type != buffer) {
+                    error_at(c, a[i + 1], DIAG_TYPE_MISMATCH, "parameter '%.*s' is GPU memory (%s): pass a gpu.Buffer, "
+                             "found %s", (int)p->name.len, p->name.ptr, TN(c, p->type, x), TN(c, v.type, y));
+                    bad = true;
+                }
+            } else if (type_has_pointers(c, p->type)) {
+                error_at(c, a[i + 1], DIAG_TYPE_MISMATCH, "parameter '%.*s' (%s) holds slices or pointers, which do not "
+                         "cross from the CPU; make GPU memory a parameter of its own", (int)p->name.len, p->name.ptr,
+                         TN(c, p->type, x));
+                bad = true;
+            } else {
+                Val v = check_value(c, a[i + 1], p->type);
+                v = coerce(c, v, p->type, a[i + 1]);
+                bad |= v_err(c, v);
+            }
+        }
+        if (bad) return v_error(c);
+        return v_rvalue(type_array(t, t->t_u8, (off + 3) & ~3ull), false);   // Vulkan pushes multiples of 4 bytes
+    }
     case B_GPU_COMPUTE_PASS: {
         // gpu.compute_pass(graph, "name", kernel, accesses...)
         if (count < 3) { arg_count(c, n, count, 3, 64, name); return v_error(c); }
@@ -1803,10 +1871,31 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
         v.flags |= VF_UNDEF;
         return v;
     }
+    case N_NULL_LIT: {
+        if (!want || type_kind(t, want) != TY_PTR) {
+            if (want && !ty_is_error(t, want)) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "'null' is a pointer; expected %s", TN(c, want, x));
+            } else if (!want) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "'null' needs a pointer type: give the variable one (let p: *T = null;)");
+            }
+            return v_error(c);
+        }
+        return v_rvalue(want, false);
+    }
     case N_BINARY: {
         TokenKind op = (TokenKind)cur_unit(c)->toks.kind[ast->token[n]];
         bool arith = op != TOK_EQ_EQ && op != TOK_NOT_EQ && op != TOK_LT && op != TOK_LT_EQ && op != TOK_GT &&
                      op != TOK_GT_EQ && op != TOK_AND_AND && op != TOK_OR_OR;
+        if ((op == TOK_EQ_EQ || op == TOK_NOT_EQ) && ast->kind[ast->a[n]] == N_NULL_LIT) {   // null == p
+            Val b = check_value(c, ast->b[n], 0);
+            Val a = check_value(c, ast->a[n], v_err(c, b) ? 0 : b.type);
+            return check_binary_vals(c, op, a, b, n, want);
+        }
+        if ((op == TOK_EQ_EQ || op == TOK_NOT_EQ) && ast->kind[ast->b[n]] == N_NULL_LIT) {   // p == null
+            Val a = check_value(c, ast->a[n], 0);
+            Val b = check_value(c, ast->b[n], v_err(c, a) ? 0 : a.type);
+            return check_binary_vals(c, op, a, b, n, want);
+        }
         Val a = check_value(c, ast->a[n], arith ? want : 0);
         Val b = check_value(c, ast->b[n], arith && op != TOK_LSHIFT && op != TOK_RSHIFT ? want : 0);
         return check_binary_vals(c, op, a, b, n, want);
