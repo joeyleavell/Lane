@@ -1,0 +1,12 @@
+/bin/
+/obj/
+/.lane-cache/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.spv
+.vs/
+.vscode/
