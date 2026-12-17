@@ -23,6 +23,8 @@ These rules decide every question the spec does not answer directly.
 - Comments: `// line` and `/* block */` (blocks do not nest). `///` is a doc comment.
 - Integer literals: `123`, `0x7F`, `0b1010`, `0o17`, with `_` allowed as a separator (`1_000_000`). A literal has no fixed type: it takes the type it is used as, and the compiler checks it fits. With nothing to take a type from (`let n = 5;`), an integer literal is `i32` and a float literal is `f32`. An integer literal can also become a float (`let x: f32 = 1;`).
 - Float literals: `1.0`, `1e-3`, `0x1.8p3`. A float literal must contain `.`, `e` or `p`.
+- Character literals: `'a'`, `'#'`, `'\n'`. A character literal is an integer literal whose value is the character's code (`'A'` is 65), so it compares with a byte of text: `if (s[i] == ',')`. It holds one ASCII character or an escape: `\n \t \r \0 \\ \' \"` or `\xNN` (any byte). Anything else is L0006: text is UTF-8, so a non-ASCII character is several bytes and has no single-byte literal; use a string.
+- String literals: `"text"`, with the same escapes, are `[]const u8` (UTF-8).
 - Statements end with `;`. Braces are required on every `if`, `else`, `for`, `while` and `switch` body.
 
 **Keywords**
@@ -593,6 +595,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0003 | string not terminated before the end of the line |
   | L0004 | malformed number literal |
   | L0005 | unknown escape sequence |
+  | L0006 | character literal is empty, longer than one character, or not ASCII |
   | L0010 | expected a specific token (a missing `;`, `)`, `{` and so on) |
   | L0011 | expected a declaration (often a statement outside a function) |
   | L0012 | expected an expression |

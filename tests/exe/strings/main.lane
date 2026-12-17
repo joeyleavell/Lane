@@ -13,12 +13,12 @@ pub fn main() -> i32 {
         str.append_float(&b, floats[i]);
         str.append(&b, " | ");
         str.append_fixed(&b, floats[i], 3);
-        str.append_byte(&b, str.NEWLINE);
+        str.append_byte(&b, '\n');
     }
     str.append_int(&b, -9223372036854775807 - 1);
-    str.append_byte(&b, str.SPACE);
+    str.append_byte(&b, ' ');
     str.append_uint(&b, 18446744073709551615);
-    str.append_byte(&b, str.NEWLINE);
+    str.append_byte(&b, '\n');
     let text = "  camera 0 1.4 -5\n# a comment\r\nsphere 0 0.8 0  0.8  1e-2 x\n";
     let ls = str.lines(&arena, text);
     for (i in 0..len(ls)) {
@@ -27,10 +27,10 @@ pub fn main() -> i32 {
         str.append(&b, " words:");
         for (k in 0..len(ws)) {
             let (v, ok) = str.parse_float(ws[k]);
-            str.append_byte(&b, str.SPACE);
+            str.append_byte(&b, ' ');
             if (ok) { str.append_float(&b, v); } else { str.append(&b, str.trim(ws[k])); }
         }
-        str.append_byte(&b, str.NEWLINE);
+        str.append_byte(&b, '\n');
     }
     io.print(str.text(&b));
     return 0;

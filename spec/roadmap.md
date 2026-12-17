@@ -86,7 +86,7 @@ Milestones are ordered so that each one produces something that runs.
 - [x] `std.str`: an arena-backed builder, number formatting (C's %g/%f, nan/inf spelled out) and parsing (strtod,
       correctly rounded, whole-text only), `equal`, `find`, `trim`, `split`, `lines`, `words`; the ray tracer uses it
 - [x] Slice, array and pointer types as arguments (`mem.alloc(a, []const u8, n)` did not parse)
-- Character literals
+- [x] Character literals: `'a'` and escapes, integer constants, ASCII only (L0006 otherwise)
 
 ## M5: Tooling
 - `lane serve` daemon: build cache, LSP, hot reload

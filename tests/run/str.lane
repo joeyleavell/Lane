@@ -28,7 +28,7 @@ test "a builder grows in its arena" {
     for (i in 0..u32(100)) {
         str.append(&b, "ab");
         str.append_uint(&b, u64(i));
-        str.append_byte(&b, str.SPACE);
+        str.append_byte(&b, ' ');
     }
     let t = str.text(&b);
     expect(str.starts_with(t, "ab0 ab1 ab2 "));
@@ -114,11 +114,11 @@ test "finding and picking apart" {
     expect(found && at == 4);
     let (_, missing) = str.find("hello", "hello!");
     expect(!missing);
-    let (b_at, b_found) = str.find_byte("a=b", "="[0]);
+    let (b_at, b_found) = str.find_byte("a=b", '=');
     expect(b_found && b_at == 1);
     expect(str.equal(str.trim("  \t padded \r\n"), "padded"));
     expect(len(str.trim(" \n ")) == 0);
-    let parts = str.split(&arena, "a,,b,", ","[0]);
+    let parts = str.split(&arena, "a,,b,", ',');
     expect(len(parts) == 4 && str.equal(parts[0], "a") && len(parts[1]) == 0 && str.equal(parts[2], "b") && len(parts[3]) == 0);
     let ls = str.lines(&arena, "one\r\ntwo\nthree\n");
     expect(len(ls) == 3 && str.equal(ls[0], "one") && str.equal(ls[1], "two") && str.equal(ls[2], "three"));

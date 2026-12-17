@@ -67,6 +67,7 @@ enum {
     DIAG_LEX_UNTERMINATED_STRING = 3,
     DIAG_LEX_BAD_NUMBER          = 4,
     DIAG_LEX_BAD_ESCAPE          = 5,
+    DIAG_LEX_BAD_CHAR_LITERAL    = 6,
 };
 
 static bool is_ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -243,6 +244,49 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
                           "string literal is not terminated before the end of the line");
             }
             PUSH(TOK_STRING, start);
+            continue;
+        }
+
+        // A character literal: one ASCII character or an escape, as an integer
+        // literal (its value is decoded with the other integer literals).
+        // Non-ASCII is an error: text is UTF-8, so 'é' would not equal its bytes.
+        if (c == '\'') {
+            i64 j = i + 1;
+            bool ok = true;
+            if (j < n && src[j] == '\\') {
+                char e = j + 1 < n ? src[j + 1] : 0;
+                if (e == 'n' || e == 't' || e == 'r' || e == '0' || e == '\\' || e == '\'' || e == '"') {
+                    j += 2;
+                } else if (e == 'x' && j + 3 < n && is_hex_digit(src[j + 2]) && is_hex_digit(src[j + 3])) {
+                    j += 4;
+                } else {
+                    diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_ESCAPE, file, j, 2, "unknown escape sequence '\\%c'", e ? e : '0');
+                    j += e ? 2 : 1;
+                    ok = false;
+                }
+            } else if (j >= n || src[j] == '\'' || src[j] == '\n') {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_CHAR_LITERAL, file, i, 2, "empty character literal");
+                ok = false;
+            } else if ((u8)src[j] >= 0x80) {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_CHAR_LITERAL, file, i, 1,
+                          "a character literal is one ASCII character: text is UTF-8, so compare its bytes, or use a string");
+                j++;
+                while (j < n && ((u8)src[j] & 0xC0) == 0x80) j++;   // the rest of the UTF-8 sequence
+                ok = false;
+            } else {
+                j++;
+            }
+            if (j < n && src[j] == '\'') {
+                j++;
+            } else {
+                i64 end = j;
+                while (end < n && src[end] != '\'' && src[end] != '\n') end++;
+                if (ok) diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_CHAR_LITERAL, file, i, (u32)(end - i),
+                                  "a character literal holds one character (a string is \"...\")");
+                j = end < n && src[end] == '\'' ? end + 1 : end;
+            }
+            i = j;
+            PUSH(TOK_INT, start);
             continue;
         }
 

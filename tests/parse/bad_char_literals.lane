@@ -1,0 +1,8 @@
+// expect: L0006 L0006 L0006 L0005
+fn f() -> u32 {
+    let a = 'é';     // not ASCII: text is UTF-8
+    let b = '';      // empty
+    let c = 'ab';    // two characters
+    let d = '\q';    // unknown escape
+    return 0;
+}

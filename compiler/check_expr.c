@@ -101,6 +101,24 @@ static ConstVal parse_int_literal(Checker *c, u32 n, bool *overflow) {
     Str s = node_str(c, n);
     u64 base = 10, v = 0;
     i64 i = 0;
+    *overflow = false;
+    if (s.len >= 3 && s.ptr[0] == '\'') {   // a character literal (the lexer checked its form)
+        char ch = s.ptr[1];
+        if (ch == '\\') {
+            char e = s.ptr[2];
+            if (e == 'x') {
+                for (i64 k = 3; k < 5 && k < s.len; k++) {
+                    char h = s.ptr[k];
+                    v = v * 16 + (u64)(h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h - 'A' + 10);
+                }
+            } else {
+                v = e == 'n' ? 10 : e == 't' ? 9 : e == 'r' ? 13 : e == '0' ? 0 : (u64)(u8)e;   // \\ \' \"
+            }
+        } else {
+            v = (u64)(u8)ch;
+        }
+        return (ConstVal){ .kind = CV_INT, .i = (i64)v, .big = false };
+    }
     if (s.len > 2 && s.ptr[0] == '0') {
         char p = s.ptr[1];
         if (p == 'x' || p == 'X') { base = 16; i = 2; }

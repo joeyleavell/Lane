@@ -17,7 +17,7 @@ pub struct Problem {
 
 // The words of a line before any `#` comment.
 fn statement(a: *mem.Arena, line: []const u8) -> [][]const u8 {
-    let (hash, has_comment) = str.find_byte(line, "#"[0]);
+    let (hash, has_comment) = str.find_byte(line, '#');
     return str.words(a, select(has_comment, line[0..hash], line));
 }
 

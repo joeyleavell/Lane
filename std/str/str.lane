@@ -7,19 +7,6 @@
 
 import std.mem;
 
-// Characters (Lane has no character literals).
-pub const NEWLINE: u8 = 10;
-pub const TAB: u8 = 9;
-pub const RETURN: u8 = 13;
-pub const SPACE: u8 = 32;
-const MINUS: u8 = 45;
-const PLUS: u8 = 43;
-const DOT: u8 = 46;
-const ZERO: u8 = 48;
-const NINE: u8 = 57;
-const LOWER_E: u8 = 101;
-const UPPER_E: u8 = 69;
-
 extern "C" fn lane_fmt_f64(buf: []u8, value: f64, mode: u32, precision: u32) -> u64;
 extern "C" fn lane_parse_f64(text: []const u8, out: *f64) -> u32;
 
@@ -70,7 +57,7 @@ pub fn append_uint(b: *Builder, v: u64) {
     var n: u64 = 0;
     var rest = v;
     while (true) {
-        digits[n] = trunc(u8, rest % 10) + ZERO;
+        digits[n] = trunc(u8, rest % 10) + '0';
         n += 1;
         rest /= 10;
         if (rest == 0) { break; }
@@ -82,7 +69,7 @@ pub fn append_uint(b: *Builder, v: u64) {
 
 pub fn append_int(b: *Builder, v: i64) {
     if (v < 0) {
-        append_byte(b, MINUS);
+        append_byte(b, '-');
         append_uint(b, 0 - bitcast(u64, v));   // the magnitude, i64's minimum included
     } else {
         append_uint(b, bitcast(u64, v));
@@ -140,8 +127,8 @@ pub fn find_byte(s: []const u8, c: u8) -> (u64, bool) {
 // ---------------------------------------------------------------------------
 // Picking text apart (views into the text given)
 
-pub fn is_space(c: u8) -> bool { return c == SPACE || c == TAB || c == NEWLINE || c == RETURN; }
-pub fn is_digit(c: u8) -> bool { return c >= ZERO && c <= NINE; }
+pub fn is_space(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+pub fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
 
 // Without spaces, tabs and line breaks at either end.
 pub fn trim(s: []const u8) -> []const u8 {
@@ -175,12 +162,12 @@ pub fn split(a: *mem.Arena, s: []const u8, sep: u8) -> [][]const u8 {
 // does not start an empty last line.
 pub fn lines(a: *mem.Arena, s: []const u8) -> [][]const u8 {
     var body = s;
-    if (len(body) > 0 && body[len(body) - 1] == NEWLINE) { body = body[0..len(body) - 1]; }
+    if (len(body) > 0 && body[len(body) - 1] == '\n') { body = body[0..len(body) - 1]; }
     if (len(s) == 0) { return mem.alloc(a, []const u8, 0); }
-    let parts = split(a, body, NEWLINE);
+    let parts = split(a, body, '\n');
     for (i in 0..len(parts)) {
         let p = parts[i];
-        if (len(p) > 0 && p[len(p) - 1] == RETURN) { parts[i] = p[0..len(p) - 1]; }
+        if (len(p) > 0 && p[len(p) - 1] == '\r') { parts[i] = p[0..len(p) - 1]; }
     }
     return parts;
 }
@@ -220,7 +207,7 @@ pub fn parse_uint(s: []const u8) -> (u64, bool) {
     var v: u64 = 0;
     for (i in 0..len(s)) {
         if (!is_digit(s[i])) { return (0, false); }
-        let d = u64(s[i] - ZERO);
+        let d = u64(s[i] - '0');
         if (v > (0xFFFFFFFFFFFFFFFF - d) / 10) { return (0, false); }
         v = v * 10 + d;
     }
@@ -230,8 +217,8 @@ pub fn parse_uint(s: []const u8) -> (u64, bool) {
 // An optional sign, then decimal digits; false outside i64.
 pub fn parse_int(s: []const u8) -> (i64, bool) {
     if (len(s) == 0) { return (0, false); }
-    let negative = s[0] == MINUS;
-    let digits = select(s[0] == MINUS || s[0] == PLUS, s[1..], s);
+    let negative = s[0] == '-';
+    let digits = select(s[0] == '-' || s[0] == '+', s[1..], s);
     let (mag, ok) = parse_uint(digits);
     if (!ok) { return (0, false); }
     if (negative) {
@@ -246,17 +233,17 @@ pub fn parse_int(s: []const u8) -> (i64, bool) {
 // before the exponent; correctly rounded. Not "inf", "nan" or hex.
 pub fn parse_float(s: []const u8) -> (f64, bool) {
     var i: u64 = 0;
-    if (i < len(s) && (s[i] == MINUS || s[i] == PLUS)) { i += 1; }
+    if (i < len(s) && (s[i] == '-' || s[i] == '+')) { i += 1; }
     var digits: u64 = 0;
     while (i < len(s) && is_digit(s[i])) { i += 1; digits += 1; }
-    if (i < len(s) && s[i] == DOT) {
+    if (i < len(s) && s[i] == '.') {
         i += 1;
         while (i < len(s) && is_digit(s[i])) { i += 1; digits += 1; }
     }
     if (digits == 0) { return (0.0, false); }
-    if (i < len(s) && (s[i] == LOWER_E || s[i] == UPPER_E)) {
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
         i += 1;
-        if (i < len(s) && (s[i] == MINUS || s[i] == PLUS)) { i += 1; }
+        if (i < len(s) && (s[i] == '-' || s[i] == '+')) { i += 1; }
         var exp_digits: u64 = 0;
         while (i < len(s) && is_digit(s[i])) { i += 1; exp_digits += 1; }
         if (exp_digits == 0) { return (0.0, false); }

@@ -36,8 +36,8 @@ executable rendered correctly the first time. What got in the way:
    loaded from a module variable on every use, and so failed in GPU kernels
    (L0601). Fixed in the compiler: a float constant is now an immediate, like
    an integer one.
-2. **No character literals.** `const HASH: u8 = "#"[0];` works (it is
-   evaluated at compile time), but a literal like `'#'` would read better.
+2. **No character literals.** The first version wrote `const HASH: u8 =
+   "#"[0];`. Lane now has them: `'#'` is an integer constant, ASCII only.
 3. **No string building or number formatting**, and
 4. **no number parsing:** the first version hand-wrote `put`/`put_uint` for
    the PPM header, a float parser for scene files, and 15 `io.print` calls
