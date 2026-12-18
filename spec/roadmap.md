@@ -126,8 +126,10 @@ Milestones are ordered so that each one produces something that runs.
       operands folded from memory: Mandelbrot 1.39x -> 1.27x of AVX2 C
 - [x] x86: linear indices divided by a uniform u32 with one multiply (Lemire), `f32x4` elements by transposes,
       slow paths moved after the function: Mandelbrot 1.24x of AVX2 C, the ray tracer 0.9x, blur 13.2 -> 8.9 ms
-- x86, next: blur's per-load checks (one bounds/wrap/mask check for loads sharing an index), interval splitting,
-  saxpy and gather toward parity (memory-bound)
+- [x] x86: one compare per contiguous load (bounds, wrap and mask folded into lane 0 + 7 < min(length, range),
+      fused with the bounds check before it), `i / w` and `i % w` from one instruction: blur 8.9 -> 7.6 ms
+- x86, next: one check for loads at constant offsets (blur's i - 1, i, i + 1), interval splitting (blur's running
+  sum spills), saxpy and gather toward parity (memory-bound)
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

@@ -1,0 +1,35 @@
+// Contiguous loads under a mask: when every lane's address is in bounds the
+// load is unmasked, so inactive lanes see real data; nothing may observe it
+// (any(), reductions, stores; lane test --native compares bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel picky(out: []u32, sums: []f32, src: []const f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        var hit: u32 = 0;
+        var s: f32 = 0.0;
+        if (i % 3 == 0) {
+            let v = src[i];
+            if (any(v > 50.0)) { hit = 1; }
+            if (all(v < 1000.0)) { hit += 2; }
+            s = reduce_add(v);
+        }
+        out[i] = hit;
+        sums[i] = s;
+    }
+}
+
+test "masked contiguous loads" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 100;
+    let src = mem.alloc(&arena, f32, 100);
+    for (i in 0..n) { src[i] = 5000.0; if (i % 3 == 0) { src[i] = 1.0; } }
+    let out = mem.alloc(&arena, u32, 100);
+    let sums = mem.alloc(&arena, f32, 100);
+    cpu.dispatch(&pool, picky, n, out, sums, src);
+    expect(out[0] == 2 && out[1] == 0);
+}

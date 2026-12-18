@@ -98,6 +98,12 @@ static u32 x_cold_begin(X86 *x, u32 done) {
     return x->n;
 }
 
+// The last instruction is a jump to `label` (code after it is only jumped to).
+static bool x_ends_with_jmp(X86 *x, u32 label) {
+    return x->fixup_count && x->n >= 5 && x->fixups[x->fixup_count - 1].at + 4 == x->n &&
+           x->fixups[x->fixup_count - 1].label == label && x->code[x->n - 5] == 0xE9;
+}
+
 static void x_jmp(X86 *x, u32 label);
 static void x_cold_end(X86 *x, u32 start, u32 done) {
     x_jmp(x, done);

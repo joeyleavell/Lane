@@ -654,12 +654,11 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                     u32 ids = n2_vreg(N, RC_Y);
                     n2_emit(N, M_LANEIDS)->d = ids;
                     N->cur = saved;
-                    u32 r = n2_vreg(N, RC_Y);
-                    MInst *i = n2_emit(N, M_LDIV);
-                    i->d = r; i->u[0] = l0; i->u[1] = dv; i->u[2] = m1; i->u[3] = ids; i->nu = 4;
-                    i->sub = in->op == IR_REM;
+                    u32 q = n2_vreg(N, RC_Y), r = n2_vreg(N, RC_Y);
+                    MInst *i = n2_emit(N, M_LDIV);   // both: i / w and i % w share it (value numbering)
+                    i->d = q; i->d2 = r; i->u[0] = l0; i->u[1] = dv; i->u[2] = m1; i->u[3] = ids; i->nu = 4;
                     i->t[0] = n2_vreg(N, RC_Y); i->t[1] = n2_vreg(N, RC_Y); i->nt = 2;
-                    d[k++] = r;
+                    d[k++] = in->op == IR_REM ? r : q;
                     continue;
                 }
                 u32 fa[2], fb[2], bz;
@@ -2387,8 +2386,17 @@ static void n2_note_lane0(N2 *N, IrValue v, IrInst *in) {
         if (!a || !b || vy2(N, in->a) == vy2(N, in->b)) return;   // exactly one varying: lanes stay consecutive
         if (in->op == IR_SUB && vy2(N, in->b)) return;   // u - i: lanes go down
         u32 t = n2_vreg(N, RC_GP);
-        MInst *i = n2_emit(N, M_ALU);
-        i->d = t; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = in->op == IR_ADD ? A_ADD : A_SUB;
+        IrInst *ci = &f->insts[in->b];
+        i64 cv = 0;
+        bool imm = ci->op == IR_CONST && !vy2(N, in->b) && lf2(N, in->b, 0)->bits <= 32;
+        if (imm) { cv = (i64)(u32)n2_const_bits(N, in->b); if (lf2(N, in->b, 0)->sg) cv = (i32)(u32)cv; }
+        if (imm && cv >= INT32_MIN && cv <= INT32_MAX) {   // i + 1, i - 1: an immediate
+            MInst *i = n2_emit(N, M_ALUI);
+            i->d = t; i->u[0] = a; i->nu = 1; i->sub = in->op == IR_ADD ? A_ADD : A_SUB; i->imm = cv;
+        } else {
+            MInst *i = n2_emit(N, M_ALU);
+            i->d = t; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = in->op == IR_ADD ? A_ADD : A_SUB;
+        }
         r = n2_gp_norm(N, t, l);
         break;
     }
@@ -2850,6 +2858,19 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (in->flags == ACC_CONTIGUOUS && N->folded[in->a]) {
             if (ls->n != 1 || ls->l[0].size != 4 || ls->l[0].mem_size != 4) return n2_no(N, "a contiguous access of this type");
             u32 val = load ? 0 : n2_y(N, in->b, 0);   // first: selecting it may emit (a broadcast)
+            // A load from a slice by a linear index: lane 0 + 7 below min(length, the index's range)
+            // is every lane in bounds and none wrapped, so one compare and an unmasked load.
+            u32 lenc = 0;
+            NLeaf *xl = lf2(N, ea->b, 0);
+            IrInst *sp = &f->insts[ea->a];   // slice_ptr of the slice
+            if (load && N->lane0[ea->b] && xl->size == 4 && sp->op == IR_SLICE_PTR && !vy2(N, sp->a) &&
+                type_get(N->G->t, vt2(N, sp->a))->kind == TY_SLICE) {
+                u32 *ps = n2_parts(N, sp->a);
+                u32 lim = n2_gp_imm(N, (i64)(1ull << (xl->bits - (xl->sg ? 1 : 0))));
+                lenc = n2_vreg(N, RC_GP);
+                MInst *mn = n2_emit(N, M_MINMAXI);   // unsigned min
+                mn->d = lenc; mn->u[0] = ps[1]; mn->u[1] = lim; mn->nu = 2;
+            }
             MInst *i = n2_emit(N, load ? M_CLOAD : M_CSTORE);
             i->u[0] = n2_parts(N, ea->a)[0];
             NLeaf *il = lf2(N, ea->b, 0);
@@ -2863,6 +2884,7 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (mask) i->u[i->nu++] = mask;
             if (load) { i->d = n2_vreg(N, RC_Y); i->t[0] = n2_vreg(N, RC_Y); i->nt = 1; }
             else { i->u[i->nu++] = val; }
+            if (lenc) { i->u[i->nu++] = lenc; i->pp = 1; i->imm = n2_parts(N, sp->a)[1]; }   // imm: the length
             if (load) { u32 *d = n2_parts_new(N, v, 1); d[0] = i->d; }
             return true;
         }
@@ -3668,6 +3690,7 @@ static bool n2_pure(MInst *i) {
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
     case M_GLOBAL: case M_BITS: case M_CVTT2SI: case M_SHIFTV: case M_U64F: case M_BITCNT: case M_F2I64: case M_DIVS:
+    case M_LDIV:
         return true;
     default:
         return false;
@@ -3680,7 +3703,7 @@ static bool n2_pure(MInst *i) {
 // between), and so is anything defining or reading a register defined more
 // than once (phis) once it is redefined.
 static bool n2_lvn_ok(MInst *i) {
-    if (!n2_pure(i) || i->op == M_NOP || !i->d || i->d2) return false;
+    if (!n2_pure(i) || i->op == M_NOP || !i->d || (i->d2 && i->op != M_LDIV)) return false;
     switch (i->op) {
     case M_LOAD: case M_VLOAD: case M_SLOAD: case M_CLOAD: case M_GATHER: case M_VADDRS: return false;
     default: return true;
@@ -3722,12 +3745,13 @@ static void n2_lvn_block(N2Lvn *L, u32 b) {
         if (mi->op == M_NOP) continue;
         for (u32 k = 0; k < mi->nu; k++) mi->u[k] = L->ren[mi->u[k]];   // operands by their kept names
         if (mi->has_m) { mi->m.base = L->ren[mi->m.base]; mi->m.index = L->ren[mi->m.index]; }
-        bool ok = n2_lvn_ok(mi) && L->ndef[mi->d] == 1;
+        bool ok = n2_lvn_ok(mi) && L->ndef[mi->d] == 1 && (!mi->d2 || L->ndef[mi->d2] == 1);
         if (ok) {
             bool dup = false;
             for (u32 j = L->nent; j-- > 0;) {
                 if (L->dead[j] || !n2_same(L->ent[j], mi)) continue;
                 L->ren[mi->d] = L->ent[j]->d;
+                if (mi->d2) L->ren[mi->d2] = L->ent[j]->d2;
                 mi->op = M_NOP;
                 mi->nu = 0; mi->nt = 0; mi->has_m = 0; mi->d = mi->d2 = 0;
                 dup = true;
@@ -4533,6 +4557,8 @@ typedef struct N2Emit {
     u16  op;                    // the instruction being emitted
     u32  fold;                  // M_VOP: its spilled source read from its slot (no reload)
     u32  held[16], held_y[16];  // after the previous instruction: the spilled result a GPR / ymm holds
+    MInst *fused;               // a contiguous load whose fast path its bounds check emitted ...
+    u32  fused_done;            // ... and the label after it
 } N2Emit;
 
 static const int n2_gp_tmp[] = { R10, R11, RDX, RAX };
@@ -4913,7 +4939,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         // and Kurz: exact for 32-bit operands with M = (2^64 - 1) / d + 1), the lanes
         // past a multiple of d corrected. When d < 8 (more than one multiple) or is
         // 2^31 or more, or the lanes wrap, each lane by div.
-        int l0 = P(i->u[0]), dv = P(i->u[1]), m = P(i->u[2]), ids = P(i->u[3]), out = P(i->d);
+        int l0 = P(i->u[0]), dv = P(i->u[1]), m = P(i->u[2]), ids = P(i->u[3]), oq = P(i->d), orr = P(i->d2);
         int t0 = P(i->t[0]), t1 = P(i->t[1]);
         u32 slow = x_label(x), done = x_label(x);
         x_mov_rr(x, RCX, dv);
@@ -4935,17 +4961,13 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_vmovd_xr(x, t1, RCX);
         x_vpbroadcastd_rr(x, t1, t1);
         x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, t1, t1, ids);   // remainders before correcting (below 2^31)
-        if (i->sub) {
-            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, out, t0, t1);    // d > r
-            x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, out, out, t0);   // d where r >= d
-            x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, out, t1, out);
-        } else {
-            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, t1, t0, t1);     // d > r: -1
-            x_alu_imm(x, ALU_ADD, RDX, 1);
-            x_vmovd_xr(x, out, RDX);
-            x_vpbroadcastd_rr(x, out, out);
-            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, out, out, t1);   // q + 1, less one where r < d
-        }
+        x_vop_rrr(x, VEX_0F, VEX_66, 0x66, oq, t0, t1);     // d > r: -1
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, orr, oq, t0);    // d where r >= d
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, orr, t1, orr);
+        x_alu_imm(x, ALU_ADD, RDX, 1);
+        x_vmovd_xr(x, t0, RDX);
+        x_vpbroadcastd_rr(x, t0, t0);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, oq, t0, oq);     // q + 1, less one where r < d
         x_jmp(x, done);
         u32 cs = x_cold_begin(x, done);
         x_place(x, slow);
@@ -4961,14 +4983,17 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_jcc(x, CC_E, zero);
             x_alu_rr(x, ALU_XOR, RDX, RDX);
             x_f7(x, 6, RCX);   // div
-            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), i->sub ? RDX : RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), RDX);
             x_jmp(x, next);
             x_place(x, zero);   // a / 0 is 0, a % 0 is a
-            if (!i->sub) x_alu_rr(x, ALU_XOR, RAX, RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), RAX);
+            x_alu_rr(x, ALU_XOR, RAX, RAX);
             x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
             x_place(x, next);
         }
-        x_vmovdqu_load(x, out, xm(RSP, F_SCRATCH));
+        x_vmovdqu_load(x, oq, xm(RSP, F_SCRATCH));
+        x_vmovdqu_load(x, orr, xm(RSP, F_SCRATCH + 64));
         x_cold_end(x, cs, done);
         x_place(x, done);
         break;
@@ -5163,6 +5188,21 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         int val_hi = load || es == 4 ? -1 : P(i->u[at + 1]);
         int d = load ? P(i->d) : -1, d_hi = load && es == 8 ? P(i->d2) : -1;
         u32 slow = x_label(x), done = x_label(x), masked = x_label(x);
+        u32 cs = UINT32_MAX;
+        if (E->fused == i) {   // its bounds check made the fast path: the rest after the function
+            done = E->fused_done;
+            E->fused = NULL;
+            if (x_ends_with_jmp(x, done)) cs = x_cold_begin(x, done);   // else reloads here: kept in line
+        } else if (i->pp == 1) {   // every lane in bounds and none wrapped: one compare, an unmasked load
+            u32 general = x_label(x);
+            x_lea(x, RAX, xm(idx, NL - 1));
+            x_alu_rr(x, ALU_CMP, RAX, P(i->u[i->nu - 1]));
+            x_jcc(x, CC_AE, general);
+            x_vmovdqu_load(x, d, xmis(base, idx, (u8)es, 0));
+            x_jmp(x, done);
+            cs = x_cold_begin(x, done);   // the rest after the function
+            x_place(x, general);
+        }
         if (i->l0) x_mov_rr(x, RAX, idx);   // lane 0's index, normalized
         else {
             x_vmovd_rx(x, RAX, idx);
@@ -5186,7 +5226,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         if (load) { x_vmovdqu_load(x, d, m); if (es == 8) x_vmovdqu_load(x, d_hi, m_hi); }
         else { x_vmovdqu_store(x, m, val); if (es == 8) x_vmovdqu_store(x, m_hi, val_hi); }
         x_jmp(x, done);
-        u32 cs = x_cold_begin(x, done);   // partial gangs and the wrapping case, after the function
+        if (cs == UINT32_MAX) cs = x_cold_begin(x, done);   // partial gangs and the wrapping case, after the function
         x_place(x, masked);
         if (mask >= 0) {
             if (es == 4) {
@@ -5341,10 +5381,27 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         int idx = P(i->u[0]);
         int mask = i->aux2 ? P(i->u[i->w == 2 ? 3 : 2]) : -1;
+        MBlock *cb = &N->b[i->tgt[1]];
+        u32 c0 = 0;
+        while (c0 < cb->n && cb->ins[c0].op == M_NOP) c0++;   // (what value numbering dropped)
+        MInst *cl = i->w == 3 && i->imm8 != 64 && i->tgt[1] == next_block && c0 < cb->n ? &cb->ins[c0] : NULL;
+        if (cl && cl->op == M_CLOAD && cl->pp == 1 && cl->u[1] == i->u[0] && (u32)cl->imm == i->u[1] &&
+            N->phys[cl->u[0]] >= 0 && N->phys[cl->u[1]] >= 0 && N->phys[cl->u[cl->nu - 1]] >= 0 && N->phys[cl->d] >= 0) {
+            // The load right after: lane 0 + NL - 1 below min(length, the index's range) passes
+            // both, and the load is unmasked. The exact check returns to the load's general path.
+            int lenc = n2_r(E, cl->u[cl->nu - 1]);
+            x_lea(x, RAX, xm(idx, NL - 1));
+            x_alu_rr(x, ALU_CMP, RAX, lenc);
+            x_jcc(x, CC_AE, cold);
+            E->fused = cl;
+            E->fused_done = x_label(x);
+            x_vmovdqu_load(x, n2_r(E, cl->d), xmis(n2_r(E, cl->u[0]), idx, cl->imm8 == 8 ? 8 : 4, 0));
+            x_jmp(x, E->fused_done);
+            break;
+        }
         if (i->w == 3) {   // linear, lane 0's index: lane 0 + NL - 1 below the length, else the exact check
-            x_mov_rr(x, RAX, idx);
-            x_alu_imm(x, ALU_ADD, RAX, NL - 1);
-            if (i->imm8 == 64) x_jcc(x, CC_B, cold);
+            if (i->imm8 == 64) { x_mov_rr(x, RAX, idx); x_alu_imm(x, ALU_ADD, RAX, NL - 1); x_jcc(x, CC_B, cold); }
+            else x_lea(x, RAX, xm(idx, NL - 1));
             x_alu_rr(x, ALU_CMP, RAX, len);
             if (i->tgt[1] == next_block) { x_jcc(x, CC_AE, cold); break; }
             x_jcc(x, CC_B, cont);

@@ -108,6 +108,13 @@ are written before every operand is read.
 - **`f32x4` elements.** Contiguous 16-byte elements of four 4-byte leaves move
   as four 32-byte loads or stores and a transpose (`vperm2f128`,
   `vunpcklps`/`vunpckhps`, `vshufps`) when every lane is on.
+- **One check for a contiguous load.** A load from a slice by a linear index
+  takes its fast path when lane 0 + 7 is below min(length, the index type's
+  range): every lane in bounds and none wrapped, so the load is unmasked
+  (inactive lanes read real data nobody observes). Right after its bounds
+  check the two are one compare, and the exact check returns to the load's
+  general path (mask, wrap, partial gangs), out of line. `i / w` and `i % w`
+  come from one instruction.
 - **Slow paths out of line.** The lane-by-lane, partial-gang and wrapping
   paths of contiguous accesses, divisions and transposes are moved after the
   function's code (`x_cold_begin`/`x_cold_end`, `x_relayout`); the fast path
@@ -172,12 +179,13 @@ are written before every operand is read.
    numbering over the dominator tree, gang-loop hoisting, inlining, lane 0
    indices, folded spill loads, one gather, jump threading, reassociation,
    loop rotation, division of linear indices by a multiply, `f32x4` elements
-   by transposes, slow paths out of line (Mandelbrot 1.52x -> 1.24x of AVX2
-   C, the ray tracer 1.33x -> 0.9x: faster than C; blur 13.2 -> 8.9 ms).
+   by transposes, slow paths out of line, one check per contiguous load
+   (Mandelbrot 1.52x -> 1.24x of AVX2 C, the ray tracer 1.33x -> 0.83-0.9x:
+   faster than C; blur 13.2 -> 7.6 ms).
    What is left in Mandelbrot: `n < 256` is a vector compare where C has a
-   scalar counter. Blur (6-8.6x of a C that runs at memory speed; the
+   scalar counter. Blur (5.2x of a C that runs at memory speed; the
    memory-bound kernels swing 20-30% between runs on this machine, the
-   compute-bound ones about 1%) pays for
-   bounds and wrap checks on each of its nine loads, a mask check each, and
-   the running sum spilled; next: one check for loads sharing an index and
-   mask, interval splitting.
+   compute-bound ones about 1%) still checks each of its nine loads (one
+   compare each; the indices differ by constants, so one check could cover
+   three) and spills its running sum; next: interval splitting, checks
+   covering loads at constant offsets.
