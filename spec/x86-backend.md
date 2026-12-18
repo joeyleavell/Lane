@@ -175,7 +175,9 @@ are written before every operand is read.
    by transposes, slow paths out of line (Mandelbrot 1.52x -> 1.24x of AVX2
    C, the ray tracer 1.33x -> 0.9x: faster than C; blur 13.2 -> 8.9 ms).
    What is left in Mandelbrot: `n < 256` is a vector compare where C has a
-   scalar counter. Blur (7.5x of a C that runs at memory speed) pays for
+   scalar counter. Blur (6-8.6x of a C that runs at memory speed; the
+   memory-bound kernels swing 20-30% between runs on this machine, the
+   compute-bound ones about 1%) pays for
    bounds and wrap checks on each of its nine loads, a mask check each, and
    the running sum spilled; next: one check for loads sharing an index and
    mask, interval splitting.
