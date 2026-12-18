@@ -4568,6 +4568,63 @@ static void n2_thread(N2 *N) {
     n2_doms(N, &rpo);
 }
 
+// Whether a vector instruction may read its second source from memory of the
+// size a load of that kind reads (scalar: 4 or 8 bytes; vector: 32).
+static bool n2_foldable(MInst *op, bool scalar) {
+    if (op->op != M_VOP || op->aux || op->nu != 2) return false;
+    if (scalar) {
+        if (op->map != VEX_0F || (op->pp != VEX_F3 && op->pp != VEX_F2)) return false;
+        switch (op->opc) { case 0x58: case 0x59: case 0x5C: case 0x5E: case 0x5D: case 0x5F: case 0xC2: return true; default: return false; }
+    }
+    if (!op->w) return false;
+    if (op->map == VEX_0F38) return op->pp == VEX_66 && (op->opc == 0x40 || op->opc == 0x39 || op->opc == 0x3D || op->opc == 0x3B || op->opc == 0x3F);
+    if (op->map != VEX_0F) return false;
+    if (op->pp == VEX_NP) {
+        switch (op->opc) { case 0x58: case 0x59: case 0x5C: case 0x5E: case 0x5D: case 0x5F: case 0x54: case 0x55: case 0x56: case 0x57: case 0xC2: return true; default: return false; }
+    }
+    if (op->pp == VEX_66) {
+        switch (op->opc) {
+        case 0x58: case 0x59: case 0x5C: case 0x5E: case 0x5D: case 0x5F: case 0x54: case 0x55: case 0x56: case 0x57: case 0xC2:
+        case 0xFE: case 0xFA: case 0xD4: case 0xFB: case 0xDB: case 0xDF: case 0xEB: case 0xEF: case 0x76: case 0x66: return true;
+        default: return false;
+        }
+    }
+    return false;
+}
+
+// A load whose value only the next vector instruction reads, as its second
+// source: that instruction reads memory (vaddss xmm, xmm, [m]), with no
+// load instruction or register for it. Only with no store or call between.
+static void n2_fold_loads(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1), *ndef = arena_array(A, u32, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(&N->b[b].ins[i], us), nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+        for (u32 k = 0; k < nd; k++) ndef[ds[k]]++;
+    }
+    for (u32 b = 0; b < N->nb; b++) {
+        MBlock *B = &N->b[b];
+        for (u32 i = 0; i < B->n; i++) {
+            MInst *l = &B->ins[i];
+            if ((l->op != M_VLOAD && l->op != M_SLOAD) || !l->has_m || ndef[l->d] != 1 || nuse[l->d] != 1) continue;
+            u32 j = i + 1;
+            while (j < B->n && B->ins[j].op == M_NOP) j++;
+            if (j == B->n) continue;
+            MInst *op = &B->ins[j];
+            if (!n2_foldable(op, l->op == M_SLOAD) || op->u[1] != l->d || op->u[0] == l->d || op->has_m) continue;
+            if (l->op == M_SLOAD && (op->pp == VEX_F2) != (l->w != 0)) continue;   // ss: 4 bytes, sd: 8
+            op->has_m = 1;
+            op->m = l->m;
+            op->nu = 1;
+            memset(l, 0, sizeof *l);
+            l->op = M_NOP;
+        }
+    }
+}
+
 // Kernels: what the gang loop computes, in a block every gang runs (one that
 // dominates the latch), from values made before it (pure, not a load) is made
 // once, in the entry block, again and again until nothing more moves. Not
@@ -5847,6 +5904,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     case M_SYM: ng_addr(G, P(i->d), ng_sym(G, NSYM_DATA, G->m->data), i->imm); break;
     case M_VOP: {
         int d = P(i->d);
+        if (i->has_m) {   // the second source from memory (a load folded in)
+            XMem m = n2_mem(E, i->m);
+            int a = P(i->u[0]);
+            if (i->w) x_vop_wm(x, i->map, i->pp, true, i->opc, d, a, m);
+            else x_vop_rrm(x, i->map, i->pp, i->opc, d, a, m);
+            if (i->has_imm8) x_byte(x, i->imm8);
+            break;
+        }
         if (E->fold) {   // the source from its slot
             XMem m = n2_slot(E, E->fold);
             int a = i->aux ? 0 : P(i->u[0]);
@@ -7172,6 +7237,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_dce(N);
     n2_fold_lea(N);
     n2_rotate(N);
+    n2_fold_loads(N);
     n2_mark_remat(N);
     n2_intervals(N);
     n2_allocate(N);
