@@ -45,6 +45,16 @@ build.bat            debug build -> bin\lane.exe
 build.bat release    optimized build
 ```
 
+## Formatting
+
+`lane fmt <files|dirs>` rewrites `.lane` files in the canonical layout (`compiler/fmt.c` describes it;
+`--check` only lists the files it would change). The pre-commit hook in `.githooks` formats the staged
+`.lane` files and stages the result; turn it on in a clone with:
+
+```
+git config core.hooksPath .githooks
+```
+
 ## Documents
 
 - [Language spec (draft)](spec/spec.md)

@@ -1,0 +1,72 @@
+// lane fmt: tests\fmt\layout.in formatted must equal this file, and this file formatted must
+// not change (test.bat checks both). The .in input is not a .lane file, so hooks leave it alone.
+import std.mem;
+import std.math as m;
+
+
+
+pub const LIMIT:u32=1024;   // spacing is normalized
+const TABLE: [16]u32 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const WIDE_TABLE: [32]u32 = [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017];
+
+enum Mode : u8 { cpu, gpu, check }
+enum Error : u8 {
+    ok,
+    not_found,  // no such file
+    access_denied,
+    too_large,            // more than the arena holds
+}
+
+packed struct Flags : u8 { a: u1, b: u1, rest: u6 }
+struct Particle { pos: f32x3, vel: f32x3, life: f32 = 1.0 }
+
+pub kernel apply_updates(header: *const Header, updates: []const Update, objects: []Object) grid(1) group(64) {
+    let i = global_id.x;
+    if (i >= header.update_count) { return; }   // one-liners stay
+    let u = updates[i];
+    scatter(objects, u.index, u.object);
+}
+
+spmd fn shade(n: varying f32x3, l: uniform f32x3, base: varying f32x3, ambient: uniform f32) -> varying f32x3 {
+    let d = max(dot(n, l), 0.0);
+    if (d > 0.5 && ambient > 0.1 && base.x > 0.0 && base.y > 0.0 && base.z > 0.0 && n.x != 0.0) {
+        return base * d;
+    } else if (d > 0.25) { return base * 0.5; }
+    else {
+        return base*ambient+(-base)*0.0;
+    }
+}
+
+fn describe(e: Error) -> []const u8 {
+    switch (e) {
+        case Error.ok: { return "ok"; }
+        case Error.not_found, Error.access_denied: {
+            return "cannot open";
+        }
+        default: { return "other"; }
+    }
+}
+
+fn pointers(a: *mem.Arena, xs: []const u8, t: tex2d<f32x4>) -> (u32, bool) {
+    var buf: [64]u8 = undefined;
+    let p = &buf[0];
+    let (n, ok) = parse(xs[1..len(xs)], -1, !true, ~0);
+    let w = x.bits[at +: 8];
+    var q = Particle{ pos = f32x3(0.0, 0.0, 0.0), vel = f32x3(1.0, 2.0, 3.0), life = 2.0 };
+    var r = Particle{ life = 3.0, .. };
+    for (i in 0..n step 2) {
+        foreach (y in 0..h, x in 0..w) { buf[i] = 0; }
+    }
+    while (n > 1) {
+        // a comment on its own line
+
+
+        n = n / 2;
+        defer mem.release(a);
+    }
+    return (n, ok);
+}
+
+test "formatting" {
+    expect(describe(Error.ok) == "ok" && describe(Error.not_found) == "cannot open" && LIMIT == 1024);
+}

@@ -10,6 +10,9 @@ static void print_usage(void) {
         "  lane version                        print the version\n"
         "  lane lex <file>                     print the tokens of one file\n"
         "  lane parse <file>                   print the syntax tree of one file\n"
+        "  lane fmt [--check] <files|dirs>     format .lane files in place (--check: list the ones that would change)\n"
+        "  lane fmt --stdout <file>            print one file formatted\n"
+        "  lane fmt --stdin [path]             format the text on stdin (path: for messages) to stdout\n"
         "  lane check [--json] <files|dirs>    type-check modules (a directory of .lane files, or one file)\n"
         "  lane check --expect <files|dirs>    check each file alone; compare with '// expect: L0012' comments\n"
         "  lane check --parse-only ...         stop after parsing\n"
@@ -964,6 +967,90 @@ static int cmd_spirv(Arena *arena, int argc, char **argv) {
     return failed ? 1 : 0;
 }
 
+// lane fmt: rewrite files in the canonical layout (see fmt.c).
+// Exit codes: 0 done; 1 with --check, some file is not formatted; 2 a file could
+// not be read or written, or formatting would have changed it; 3 some file has
+// syntax errors and was left alone.
+static int cmd_fmt(Arena *arena, int argc, char **argv) {
+    bool check = false, to_stdout = false, from_stdin = false;
+    PathList files = {0};
+    for (int a = 0; a < argc; a++) {
+        if (strcmp(argv[a], "--check") == 0) { check = true; continue; }
+        if (strcmp(argv[a], "--stdout") == 0) { to_stdout = true; continue; }
+        if (strcmp(argv[a], "--stdin") == 0) { from_stdin = true; continue; }
+        if (from_stdin) path_list_add(arena, &files, argv[a]);
+        else collect_lane_files(arena, argv[a], &files);
+    }
+    _setmode(_fileno(stdout), _O_BINARY);   // the text's own line ends, not CRLF for every '\n'
+
+    if (from_stdin) {   // an editor's buffer: stdin to stdout
+        if (check || to_stdout || files.count > 1) { print_usage(); return 2; }
+        _setmode(_fileno(stdin), _O_BINARY);
+        u64 cap = MB(1), len = 0;
+        char *buf = malloc(cap + 1);
+        for (size_t n; buf && (n = fread(buf + len, 1, cap - len, stdin)) > 0;) {
+            len += n;
+            if (len == cap) { cap *= 2; buf = realloc(buf, cap + 1); }
+        }
+        if (!buf) { fprintf(stderr, "lane fmt: out of memory\n"); return 2; }
+        buf[len] = 0;   // the lexer reads one past the end
+        Diags diags = { .arena = arena };
+        FmtBuf out = {0};
+        FmtStatus st = fmt_source(arena, &diags, files.count ? files.items[0] : "<stdin>", (Str){ buf, (i64)len }, &out);
+        int rc = 0;
+        if (st == FMT_SYNTAX_ERRORS) { diags_print(&diags, false); rc = 3; }
+        else if (st == FMT_INTERNAL) { fprintf(stderr, "lane fmt: internal error: the formatted text would not hold the same tokens and comments\n"); rc = 2; }
+        else fwrite(out.p, 1, out.len, stdout);
+        free(out.p);
+        free(buf);
+        return rc;
+    }
+    if (files.count == 0 || (to_stdout && (files.count != 1 || check))) { print_usage(); return 2; }
+    qsort(files.items, files.count, sizeof(char *), compare_cstr);
+
+    bool failed = false, unformatted = false, syntax = false;
+    for (u32 i = 0; i < files.count; i++) {
+        const char *path = files.items[i];
+        u64 mark = arena->used;
+        Diags diags = { .arena = arena };
+        Str text;
+        if (!read_entire_file(arena, path, &text)) {
+            fprintf(stderr, "error: cannot read '%s'\n", path);
+            failed = true;
+            continue;
+        }
+        FmtBuf out = {0};
+        FmtStatus st = fmt_source(arena, &diags, path, text, &out);
+        if (st == FMT_SYNTAX_ERRORS) {
+            diags_print(&diags, false);
+            fprintf(stderr, "lane fmt: %s has syntax errors; not formatted\n", path);
+            syntax = true;
+        } else if (st == FMT_INTERNAL) {
+            fprintf(stderr, "lane fmt: %s: internal error: the formatted text would not hold the same tokens "
+                            "and comments; not formatted\n", path);
+            failed = true;
+        } else if (to_stdout) {
+            fwrite(out.p, 1, out.len, stdout);
+        } else if (out.len != (u32)text.len || memcmp(out.p, text.ptr, out.len) != 0) {
+            if (check) {
+                printf("%s\n", path);
+                unformatted = true;
+            } else {
+                FILE *fp = fopen(path, "wb");
+                if (!fp || fwrite(out.p, 1, out.len, fp) != out.len || fclose(fp) != 0) {
+                    fprintf(stderr, "error: cannot write '%s'\n", path);
+                    failed = true;
+                } else {
+                    printf("formatted %s\n", path);
+                }
+            }
+        }
+        free(out.p);
+        arena_reset(arena, mark);
+    }
+    return failed ? 2 : unformatted ? 1 : syntax ? 3 : 0;
+}
+
 // lane gpu: the GPU lane test --gpu would use.
 static int cmd_gpu(void) {
     char err[512];
@@ -990,6 +1077,8 @@ int main(int argc, char **argv) {
         rc = cmd_lex(&arena, argv[2]);
     } else if (strcmp(cmd, "parse") == 0 && argc == 3) {
         rc = cmd_parse(&arena, argv[2]);
+    } else if (strcmp(cmd, "fmt") == 0) {
+        rc = cmd_fmt(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "gpu") == 0) {
         rc = cmd_gpu();
     } else if (strcmp(cmd, "spirv") == 0) {

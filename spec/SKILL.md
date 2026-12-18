@@ -243,7 +243,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 ## Tools
 
 - `lane check <dir>`: type-check a module (a directory of `.lane` files) and its imports. Run it after every edit.
-- `lane fmt`: the canonical formatter. Never hand-format.
+- `lane fmt <files|dirs>`: the canonical formatter (4-space indent, lines of at most 100 columns, every block's `{` on its own line, but a block written on one line stays on one line while it fits). The repositories' pre-commit hook runs it on staged `.lane` files, so write code however is convenient and never hand-format or re-align. `--check` lists unformatted files; `--stdin` formats stdin to stdout. A file with syntax errors is left alone.
 - `lane explain <dir> [fn]`: shows each source line's uniformity (`U`/`V`), IR op count, masking (`m`), memory patterns (contiguous, gather, scatter), and control-flow cost (predicated `if`, `any()` branch, loops that cost the slowest lane). Use it when asked about performance, and before claiming code is vectorized well. `--json` is the same data for tools.
 - `lane test <dir>`: runs `test` blocks in the interpreter at lane counts 4, 8, 16 and 64. A test that passes at one lane count and fails at another has code that depends on `lane_count`.
 - `lane eval <dir> <NAME>`: prints a constant's value. Use it to check a computed table or the project manifest.

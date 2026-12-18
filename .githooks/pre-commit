@@ -1,0 +1,47 @@
+#!/bin/sh
+# Runs lane fmt on the staged .lane files and stages the result, so every commit
+# holds formatted Lane code whoever (or whatever) wrote it.
+#
+# Turn it on in a clone with:   git config core.hooksPath .githooks
+#
+# A file with unstaged edits too is refused: formatting it would sweep those
+# edits into the commit. A file with syntax errors is left as it is (lane fmt
+# never formats one) and the commit goes ahead.
+#
+# lane.exe: $LANE, else this repository's bin\lane.exe, else lane on PATH, else
+# ..\Lane\bin\lane.exe next to this repository.
+
+root=$(git rev-parse --show-toplevel) || exit 1
+files=$(git diff --cached --name-only --diff-filter=ACMR -z -- '*.lane' | tr '\0' '\n')
+[ -z "$files" ] && exit 0
+
+lane=${LANE:-}
+[ -z "$lane" ] && [ -x "$root/bin/lane.exe" ] && lane="$root/bin/lane.exe"
+[ -z "$lane" ] && lane=$(command -v lane.exe 2>/dev/null || command -v lane 2>/dev/null)
+[ -z "$lane" ] && [ -x "$root/../Lane/bin/lane.exe" ] && lane="$root/../Lane/bin/lane.exe"
+if [ -z "$lane" ]; then
+    echo "pre-commit: lane.exe not found (set LANE, put it on PATH, or build ../Lane); .lane files not formatted" >&2
+    exit 1
+fi
+
+cd "$root" || exit 1
+status=0
+echo "$files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if ! git diff --quiet -- "$f"; then
+        echo "pre-commit: $f has unstaged changes as well; stage or stash them so lane fmt can format the whole file" >&2
+        exit 1
+    fi
+done || exit 1
+
+echo "$files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    "$lane" fmt "$f" >/dev/null
+    rc=$?
+    case $rc in
+        0) git add -- "$f" || exit 1 ;;
+        3) echo "pre-commit: $f has syntax errors; committed as it is" >&2 ;;
+        *) echo "pre-commit: lane fmt failed on $f (exit $rc)" >&2; exit 1 ;;
+    esac
+done || status=1
+exit $status

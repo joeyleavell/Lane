@@ -8,7 +8,8 @@ rem      interpreter at lane counts 4, 8, 16 and 64, and every dispatch must als
 rem      as native AVX2 code and match the interpreter bit for bit (lane test --native),
 rem      with and without register allocation
 rem   4. the particles project's manifest (project.lane) must evaluate and check
-rem   5. "// explain:" comments in tests\explain\ must match what lane explain finds
+rem   5. "// explain:" comments in tests\explain\ must match what lane explain finds, and
+rem      lane fmt must format tests\fmt\*.in as the .lane files of their names
 rem   6. every kernel in tests\spirv\ and the examples must compile to SPIR-V at lane counts
 rem      4, 32 and 64, and pass spirv-val (when the Vulkan SDK is on PATH)
 rem   7. executables: tests\exe\* and examples\stats build with lane build, and each
@@ -32,6 +33,7 @@ set "LANE_NO_REGALLOC=1"
 set "LANE_NO_REGALLOC="
 "%ROOT%bin\lane.exe" build "%ROOT%examples\particles" || exit /b 1
 "%ROOT%bin\lane.exe" explain --expect "%ROOT%tests\explain" || exit /b 1
+call :fmt_check || exit /b 1
 
 set "SPV=%ROOT%lane-out\test-spirv"
 where spirv-val >nul 2>nul
@@ -148,6 +150,18 @@ findstr /c:"error: stack overflow" "%P%\lane-out\exe.txt" >nul || (echo overflow
 findstr /r /c:"at overflow\.descend (.*main\.lane:13)" "%P%\lane-out\exe.txt" >nul || (echo overflow: no Lane frame with its line & exit /b 1)
 findstr /r /c:"at overflow\.main (.*main\.lane:18)" "%P%\lane-out\exe.txt" >nul || (echo overflow: main is not at the bottom of the backtrace & exit /b 1)
 echo exe: overflow reports a stack overflow with a Lane backtrace
+exit /b 0
+
+rem lane fmt: each tests\fmt\*.in formats to the .lane file of its name, and that file
+rem formats to itself.
+:fmt_check
+if not exist "%ROOT%lane-out" mkdir "%ROOT%lane-out"
+for %%F in ("%ROOT%tests\fmt\*.in") do (
+    "%ROOT%bin\lane.exe" fmt --stdout "%%F" > "%ROOT%lane-out\fmt.txt" || (echo lane fmt failed on %%~nxF & exit /b 1)
+    fc /b "%ROOT%lane-out\fmt.txt" "%%~dpnF.lane" >nul || (echo lane fmt: %%~nxF does not format as %%~nF.lane & exit /b 1)
+    "%ROOT%bin\lane.exe" fmt --check "%%~dpnF.lane" >nul || (echo lane fmt: formatting %%~nF.lane changes it & exit /b 1)
+)
+echo lane fmt: tests\fmt formats as expected, and the expected text is stable
 exit /b 0
 
 rem The features executable's PDB names fib and describes its parameter n.
