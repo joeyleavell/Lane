@@ -220,6 +220,14 @@ are written before every operand is read.
   in first), packed for a gang and scalar for a uniform; `fma()` and `dot`'s
   chain too (they were lane-by-lane C calls). The rule is the language's
   (spec 5.1), so the interpreter and SPIR-V compute the same bits.
+- **Vector mask and blend peepholes.** Identity blends (`blend(m, x, x)`) are
+  dropped; `a & ~x` is `vpandn`; `(m & c) | (~c & m)` is `m`; nested disjoint
+  `if`/`else` blends bypass the `then` blend in pure lane-wise `else` chains
+  and collapse to `blend(m, blend(c, x, y), base)`; single-bit `(x & 2^k) == 0`
+  blend masks become `vpslld` into the sign bit; `blend(m, s + 1, s)` is
+  `vpsubd(s, m)` for canonical 0/-1 masks; vector `vpmulld` by 0, 1, powers of
+  two, 3, 5 and 9 becomes shifts and adds. Collatz 9.06 -> 4.99 ms (ISPC 5.48),
+  ray tracer 28.1 -> 22.8 ms.
 
 ## Compile time
 

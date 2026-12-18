@@ -334,6 +334,7 @@ static u32 n2_y_bcast(N2 *N, u32 gp, bool q) {
 }
 
 static u32 n2_y_blend(N2 *N, u32 mask, u32 yes, u32 no) {
+    if (yes == no) return yes;
     u32 d = n2_vreg(N, RC_Y);
     MInst *i = n2_emit(N, M_VBLEND);
     i->d = d;
@@ -5723,6 +5724,486 @@ static void n2_hoist(N2 *N) {
 // operation less after the float compare that ends the loop's critical path.
 // Ready times are estimates within a block (float arithmetic and compares 3,
 // division 13, loads 5, the rest 1; values from other blocks at 0).
+// Vector mask and arithmetic peepholes (linear time):
+// - vblend(m, x, x) -> x
+// - vpand(a, vpxor(x, -1)) -> vpandn(x, a)
+// - vpor(m & c, ~c & m) -> m
+// - nested disjoint blends: blend(~c & m, f(v1), v1) where v1 = blend(c & m, x, base)
+//   bypasses v1 -> base in f's single-use pure lane-wise chain, then collapses to
+//   blend(m, blend(c, x, y), base)
+// - blend(m, s + 1, s) -> vpsubd(s, m) (and s - 1 -> vpaddd(s, m)) for canonical 0/-1 masks
+// - blend((x & (1 << k)) == 0, yes, no) -> blend(x << (31 - k), no, yes) (sign bit)
+// - vpmulld by 0, 1, powers of 2, 3, 5, 9 -> const / mov / shift / adds
+static bool n2_vp_is_vop(MInst *m, int map, int pp, u8 opc) {
+    return m && m->op == M_VOP && !m->has_m && !m->aux && !m->w && !m->has_imm8 &&
+           m->map == map && m->pp == pp && m->opc == opc && m->nu == 2;
+}
+
+static bool n2_vp_const32(MInst **def, u32 *ndef, u32 nv, u32 v, u32 *out) {
+    if (v >= nv || ndef[v] != 1 || def[v]->op != M_VCONST || def[v]->w) return false;
+    *out = (u32)def[v]->imm;
+    return true;
+}
+
+static bool n2_vp_is_not(MInst **def, u32 *ndef, u32 nv, u32 v, u32 *x) {
+    if (v >= nv || ndef[v] != 1) return false;
+    MInst *d = def[v];
+    if (!n2_vp_is_vop(d, VEX_0F, VEX_66, 0xEF)) return false;
+    u32 c;
+    if (n2_vp_const32(def, ndef, nv, d->u[1], &c) && c == 0xFFFFFFFFu && d->u[0] < nv && ndef[d->u[0]] == 1) { *x = d->u[0]; return true; }
+    if (n2_vp_const32(def, ndef, nv, d->u[0], &c) && c == 0xFFFFFFFFu && d->u[1] < nv && ndef[d->u[1]] == 1) { *x = d->u[1]; return true; }
+    return false;
+}
+
+static bool n2_vp_match_pair(MInst **def, u32 *ndef, u32 nv, u32 a, u32 b, u32 *m_out, u32 *c_out, bool *a_pos) {
+    if (a >= nv || b >= nv || ndef[a] != 1 || ndef[b] != 1) return false;
+    MInst *da = def[a], *db = def[b];
+    if (n2_vp_is_vop(da, VEX_0F, VEX_66, 0xDB) && n2_vp_is_vop(db, VEX_0F, VEX_66, 0xDF)) {
+        u32 c = db->u[0], m = db->u[1];
+        if ((da->u[0] == m && da->u[1] == c) || (da->u[0] == c && da->u[1] == m)) {
+            *m_out = m; *c_out = c; *a_pos = true; return true;
+        }
+    }
+    if (n2_vp_is_vop(db, VEX_0F, VEX_66, 0xDB) && n2_vp_is_vop(da, VEX_0F, VEX_66, 0xDF)) {
+        u32 c = da->u[0], m = da->u[1];
+        if ((db->u[0] == m && db->u[1] == c) || (db->u[0] == c && db->u[1] == m)) {
+            *m_out = m; *c_out = c; *a_pos = false; return true;
+        }
+    }
+    return false;
+}
+
+static bool n2_vp_lanewise(MInst *m) {
+    if (m->op == M_VSHIFTI || m->op == M_VMOV || m->op == M_VBLEND) return !m->has_m && !m->nt;
+    if (m->op == M_FMA) return !m->has_m && !m->aux && !m->w && !m->nt;
+    if (m->op != M_VOP || m->has_m || m->w || m->nt) return false;
+    if (m->map == VEX_0F && m->pp == VEX_NP) {
+        switch (m->opc) {
+        case 0x51: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0xC2: return true;
+        default: return false;
+        }
+    }
+    if (m->map == VEX_0F && m->pp == VEX_66) {
+        switch (m->opc) {
+        case 0x66: case 0x76: case 0xDB: case 0xDF: case 0xEB: case 0xEF: case 0xFA: case 0xFE: return true;
+        default: return false;
+        }
+    }
+    if (m->map == VEX_0F38 && m->pp == VEX_66) {
+        switch (m->opc) {
+        case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0x40: case 0x45: case 0x46: case 0x47: return true;
+        default: return false;
+        }
+    }
+    return false;
+}
+
+static u32 n2_vp_ren_find(u32 *ren, u32 v) {
+    while (ren[v] != v) { ren[v] = ren[ren[v]]; v = ren[v]; }
+    return v;
+}
+
+static void n2_dce(N2 *N);
+
+static void n2_vpeep(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg, nb = N->nb;
+    u32 *ndef = arena_array(A, u32, nv + 1);
+    u32 *nuse = arena_array(A, u32, nv + 1);
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    u32 *def_blk = arena_array(A, u32, nv + 1);
+    u32 *def_idx = arena_array(A, u32, nv + 1);
+    u32 *ren = arena_array(A, u32, nv + 1);
+    for (u32 v = 0; v <= nv; v++) ren[v] = v;
+
+    u32 total_insts = 0;
+    for (u32 b = 0; b < nb; b++) {
+        total_insts += N->b[b].n;
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *m = &N->b[b].ins[i];
+            if (m->op == M_NOP) continue;
+            u32 us[8], ds[8];
+            u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+            for (u32 k = 0; k < nu; k++) if (us[k] < nv) nuse[us[k]]++;
+            for (u32 k = 0; k < nd; k++) if (ds[k] < nv) { ndef[ds[k]]++; def[ds[k]] = m; def_blk[ds[k]] = b; def_idx[ds[k]] = i; }
+        }
+    }
+
+    // Sub-pass A: identity blends, vpandn, and rejoin mask (m & c) | (~c & m) -> m.
+    bool renamed = false;
+    for (u32 b = 0; b < nb; b++) {
+        MBlock *B = &N->b[b];
+        for (u32 i = 0; i < B->n; i++) {
+            MInst *m = &B->ins[i];
+            if (m->op == M_NOP) continue;
+            for (u32 k = 0; k < m->nu; k++) if (m->u[k] < nv) m->u[k] = n2_vp_ren_find(ren, m->u[k]);
+            if (m->has_m) {
+                if (m->m.base < nv) m->m.base = n2_vp_ren_find(ren, m->m.base);
+                if (m->m.index < nv) m->m.index = n2_vp_ren_find(ren, m->m.index);
+            }
+            if (m->op == M_VBLEND && m->u[1] == m->u[2]) {
+                u32 d = m->d, src = m->u[1], node = m->node;
+                if (d < nv && ndef[d] == 1 && src < nv && ndef[src] == 1) {
+                    ren[d] = n2_vp_ren_find(ren, src);
+                    memset(m, 0, sizeof *m); m->op = M_NOP;
+                    renamed = true;
+                } else {
+                    memset(m, 0, sizeof *m); m->op = M_VMOV; m->d = d; m->u[0] = src; m->nu = 1; m->node = node;
+                }
+                continue;
+            }
+            if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xDB)) {   // vpand(a, ~x) -> vpandn(x, a)
+                u32 x;
+                if (n2_vp_is_not(def, ndef, nv, m->u[1], &x)) {
+                    m->opc = 0xDF; m->u[1] = m->u[0]; m->u[0] = n2_vp_ren_find(ren, x);
+                } else if (n2_vp_is_not(def, ndef, nv, m->u[0], &x)) {
+                    m->opc = 0xDF; m->u[0] = n2_vp_ren_find(ren, x);
+                }
+                continue;
+            }
+            if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xEB)) {   // vpor(m & c, ~c & m) -> m
+                u32 bm, bc;
+                bool pos;
+                if (n2_vp_match_pair(def, ndef, nv, m->u[0], m->u[1], &bm, &bc, &pos) && bm < nv && ndef[bm] == 1) {
+                    u32 d = m->d, node = m->node;
+                    bm = n2_vp_ren_find(ren, bm);
+                    if (d < nv && ndef[d] == 1) {
+                        ren[d] = bm;
+                        memset(m, 0, sizeof *m); m->op = M_NOP;
+                        renamed = true;
+                    } else {
+                        memset(m, 0, sizeof *m); m->op = M_VMOV; m->d = d; m->u[0] = bm; m->nu = 1; m->node = node;
+                    }
+                }
+            }
+        }
+    }
+    if (renamed) {
+        for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *m = &N->b[b].ins[i];
+            if (m->op == M_NOP) continue;
+            for (u32 k = 0; k < m->nu; k++) if (m->u[k] < nv) m->u[k] = n2_vp_ren_find(ren, m->u[k]);
+            if (m->has_m) {
+                if (m->m.base < nv) m->m.base = n2_vp_ren_find(ren, m->m.base);
+                if (m->m.index < nv) m->m.index = n2_vp_ren_find(ren, m->m.index);
+            }
+        }
+    }
+    n2_dce(N);   // drop dead vpxor(x, -1) / masks before counting uses for blend folding
+
+    // Recompute exact def/use counts after Sub-pass A, and compute canonical 0/-1 mask proof (O(N) BFS).
+    memset(ndef, 0, sizeof(u32) * (nv + 1));
+    memset(nuse, 0, sizeof(u32) * (nv + 1));
+    memset(def, 0, sizeof(MInst *) * (nv + 1));
+    u8 *is_mask = arena_array(A, u8, nv + 1);
+    u32 *ecnt = arena_array(A, u32, nv + 1);
+    for (u32 v = 0; v < nv; v++) if (N->vclass[v] == RC_Y) is_mask[v] = 1;
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_NOP) continue;
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+        for (u32 k = 0; k < nu; k++) if (us[k] < nv) nuse[us[k]]++;
+        for (u32 k = 0; k < nd; k++) if (ds[k] < nv) { ndef[ds[k]]++; def[ds[k]] = m; def_blk[ds[k]] = b; def_idx[ds[k]] = i; }
+        if (!m->d || m->d >= nv || N->vclass[m->d] != RC_Y) continue;
+        if (m->d == N->entry_mask) continue;
+        bool ok = false;
+        if (m->op == M_VCONST && !m->w && ((u32)m->imm == 0u || (u32)m->imm == 0xFFFFFFFFu)) ok = true;
+        else if (m->op == M_VCMPWIDE) ok = true;
+        else if (m->op == M_VOP && !m->has_m && !m->aux && !m->w && m->map == VEX_0F) {
+            if ((m->pp == VEX_66 && (m->opc == 0x76 || m->opc == 0x66)) || (m->pp == VEX_NP && m->opc == 0xC2)) ok = true;
+            else if ((m->pp == VEX_66 && (m->opc == 0xDB || m->opc == 0xDF || m->opc == 0xEB || m->opc == 0xEF)) ||
+                     (m->pp == VEX_NP && (m->opc == 0x54 || m->opc == 0x55 || m->opc == 0x56 || m->opc == 0x57))) {
+                ok = true;
+                if (m->u[0] < nv) ecnt[m->u[0]]++;
+                if (m->u[1] < nv) ecnt[m->u[1]]++;
+            }
+        } else if (m->op == M_VMOV) {
+            ok = true;
+            if (m->u[0] < nv) ecnt[m->u[0]]++;
+        } else if (m->op == M_VBLEND) {
+            ok = true;
+            if (m->u[1] < nv) ecnt[m->u[1]]++;
+            if (m->u[2] < nv) ecnt[m->u[2]]++;
+        }
+        if (!ok) is_mask[m->d] = 0;
+    }
+    u32 *eoff = arena_array(A, u32, nv + 2);
+    for (u32 v = 0; v < nv; v++) eoff[v + 1] = eoff[v] + ecnt[v];
+    u32 *eto = arena_array(A, u32, eoff[nv] + 1);
+    u32 *ecur = arena_array(A, u32, nv + 1);
+    memcpy(ecur, eoff, sizeof(u32) * (nv + 1));
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_NOP || !m->d || m->d >= nv || !is_mask[m->d] || m->d == N->entry_mask) continue;
+        if (m->op == M_VMOV) { if (m->u[0] < nv) eto[ecur[m->u[0]]++] = m->d; }
+        else if (m->op == M_VBLEND) {
+            if (m->u[1] < nv) eto[ecur[m->u[1]]++] = m->d;
+            if (m->u[2] < nv) eto[ecur[m->u[2]]++] = m->d;
+        } else if (m->op == M_VOP && !m->has_m && !m->aux && !m->w && m->map == VEX_0F &&
+                   ((m->pp == VEX_66 && (m->opc == 0xDB || m->opc == 0xDF || m->opc == 0xEB || m->opc == 0xEF)) ||
+                    (m->pp == VEX_NP && (m->opc == 0x54 || m->opc == 0x55 || m->opc == 0x56 || m->opc == 0x57)))) {
+            if (m->u[0] < nv) eto[ecur[m->u[0]]++] = m->d;
+            if (m->u[1] < nv) eto[ecur[m->u[1]]++] = m->d;
+        }
+    }
+    u32 *q = arena_array(A, u32, nv + 1), qh = 0, qt = 0;
+    for (u32 v = 0; v < nv; v++) {
+        if (!ndef[v] && v != N->entry_mask) is_mask[v] = 0;
+        if (!is_mask[v]) q[qt++] = v;
+    }
+    while (qh < qt) {
+        u32 u = q[qh++];
+        for (u32 e = eoff[u]; e < eoff[u + 1]; e++) {
+            u32 w = eto[e];
+            if (is_mask[w]) { is_mask[w] = 0; q[qt++] = w; }
+        }
+    }
+
+    // Sub-pass B + C per block (rebuilding blocks that insert helper instructions).
+    u32 *last_def = arena_array(A, u32, nv + 1);   // 1-based index of last def in current block
+    (void)total_insts;
+    for (u32 b = 0; b < nb; b++) {
+        MBlock *B = &N->b[b];
+        if (!B->n) continue;
+        // Pass B: disjoint nested blends (in-place operand rewrites + marking collapses).
+        u32 *collapse = NULL;   // per instruction index: if non-zero, index+1 of v1 to collapse into i
+        for (u32 i = 0; i < B->n; i++) {
+            MInst *m = &B->ins[i];
+            if (m->op == M_VBLEND) {
+                u32 m2 = m->u[0], y = m->u[1], v1 = m->u[2];
+                if (v1 < nv && ndef[v1] == 1 && def_blk[v1] == b && def[v1]->op == M_VBLEND) {
+                    u32 i1 = def_idx[v1];
+                    MInst *d1 = &B->ins[i1];
+                    u32 m1 = d1->u[0], x = d1->u[1], base = d1->u[2];
+                    u32 bm, bc;
+                    bool first_pos;
+                    if (base != v1 && base < nv && last_def[base] <= i1 + 1 &&
+                        n2_vp_match_pair(def, ndef, nv, m1, m2, &bm, &bc, &first_pos) &&
+                        bm < nv && bc < nv && ndef[bm] == 1 && ndef[bc] == 1 && is_mask[bm] && is_mask[bc]) {
+                        // Bypass v1 -> base in single-use pure lane-wise chain computing y.
+                        if (y == v1) {
+                            m->u[1] = base; y = base; nuse[v1]--; nuse[base]++;
+                        } else {
+                            u32 stk[16], sp = 0;
+                            if (y < nv && ndef[y] == 1 && def_blk[y] == b && def_idx[y] > i1 && nuse[y] == 1 && n2_vp_lanewise(def[y]))
+                                stk[sp++] = y;
+                            while (sp) {
+                                u32 cur = stk[--sp];
+                                MInst *ci = def[cur];
+                                for (u32 k = 0; k < ci->nu; k++) {
+                                    u32 u = ci->u[k];
+                                    if (u == v1) {
+                                        ci->u[k] = base;
+                                        nuse[v1]--; nuse[base]++;
+                                    } else if (u < nv && ndef[u] == 1 && def_blk[u] == b && def_idx[u] > i1 &&
+                                               nuse[u] == 1 && n2_vp_lanewise(def[u]) && sp < 16) {
+                                        stk[sp++] = u;
+                                    }
+                                }
+                            }
+                        }
+                        // If v1 is now only used by this blend and x wasn't redefined, collapse v1+v2.
+                        if (nuse[v1] == 1 && x < nv && last_def[x] <= i1 + 1 && last_def[bc] <= i1 + 1) {
+                            if (!collapse) collapse = arena_array(A, u32, B->n);
+                            collapse[i] = i1 + 1;
+                        }
+                    }
+                }
+            }
+            u32 ds[8];
+            u32 nd = n2_defs(m, ds);
+            for (u32 k = 0; k < nd; k++) if (ds[k] < nv) last_def[ds[k]] = i + 1;
+        }
+        // Check if Sub-pass C has anything to do in this block, and emit into a fresh buffer if inserting.
+        bool need_buf = collapse != NULL;
+        for (u32 i = 0; i < B->n && !need_buf; i++) {
+            MInst *m = &B->ins[i];
+            if (m->op == M_VBLEND) need_buf = true;
+            else if (n2_vp_is_vop(m, VEX_0F38, VEX_66, 0x40)) need_buf = true;
+        }
+        if (need_buf) {
+            u32 cap = B->n * 2 + 8, outn = 0;
+            MInst *out = arena_array(A, MInst, cap);
+            // Reset last_def for a clean forward walk while emitting.
+            for (u32 i = 0; i < B->n; i++) {
+                u32 ds[8];
+                u32 nd = n2_defs(&B->ins[i], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] < nv) last_def[ds[k]] = 0;
+            }
+            for (u32 i = 0; i < B->n; i++) {
+                if (outn + 8 > cap) {
+                    u32 ncap = cap * 2;
+                    MInst *nbuf = arena_array(A, MInst, ncap);
+                    memcpy(nbuf, out, sizeof(MInst) * outn);
+                    out = nbuf; cap = ncap;
+                }
+                MInst m = B->ins[i];
+                if (m.op == M_NOP) continue;
+                // Collapse v1 + v2 into tmp = blend(c, x/y, y/x); v2 = blend(m, tmp, base).
+                if (collapse && collapse[i]) {
+                    u32 i1 = collapse[i] - 1;
+                    MInst d1 = B->ins[i1];
+                    u32 bm, bc;
+                    bool first_pos;
+                    if (n2_vp_match_pair(def, ndef, nv, d1.u[0], m.u[0], &bm, &bc, &first_pos)) {
+                        // Kill the earlier copy of d1 already in out[] (find its def).
+                        for (u32 j = outn; j-- > 0;) if (out[j].d == d1.d && out[j].op == M_VBLEND) { memset(&out[j], 0, sizeof out[j]); out[j].op = M_NOP; break; }
+                        u32 tmp = n2_vreg(N, RC_Y);
+                        MInst b1 = { 0 };
+                        b1.op = M_VBLEND; b1.d = tmp; b1.nu = 3; b1.node = m.node;
+                        b1.u[0] = bc;
+                        b1.u[1] = first_pos ? d1.u[1] : m.u[1];
+                        b1.u[2] = first_pos ? m.u[1] : d1.u[1];
+                        // Check sign-bit blend on b1 right away!
+                        if (bc < nv && ndef[bc] == 1 && nuse[bc] <= 2) {
+                            // (bc's original uses were m1 and m2; after collapse, m1/m2 are dead if only used by d1/m)
+                            MInst *dc = def[bc];
+                            if (n2_vp_is_vop(dc, VEX_0F, VEX_66, 0x76)) {
+                                u32 cz, t = 0;
+                                bool is_eq0 = false;
+                                if (n2_vp_const32(def, ndef, nv, dc->u[1], &cz) && cz == 0) { t = dc->u[0]; is_eq0 = true; }
+                                else if (n2_vp_const32(def, ndef, nv, dc->u[0], &cz) && cz == 0) { t = dc->u[1]; is_eq0 = true; }
+                                if (is_eq0 && t < nv && ndef[t] == 1 && n2_vp_is_vop(def[t], VEX_0F, VEX_66, 0xDB)) {
+                                    MInst *dt = def[t];
+                                    u32 cm = 0, x = 0;
+                                    bool pow2 = false;
+                                    if (n2_vp_const32(def, ndef, nv, dt->u[1], &cm) && cm && !(cm & (cm - 1))) { x = dt->u[0]; pow2 = true; }
+                                    else if (n2_vp_const32(def, ndef, nv, dt->u[0], &cm) && cm && !(cm & (cm - 1))) { x = dt->u[1]; pow2 = true; }
+                                    if (pow2 && x < nv && (ndef[x] == 1 || (def_blk[t] == b && last_def[x] <= def_idx[t] + 1))) {
+                                        u8 bit = 0;
+                                        while ((1u << bit) != cm) bit++;
+                                        if (bit == 31) {
+                                            b1.u[0] = x;
+                                        } else {
+                                            u32 sh = n2_vreg(N, RC_Y);
+                                            MInst si = { 0 };
+                                            si.op = M_VSHIFTI; si.d = sh; si.u[0] = x; si.nu = 1; si.sub = 6; si.imm8 = (u8)(31 - bit); si.node = m.node;
+                                            out[outn++] = si;
+                                            b1.u[0] = sh;
+                                        }
+                                        u32 sw = b1.u[1]; b1.u[1] = b1.u[2]; b1.u[2] = sw;
+                                    }
+                                }
+                            }
+                        }
+                        out[outn++] = b1;
+                        m.u[0] = bm; m.u[1] = tmp; m.u[2] = d1.u[2];
+                    }
+                }
+                // Masked +1 / -1: blend(m, s + 1, s) -> vpsubd(s, m); blend(m, s - 1, s) -> vpaddd(s, m).
+                if (m.op == M_VBLEND && m.u[0] < nv && is_mask[m.u[0]] && m.u[1] < nv && ndef[m.u[1]] == 1) {
+                    MInst *dy = def[m.u[1]];
+                    u32 no = m.u[2], one;
+                    if (no < nv && (ndef[no] == 1 || (def_blk[m.u[1]] == b && last_def[no] <= def_idx[m.u[1]] + 1))) {
+                        if (n2_vp_is_vop(dy, VEX_0F, VEX_66, 0xFE) &&
+                            ((dy->u[0] == no && n2_vp_const32(def, ndef, nv, dy->u[1], &one) && one == 1) ||
+                             (dy->u[1] == no && n2_vp_const32(def, ndef, nv, dy->u[0], &one) && one == 1))) {
+                            u32 d = m.d, mask = m.u[0], node = m.node;
+                            memset(&m, 0, sizeof m);
+                            m.op = M_VOP; m.d = d; m.map = VEX_0F; m.pp = VEX_66; m.opc = 0xFA;
+                            m.u[0] = no; m.u[1] = mask; m.nu = 2; m.node = node;
+                        } else if (n2_vp_is_vop(dy, VEX_0F, VEX_66, 0xFA) &&
+                                   dy->u[0] == no && n2_vp_const32(def, ndef, nv, dy->u[1], &one) && one == 1) {
+                            u32 d = m.d, mask = m.u[0], node = m.node;
+                            memset(&m, 0, sizeof m);
+                            m.op = M_VOP; m.d = d; m.map = VEX_0F; m.pp = VEX_66; m.opc = 0xFE;
+                            m.u[0] = no; m.u[1] = mask; m.nu = 2; m.node = node;
+                        }
+                    }
+                }
+                // Sign-bit blend on standalone blend((x & (1 << k)) == 0, yes, no).
+                if (m.op == M_VBLEND && m.u[0] < nv && ndef[m.u[0]] == 1 && nuse[m.u[0]] == 1) {
+                    MInst *dc = def[m.u[0]];
+                    if (n2_vp_is_vop(dc, VEX_0F, VEX_66, 0x76)) {
+                        u32 cz, t = 0;
+                        bool is_eq0 = false;
+                        if (n2_vp_const32(def, ndef, nv, dc->u[1], &cz) && cz == 0) { t = dc->u[0]; is_eq0 = true; }
+                        else if (n2_vp_const32(def, ndef, nv, dc->u[0], &cz) && cz == 0) { t = dc->u[1]; is_eq0 = true; }
+                        if (is_eq0 && t < nv && ndef[t] == 1 && n2_vp_is_vop(def[t], VEX_0F, VEX_66, 0xDB)) {
+                            MInst *dt = def[t];
+                            u32 cm = 0, x = 0;
+                            bool pow2 = false;
+                            if (n2_vp_const32(def, ndef, nv, dt->u[1], &cm) && cm && !(cm & (cm - 1))) { x = dt->u[0]; pow2 = true; }
+                            else if (n2_vp_const32(def, ndef, nv, dt->u[0], &cm) && cm && !(cm & (cm - 1))) { x = dt->u[1]; pow2 = true; }
+                            if (pow2 && x < nv && (ndef[x] == 1 || (def_blk[t] == b && last_def[x] <= def_idx[t] + 1))) {
+                                u8 bit = 0;
+                                while ((1u << bit) != cm) bit++;
+                                if (bit == 31) {
+                                    m.u[0] = x;
+                                } else {
+                                    u32 sh = n2_vreg(N, RC_Y);
+                                    MInst si = { 0 };
+                                    si.op = M_VSHIFTI; si.d = sh; si.u[0] = x; si.nu = 1; si.sub = 6; si.imm8 = (u8)(31 - bit); si.node = m.node;
+                                    out[outn++] = si;
+                                    m.u[0] = sh;
+                                }
+                                u32 sw = m.u[1]; m.u[1] = m.u[2]; m.u[2] = sw;
+                            }
+                        }
+                    }
+                }
+                // Vector multiply by small constant: vpmulld(x, C) -> const/mov/shift/add.
+                if (n2_vp_is_vop(&m, VEX_0F38, VEX_66, 0x40)) {
+                    u32 c = 0, x = 0;
+                    bool got = false;
+                    if (n2_vp_const32(def, ndef, nv, m.u[1], &c)) { x = m.u[0]; got = true; }
+                    else if (n2_vp_const32(def, ndef, nv, m.u[0], &c)) { x = m.u[1]; got = true; }
+                    if (got) {
+                        u32 d = m.d, node = m.node;
+                        if (c == 0) {
+                            memset(&m, 0, sizeof m); m.op = M_VCONST; m.d = d; m.imm = 0; m.node = node;
+                        } else if (c == 1) {
+                            memset(&m, 0, sizeof m); m.op = M_VMOV; m.d = d; m.u[0] = x; m.nu = 1; m.node = node;
+                        } else if (!(c & (c - 1))) {
+                            u8 sh = 0; while ((1u << sh) != c) sh++;
+                            memset(&m, 0, sizeof m); m.op = M_VSHIFTI; m.d = d; m.u[0] = x; m.nu = 1; m.sub = 6; m.imm8 = sh; m.node = node;
+                        } else if (c == 3 || c == 5 || c == 9) {
+                            u32 t = n2_vreg(N, RC_Y);
+                            MInst p = { 0 };
+                            if (c == 3) {
+                                p.op = M_VOP; p.d = t; p.map = VEX_0F; p.pp = VEX_66; p.opc = 0xFE;
+                                p.u[0] = x; p.u[1] = x; p.nu = 2; p.node = node;
+                            } else {
+                                p.op = M_VSHIFTI; p.d = t; p.u[0] = x; p.nu = 1; p.sub = 6; p.imm8 = c == 5 ? 2 : 3; p.node = node;
+                            }
+                            out[outn++] = p;
+                            memset(&m, 0, sizeof m);
+                            m.op = M_VOP; m.d = d; m.map = VEX_0F; m.pp = VEX_66; m.opc = 0xFE;
+                            m.u[0] = t; m.u[1] = x; m.nu = 2; m.node = node;
+                        }
+                    }
+                }
+                out[outn++] = m;
+                u32 ds[8];
+                u32 nd = n2_defs(&B->ins[i], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] < nv) last_def[ds[k]] = i + 1;
+            }
+            // Clear last_def from original B->ins before replacing B->ins with out.
+            for (u32 i = 0; i < B->n; i++) {
+                u32 ds[8];
+                u32 nd = n2_defs(&B->ins[i], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] < nv) last_def[ds[k]] = 0;
+            }
+            B->ins = out;
+            B->n = outn;
+            B->cap = cap;
+            for (u32 j = 0; j < outn; j++) {
+                if (out[j].op == M_NOP) continue;
+                u32 ds[8];
+                u32 nd = n2_defs(&out[j], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] < nv && ndef[ds[k]] == 1) { def[ds[k]] = &out[j]; def_idx[ds[k]] = j; }
+            }
+        } else {
+            for (u32 i = 0; i < B->n; i++) {
+                u32 ds[8];
+                u32 nd = n2_defs(&B->ins[i], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] < nv) last_def[ds[k]] = 0;
+            }
+        }
+    }
+}
+
 static bool n2_logic_op(MInst *i) {
     if (i->op != M_VOP || i->aux || i->w || i->has_imm8 || i->nu != 2 || i->has_m) return false;
     if (i->map == VEX_0F && i->pp == VEX_66) return i->opc == 0xDB || i->opc == 0xEB || i->opc == 0xEF;   // vpand vpor vpxor
@@ -8459,6 +8940,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_lvn(N);   // again: what code motion moved side by side (blur's guards' limits are one)
     n2_bounds_facts(N);
     for (u32 k = 0; k < 4; k++) { u32 before = N->nb; n2_version_loops(N); if (N->nb == before) break; }
+    n2_vpeep(N);
     n2_reassoc(N);
     n2_dce(N);
     n2_rotate(N);
