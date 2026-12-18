@@ -75,6 +75,33 @@ struct Wide
 
 fn pass_wide(w: Wide) -> Wide { return w; }
 
+// A local of thousands of leaves (as LaneEngine's renderer): its debug type's field list is
+// past 64 KB, so it is split into records that continue (LF_INDEX). One record wrapped its
+// 16-bit length, and lld-link crashed writing the PDB.
+struct Item
+{
+    first_value: u32,
+    second_value: u32,
+    third_value: f32,
+    fourth_value: u64,
+}
+
+struct Huge
+{
+    items: [600]Item,
+    tail: f32,
+}
+
+fn make_huge(x: f32) -> (Huge, bool)
+{
+    // (recursive: a call, as create() is, not inlined)
+    if (x > 100.0) { return make_huge(x - 100.0); }
+    var h = Huge{ .. };
+    h.items[599].third_value = x;
+    h.tail = x * 2.0;
+    return (h, true);
+}
+
 pub fn main() -> i32
 {
     io.print(GREETING);
@@ -83,6 +110,8 @@ pub fn main() -> i32
     line("bump:   ", u64(bump(3)));
     line("fib 25: ", fib(25));
     line("big:    ", sum_big());
+    let (huge, made) = make_huge(1.5);
+    line("huge:   ", u64(huge.items[599].third_value + huge.tail) + u64(u1(made)));
     origin.tag += 1;
     io.print("origin: ");
     io.print_float(origin.x + origin.y);

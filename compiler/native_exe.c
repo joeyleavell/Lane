@@ -206,7 +206,7 @@ static void cv_sub_end(CoffBuf *b, u32 data_at) {
 // (an SSA value in the frame or registers: one member per leaf, a varying
 // leaf as its 8 lanes).
 
-enum { LF_POINTER = 0x1002, LF_FIELDLIST = 0x1203, LF_ARRAY = 0x1503, LF_STRUCTURE = 0x1505, LF_MEMBER = 0x150D };
+enum { LF_POINTER = 0x1002, LF_FIELDLIST = 0x1203, LF_INDEX = 0x1404, LF_ARRAY = 0x1503, LF_STRUCTURE = 0x1505, LF_MEMBER = 0x150D };
 enum { T_BOOL08 = 0x30, T_BOOL32 = 0x32, T_REAL32 = 0x40, T_REAL64 = 0x41, T_REAL16 = 0x46, T_INT1 = 0x68, T_UINT1 = 0x69,
        T_INT2 = 0x72, T_UINT2 = 0x73, T_INT4 = 0x74, T_UINT4 = 0x75, T_INT8 = 0x76, T_UINT8 = 0x77, T_64PVOID = 0x603 };
 
@@ -227,7 +227,9 @@ static void cvt_numeric(CoffBuf *b, u64 v) {
 static u32 cvt_begin(CvTypes *T, u16 kind) { cb_u16(&T->b, 0); cb_u16(&T->b, kind); return (u32)T->b.n; }
 static u32 cvt_end(CvTypes *T, u32 at) {
     while (T->b.n & 3) cb_u8(&T->b, (u8)(0xF0 | (4 - (T->b.n & 3))));   // LF_PAD3, LF_PAD2, LF_PAD1
-    u16 len = (u16)(T->b.n - at + 2);
+    u64 full = T->b.n - at + 2;
+    if (full > 0xFFFF) full = 0xFFFF;   // (never: long field lists are split; a wrapped length crashed lld-link)
+    u16 len = (u16)full;
     memcpy(T->b.p + at - 4, &len, 2);
     return T->next++;
 }
@@ -255,19 +257,43 @@ typedef struct CvMember {
 } CvMember;
 
 // A structure (fields first, then the record). `name` must be unique per layout.
+// A record's length is 16 bits, so a long field list (a big struct's slot layout: a member
+// per leaf, a varying leaf's 8 lanes each) is split into records that continue through
+// LF_INDEX, the last first (a record refers only to earlier ones). One record of more than
+// 64 KB wrapped its length and crashed lld-link writing the PDB (LaneEngine's renderer,
+// 5.8 KB, with a frame graph of 128 barriers).
 static u32 cvt_struct(CvTypes *T, const char *name, CvMember *m, u32 n, u64 size) {
-    u32 r = cvt_begin(T, LF_FIELDLIST);
+    CoffBuf mb = { 0 };
+    u64 *start = malloc(sizeof(u64) * (n + 1));
     for (u32 i = 0; i < n; i++) {
-        cb_u16(&T->b, LF_MEMBER);
-        cb_u16(&T->b, 3);   // public
-        cb_u32(&T->b, m[i].type);
-        cvt_numeric(&T->b, m[i].offset);
-        cb_bytes(&T->b, m[i].name, strlen(m[i].name) + 1);
-        while (T->b.n & 3) cb_u8(&T->b, (u8)(0xF0 | (4 - (T->b.n & 3))));
+        start[i] = mb.n;
+        cb_u16(&mb, LF_MEMBER);
+        cb_u16(&mb, 3);   // public
+        cb_u32(&mb, m[i].type);
+        cvt_numeric(&mb, m[i].offset);
+        cb_bytes(&mb, m[i].name, strlen(m[i].name) + 1);
+        while (mb.n & 3) cb_u8(&mb, (u8)(0xF0 | (4 - (mb.n & 3))));
     }
-    u32 fields = cvt_end(T, r);
-    r = cvt_begin(T, LF_STRUCTURE);
-    cb_u16(&T->b, (u16)n);
+    start[n] = mb.n;
+    // chunks of whole members, each under 0xFF00 bytes with its LF_INDEX
+    u32 *cut = malloc(sizeof(u32) * (n + 2)), ncut = 0;
+    cut[ncut++] = 0;
+    for (u32 i = 0; i < n; i++)
+        if (start[i + 1] - start[cut[ncut - 1]] > 0xFF00 - 8 && i > cut[ncut - 1]) cut[ncut++] = i;
+    cut[ncut] = n;
+    u32 next = 0;
+    for (u32 c = ncut; c-- > 0;) {
+        u32 r = cvt_begin(T, LF_FIELDLIST);
+        cb_bytes(&T->b, mb.p + start[cut[c]], start[cut[c + 1]] - start[cut[c]]);
+        if (next) { cb_u16(&T->b, LF_INDEX); cb_u16(&T->b, 0); cb_u32(&T->b, next); }
+        next = cvt_end(T, r);
+    }
+    u32 fields = next;
+    free(mb.p);
+    free(start);
+    free(cut);
+    u32 r = cvt_begin(T, LF_STRUCTURE);
+    cb_u16(&T->b, (u16)(n > 0xFFFF ? 0xFFFF : n));
     cb_u16(&T->b, 0);         // properties
     cb_u32(&T->b, fields);
     cb_u32(&T->b, 0);         // derived
@@ -938,10 +964,13 @@ static bool find_lld_link(char *out, u32 cap) {
 }
 
 // Runs a command line, capturing its output. Returns the exit code, or -1.
-static int run_capture(char *cmdline, char *out, u32 cap) {
+// The process's exit code, or RUN_NOT_STARTED. (An exit code like 0xC0000005 is a crash, not
+// a negative number: a crashing lld-link was reported as "could not be started".)
+enum { RUN_NOT_STARTED = 1 << 30 };
+static u32 run_capture(char *cmdline, char *out, u32 cap) {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE rd, wr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return RUN_NOT_STARTED;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOA si;
     memset(&si, 0, sizeof si);
@@ -954,7 +983,7 @@ static int run_capture(char *cmdline, char *out, u32 cap) {
     if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         CloseHandle(rd);
         CloseHandle(wr);
-        return -1;
+        return RUN_NOT_STARTED;
     }
     CloseHandle(wr);
     u32 n = 0;
@@ -970,7 +999,7 @@ static int run_capture(char *cmdline, char *out, u32 cap) {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    return (int)code;
+    return (u32)code;
 }
 
 // The CPU runtime object: next to lane.exe.
@@ -1009,9 +1038,18 @@ static bool native_link(Checker *c, const char *obj_path, const char *exe_path) 
         len += snprintf(cmd + len, sizeof cmd - (size_t)len, " %s", native_libs[i]);
     }
     char out[8192];
-    int code = run_capture(cmd, out, sizeof out);
+    u32 code = run_capture(cmd, out, sizeof out);
+    if (code == RUN_NOT_STARTED) {
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "linking %s failed: lld-link could not be started", exe_path);
+        return false;
+    }
+    if (code >= 0xC0000000u) {   // an exception: lld-link crashed
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "linking %s failed: lld-link crashed (exception 0x%08X)\n%s", exe_path,
+                  code, out);
+        return false;
+    }
     if (code != 0) {
-        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "linking %s failed:\n%s", exe_path, code < 0 ? "lld-link could not be started" : out);
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "linking %s failed:\n%s", exe_path, out);
         return false;
     }
     return true;
