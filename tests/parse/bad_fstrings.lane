@@ -1,0 +1,12 @@
+// expect: L0007 L0007 L0007 L0007 L0010
+// Lexing f-strings: an empty hole, a lone '}', a hole with no '}', an
+// unclosed hole at the end of the line; then a hole with two expressions.
+fn f(x: u32)
+{
+    io.print(f"empty {} hole");
+    io.print(f"lone } brace");
+    io.print(f"open {x");
+    io.print(f"open {x:>4");
+    io.print(f"two {x x} values");
+    io.print(f"fine {x} {{braces}} {x:>4} {f"nested {x}"}");
+}

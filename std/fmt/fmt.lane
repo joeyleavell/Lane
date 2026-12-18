@@ -1,0 +1,213 @@
+// std.fmt: f-strings and where they go (spec 5.5).
+//
+//     io.print(f"{name}: {count} items, {ms:.2} ms\n");
+//     ui.label(&gui, fmt.buf(tmp[..], f"fps {fps:.1}"));    // tmp: a [64]u8 on the stack
+//
+// An f-string is not a value. It is the argument of a parameter marked @fmt
+// (a sink), and the call runs once per piece: the text between the holes,
+// and each hole formatted by the functions below into a buffer on the
+// caller's stack. Nothing is allocated, and a hole's type is checked like any
+// argument.
+//
+// A hole is {value} or {value:spec}, the spec [[fill]<|>|^][0][width][.precision][x|X]:
+//   {n:5}   right-aligned in 5 columns (numbers align right, the rest left)
+//   {n:<5}  left, {s:^9} centred, {n:*>6} filled with '*'
+//   {n:05}  zeros after the sign      {x:.2}  2 digits after the point
+//   {n:x}   hexadecimal, {n:08X} upper case, zero-filled to 8
+// Holes take integers, floats, bool, []const u8 and enums (by name).
+
+extern "C" fn lane_fmt_f64(buf: []u8, value: f64, mode: u32, precision: u32) -> u64;
+
+// A hole's spec, packed by the compiler.
+pub packed struct Spec : u64
+{
+    width: u16,       // 0: as wide as the value
+    precision: u16,   // digits after the point; NO_PRECISION: as io.print_float
+    fill: u8,
+    align: u2,        // 0: the value's own (numbers right, the rest left); 1 '<', 2 '>', 3 '^'
+    zero: u1,         // pad numbers with zeros after the sign
+    hex: u2,          // 1: x, 2: X
+    _: u19,
+}
+
+pub const NO_PRECISION: u16 = 0xFFFF;
+
+// ---------------------------------------------------------------------------
+// Destinations
+
+// The pieces written one after another into `out`, cut at its end: the text.
+//     let label = fmt.buf(tmp[..], f"{n} items");
+pub fn buf(out: []u8, @fmt s: []const u8) -> []const u8
+{
+    let n = min(len(out), len(s));
+    for (i in 0..n) { out[i] = s[i]; }
+    return out[0..n];
+}
+
+// A buffer that keeps its text across calls: fmt.write appends, cut at the end
+// of `bytes`.
+pub struct Buf
+{
+    bytes: []u8,
+    len: u64,
+}
+
+pub fn buffer(bytes: []u8) -> Buf { return { bytes = bytes, len = 0 }; }
+pub fn text(b: *const Buf) -> []const u8 { return b.bytes[0..b.len]; }
+pub fn clear(b: *Buf) { b.len = 0; }
+
+pub fn write(b: *Buf, @fmt s: []const u8)
+{
+    let n = min(len(b.bytes) - b.len, len(s));
+    for (i in 0..n) { b.bytes[b.len + i] = s[i]; }
+    b.len += n;
+}
+
+// ---------------------------------------------------------------------------
+// Holes: each writes into `out` (as big as the compiler worked out) and
+// returns how many bytes it wrote.
+
+// Copies `body` into `out` with the spec's padding; `number`: aligns right by
+// default, and '0' pads after a leading '-'.
+fn place(out: []u8, body: []const u8, s: Spec, number: bool) -> u64
+{
+    let n = len(body);
+    let w = u64(s.width);
+    if (w <= n)
+    {
+        for (i in 0..n) { out[i] = body[i]; }
+        return n;
+    }
+    let pad = w - n;
+    if (number && s.zero == 1)
+    {
+        var sign: u64 = 0;
+        if (n > 0 && (body[0] == '-' || body[0] == '+')) { sign = 1; }
+        for (i in 0..sign) { out[i] = body[i]; }
+        for (i in 0..pad) { out[sign + i] = '0'; }
+        for (i in sign..n) { out[pad + i] = body[i]; }
+        return w;
+    }
+    var before: u64 = 0;
+    if (s.align == 2 || (s.align == 0 && number)) { before = pad; }
+    if (s.align == 3) { before = pad / 2; }
+    for (i in 0..before) { out[i] = s.fill; }
+    for (i in 0..n) { out[before + i] = body[i]; }
+    for (i in before + n..w) { out[i] = s.fill; }
+    return w;
+}
+
+// Digits of v in base 10 or 16, at the end of `tmp`; returns where they start.
+fn digits(tmp: []u8, v: u64, base: u64, upper: bool) -> u64
+{
+    var at = len(tmp);
+    var x = v;
+    while (true)
+    {
+        let d = trunc(u8, x % base);
+        at -= 1;
+        if (d < 10)
+        {
+            tmp[at] = '0' + d;
+        }
+        else if (upper)
+        {
+            tmp[at] = 'A' + d - 10;
+        }
+        else
+        {
+            tmp[at] = 'a' + d - 10;
+        }
+        x = x / base;
+        if (x == 0) { break; }
+    }
+    return at;
+}
+
+pub fn int(out: []u8, v: i64, spec: u64) -> u64
+{
+    let s = bitcast(Spec, spec);
+    var tmp: [24]u8 = undefined;
+    var magnitude = bitcast(u64, v);
+    // -MIN wraps to MIN, whose bits are its magnitude
+    if (v < 0) { magnitude = bitcast(u64, -v); }
+    var at = digits(tmp[..], magnitude, 10, false);
+    if (v < 0)
+    {
+        at -= 1;
+        tmp[at] = '-';
+    }
+    return place(out, tmp[at..], s, true);
+}
+
+pub fn uint(out: []u8, v: u64, spec: u64) -> u64
+{
+    let s = bitcast(Spec, spec);
+    var tmp: [24]u8 = undefined;
+    var base: u64 = 10;
+    if (s.hex != 0) { base = 16; }
+    let at = digits(tmp[..], v, base, s.hex == 2);
+    return place(out, tmp[at..], s, true);
+}
+
+pub fn float(out: []u8, v: f64, spec: u64) -> u64
+{
+    let s = bitcast(Spec, spec);
+    var tmp: [440]u8 = undefined;
+    var n: u64 = 0;
+    if (s.precision == NO_PRECISION)
+    {
+        n = lane_fmt_f64(tmp[..], v, 0, 9);
+    }
+    else
+    {
+        n = lane_fmt_f64(tmp[..], v, 1, u32(s.precision));
+    }
+    return place(out, tmp[0..n], s, true);
+}
+
+pub fn boolean(out: []u8, v: bool, spec: u64) -> u64
+{
+    if (v) { return place(out, "true", bitcast(Spec, spec), false); }
+    return place(out, "false", bitcast(Spec, spec), false);
+}
+
+// An enum value's name (the compiler passes the names, where each ends, and
+// the values), or its number when it has none.
+pub fn enum_name(
+    out: []u8,
+    v: i64,
+    names: []const u8,
+    ends: []const u32,
+    values: []const i64,
+    spec: u64,
+) -> u64
+{
+    for (i in 0..len(values))
+    {
+        if (values[i] == v)
+        {
+            var start: u64 = 0;
+            if (i > 0) { start = u64(ends[i - 1]); }
+            return place(out, names[start..u64(ends[i])], bitcast(Spec, spec), false);
+        }
+    }
+    return int(out, v, spec);
+}
+
+// The fill on one side of a []const u8 hole of `n` bytes (the text itself goes
+// to the sink as it is): before it when `after` is false, else after it.
+pub fn pad(out: []u8, n: u64, after: bool, spec: u64) -> u64
+{
+    let s = bitcast(Spec, spec);
+    let w = u64(s.width);
+    if (w <= n) { return 0; }
+    let total = w - n;
+    var before: u64 = 0;
+    if (s.align == 2) { before = total; }
+    if (s.align == 3) { before = total / 2; }
+    var count = before;
+    if (after) { count = total - before; }
+    for (i in 0..count) { out[i] = s.fill; }
+    return count;
+}

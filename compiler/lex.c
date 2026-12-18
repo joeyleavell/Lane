@@ -32,6 +32,10 @@ typedef enum TokenKind {
     TOK_INT,
     TOK_FLOAT,
     TOK_STRING,
+    TOK_FSTRING,        // f"text" with no holes
+    TOK_FSTR_HEAD,      // f"text {      (a hole's expression follows)
+    TOK_FSTR_MID,       // :spec} text { (the hole's spec, if any, then text up to the next hole)
+    TOK_FSTR_TAIL,      // :spec} text"
     TOK_ERROR,
 #define X(name, text) TOK_KW_##name,
     LANE_KEYWORDS(X)
@@ -45,6 +49,8 @@ typedef enum TokenKind {
 static const char *token_kind_names[TOK_COUNT] = {
     [TOK_EOF] = "end of file", [TOK_IDENT] = "identifier", [TOK_INT] = "integer literal",
     [TOK_FLOAT] = "float literal", [TOK_STRING] = "string literal", [TOK_ERROR] = "invalid token",
+    [TOK_FSTRING] = "f-string", [TOK_FSTR_HEAD] = "f-string", [TOK_FSTR_MID] = "'}' closing an f-string hole",
+    [TOK_FSTR_TAIL] = "'}' closing an f-string hole",
 #define X(name, text) [TOK_KW_##name] = text,
     LANE_KEYWORDS(X)
 #undef X
@@ -68,6 +74,7 @@ enum {
     DIAG_LEX_BAD_NUMBER          = 4,
     DIAG_LEX_BAD_ESCAPE          = 5,
     DIAG_LEX_BAD_CHAR_LITERAL    = 6,
+    DIAG_LEX_BAD_FSTRING         = 7,   // an f-string hole not closed, empty, or a lone '}' in its text
 };
 
 static bool is_ident_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -102,6 +109,54 @@ static const PunctEntry punct_table[] = {
 #undef X
 };
 
+// An f-string's text, from `i` (just past `f"`, or a hole's closing '}') to
+// its next hole or its end: the escapes of a string, plus '{{' and '}}' for
+// braces. Returns the position after the text, and in *hole whether a hole
+// ('{') ends it rather than the closing '"'.
+static u32 lex_fstr_text(Diags *diags, u32 file, const char *src, u32 n, u32 i, u32 start, bool *hole) {
+    *hole = false;
+    while (i < n && src[i] != '\n') {
+        char ch = src[i];
+        if (ch == '"') return i + 1;
+        if (ch == '{' && src[i + 1] == '{') { i += 2; continue; }
+        if (ch == '}' && src[i + 1] == '}') { i += 2; continue; }
+        if (ch == '{') {
+            u32 j = i + 1;
+            while (src[j] == ' ' || src[j] == '\t') j++;
+            if (src[j] == '}') {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_FSTRING, file, i, j + 1 - i,
+                          "empty hole '{}' in an f-string: put a value in it, or write '{{' and '}}' for braces");
+                i = j + 1;
+                continue;
+            }
+            *hole = true;
+            return i + 1;
+        }
+        if (ch == '}') {
+            diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_FSTRING, file, i, 1,
+                      "a '}' in an f-string's text is written '}}'");
+            i++;
+            continue;
+        }
+        if (ch == '\\') {
+            char e = src[i + 1];
+            if (e == 'n' || e == 't' || e == 'r' || e == '0' || e == '\\' || e == '"') {
+                i += 2;
+            } else if (e == 'x' && is_hex_digit(src[i + 2]) && is_hex_digit(src[i + 3])) {
+                i += 4;
+            } else {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_ESCAPE, file, i, 2, "unknown escape sequence '\\%c'", e ? e : '0');
+                i += e ? 2 : 1;
+            }
+            continue;
+        }
+        i++;
+    }
+    diag_emit(diags, DIAG_ERROR, DIAG_LEX_UNTERMINATED_STRING, file, start, i - start,
+              "f-string is not terminated before the end of the line");
+    return i;
+}
+
 // Lexes `text` into `out`. `text.ptr[text.len]` must be readable and zero
 // (read_entire_file guarantees this). Returns the number of errors.
 static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out) {
@@ -117,6 +172,9 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
     u32 n = (u32)text.len;
     u32 i = 0;
     u32 errors_before = diags->error_count;
+    // Open f-string holes, innermost last: where each '{' is, and how many
+    // brackets its expression has opened (a ':' or '}' at depth 0 ends it).
+    u32 hole_open[16], hole_depth[16], holes = 0;
 
 #define PUSH(k, start) do { \
         out->kind[out->count] = (u8)(k); \
@@ -128,10 +186,46 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
     while (i < n) {
         char c = src[i];
 
+        // Inside an f-string hole: the hole ends at a ':' (its spec) or '}' outside
+        // any brackets of its own. A line break, '"' or ';' there means the '}' is missing.
+        if (holes && hole_depth[holes - 1] == 0 && (c == '}' || c == ':' || c == '"' || c == ';' || c == '\n')) {
+            u32 start = i;
+            holes--;
+            if (c == ':') {
+                while (i < n && src[i] != '}' && src[i] != '"' && src[i] != '\n') i++;
+                c = src[i];
+            }
+            if (c != '}') {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_FSTRING, file, hole_open[holes], 1,
+                          "this f-string hole is not closed: a '}' is missing");
+                if (c == '"') i++;
+                PUSH(TOK_FSTR_TAIL, start);   // ends the f-string here, so the parser goes on
+                continue;
+            }
+            bool hole;
+            i = lex_fstr_text(diags, file, src, n, i + 1, start, &hole);
+            PUSH(hole ? TOK_FSTR_MID : TOK_FSTR_TAIL, start);
+            if (hole) { hole_open[holes] = i - 1; hole_depth[holes] = 0; holes++; }
+            continue;
+        }
+
         // Whitespace
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
 
         u32 start = i;
+
+        // f-strings: f"text {expr} text {expr:spec} text"
+        if (c == 'f' && src[i + 1] == '"') {
+            bool hole;
+            i = lex_fstr_text(diags, file, src, n, i + 2, start, &hole);
+            if (hole && holes == ARRAY_COUNT(hole_open)) {
+                diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_FSTRING, file, start, i - start, "f-strings nested too deeply");
+                hole = false;
+            }
+            PUSH(hole ? TOK_FSTR_HEAD : TOK_FSTRING, start);
+            if (hole) { hole_open[holes] = i - 1; hole_depth[holes] = 0; holes++; }
+            continue;
+        }
 
         // Comments
         if (c == '/' && src[i + 1] == '/') {
@@ -297,6 +391,12 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
             if (e->text[0] == c && memcmp(e->text, src + i, e->len) == 0) {
                 i += e->len;
                 PUSH(e->kind, start);
+                if (holes) {
+                    if (e->kind == TOK_LPAREN || e->kind == TOK_LBRACKET || e->kind == TOK_LBRACE) hole_depth[holes - 1]++;
+                    if ((e->kind == TOK_RPAREN || e->kind == TOK_RBRACKET || e->kind == TOK_RBRACE) && hole_depth[holes - 1]) {
+                        hole_depth[holes - 1]--;
+                    }
+                }
                 matched = true;
                 break;
             }
@@ -314,6 +414,11 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
         i++;   // dropped: the parser never sees it
     }
 
+    if (holes) {
+        diag_emit(diags, DIAG_ERROR, DIAG_LEX_BAD_FSTRING, file, hole_open[holes - 1], 1,
+                  "this f-string hole is not closed: a '}' is missing");
+        PUSH(TOK_FSTR_TAIL, i);
+    }
     out->kind[out->count] = TOK_EOF;
     out->offset[out->count] = n;
     out->length[out->count] = 0;

@@ -32,6 +32,7 @@ static TypeId resolve_type(Checker *c, u32 n);
 static void resolve_symbol(Checker *c, u32 sym);
 static void record_call(Checker *c, u32 callee);
 static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args);
+static void check_fstring(Checker *c, u32 n);   // fstring.c
 
 static Val v_error(Checker *c) { return (Val){ .type = c->types.t_error }; }
 static bool v_err(Checker *c, Val v) { return ty_is_error(&c->types, v.type); }
@@ -735,7 +736,7 @@ static bool is_inferred_lit(Checker *c, u32 n) {
 // already wrong (a bad callee, a wrong argument count): no expected type is
 // known, so a `{ ... }` or `.member` there is skipped rather than reported.
 static void check_recover(Checker *c, u32 n) {
-    if (!is_inferred_lit(c, n)) check_expr(c, n, 0);
+    if (!is_inferred_lit(c, n) && cur_ast(c)->kind[n] != N_FSTRING) check_expr(c, n, 0);
 }
 
 static Val check_field(Checker *c, u32 n) {
@@ -1307,6 +1308,10 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
     for (u32 i = 0; i < count; i++) {
         Param *p = &sig.params[i];
         if (p->comptime) continue;
+        if (p->fmt && ast->kind[items[i]] == N_FSTRING) {   // one call per piece (fstring.c)
+            check_fstring(c, items[i]);
+            continue;
+        }
         Val v = check_value(c, items[i], p->type);
         v = coerce(c, v, p->type, items[i]);
         if (v_err(c, v)) continue;
@@ -2074,6 +2079,10 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
         return v_rvalue(t->t_untyped_float, false);
     case N_STRING:
         return v_rvalue(t->t_string, false);
+    case N_FSTRING:
+        error_at(c, n, DIAG_FSTRING_PLACE, "an f-string is not a value: pass it to a parameter marked @fmt, like "
+                 "io.print(f\"...\"), str.append(&b, f\"...\") or fmt.buf(out, f\"...\")");
+        return v_error(c);
     case N_BOOL: {
         Val v = v_rvalue(t->t_bool, false);
         v.flags |= VF_CONST;

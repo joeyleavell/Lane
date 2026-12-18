@@ -1,0 +1,34 @@
+// expect: L0238 L0238 L0236 L0237 L0237 L0237 L0237 L0102 L0239 L0239 L0239 L0239 L0028
+import std.io;
+import std.fmt;
+
+struct FsPoint { x: f32, y: f32 }
+
+fn sink(@fmt s: []const u8) { io.print(s); }
+fn returns_value(@fmt s: []const u8) -> u32 { return 0; }
+fn not_text(@fmt n: u32) {}
+fn two(@fmt a: []const u8, @fmt b: []const u8) {}
+extern "C" fn c_sink(@fmt s: []const u8);
+
+fn f(p: FsPoint, n: u32, x: f32, ok: bool)
+{
+    let s = f"not a value {n}";   // L0238
+    io.print(s);
+    sink(f"fine {n:>4} {x:.2} {ok}");
+    sink(f"{p}");                 // L0236: no formatter for a struct
+    sink(f"{n:.2}");              // L0237: precision on an integer
+    sink(f"{x:x}");               // L0237: hex on a float
+    sink(f"{ok:05}");             // L0237: zeros on a bool
+    sink(f"{n:abc}");             // L0237: not a spec
+    sink(f"{n}", f"{x}");         // L0028
+}
+
+spmd fn g(v: varying u32)
+{
+    sink(f"{v}");   // L0102
+}
+
+kernel k(out: []u32) grid(1) group(64)
+{
+    sink(f"in a kernel");   // L0238
+}

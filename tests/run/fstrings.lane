@@ -1,0 +1,137 @@
+// f-strings: each piece goes to the sink in order, holes are formatted by
+// std.fmt into the caller's stack, and nothing is allocated.
+
+import std.fmt;
+import std.str;
+import std.mem;
+
+enum FsMode : u8 { idle, running = 5, done }
+
+struct FsLog
+{
+    pieces: u32,
+    text: [256]u8,
+    len: u64,
+}
+
+// An append sink of our own: counts the pieces it gets.
+fn fs_log(l: *FsLog, @fmt s: []const u8)
+{
+    l.pieces += 1;
+    for (i in 0..len(s)) { l.text[l.len + i] = s[i]; }
+    l.len += len(s);
+}
+
+fn fs_eq(a: []const u8, b: []const u8) -> bool { return str.equal(a, b); }
+
+test "holes: integers, floats, bool, text, enums"
+{
+    var tmp: [128]u8 = undefined;
+    let n: u32 = 42;
+    let neg: i32 = -17;
+    let x: f32 = 3.14159;
+    let big: u64 = 18446744073709551615;
+    let name = "lane";
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"n={n} neg={neg} big={big}"),
+            "n=42 neg=-17 big=18446744073709551615",
+        ),
+    );
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"{x} {x:.2} {f64(2.5):.0} {x:8.3}|"),
+            "3.14159012 3.14 2    3.142|",
+        ),
+    );
+    expect(fs_eq(fmt.buf(tmp[..], f"{true} {false} {n > 40}"), "true false true"));
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"[{name}] [{name:6}] [{name:>6}] [{name:^7}] [{name:*<6}]"),
+            "[lane] [lane  ] [  lane] [ lane  ] [lane**]",
+        ),
+    );
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"{FsMode.running} {FsMode.idle:>5} {bitcast(FsMode, u8(9))}"),
+            "running  idle 9",
+        ),
+    );
+    let m: FsMode = .done;
+    expect(fs_eq(fmt.buf(tmp[..], f"mode {m}"), "mode done"));
+}
+
+test "specs: width, fill, alignment, zeros, hex"
+{
+    var tmp: [128]u8 = undefined;
+    let n: u32 = 42;
+    let neg: i32 = -17;
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"[{n:5}] [{n:<5}] [{n:^6}] [{n:*>6}]"),
+            "[   42] [42   ] [  42  ] [****42]",
+        ),
+    );
+    expect(
+        fs_eq(
+            fmt.buf(tmp[..], f"[{neg:06}] [{n:x}] [{n:08X}] [{neg:x}] [{u8(255):X}]"),
+            "[-00017] [2a] [0000002A] [ffffffef] [FF]",
+        ),
+    );
+    expect(fs_eq(fmt.buf(tmp[..], f"{i64(-9223372036854775807) - 1}"), "-9223372036854775808"));
+    expect(fs_eq(fmt.buf(tmp[..], f"{{literal}} {n}{{"), "{literal} 42{"));
+    expect(fs_eq(fmt.buf(tmp[..], f"tab\there\\ \"q\" \x41"), "tab\there\\ \"q\" A"));
+}
+
+test "sinks get one call per piece"
+{
+    var l = FsLog{ text = undefined, .. };
+    let n: u32 = 7;
+    fs_log(&l, f"a{n}b{n:>3}");   // "a", "7", "b", "  7"
+    expect(l.pieces == 4 && fs_eq(l.text[0..l.len], "a7b  7"));
+    fs_log(&l, f"");              // no pieces at all
+    expect(l.pieces == 4);
+    fs_log(&l, "plain");          // a []const u8 is one piece
+    expect(l.pieces == 5 && fs_eq(l.text[0..l.len], "a7b  7plain"));
+}
+
+test "fmt.buf cuts at the end of its buffer; fmt.Buf appends"
+{
+    var tmp: [8]u8 = undefined;
+    let cut = fmt.buf(tmp[0..5], f"abcdefgh {u32(123)}");
+    expect(fs_eq(cut, "abcde"));
+    expect(len(fmt.buf(tmp[0..0], f"{u32(1)}")) == 0);
+    var b = fmt.buffer(tmp[..]);
+    fmt.write(&b, f"a{1}");
+    fmt.write(&b, f"b{2}");
+    expect(fs_eq(fmt.text(&b), "a1b2"));
+    fmt.write(&b, f"0123456789");
+    expect(fs_eq(fmt.text(&b), "a1b20123"));
+    fmt.clear(&b);
+    expect(len(fmt.text(&b)) == 0);
+}
+
+test "str.append takes f-strings, into an arena"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var b = str.builder(&arena, 4);
+    let n: u32 = 42;
+    str.append(&b, f"{n} + {-17} = {i64(n) - 17}");
+    expect(fs_eq(str.text(&b), "42 + -17 = 25"));
+    let out = fmt.buf(mem.alloc(&arena, u8, 32), f"from the arena: {n:04}");
+    expect(fs_eq(out, "from the arena: 0042"));
+}
+
+const FS_LABEL_LEN: u64 = fs_label_len();
+
+fn fs_label_len() -> u64
+{
+    var tmp: [32]u8 = undefined;
+    return len(fmt.buf(tmp[..], f"{u32(12345)}:{true}"));
+}
+
+test "at compile time"
+{
+    expect(FS_LABEL_LEN == 10);
+}

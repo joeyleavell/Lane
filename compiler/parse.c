@@ -372,6 +372,34 @@ static u32 parse_primary(Parser *p) {
     case TOK_INT:           advance(p); return node(p, N_INT, t, 0, 0, 0);
     case TOK_FLOAT:         advance(p); return node(p, N_FLOAT, t, 0, 0, 0);
     case TOK_STRING:        advance(p); return node(p, N_STRING, t, 0, 0, 0);
+    case TOK_FSTRING:       advance(p); return node(p, N_FSTRING, t, 0, 0, 0);
+    case TOK_FSTR_HEAD: {
+        // f"text {expr:spec} text": the lexer gives the text before the first
+        // hole, the hole's tokens, then a MID (spec, text, next hole) or TAIL.
+        advance(p);
+        u32 mark = list_begin(p);
+        for (;;) {
+            u32 value = parse_expr(p);
+            if (peek(p) != TOK_FSTR_MID && peek(p) != TOK_FSTR_TAIL) {
+                char buf[64];
+                const char *found = describe_current(p, buf, sizeof buf);
+                parse_error(p, DIAG_PARSE_EXPECTED, "expected '}' to close the f-string's hole, found %s", found);
+                u32 depth = 0;   // skip to this f-string's next MID or TAIL (nested f-strings have their own)
+                while (peek(p) != TOK_EOF) {
+                    TokenKind k = peek(p);
+                    if (depth == 0 && (k == TOK_FSTR_MID || k == TOK_FSTR_TAIL)) break;
+                    if (k == TOK_FSTR_HEAD) depth++;
+                    if (k == TOK_FSTR_TAIL && depth) depth--;
+                    advance(p);
+                }
+                if (peek(p) == TOK_EOF) break;
+            }
+            u32 close = advance(p);
+            list_push(p, node(p, N_FSTR_HOLE, close, value, 0, 0));
+            if (p->toks->kind[close] == TOK_FSTR_TAIL) break;
+        }
+        return node(p, N_FSTRING, t, list_end(p, mark), 0, 0);
+    }
     case TOK_KW_TRUE:
     case TOK_KW_FALSE:      advance(p); return node(p, N_BOOL, t, 0, 0, 0);
     case TOK_KW_UNDEFINED:  advance(p); return node(p, N_UNDEFINED, t, 0, 0, 0);

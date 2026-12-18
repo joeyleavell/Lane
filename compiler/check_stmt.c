@@ -86,6 +86,7 @@ static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig 
         if (s->fn_kind == FK_KERNEL) error_at(c, fe.ret, DIAG_BAD_KERNEL_ATTR, "kernels return nothing; write results to a buffer");
         out->ret_varying = q == 2;
     }
+    check_fmt_params(c, s, out);
     if (s->fn_kind == FK_VERTEX) {
         if (!out->ret) error_at(c, s->node, DIAG_STAGE_INTERFACE, "a vertex stage returns its outputs: a struct with a @position field");
         else check_varyings(c, out->ret, fe.ret, "a vertex stage's output", true);

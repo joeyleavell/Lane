@@ -241,9 +241,9 @@ static void fmt_match_brackets(Fmt *f, Arena *arena) {
     for (u32 t = 0; t < n; t++) {
         f->match[t] = FMT_NONE;
         TokenKind k = fk(f, t);
-        if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) {
+        if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) {
             stack[sp++] = t;
-        } else if ((k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE) && sp) {
+        } else if ((k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE || k == TOK_FSTR_TAIL) && sp) {
             u32 o = stack[--sp];
             f->match[o] = t;
             f->match[t] = o;
@@ -268,6 +268,8 @@ static u32 fmt_space(Fmt *f, u32 a, u32 b) {
     TokenKind ka = fk(f, a);
     u8 ra = f->role[a];
 
+    if (ka == TOK_FSTR_HEAD || ka == TOK_FSTR_MID) return 0;   // f"x {value:spec} y": holes are tight
+    if (kb == TOK_FSTR_MID || kb == TOK_FSTR_TAIL) return 0;
     if (ka == TOK_LBRACE) return kb == TOK_RBRACE ? 0 : 1;
     if (kb == TOK_RBRACE) return 1;
     if (kb == TOK_LBRACE) {
@@ -448,7 +450,7 @@ static u32 fmt_next_comma(Fmt *f, u32 a, u32 close) {
     while (a < close) {
         TokenKind k = fk(f, a);
         if (k == TOK_COMMA) return a;
-        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[a] != FMT_NONE) a = f->match[a];
+        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[a] != FMT_NONE) a = f->match[a];
         a++;
     }
     return close;
@@ -511,7 +513,7 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
     u32 lowest = 99;
     for (u32 t = lo; t < hi; t++) {
         TokenKind k = fk(f, t);
-        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[t] != FMT_NONE && f->match[t] < hi) {
+        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE && f->match[t] < hi) {
             t = f->match[t];
             continue;
         }
@@ -524,7 +526,7 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
             bool split = false;
             if (t < hi) {
                 TokenKind k = fk(f, t);
-                if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[t] != FMT_NONE && f->match[t] < hi) {
+                if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE && f->match[t] < hi) {
                     t = f->match[t];
                     continue;
                 }
@@ -548,7 +550,7 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
     if (fk(f, lo) == TOK_KW_EXTERN || (fk(f, lo) == TOK_KW_PUB && lo + 1 < hi && fk(f, lo + 1) == TOK_KW_EXTERN)) {
         for (u32 t = lo; t < hi; t++) {
             TokenKind k = fk(f, t);
-            if ((k == TOK_LPAREN || k == TOK_LBRACKET) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
+            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
             if (k != TOK_EQ) continue;
             fmt_run(f, lo, t, 0);
             p_break(f, base + FMT_INDENT);
@@ -564,9 +566,9 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
     u32 prev = p_has_code(f) ? f->last : FMT_NONE;
     for (u32 t = lo; t < hi; t++) {
         TokenKind k = fk(f, t);
-        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[t] != FMT_NONE && f->match[t] < hi) {
+        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE && f->match[t] < hi) {
             u32 c = f->match[t];
-            if (c > t + 1) {
+            if (c > t + 1 && k != TOK_FSTR_HEAD) {   // an f-string is never broken
                 if (first == FMT_NONE) first = t;
                 u32 pre = fmt_flat_width(f, lo, t + 1, prev);
                 u32 w = fmt_flat_width(f, t, c + 1, FMT_NONE);
@@ -583,7 +585,7 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
         // 4. Nothing to break but an '=': the value goes on the next line.
         for (u32 t = lo + 1; t + 1 < hi; t++) {
             TokenKind k = fk(f, t);
-            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
+            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
             if (is_assign_op(k)) {
                 fmt_emit_flat(f, lo, t + 1);
                 p_break(f, base + FMT_INDENT);
@@ -603,7 +605,7 @@ static void fmt_run(Fmt *f, u32 lo, u32 hi, u32 reserve) {
     if (r == FR_CALL && fmt_next_comma(f, best + 1, close) == close) {
         for (u32 t = best + 1; t < close; t++) {
             TokenKind k = fk(f, t);
-            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
+            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
             if (f->role[t] == FR_BINARY) { one_chain = true; break; }
         }
     }
@@ -629,7 +631,7 @@ static void fmt_items(Fmt *f, u32 t, u32 end, u32 indent, FmtCtx ctx);
 static FmtCtx fmt_block_ctx(Fmt *f, u32 lo, u32 hi) {
     for (u32 t = lo; t < hi; t++) {
         TokenKind k = fk(f, t);
-        if ((k == TOK_LPAREN || k == TOK_LBRACKET) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
+        if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
         if (k == TOK_KW_STRUCT || k == TOK_KW_ENUM || k == TOK_KW_RESOURCES) return FCTX_FIELDS;
         if (k == TOK_KW_SWITCH) return FCTX_SWITCH;
     }
@@ -673,7 +675,7 @@ static u32 fmt_item(Fmt *f, u32 s, u32 end, u32 indent, FmtCtx ctx) {
     for (;;) {
         while (j < end) {
             TokenKind k = fk(f, j);
-            if ((k == TOK_LPAREN || k == TOK_LBRACKET) && f->match[j] != FMT_NONE) { j = f->match[j] + 1; continue; }
+            if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_FSTR_HEAD) && f->match[j] != FMT_NONE) { j = f->match[j] + 1; continue; }
             if (k == TOK_LBRACE && f->role[j] != FR_STRUCT_LIT) break;
             if (k == TOK_LBRACE && f->match[j] != FMT_NONE) { j = f->match[j] + 1; continue; }
             j++;

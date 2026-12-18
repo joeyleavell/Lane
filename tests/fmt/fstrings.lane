@@ -1,0 +1,10 @@
+// f-strings: holes are tight, and an f-string is never broken across lines.
+fn f(x: u32, name: []const u8)
+{
+    io.print(f"a {x + 1:>5} b {name} c\n");
+    let s = fmt.buf(tmp[..], f"{g(a, b)} and {h[i]:.2}");
+    io.print(
+        f"a very long f-string that goes on {x} and on and on and on and on and on {x + 1:>5} and {g(a, b)}",
+        y,
+    );
+}

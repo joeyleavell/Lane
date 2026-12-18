@@ -76,9 +76,7 @@ kernel shape(xs: []f32) grid(1) group(64)
 
 fn print_line(label: []const u8, v: f64)
 {
-    io.print(label);
-    io.print_float(v);
-    io.print("\n");
+    io.print(f"{label}{v}\n");
 }
 
 pub fn main() -> i32
@@ -100,13 +98,9 @@ pub fn main() -> i32
         total += sums[b];
         count += u64(above[b]);
     }
-    io.print("values:    ");
-    io.print_uint(u64(N));
-    io.print("\n");
+    io.print(f"values:    {N}\n");
     print_line("mean:      ", total / f64(N));
-    io.print("above 0.5: ");
-    io.print_uint(count);
-    io.print("\n");
+    io.print(f"above 0.5: {count}\n");
 
     cpu.dispatch(&pool, shape, N, xs);
     cpu.dispatch(&pool, block_stats, N, xs, sums, above);

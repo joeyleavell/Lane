@@ -85,6 +85,8 @@ typedef enum SlotKind {
     X(FIELD_INIT,    "field_init",    NODE, NONE, NONE) /* tok: name, a: value */ \
     X(ARRAY_LIT,     "array_lit",     LIST, NONE, NONE) /* a: elements */ \
     X(TUPLE_LIT,     "tuple_lit",     LIST, NONE, NONE) /* a: elements, at least two: (q, r) */ \
+    X(FSTRING,       "fstring",       LIST, NONE, NONE) /* tok: FSTRING or FSTR_HEAD, a: holes (FSTR_HOLE) */ \
+    X(FSTR_HOLE,     "fstr_hole",     NODE, NONE, NONE) /* tok: the FSTR_MID/TAIL after it (spec, text), a: value */ \
     X(RANGE,         "range",         NODE, NODE, NONE) /* a: lo, b: hi */
 
 typedef enum NodeKind {

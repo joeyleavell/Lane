@@ -1017,6 +1017,181 @@ static IrValue lower_conversion(Lower *L, u32 n) {
     return e_list(L, IR_MAKE, T, cols, ncols, 0);
 }
 
+// ---------------------------------------------------------------------------
+// f-strings (fstring.c): a call to a sink runs once per piece.
+
+// One piece of an f-string's text: the escapes of a string, and '{{' / '}}' for braces.
+static IrValue fstr_text(Lower *L, Str s) {
+    IrModule *m = L->m;
+    u64 start = m->data_size;
+    for (i64 i = 0; i < s.len; i++) {
+        char ch = s.ptr[i];
+        if ((ch == '{' || ch == '}') && i + 1 < s.len && s.ptr[i + 1] == ch) {
+            i++;
+        } else if (ch == '\\' && i + 1 < s.len) {
+            char e = s.ptr[++i];
+            ch = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == '0' ? '\0' : e;
+            if (e == 'x' && i + 2 < s.len) {
+                char hex[3] = { s.ptr[i + 1], s.ptr[i + 2], 0 };
+                ch = (char)strtol(hex, NULL, 16);
+                i += 2;
+            }
+        }
+        u64 at = data_reserve(m, 1, 1);
+        m->data[at] = (u8)ch;
+    }
+    u64 length = m->data_size - start;
+    data_reserve(m, 1, 1);
+    IrValue addr = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(L->t, L->t->t_u8, true), .imm = (u32)start });
+    return e_op(L, IR_SLICE_MAKE, L->t->t_string, addr, e_int(L, L->t->t_u64, (i64)length), 0);
+}
+
+typedef struct FstrCall {
+    u32      sym, fn;          // the sink, and its IR function
+    TypeId   ret;
+    IrValue  vals[64];         // the arguments, evaluated once; vals[slot] is the piece
+    u32      nv, slot;
+    bool     slice;            // a slice sink: out is vals[0], written after `total` bytes
+    IrValue  out_ptr, out_len, total;
+} FstrCall;
+
+static void fstr_emit(Lower *L, FstrCall *fc, IrValue piece) {
+    Types *t = L->t;
+    if (fc->slice) {
+        IrValue at = e_op(L, IR_ELEM_ADDR, type_ptr(t, t->t_u8, false), fc->out_ptr, fc->total, 0);
+        IrValue left = e_op(L, IR_SUB, t->t_u64, fc->out_len, fc->total, 0);
+        fc->vals[0] = e_op(L, IR_SLICE_MAKE, type_slice(t, t->t_u8, false), at, left, 0);
+    }
+    fc->vals[fc->slot] = piece;
+    IrValue r = emit(L, (IrInst){ .op = IR_CALL, .type = fc->ret, .imm = fc->fn,
+                                  .list = ir_list(L->m, L->f, fc->vals, fc->nv) });
+    if (fc->slice) fc->total = e_op(L, IR_ADD, t->t_u64, fc->total, e_op(L, IR_SLICE_LEN, t->t_u64, r, 0, 0), 0);
+}
+
+// A std.fmt formatter writing a hole into a buffer on the stack: the piece is buf[0..n].
+static IrValue fstr_format(Lower *L, u32 hole, IrValue value, IrValue extra[4], u32 nextra) {
+    Types *t = L->t;
+    NodeInfo *hi = &L->info[hole];
+    IrValue buf = e_alloca(L, type_array(t, t->t_u8, hi->ref2), false);
+    IrValue p = e_op(L, IR_BITCAST, type_ptr(t, t->t_u8, false), buf, 0, 0);
+    IrValue args[8];
+    u32 na = 0;
+    args[na++] = e_op(L, IR_SLICE_MAKE, type_slice(t, t->t_u8, false), p, e_int(L, t->t_u64, hi->ref2), 0);
+    if (value) args[na++] = value;
+    for (u32 i = 0; i < nextra; i++) args[na++] = extra[i];
+    args[na++] = e_const_bits(L, t->t_u64, (u64)hi->cv);
+    u32 fn = ir_fn_for(L->c, L->m, hi->ref, 0);
+    IrValue len = emit(L, (IrInst){ .op = IR_CALL, .type = t->t_u64, .imm = fn, .list = ir_list(L->m, L->f, args, na) });
+    IrValue cp = e_op(L, IR_BITCAST, type_ptr(t, t->t_u8, true), p, 0, 0);
+    return e_op(L, IR_SLICE_MAKE, t->t_string, cp, len, 0);
+}
+
+// An enum's names and values as constant data, for std.fmt.enum_name.
+static void fstr_enum_tables(Lower *L, TypeId et, IrValue out[3]) {
+    Types *t = L->t;
+    Symbol *es = L->c->syms[type_get(t, et)->decl];
+    IrModule *m = L->m;
+    u32 k = es->value_count;
+    u64 names = m->data_size;
+    for (u32 i = 0; i < k; i++) {
+        u64 at = data_reserve(m, (u64)es->values[i].name.len, 1);
+        memcpy(m->data + at, es->values[i].name.ptr, (size_t)es->values[i].name.len);
+    }
+    u64 names_len = m->data_size - names;
+    u64 ends = data_reserve(m, 4ull * k + 4, 4);
+    u32 end = 0;
+    for (u32 i = 0; i < k; i++) {
+        end += (u32)es->values[i].name.len;
+        memcpy(m->data + ends + 4ull * i, &end, 4);
+    }
+    u64 values = data_reserve(m, 8ull * k + 8, 8);
+    for (u32 i = 0; i < k; i++) memcpy(m->data + values + 8ull * i, &es->values[i].value, 8);
+    IrValue a0 = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(t, t->t_u8, true), .imm = (u32)names });
+    IrValue a1 = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(t, t->t_u32, true), .imm = (u32)ends });
+    IrValue a2 = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(t, type_int(t, 64, true), true), .imm = (u32)values });
+    out[0] = e_op(L, IR_SLICE_MAKE, t->t_string, a0, e_int(L, t->t_u64, (i64)names_len), 0);
+    out[1] = e_op(L, IR_SLICE_MAKE, type_slice(t, t->t_u32, true), a1, e_int(L, t->t_u64, k), 0);
+    out[2] = e_op(L, IR_SLICE_MAKE, type_slice(t, type_int(t, 64, true), true), a2, e_int(L, t->t_u64, k), 0);
+}
+
+static IrValue lower_fstring_call(Lower *L, u32 n, u32 fstr, FstrCall *fc) {
+    Ast *ast = L->ast;
+    Types *t = L->t;
+    Unit *u = cur_unit(L->c);
+    if (fc->slice) {
+        fc->out_ptr = e_op(L, IR_SLICE_PTR, type_ptr(t, t->t_u8, false), fc->vals[0], 0, 0);
+        fc->out_len = e_op(L, IR_SLICE_LEN, t->t_u64, fc->vals[0], 0, 0);
+        fc->total = e_int(L, t->t_u64, 0);
+    }
+    // The text before the first hole: after f" up to '{' (or the closing '"').
+    Str head = tok_str(u, ast->token[fstr]);
+    u32 holes = ast->a[fstr];
+    u32 count = ast_list_count(ast, holes);
+    Str text = { head.ptr + 2, head.len - 3 };
+    for (u32 i = 0;; i++) {
+        if (text.len > 0) fstr_emit(L, fc, fstr_text(L, text));
+        if (i == count) break;
+        u32 h = ast_list_items(ast, holes)[i];
+        u32 e = ast->a[h];
+        NodeInfo *hi = &L->info[h];
+        IrValue v = lv(L, e);
+        IrValue extra[4];
+        u32 nextra = 0;
+        switch (hi->deref) {
+        case FMTK_INT:
+            v = convert_implicit(L, v, type_int(t, 64, true));
+            fstr_emit(L, fc, fstr_format(L, h, v, extra, 0));
+            break;
+        case FMTK_UINT: {
+            TypeId vt = vtype(L, v);
+            if (ty_is_signed(t, vt)) v = e_op(L, IR_BITCAST, type_int(t, ty_bits(t, vt), false), v, 0, 0);   // hex: the bits
+            v = convert_implicit(L, v, t->t_u64);
+            fstr_emit(L, fc, fstr_format(L, h, v, extra, 0));
+        } break;
+        case FMTK_FLOAT: {
+            TypeId f64 = type_float(t, 64, false);
+            if (vtype(L, v) != f64) v = e_imm(L, IR_CONVERT, f64, v, 0, CONV_EXACT);
+            fstr_emit(L, fc, fstr_format(L, h, v, extra, 0));
+        } break;
+        case FMTK_BOOL:
+            fstr_emit(L, fc, fstr_format(L, h, v, extra, 0));
+            break;
+        case FMTK_ENUM: {
+            TypeId et = vtype(L, v);
+            Symbol *es = L->c->syms[type_get(t, et)->decl];
+            IrValue bits = e_op(L, IR_BITCAST, es->backing, v, 0, 0);
+            if (ty_is_signed(t, es->backing)) bits = convert_implicit(L, bits, type_int(t, 64, true));
+            else bits = e_op(L, IR_BITCAST, type_int(t, 64, true), convert_implicit(L, bits, t->t_u64), 0, 0);
+            fstr_enum_tables(L, et, extra);
+            nextra = 3;
+            fstr_emit(L, fc, fstr_format(L, h, bits, extra, nextra));
+        } break;
+        case FMTK_STR: {
+            v = convert_implicit(L, v, t->t_string);
+            if (!hi->ref) { fstr_emit(L, fc, v); break; }
+            // Padding around the text: fill before (right, centre), the text, fill after.
+            IrValue len = e_op(L, IR_SLICE_LEN, t->t_u64, v, 0, 0);
+            extra[0] = len;
+            extra[1] = e_bool(L, false);
+            fstr_emit(L, fc, fstr_format(L, h, 0, extra, 2));
+            fstr_emit(L, fc, v);
+            extra[1] = e_bool(L, true);
+            fstr_emit(L, fc, fstr_format(L, h, 0, extra, 2));
+        } break;
+        default:
+            lower_fail(L, "this f-string hole");
+            return 0;
+        }
+        Str spec;
+        fstr_token_parts(u, ast->token[h], &spec, &text);
+        text.len -= 1;   // the '{' of the next hole, or the closing '"'
+    }
+    (void)n;
+    if (!fc->slice) return 0;
+    IrValue cp = e_op(L, IR_BITCAST, type_ptr(t, t->t_u8, true), fc->out_ptr, 0, 0);
+    return e_op(L, IR_SLICE_MAKE, t->t_string, cp, fc->total, 0);
+}
+
 static IrValue lower_user_call(Lower *L, u32 n) {
     Ast *ast = L->ast;
     NodeInfo *ni = &L->info[n];
@@ -1026,9 +1201,23 @@ static IrValue lower_user_call(Lower *L, u32 n) {
     u32 args = ast->b[n];
     IrValue vals[64];
     u32 nv = 0;
+    u32 fstr = 0, slot = 0;
     for (u32 i = 0; i < sig.param_count && nv < 64; i++) {
         if (sig.params[i].comptime) continue;
-        vals[nv++] = lv_to(L, ast_list_items(ast, args)[i], sig.params[i].type);
+        u32 arg = ast_list_items(ast, args)[i];
+        if (sig.params[i].fmt && ast->kind[arg] == N_FSTRING) {
+            fstr = arg;
+            slot = nv;
+            vals[nv++] = 0;
+            continue;
+        }
+        vals[nv++] = lv_to(L, arg, sig.params[i].type);
+    }
+    if (fstr) {
+        FstrCall fc = { .sym = sym, .fn = ir_fn_for(L->c, L->m, sym, 0), .ret = sig.ret ? sig.ret : L->t->t_void,
+                        .nv = nv, .slot = slot, .slice = sig.ret == L->t->t_string };
+        memcpy(fc.vals, vals, sizeof(IrValue) * nv);
+        return lower_fstring_call(L, n, fstr, &fc);
     }
     TypeId ret = sig.ret ? sig.ret : L->t->t_void;
     if (s->is_extern) {

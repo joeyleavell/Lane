@@ -66,11 +66,7 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     var g = Gpu{ dev = dev, submitted = 0, .. };
     if (e != .ok)
     {
-        io.print("GPU: ");
-        io.print(gpu.describe(e));
-        io.print(" (");
-        io.print(gpu.message(dev));
-        io.print(")\n");
+        io.print(f"GPU: {gpu.describe(e)} ({gpu.message(dev)})\n");
         return (g, false);
     }
     let bytes = u64(COUNT) * size_of(Particle);
@@ -101,9 +97,7 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     g.timeline = timeline;
     if (e1 != .ok || e2 != .ok || e3 != .ok || e4 != .ok || e5 != .ok || e6 != .ok || e7 != .ok)
     {
-        io.print("GPU setup: ");
-        io.print(gpu.message(dev));
-        io.print("\n");
+        io.print(f"GPU setup: {gpu.message(dev)}\n");
         return (g, false);
     }
 
@@ -225,18 +219,12 @@ pub fn main() -> i32
     }
     var alive: u32 = 0;
     for (i in 0..COUNT) { alive += u32(ps[i].flags.alive); }
-    io.print_uint(u64(COUNT));
-    io.print(" particles, ");
-    io.print_uint(u64(STEPS));
-    io.print(" steps, ");
-    io.print_uint(u64(alive));
-    io.print(" alive\n");
+    io.print(f"{COUNT} particles, {STEPS} steps, {alive} alive\n");
     if (has_gpu)
     {
         if (differ != 0)
         {
-            io.print_uint(u64(differ));
-            io.print(" particles differ between the GPU and the CPU\n");
+            io.print(f"{differ} particles differ between the GPU and the CPU\n");
             return 1;
         }
         io.print("the GPU and the CPU agree bit for bit\n");

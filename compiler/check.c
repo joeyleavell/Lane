@@ -70,6 +70,10 @@ enum {
     DIAG_NOT_IN_STAGE        = 233,   // lane_count, cross-lane operations, foreach ... in a stage
     DIAG_CANNOT_INFER        = 234,   // { ... } or .member where no struct or enum type is expected
     DIAG_NO_ENUM_MEMBER      = 235,   // E.member or .member that E does not have
+    DIAG_FSTRING_TYPE        = 236,   // an f-string hole of a type with no formatter
+    DIAG_FSTRING_SPEC        = 237,   // a malformed hole spec, or one that does not suit the type
+    DIAG_FSTRING_PLACE       = 238,   // an f-string where no @fmt parameter takes it
+    DIAG_FMT_SINK            = 239,   // a malformed @fmt parameter
 
     DIAG_NEEDS_GATHER        = 301,
     DIAG_SPMD_RECURSION      = 302,
@@ -114,6 +118,7 @@ typedef struct Param {
     u8     varying;
     u8     comptime;
     u8     is_type;      // comptime T: type
+    u8     fmt;          // @fmt: takes f-strings (fstring.c)
 } Param;
 
 typedef struct FnSig {
@@ -303,6 +308,7 @@ typedef struct Checker {
     u32      *diag_owner;      // per diagnostic: the checking pass that reported it (0: none)
     u32       diag_owner_count, diag_owner_cap;
     u32       next_body_id;
+    u32       fmt_module;      // std.fmt (index + 1), loaded when a module declares an @fmt parameter
 
     // Current context.
     u32       mod, unit;
@@ -668,6 +674,7 @@ static u32 attr_list_find(Checker *c, u32 attrs, const char *name) {
 }
 
 static u16 builtin_by_qualified_name(Str name);   // check_expr.c
+static void fmt_load(Checker *c);                  // fstring.c
 
 static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     Ast *ast = cur_ast(c);
@@ -745,6 +752,13 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         sym->type = type_nominal(&c->types, tk, s, name);
     }
     if (sk == SYM_FN) {
+        // A sink (an @fmt parameter) needs std.fmt for the holes of the f-strings passed to it.
+        FnExtra fe = ast_fn(ast, decl);
+        u32 np = ast_list_count(ast, fe.params);
+        for (u32 i = 0; i < np; i++) {
+            u32 item = ast_list_items(ast, fe.params)[i];
+            if (ast->kind[item] == N_ATTRS && attr_list_find(c, ast->a[item], "fmt")) fmt_load(c);
+        }
         u16 f = ast->flags[decl];
         sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & NF_VERTEX) ? FK_VERTEX : (f & NF_FRAGMENT) ? FK_FRAGMENT
                      : (f & (NF_SPMD | NF_EXTERN_SPIRV)) ? FK_SPMD : FK_FN;

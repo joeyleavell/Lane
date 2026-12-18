@@ -303,6 +303,25 @@ Assignment (`= += -= *= /= %= &= |= ^= <<= >>=`) is a statement, not an expressi
 
 Operands and arguments are evaluated left to right. In an assignment, the target's address is evaluated before the value.
 
+### 5.5 f-strings
+
+```
+io.print(f"{name}: {count} items in {ms:.2} ms\n");
+ui.label(&gui, fmt.buf(tmp[..], f"fps {fps:.1}"));     // tmp: a [64]u8 on the stack
+str.append(&b, f"[{id:08X}] {state}");                 // an enum prints its name
+```
+
+An f-string is text with holes: `f"text {value} text {value:spec}"`. It is not a value. It is the argument of a parameter marked `@fmt`, and the call runs once per piece: each run of text, and each hole formatted into a buffer on the caller's stack. Nothing is allocated, there are no varargs, and each hole is type-checked where it is written.
+
+- **Holes** take integers, floats (`f16` to `f64`), `bool`, `[]const u8` (also `[]u8`) and enums, which print their member's name (a value with no name prints its number). Anything else is L0236. A hole's value must be uniform (L0102). `{{` and `}}` are braces; the text has a string's escapes.
+- **Spec**: `[[fill]<|>|^][0][width][.precision][x|X]`. Numbers align right, everything else left, unless `<` (left), `>` (right) or `^` (centred) says otherwise; the fill is a space unless one character before the alignment names it (`{n:*>6}`). `0` pads a number with zeros after its sign. `.N` is a float's digits after the point (at most 100); without it a float prints as `io.print_float` does (9 significant digits). `x` and `X` print an integer in hexadecimal; a signed one prints its two's-complement bits. A spec that does not suit the type (`{n:.2}` on an integer, `{x:x}` on a float) is L0237. A width is at most 1024.
+- **Sinks.** A parameter marked `@fmt` is a `[]const u8` that also takes f-strings; a function has at most one, and is a `fn` with a body. Its shape says what the call means (L0239 for anything else):
+  - an **append sink** returns nothing, and runs once per piece, with its other arguments evaluated once: `io.print(@fmt s: []const u8)`, `str.append(b: *Builder, @fmt s: []const u8)`, `fmt.write(b: *fmt.Buf, @fmt s: []const u8)`;
+  - a **slice sink**, `fn(out: []u8, @fmt s: []const u8) -> []const u8`, writes `s` at the front of `out` and returns what it wrote: the call writes the pieces one after another into `out`, and its value is all of them, `out[0..n]`. `fmt.buf(out, f"...")` is one, cutting the text at the end of `out`; `fmt.buf(mem.alloc(&arena, u8, 64), f"...")` keeps it in an arena.
+- An f-string anywhere else (`let s = f"...";`, an argument without `@fmt`, a kernel or stage) is L0238.
+- The formatters are Lane code in `std.fmt` (`int`, `uint`, `float`, `boolean`, `enum_name`, `pad`), which the compiler loads when a module declares a sink. Each hole's buffer is sized at compile time from its type and spec.
+- Lexing: `f"` starts an f-string. A hole runs to the `:` or `}` that is outside any bracket of its own, so `{a[i]}`, `{f(x, y)}` and `{T{ x = 1 }.x}` work, and a hole may hold another f-string. A hole that is empty, or not closed before the line ends, and a lone `}` in the text are L0007.
+
 ---
 
 ## 6. Control flow
@@ -726,6 +745,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0004 | malformed number literal |
   | L0005 | unknown escape sequence |
   | L0006 | character literal is empty, longer than one character, or not ASCII |
+  | L0007 | f-string hole that is empty or not closed, or a lone `}` in an f-string's text (§5.5) |
   | L0010 | expected a specific token (a missing `;`, `)`, `{` and so on) |
   | L0011 | expected a declaration (often a statement outside a function) |
   | L0012 | expected an expression |
@@ -794,6 +814,10 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0233 | `lane_count`, `foreach` or a lane-order cross-lane operation in a stage |
   | L0234 | `{ … }` or `.member` where no struct or enum type is expected: write the type (§4.3) |
   | L0235 | the enum has no such member (`E.member` or `.member`) |
+  | L0236 | an f-string hole of a type with no formatter (§5.5) |
+  | L0237 | a malformed f-string spec, or one that does not suit the hole's type |
+  | L0238 | an f-string where no `@fmt` parameter takes it (a value, a plain parameter, a kernel or stage) |
+  | L0239 | a malformed `@fmt` parameter (not `[]const u8`, two in one function, or a function that is not a sink) |
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
@@ -919,7 +943,7 @@ postfix       = primary { "(" [ expr_list ] ")"
                         | struct_body } ;                   (* struct_body only after a name_path *)
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;
-primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined" | "null"
+primary       = IDENT | INT | FLOAT | STRING | FSTRING | "true" | "false" | "undefined" | "null"
               | texture_type                       (* tex2d<T> and the like: a type argument *)
               | "(" expr ")" | "(" expr "," expr { "," expr } ")"
               | "[" [ expr_list ] "]"
@@ -927,4 +951,5 @@ primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined" | 
               | "." IDENT ;                        (* .member: an enum value typed by context *)
 struct_body   = "{" [ field_init { "," field_init } [ "," ] ] [ ".." ] "}" ;
 expr_list     = expr { "," expr } [ "," ] ;
+FSTRING       = 'f"' text { "{" expr [ ":" spec ] "}" text } '"' ;   (* lexed in pieces, §5.5 *)
 ```

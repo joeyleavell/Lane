@@ -2,6 +2,9 @@
 // prints what lane run prints. Each check prints its name and ok, or FAIL.
 
 import std.io;
+import std.fmt;
+import std.str;
+import std.mem;
 
 var failures: i32 = 0;
 
@@ -130,8 +133,35 @@ fn phase1()
     );
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2: f-strings
+
+enum Mode : u8 { idle, running = 5, done }
+
+fn phase2()
+{
+    let n: u32 = 42;
+    let neg: i32 = -17;
+    let x: f32 = 3.14159;
+    let name = "lane";
+    io.print(f"n = {n}, x = {x}, x2 = {x:.2}, neg = {neg}, {f64(1e21):.1}\n");
+    io.print(f"[{n:5}] [{n:<5}] [{n:^6}] [{n:*>6}] [{neg:06}] [{n:x}] [{n:08X}] [{neg:x}]\n");
+    io.print(f"[{name}] [{name:8}] [{name:>8}] [{name:^8}] {true} [{false:>7}] {{braces}}\n");
+    io.print(f"{Mode.running} {Mode.idle:>6} {bitcast(Mode, u8(9))} {x:10.3}|\n");
+    var tmp: [16]u8 = undefined;
+    let s = fmt.buf(tmp[..], f"fps {x * 20.0:.1} n={n}");
+    check("fmt.buf", str.equal(s, "fps 62.8 n=42"));
+    check("fmt.buf cuts", str.equal(fmt.buf(tmp[0..5], f"abcdefgh {n}"), "abcde"));
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var b = str.builder(&arena, 4);
+    str.append(&b, f"{n} + {neg} = {i64(n) + i64(neg)}");
+    check("str.append", str.equal(str.text(&b), "42 + -17 = 25"));
+}
+
 pub fn main() -> i32
 {
     phase1();
+    phase2();
     return failures;
 }

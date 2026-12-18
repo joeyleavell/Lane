@@ -43,7 +43,7 @@ fn reserve(b: *Builder, n: u64)
     b.buf = grown;
 }
 
-pub fn append(b: *Builder, s: []const u8)
+pub fn append(b: *Builder, @fmt s: []const u8)
 {
     reserve(b, len(s));
     for (i in 0..len(s)) { b.buf[b.len + i] = s[i]; }
