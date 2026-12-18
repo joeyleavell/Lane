@@ -9,13 +9,16 @@ const BLOCK: u64 = 64;
 
 // The sum of xs, in 64-element blocks.
 // TODO: an SPMD version that keeps the same block order for any lane_count.
-pub fn sum(xs: []const f32) -> f32 {
+pub fn sum(xs: []const f32) -> f32
+{
     var total: f32 = 0.0;
     var i: u64 = 0;
-    while (i < len(xs)) {
+    while (i < len(xs))
+    {
         let end = min(i + BLOCK, len(xs));
         var block: f32 = 0.0;
-        for (j in i..end) {
+        for (j in i..end)
+        {
             block += xs[j];
         }
         total += block;

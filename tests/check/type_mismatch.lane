@@ -1,4 +1,5 @@
 // expect: L0200
-fn f() {
+fn f()
+{
     let ok: bool = 1;
 }

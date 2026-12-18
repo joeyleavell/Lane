@@ -6,16 +6,19 @@ import std.mem;
 import std.cpu;
 import std.io;
 
-kernel scattered(xs: []u32) grid(1) group(64) {
+kernel scattered(xs: []u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(xs)) {
+    if (i < len(xs))
+    {
         var at = u64(i);
         if (i >= 6000 && i % 7 == 3) { at += len(xs); }   // out of range from element 6003 on
         scatter(xs, at, i);
     }
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     var arena = mem.arena_reserve(1 << 24);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let xs = mem.alloc(&arena, u32, 1 << 20);

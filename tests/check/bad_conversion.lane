@@ -1,4 +1,5 @@
 // expect: L0209
-fn f(x: f32) -> bool {
+fn f(x: f32) -> bool
+{
     return bool(x);
 }

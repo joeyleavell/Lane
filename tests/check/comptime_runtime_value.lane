@@ -1,5 +1,6 @@
 // expect: L0218
-fn scale(n: u32) -> u32 {
+fn scale(n: u32) -> u32
+{
     const K: u32 = n * 2;   // n is a parameter: known only at run time
     return K;
 }

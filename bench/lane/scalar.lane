@@ -1,30 +1,37 @@
 // The same computations as kernels.lane, as plain `fn` code: one value at a
 // time, no lanes. The "Lane scalar" column of the matrix.
 
-pub fn saxpy_scalar(out: []f32, xs: []const f32, ys: []const f32, a: f32) {
+pub fn saxpy_scalar(out: []f32, xs: []const f32, ys: []const f32, a: f32)
+{
     for (i in 0..len(out)) { out[i] = a * xs[i] + ys[i]; }
 }
 
 // The kernel's partial sums, one value at a time: partials[i] adds xs[i],
 // xs[i + S], ... in that order, as the kernel's lane i does.
-pub fn sum_scalar(partials: []f32, xs: []const f32) {
+pub fn sum_scalar(partials: []f32, xs: []const f32)
+{
     let stride = len(partials);
     for (i in 0..stride) { partials[i] = 0.0; }
-    for (k in 0..len(xs) / stride) {
+    for (k in 0..len(xs) / stride)
+    {
         for (i in 0..stride) { partials[i] += xs[k * stride + i]; }
     }
 }
 
-pub fn mandelbrot_scalar(out: []u32, w: u32, h: u32) {
+pub fn mandelbrot_scalar(out: []u32, w: u32, h: u32)
+{
     let scale = 3.0 / f32(w);
-    for (py in 0..h) {
-        for (px in 0..w) {
+    for (py in 0..h)
+    {
+        for (px in 0..w)
+        {
             let cx = (f32(px) - f32(w) * 0.5) * scale - 0.5;
             let cy = (f32(py) - f32(h) * 0.5) * scale;
             var x: f32 = 0.0;
             var y: f32 = 0.0;
             var n: u32 = 0;
-            while (n < 256 && x * x + y * y < 4.0) {
+            while (n < 256 && x * x + y * y < 4.0)
+            {
                 let t = x * x - y * y + cx;
                 y = 2.0 * x * y + cy;
                 x = t;
@@ -35,25 +42,38 @@ pub fn mandelbrot_scalar(out: []u32, w: u32, h: u32) {
     }
 }
 
-pub fn gather_scalar(out: []f32, idx: []const u32, table: []const f32) {
+pub fn gather_scalar(out: []f32, idx: []const u32, table: []const f32)
+{
     for (i in 0..len(out)) { out[i] = table[idx[i]] * 2.0 + 1.0; }
 }
 
-pub fn blur_scalar(out: []f32, src: []const f32, w: u32, h: u32) {
-    for (y in 0..h) {
-        for (x in 0..w) {
+pub fn blur_scalar(out: []f32, src: []const f32, w: u32, h: u32)
+{
+    for (y in 0..h)
+    {
+        for (x in 0..w)
+        {
             var s: f32 = 0.0;
             let i = u64(y) * u64(w) + u64(x);
             let row = u64(w);
-            if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) {
-                s = src[i - row - 1] + src[i - row] + src[i - row + 1]
-                  + src[i - 1]       + src[i]       + src[i + 1]
-                  + src[i + row - 1] + src[i + row] + src[i + row + 1];
+            if (x > 0 && x + 1 < w && y > 0 && y + 1 < h)
+            {
+                s = src[i - row - 1]
+                    + src[i - row]
+                    + src[i - row + 1]
+                    + src[i - 1]
+                    + src[i]
+                    + src[i + 1]
+                    + src[i + row - 1]
+                    + src[i + row]
+                    + src[i + row + 1];
                 out[i] = s * (1.0 / 9.0);
                 continue;
             }
-            for (dy in 0..3) {
-                for (dx in 0..3) {
+            for (dy in 0..3)
+            {
+                for (dx in 0..3)
+                {
                     let cx = min(max(bitcast(i32, x) + i32(dx) - 1, 0), bitcast(i32, w) - 1);
                     let cy = min(max(bitcast(i32, y) + i32(dy) - 1, 0), bitcast(i32, h) - 1);
                     s += src[u64(bitcast(u32, cy)) * u64(w) + u64(bitcast(u32, cx))];
@@ -64,9 +84,12 @@ pub fn blur_scalar(out: []f32, src: []const f32, w: u32, h: u32) {
     }
 }
 
-pub fn matmul_scalar(c: []f32, a: []const f32, b: []const f32) {
-    for (row in 0..MN) {
-        for (col in 0..MN) {
+pub fn matmul_scalar(c: []f32, a: []const f32, b: []const f32)
+{
+    for (row in 0..MN)
+    {
+        for (col in 0..MN)
+        {
             var acc: f32 = 0.0;
             for (k in 0..MN) { acc += a[row * MN + k] * b[k * MN + col]; }
             c[row * MN + col] = acc;
@@ -74,15 +97,18 @@ pub fn matmul_scalar(c: []f32, a: []const f32, b: []const f32) {
     }
 }
 
-pub fn nbody_scalar(out: []f32, px: []const f32, py: []const f32, pz: []const f32, m: []const f32) {
-    for (i in 0..len(out)) {
+pub fn nbody_scalar(out: []f32, px: []const f32, py: []const f32, pz: []const f32, m: []const f32)
+{
+    for (i in 0..len(out))
+    {
         let x = px[i];
         let y = py[i];
         let z = pz[i];
         var ax: f32 = 0.0;
         var ay: f32 = 0.0;
         var az: f32 = 0.0;
-        for (j in 0..len(px)) {
+        for (j in 0..len(px))
+        {
             let dx = px[j] - x;
             let dy = py[j] - y;
             let dz = pz[j] - z;
@@ -97,11 +123,14 @@ pub fn nbody_scalar(out: []f32, px: []const f32, py: []const f32, pz: []const f3
     }
 }
 
-pub fn collatz_scalar(steps: []u32) {
-    for (i in 0..len(steps)) {
+pub fn collatz_scalar(steps: []u32)
+{
+    for (i in 0..len(steps))
+    {
         var n = trunc(u32, i) + 1;
         var s: u32 = 0;
-        while (n != 1) {
+        while (n != 1)
+        {
             if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
             s += 1;
         }
@@ -109,8 +138,10 @@ pub fn collatz_scalar(steps: []u32) {
     }
 }
 
-pub fn grayscale_scalar(out: []f32, px: []const u32) {
-    for (i in 0..len(out)) {
+pub fn grayscale_scalar(out: []f32, px: []const u32)
+{
+    for (i in 0..len(out))
+    {
         let p = px[i];
         let r = f32(p & 0xFF);
         let g = f32((p >> 8) & 0xFF);
@@ -119,12 +150,15 @@ pub fn grayscale_scalar(out: []f32, px: []const u32) {
     }
 }
 
-pub fn particles_scalar(out: []Particle, ps: []const Particle, dt: f32) {
-    for (i in 0..len(out)) {
+pub fn particles_scalar(out: []Particle, ps: []const Particle, dt: f32)
+{
+    for (i in 0..len(out))
+    {
         let p = ps[i];
         var vel = f32x3(p.vel.x, p.vel.y - 9.81 * dt, p.vel.z);
         var pos = p.pos + vel * dt;
-        if (pos.y < 0.0) {
+        if (pos.y < 0.0)
+        {
             pos = f32x3(pos.x, -pos.y, pos.z);
             vel = f32x3(vel.x, -vel.y * 0.9, vel.z);
         }
@@ -132,8 +166,10 @@ pub fn particles_scalar(out: []Particle, ps: []const Particle, dt: f32) {
     }
 }
 
-pub fn horner_scalar(out: []f32, xs: []const f32) {
-    for (i in 0..len(out)) {
+pub fn horner_scalar(out: []f32, xs: []const f32)
+{
+    for (i in 0..len(out))
+    {
         let x = xs[i];
         var r: f32 = 0.0137;
         r = r * x - 0.0421;

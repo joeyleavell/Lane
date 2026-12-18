@@ -5,43 +5,52 @@
 import std.mem;
 import std.cpu;
 
-pub kernel divmod(q: []u32, r: []u32, a: []const u32, b: []const u32) grid(1) group(64) {
+pub kernel divmod(q: []u32, r: []u32, a: []const u32, b: []const u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(q)) {
+    if (i < len(q))
+    {
         q[i] = a[i] / b[i];
         r[i] = a[i] % b[i];
     }
 }
 
-pub kernel divmod_by(q: []u16, a: []const u16, d: u16) grid(1) group(64) {
+pub kernel divmod_by(q: []u16, a: []const u16, d: u16) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < len(q)) { q[i] = a[i] / d + a[i] % d; }
 }
 
-test "u32 division at the edges" {
+test "u32 division at the edges"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
     let n: u32 = 256;
     let a = mem.alloc(&arena, u32, 256);
     let b = mem.alloc(&arena, u32, 256);
-    let edges: [16]u32 = [0, 1, 2, 3, 7, 8, 255, 65535, 65536, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE, 0xFFFFFFFF, 12345, 99991];
-    for (i in 0..256) {
+    let edges: [16]u32 = [
+        0, 1, 2, 3, 7, 8, 255, 65535, 65536, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFE,
+        0xFFFFFFFF, 12345, 99991,
+    ];
+    for (i in 0..256)
+    {
         a[i] = edges[i % 16];
         b[i] = edges[(i / 16) % 16];
     }
     let q = mem.alloc(&arena, u32, 256);
     let r = mem.alloc(&arena, u32, 256);
     cpu.dispatch(&pool, divmod, n, q, r, a, b);
-    expect(q[16 * 1 + 13] == 0xFFFFFFFF && r[16 * 1 + 13] == 0);      // max / 1
-    expect(q[16 * 0 + 13] == 0 && r[16 * 0 + 13] == 0xFFFFFFFF);      // max / 0 and max % 0
-    expect(q[16 * 13 + 12] == 0 && r[16 * 13 + 12] == 0xFFFFFFFE);    // (max - 1) / max
+    expect(q[16 * 1 + 13] == 0xFFFFFFFF && r[16 * 1 + 13] == 0);     // max / 1
+    expect(q[16 * 0 + 13] == 0 && r[16 * 0 + 13] == 0xFFFFFFFF);     // max / 0 and max % 0
+    expect(q[16 * 13 + 12] == 0 && r[16 * 13 + 12] == 0xFFFFFFFE);   // (max - 1) / max
     expect(q[16 * 9 + 13] == 2 && r[16 * 9 + 13] == 1);              // max / 0x7FFFFFFF
-    expect(q[16 * 15 + 14] == 0 && r[16 * 15 + 14] == 12345);         // 12345 / 99991
-    expect(q[16 * 6 + 13] == 16843009 && r[16 * 6 + 13] == 0);         // max / 255
+    expect(q[16 * 15 + 14] == 0 && r[16 * 15 + 14] == 12345);        // 12345 / 99991
+    expect(q[16 * 6 + 13] == 16843009 && r[16 * 6 + 13] == 0);       // max / 255
 }
 
-test "u16 division by a uniform" {
+test "u16 division by a uniform"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });

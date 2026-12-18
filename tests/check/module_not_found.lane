@@ -1,6 +1,7 @@
 // expect: L0024
 import std.nothing_here;
 
-fn f() {
+fn f()
+{
     nothing_here.go();   // no second error
 }

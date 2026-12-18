@@ -22,6 +22,7 @@ gets a trailing underscore (type_). Shapes:
 
 import os
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -437,6 +438,11 @@ def main():
                     % (s, size, s, align, s, s, s))
         f.write('    printf("%d structs, %%d differ\\n", bad);\n    return bad != 0;\n}\n' % len(g.structs))
     print("std/vk/vk.lane: %d declarations, %d structs, %d commands" % (len(g.out), len(g.structs), len(set(reg.want_commands))))
+    # In lane fmt's layout, as the pre-commit hook would leave them.
+    lane = os.path.join(root, "bin", "lane.exe")
+    outputs = [os.path.join(root, "std", "vk", "vk.lane"), os.path.join(root, "tests", "run", "vk_layout.lane")]
+    if not os.path.exists(lane) or subprocess.run([lane, "fmt"] + outputs, stdout=subprocess.DEVNULL).returncode != 0:
+        print("warning: not formatted (build bin\\lane.exe, then run lane fmt on std/vk and tests/run/vk_layout.lane)")
 
 
 if __name__ == "__main__":

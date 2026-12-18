@@ -7,14 +7,18 @@
 import std.mem;
 import std.cpu;
 
-kernel stencil(out: []f32, src: []const f32, w: u32) grid(1) group(64) {
+kernel stencil(out: []f32, src: []const f32, w: u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         var s: f32 = 0.0;
-        if (i > 0 && i + 1 < len(src)) {
+        if (i > 0 && i + 1 < len(src))
+        {
             s = src[i - 1] + src[i] * 2.0 + src[i + 1];
         }
-        if (i >= w + 1 && i + w + 1 < len(src)) {
+        if (i >= w + 1 && i + w + 1 < len(src))
+        {
             let a = i - w;
             let c = i + w;
             s += src[a - 1] + src[a] + src[a + 1] + src[c - 1] + src[c] + src[c + 1];
@@ -23,7 +27,8 @@ kernel stencil(out: []f32, src: []const f32, w: u32) grid(1) group(64) {
     }
 }
 
-test "loads sharing a guard" {
+test "loads sharing a guard"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });

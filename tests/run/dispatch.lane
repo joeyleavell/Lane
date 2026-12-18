@@ -3,14 +3,17 @@
 import std.mem;
 import std.cpu;
 
-kernel double_it(xs: []u32) grid(1) group(64) {
+kernel double_it(xs: []u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(xs)) {
+    if (i < len(xs))
+    {
         xs[i] = xs[i] * 2 + local_id.x / 64;   // local_id.x < 64, so the second term is 0
     }
 }
 
-kernel group_sums(xs: []const u32, sums: []u32) grid(1) group(4) {
+kernel group_sums(xs: []const u32, sums: []u32) grid(1) group(4)
+{
     let i = global_id.x;
     var v: u32 = 0;
     if (i < len(xs)) { v = xs[i]; }
@@ -18,7 +21,8 @@ kernel group_sums(xs: []const u32, sums: []u32) grid(1) group(4) {
     if (lane_id == 0 && subgroup_id == 0) { sums[group_id.x] = s; }
 }
 
-test "dispatch over an arena buffer" {
+test "dispatch over an arena buffer"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
@@ -28,7 +32,8 @@ test "dispatch over an arena buffer" {
     expect(xs[0] == 0 && xs[1] == 2 && xs[99] == 198);
 }
 
-test "workgroups narrower than the gang are masked" {
+test "workgroups narrower than the gang are masked"
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });

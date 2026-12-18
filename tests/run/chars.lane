@@ -3,8 +3,10 @@
 import std.mem;
 import std.str;
 
-fn kind(c: u8) -> u32 {
-    switch (c) {
+fn kind(c: u8) -> u32
+{
+    switch (c)
+    {
         case ' ': { return 1; }
         case '\t': { return 1; }
         case '#': { return 2; }
@@ -12,7 +14,8 @@ fn kind(c: u8) -> u32 {
     }
 }
 
-test "values" {
+test "values"
+{
     expect('A' == 65 && 'a' == 97 && '0' == 48 && ' ' == 32);
     expect('\n' == 10 && '\t' == 9 && '\r' == 13 && '\0' == 0);
     expect('\\' == 92 && '\'' == 39 && '"' == 34 && '\"' == 34);
@@ -21,7 +24,8 @@ test "values" {
     expect(c - 'a' == 25);
 }
 
-test "against bytes of text" {
+test "against bytes of text"
+{
     let text = "a,b # note";
     var commas: u32 = 0;
     for (i in 0..len(text)) { commas += u32(u1(text[i] == ',')); }

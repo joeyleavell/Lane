@@ -4,31 +4,37 @@ import std.gpu;
 import std.mem;
 import std.cpu;
 
-kernel gradient(img: rwtex2d<f32x4>, size: u32x2) grid(2) group(64, 1) {
+kernel gradient(img: rwtex2d<f32x4>, size: u32x2) grid(2) group(64, 1)
+{
     let p = global_id.xy;
-    if (p.x < size.x && p.y < size.y) {
+    if (p.x < size.x && p.y < size.y)
+    {
         store(img, p, f32x4(f32(p.x), f32(p.y), 1.0, 0.5));
     }
 }
 
-kernel blur(src: tex2d<f32x4>, smp: sampler, dst: rwtex2d<f32x4>, size: u32x2) grid(2) group(64, 1) {
+kernel blur(src: tex2d<f32x4>, smp: sampler, dst: rwtex2d<f32x4>, size: u32x2) grid(2) group(64, 1)
+{
     let p = global_id.xy;
-    if (p.x < size.x && p.y < size.y) {
+    if (p.x < size.x && p.y < size.y)
+    {
         let uv = (f32x2(p) + 0.5) / f32x2(size);
         store(dst, p, sample_lod(src, smp, uv, 0.0) + load(src, p) * 0.0);
     }
 }
 
-test "store and load in fn code" {
+test "store and load in fn code"
+{
     let t = gpu.texture2d(u32, 4, 3);
     store(t, u32x2(2, 1), 7);
     expect(load(t, u32x2(2, 1)) == 7);
     expect(load(t, u32x2(1, 1)) == 0);
-    expect(load(t, u32x2(9, 1)) == 0);    // out of range reads zero
-    store(t, u32x2(9, 9), 5);             // and out of range writes are dropped
+    expect(load(t, u32x2(9, 1)) == 0);   // out of range reads zero
+    store(t, u32x2(9, 9), 5);            // and out of range writes are dropped
 }
 
-test "a 2-D dispatch writes every texel" {
+test "a 2-D dispatch writes every texel"
+{
     var arena = mem.arena_reserve(1 << 16);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let img = gpu.texture2d(f32x4, 20, 13);
@@ -37,7 +43,8 @@ test "a 2-D dispatch writes every texel" {
     expect(load(img, u32x2(0, 0)).z == 1.0);
 }
 
-test "sampling" {
+test "sampling"
+{
     var arena = mem.arena_reserve(1 << 16);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let img = gpu.texture2d(f32x4, 16, 16);
@@ -52,15 +59,16 @@ test "sampling" {
     expect(load(out, u32x2(5, 7)).x == 5.0);
 }
 
-test "linear filtering between texels" {
+test "linear filtering between texels"
+{
     let t = gpu.texture1d(f32, 4);
     store(t, 0, 0.0);
     store(t, 1, 10.0);
     store(t, 2, 20.0);
     store(t, 3, 30.0);
     let linear = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
-    expect(sample_lod(t, linear, 0.25, 0.0) == 5.0);      // halfway between texels 0 and 1
-    expect(sample_lod(t, linear, 1.0, 0.0) == 30.0);      // clamped at the edge
+    expect(sample_lod(t, linear, 0.25, 0.0) == 5.0);   // halfway between texels 0 and 1
+    expect(sample_lod(t, linear, 1.0, 0.0) == 30.0);   // clamped at the edge
     let wrap = gpu.sampler(gpu.Filter.linear, gpu.Wrap.repeat);
-    expect(sample_lod(t, wrap, 0.0, 0.0) == 15.0);        // halfway between texels 3 and 0
+    expect(sample_lod(t, wrap, 0.0, 0.0) == 15.0);     // halfway between texels 3 and 0
 }

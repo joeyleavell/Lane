@@ -1,36 +1,45 @@
 // Uniformity inference: no qualifiers needed on locals.
 
-spmd fn clamp_positive(x: varying f32) -> varying f32 {
-    var r = 0.0;              // inferred varying: assigned under a varying if
-    if (x > 0.0) {
+spmd fn clamp_positive(x: varying f32) -> varying f32
+{
+    var r = 0.0;   // inferred varying: assigned under a varying if
+    if (x > 0.0)
+    {
         r = x;
     }
     return r;
 }
 
-spmd fn count_positive(xs: uniform []const f32) -> uniform u32 {
+spmd fn count_positive(xs: uniform []const f32) -> uniform u32
+{
     var hits: varying u32 = 0;
-    foreach (i in 0..len(xs)) {
+    foreach (i in 0..len(xs))
+    {
         if (xs[i] > 0.0) { hits += 1; }
     }
     return reduce_add(hits);
 }
 
-spmd fn first_or_zero(x: varying f32) -> varying f32 {
-    if (any(x < 0.0)) {       // a real branch: the condition is uniform
+spmd fn first_or_zero(x: varying f32) -> varying f32
+{
+    if (any(x < 0.0))   // a real branch: the condition is uniform
+    {
         return 0.0;
     }
     return x;
 }
 
-kernel scale(xs: []f32, k: f32) grid(1) group(64) {
-    let i = global_id.x;      // contiguous across the gang
-    if (i < len(xs)) {
+kernel scale(xs: []f32, k: f32) grid(1) group(64)
+{
+    let i = global_id.x;   // contiguous across the gang
+    if (i < len(xs))
+    {
         xs[i] = xs[i] * k;
     }
 }
 
-kernel histogram(keys: []const u32, bins: []u32) grid(1) group(64) {
+kernel histogram(keys: []const u32, bins: []u32) grid(1) group(64)
+{
     let i = global_id.x;
     let k = gather(keys, i * 2);
     scatter(bins, k % 16, 1);

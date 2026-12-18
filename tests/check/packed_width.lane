@@ -1,6 +1,7 @@
 // expect: L0203
-packed struct Header : u16 {
+packed struct Header : u16
+{
     version: u4,
-    kind:    u4,
-    length:  u7,   // 15 bits
+    kind: u4,
+    length: u7,   // 15 bits
 }

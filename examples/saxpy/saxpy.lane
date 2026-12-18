@@ -5,22 +5,27 @@
 import std.mem;
 import std.cpu;
 
-pub spmd fn saxpy(a: uniform f32, x: uniform []const f32, y: uniform []f32) {
-    foreach (i in 0..len(y)) {
-        y[i] = fma(a, x[i], y[i]);      // explicit fma: no implicit contraction
+pub spmd fn saxpy(a: uniform f32, x: uniform []const f32, y: uniform []f32)
+{
+    foreach (i in 0..len(y))
+    {
+        y[i] = fma(a, x[i], y[i]);   // explicit fma: no implicit contraction
     }
 }
 
 // The same operation as a kernel: one grid point per element. It runs
 // unchanged on the CPU thread pool or on a Vulkan queue.
-pub kernel saxpy_k(a: f32, x: []const f32, y: []f32) grid(1) group(64) {
+pub kernel saxpy_k(a: f32, x: []const f32, y: []f32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(y)) {
+    if (i < len(y))
+    {
         y[i] = fma(a, x[i], y[i]);
     }
 }
 
-test "saxpy matches scalar" {
+test "saxpy matches scalar"
+{
     var xs: [100]f32 = undefined;
     var ys: [100]f32 = undefined;
     for (i in 0..100) { xs[i] = f32(i); ys[i] = 1.0; }
@@ -28,8 +33,8 @@ test "saxpy matches scalar" {
     for (i in 0..100) { expect(ys[i] == 2.0 * f32(i) + 1.0); }
 }
 
-
-test "the kernel matches the spmd fn" {
+test "the kernel matches the spmd fn"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });

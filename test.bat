@@ -149,8 +149,8 @@ if errorlevel 1 (echo lane build %P% failed & exit /b 1)
 "%P%\lane-out\overflow\overflow.exe" > "%P%\lane-out\exe.txt" 2>&1
 if not "%ERRORLEVEL%"=="101" (echo overflow: the executable should exit with 101 & exit /b 1)
 findstr /c:"error: stack overflow" "%P%\lane-out\exe.txt" >nul || (echo overflow: no stack overflow report & exit /b 1)
-findstr /r /c:"at overflow\.descend (.*main\.lane:13)" "%P%\lane-out\exe.txt" >nul || (echo overflow: no Lane frame with its line & exit /b 1)
-findstr /r /c:"at overflow\.main (.*main\.lane:18)" "%P%\lane-out\exe.txt" >nul || (echo overflow: main is not at the bottom of the backtrace & exit /b 1)
+findstr /r /c:"at overflow\.descend (.*main\.lane:15)" "%P%\lane-out\exe.txt" >nul || (echo overflow: no Lane frame with its line & exit /b 1)
+findstr /r /c:"at overflow\.main (.*main\.lane:21)" "%P%\lane-out\exe.txt" >nul || (echo overflow: main is not at the bottom of the backtrace & exit /b 1)
 echo exe: overflow reports a stack overflow with a Lane backtrace
 exit /b 0
 

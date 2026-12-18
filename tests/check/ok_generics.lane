@@ -1,18 +1,22 @@
 // Generic functions, slices, arrays, tuples and vectors.
 
-fn first(comptime T: type, xs: []const T) -> T {
+fn first(comptime T: type, xs: []const T) -> T
+{
     return xs[0];
 }
 
-fn sum3(v: f32x3) -> f32 {
+fn sum3(v: f32x3) -> f32
+{
     return v.x + v.y + v.z;
 }
 
-fn divmod(a: u32, b: u32) -> (u32, u32) {
+fn divmod(a: u32, b: u32) -> (u32, u32)
+{
     return (a / b, a % b);
 }
 
-fn uses() -> f32 {
+fn uses() -> f32
+{
     let xs: [4]f32 = [1.0, 2.0, 3.0, 4.0];
     let ys: []const u32 = [1, 2, 3];
     let (q, r) = divmod(17, 5);
@@ -22,7 +26,8 @@ fn uses() -> f32 {
     return first(f32, xs[..]) + f32(first(u32, ys)) + f32(q + r) + sum3(v.zyx) + w.w + length(v);
 }
 
-test "divmod" {
+test "divmod"
+{
     let (q, r) = divmod(17, 5);
     expect(q == 3 && r == 2);
 }

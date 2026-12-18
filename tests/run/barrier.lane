@@ -7,7 +7,8 @@ import std.cpu;
 
 // Every lane writes its value; after the barrier it reads the value of the
 // lane 13 places on, in another gang, twice around two barriers.
-kernel neighbours(xs: []const u32, out: []u32) grid(1) group(64) {
+kernel neighbours(xs: []const u32, out: []u32) grid(1) group(64)
+{
     group_shared var vals: [64]u32;
     let i = global_id.x;
     let l = local_id.x;
@@ -23,7 +24,8 @@ kernel neighbours(xs: []const u32, out: []u32) grid(1) group(64) {
 }
 
 // The stats example's pattern: per-gang reductions, then gang 0 adds them.
-kernel block_sums(xs: []const f32, sums: []f64) grid(1) group(128) {
+kernel block_sums(xs: []const f32, sums: []f64) grid(1) group(128)
+{
     group_shared var partial: [128]f64;   // a gang per lane at most
     let i = global_id.x;
     var v: f32 = 0.0;
@@ -31,14 +33,16 @@ kernel block_sums(xs: []const f32, sums: []f64) grid(1) group(128) {
     let s = reduce_add(f64(v));
     if (lane_id == 0) { partial[subgroup_id] = s; }
     group_barrier();
-    if (subgroup_id == 0) {
+    if (subgroup_id == 0)
+    {
         var acc: f64 = 0.0;
         for (j in 0..128 / lane_count) { acc += partial[j]; }
         if (lane_id == 0) { sums[group_id.x] = acc; }
     }
 }
 
-test "gangs meet at barriers" {
+test "gangs meet at barriers"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 2 });

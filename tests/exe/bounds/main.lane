@@ -5,12 +5,14 @@ import std.mem;
 import std.cpu;
 import std.io;
 
-kernel overrun(xs: []u32) grid(1) group(64) {
+kernel overrun(xs: []u32) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < 100) { xs[i] = i; }   // xs has 50 elements
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 2 });
     let xs = mem.alloc(&arena, u32, 50);

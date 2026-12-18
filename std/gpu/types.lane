@@ -9,111 +9,121 @@
 // ---------------------------------------------------------------------------
 // Results
 
-pub enum Error : u8 {
+pub enum Error : u8
+{
     ok,
-    no_vulkan,          // the Vulkan loader or a 1.3 driver is missing
-    no_gpu,             // no GPU has what Lane code needs; gpu.message says what
+    no_vulkan,        // the Vulkan loader or a 1.3 driver is missing
+    no_gpu,           // no GPU has what Lane code needs; gpu.message says what
     out_of_memory,
-    out_of_handles,     // a DeviceDesc capacity was reached
-    invalid_handle,     // zero, destroyed, or of another device
+    out_of_handles,   // a DeviceDesc capacity was reached
+    invalid_handle,   // zero, destroyed, or of another device
     invalid_argument,
     timeout,
-    out_of_date,        // the swapchain no longer matches its surface: recreate it
+    out_of_date,      // the swapchain no longer matches its surface: recreate it
     device_lost,
-    failed,             // any other Vulkan error; gpu.message has the call and its VkResult
+    failed,           // any other Vulkan error; gpu.message has the call and its VkResult
 }
 
-pub fn describe(e: Error) -> []const u8 {
-    switch (e) {
-        case Error.ok:               { return "ok"; }
-        case Error.no_vulkan:        { return "no Vulkan 1.3 driver"; }
-        case Error.no_gpu:           { return "no suitable GPU"; }
-        case Error.out_of_memory:    { return "out of memory"; }
-        case Error.out_of_handles:   { return "out of handles"; }
-        case Error.invalid_handle:   { return "invalid handle"; }
+pub fn describe(e: Error) -> []const u8
+{
+    switch (e)
+    {
+        case Error.ok: { return "ok"; }
+        case Error.no_vulkan: { return "no Vulkan 1.3 driver"; }
+        case Error.no_gpu: { return "no suitable GPU"; }
+        case Error.out_of_memory: { return "out of memory"; }
+        case Error.out_of_handles: { return "out of handles"; }
+        case Error.invalid_handle: { return "invalid handle"; }
         case Error.invalid_argument: { return "invalid argument"; }
-        case Error.timeout:          { return "timeout"; }
-        case Error.out_of_date:      { return "swapchain out of date"; }
-        case Error.device_lost:      { return "device lost"; }
-        default:                     { return "failed"; }
+        case Error.timeout: { return "timeout"; }
+        case Error.out_of_date: { return "swapchain out of date"; }
+        case Error.device_lost: { return "device lost"; }
+        default: { return "failed"; }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Handles. (Buffer, a range of memory, is in gpu.lane.)
 
-pub packed struct Handle : u32 {
-    index:      u24,
+pub packed struct Handle : u32
+{
+    index: u24,
     generation: u8,
 }
 
-pub struct Image         { handle: u32 = 0 }
-pub struct Sampler       { handle: u32 = 0 }
-pub struct Pipeline      { handle: u32 = 0 }
+pub struct Image { handle: u32 = 0 }
+pub struct Sampler { handle: u32 = 0 }
+pub struct Pipeline { handle: u32 = 0 }
 pub struct CommandBuffer { handle: u32 = 0 }
-pub struct Semaphore     { handle: u32 = 0 }
-pub struct Timestamps    { handle: u32 = 0 }
-pub struct Surface       { handle: u32 = 0 }
-pub struct Swapchain     { handle: u32 = 0 }
+pub struct Semaphore { handle: u32 = 0 }
+pub struct Timestamps { handle: u32 = 0 }
+pub struct Surface { handle: u32 = 0 }
+pub struct Swapchain { handle: u32 = 0 }
 
 // ---------------------------------------------------------------------------
 // The device
 
-pub struct DeviceDesc {
-    validation:   bool = false,   // the Khronos validation layer (needs the Vulkan SDK)
-    swapchain:    bool = false,   // surfaces and swapchains (Win32)
+pub struct DeviceDesc
+{
+    validation: bool = false,   // the Khronos validation layer (needs the Vulkan SDK)
+    swapchain: bool = false,    // surfaces and swapchains (Win32)
     // Capacities: every table is allocated once, from the arena given to create_device.
-    max_buffers:  u32 = 1024,
-    max_images:   u32 = 4096,     // also the size of the bindless image arrays
+    max_buffers: u32 = 1024,
+    max_images: u32 = 4096,     // also the size of the bindless image arrays
     max_samplers: u32 = 64,
     max_pipelines: u32 = 512,
     max_command_buffers: u32 = 64,
     max_semaphores: u32 = 64,
-    max_timestamps: u32 = 16,     // query pools
+    max_timestamps: u32 = 16,   // query pools
 }
 
-pub struct Properties {
-    name:             []const u8,
-    vendor:           u32,
-    device_id:        u32,
-    discrete:         bool,
-    min_lanes:        u32,        // subgroup sizes a pipeline can require
-    max_lanes:        u32,
-    max_push_bytes:   u32,        // always at least 128; the API uses 128
-    timestamp_ns:     f32,        // nanoseconds per timestamp tick
+pub struct Properties
+{
+    name: []const u8,
+    vendor: u32,
+    device_id: u32,
+    discrete: bool,
+    min_lanes: u32,         // subgroup sizes a pipeline can require
+    max_lanes: u32,
+    max_push_bytes: u32,    // always at least 128; the API uses 128
+    timestamp_ns: f32,      // nanoseconds per timestamp tick
     max_texture_size: u32,
-    upload_in_vram:   bool,       // upload buffers are in device-local memory (resizable BAR)
+    upload_in_vram: bool,   // upload buffers are in device-local memory (resizable BAR)
 }
 
 // ---------------------------------------------------------------------------
 // Buffers
 
-pub enum Memory : u8 {
-    device,      // device-local; the host never sees it
-    upload,      // host-visible and coherent: the host writes, the GPU reads (in VRAM when it can be)
-    readback,    // host-visible, coherent and cached: the GPU writes, the host reads
+pub enum Memory : u8
+{
+    device,     // device-local; the host never sees it
+    upload,   // host-visible and coherent: the host writes, the GPU reads (in VRAM when it can be)
+    readback,   // host-visible, coherent and cached: the GPU writes, the host reads
 }
 
-pub packed struct BufferUsage : u8 {
-    storage:  u1,      // read and written by kernels and stages through its address
-    index:    u1,
-    indirect: u1,      // draw or dispatch arguments and draw counts
+pub packed struct BufferUsage : u8
+{
+    storage: u1,    // read and written by kernels and stages through its address
+    index: u1,
+    indirect: u1,   // draw or dispatch arguments and draw counts
     copy_src: u1,
     copy_dst: u1,
-    _:        u3,
+    _: u3,
 }
 
-pub struct BufferDesc {
-    size:   u64,
-    usage:  BufferUsage,
+pub struct BufferDesc
+{
+    size: u64,
+    usage: BufferUsage,
     memory: Memory = Memory.device,
-    name:   []const u8,          // for debugging tools; empty is fine
+    name: []const u8,   // for debugging tools; empty is fine
 }
 
 // ---------------------------------------------------------------------------
 // Images
 
-pub enum Format : u8 {
+pub enum Format : u8
+{
     none,
     r8_unorm,
     r8_uint,
@@ -148,43 +158,47 @@ pub enum Format : u8 {
     bc7_srgb,
 }
 
-pub enum ImageKind : u8 {
+pub enum ImageKind : u8
+{
     d2,
     d1,
     d3,
-    cube,            // layers is a multiple of 6
+    cube,   // layers is a multiple of 6
 }
 
-pub packed struct ImageUsage : u8 {
-    copy_src:     u1,
-    copy_dst:     u1,
-    sampled:      u1,     // in the bindless sampled-image arrays (tex1d/tex2d/tex3d)
-    storage:      u1,     // in the bindless storage-image arrays (rwtex1d/...)
+pub packed struct ImageUsage : u8
+{
+    copy_src: u1,
+    copy_dst: u1,
+    sampled: u1,     // in the bindless sampled-image arrays (tex1d/tex2d/tex3d)
+    storage: u1,     // in the bindless storage-image arrays (rwtex1d/...)
     color_target: u1,
     depth_target: u1,
-    transient:    u1,     // a target never loaded or stored (tile memory where there is some)
-    _:            u1,
+    transient: u1,   // a target never loaded or stored (tile memory where there is some)
+    _: u1,
 }
 
-pub struct ImageDesc {
-    format:  Format,
-    usage:   ImageUsage,
-    width:   u32,
-    height:  u32 = 1,
-    depth:   u32 = 1,
-    kind:    ImageKind = ImageKind.d2,
-    mips:    u32 = 1,
-    layers:  u32 = 1,
+pub struct ImageDesc
+{
+    format: Format,
+    usage: ImageUsage,
+    width: u32,
+    height: u32 = 1,
+    depth: u32 = 1,
+    kind: ImageKind = ImageKind.d2,
+    mips: u32 = 1,
+    layers: u32 = 1,
     samples: u32 = 1,
-    name:    []const u8,
+    name: []const u8,
 }
 
 // Where an image is used, which is also its memory layout.
-pub enum Layout : u8 {
-    discard,         // contents may be discarded (VK_IMAGE_LAYOUT_UNDEFINED)
-    general,         // storage access from kernels
-    read,            // sampled (or read as a depth target)
-    target,          // color or depth target
+pub enum Layout : u8
+{
+    discard,   // contents may be discarded (VK_IMAGE_LAYOUT_UNDEFINED)
+    general,   // storage access from kernels
+    read,      // sampled (or read as a depth target)
+    target,    // color or depth target
     copy_src,
     copy_dst,
     present,
@@ -193,7 +207,8 @@ pub enum Layout : u8 {
 // ---------------------------------------------------------------------------
 // Samplers (Filter and Wrap are in gpu.lane)
 
-pub enum Compare : u8 {
+pub enum Compare : u8
+{
     never,
     less,
     equal,
@@ -204,33 +219,36 @@ pub enum Compare : u8 {
     always,
 }
 
-pub struct SamplerDesc {
-    mag:        Filter = Filter.linear,
-    min:        Filter = Filter.linear,
-    mip:        Filter = Filter.linear,
-    wrap_u:     Wrap = Wrap.repeat,
-    wrap_v:     Wrap = Wrap.repeat,
-    wrap_w:     Wrap = Wrap.repeat,
-    anisotropy: f32 = 0.0,       // 0: off
-    min_lod:    f32 = 0.0,
-    max_lod:    f32 = 1000.0,
-    lod_bias:   f32 = 0.0,
-    compare:    bool = false,    // a comparison (shadow) sampler
+pub struct SamplerDesc
+{
+    mag: Filter = Filter.linear,
+    min: Filter = Filter.linear,
+    mip: Filter = Filter.linear,
+    wrap_u: Wrap = Wrap.repeat,
+    wrap_v: Wrap = Wrap.repeat,
+    wrap_w: Wrap = Wrap.repeat,
+    anisotropy: f32 = 0.0,   // 0: off
+    min_lod: f32 = 0.0,
+    max_lod: f32 = 1000.0,
+    lod_bias: f32 = 0.0,
+    compare: bool = false,   // a comparison (shadow) sampler
     compare_op: Compare = Compare.less,
 }
 
 // ---------------------------------------------------------------------------
 // Pipelines
 
-pub struct ComputeDesc {
-    code: []const u32,           // gpu.spirv(kernel)
-    info: KernelInfo,            // gpu.kernel_info(kernel)
+pub struct ComputeDesc
+{
+    code: []const u32,   // gpu.spirv(kernel)
+    info: KernelInfo,    // gpu.kernel_info(kernel)
     name: []const u8,
 }
 
-pub struct StageCode {
-    code:  []const u32,
-    entry: []const u8,           // the entry point's name (NUL-terminated, as gpu.kernel_info gives it)
+pub struct StageCode
+{
+    code: []const u32,
+    entry: []const u8,   // the entry point's name (NUL-terminated, as gpu.kernel_info gives it)
 }
 
 pub enum Topology : u8 { triangle_list, triangle_strip, line_list, line_strip, point_list }
@@ -238,7 +256,8 @@ pub enum Cull : u8 { none, back, front }
 pub enum FrontFace : u8 { ccw, cw }
 pub enum Polygon : u8 { fill, line }
 
-pub enum BlendFactor : u8 {
+pub enum BlendFactor : u8
+{
     zero,
     one,
     src_color,
@@ -253,45 +272,48 @@ pub enum BlendFactor : u8 {
 
 pub enum BlendOp : u8 { add, subtract, reverse_subtract, min, max }
 
-pub struct ColorTarget {
-    format:    Format,
-    blend:     bool = false,
+pub struct ColorTarget
+{
+    format: Format,
+    blend: bool = false,
     src_color: BlendFactor = BlendFactor.src_alpha,
     dst_color: BlendFactor = BlendFactor.one_minus_src_alpha,
-    color_op:  BlendOp = BlendOp.add,
+    color_op: BlendOp = BlendOp.add,
     src_alpha: BlendFactor = BlendFactor.one,
     dst_alpha: BlendFactor = BlendFactor.one_minus_src_alpha,
-    alpha_op:  BlendOp = BlendOp.add,
-    write:     u4 = 15,          // r, g, b, a from bit 0
+    alpha_op: BlendOp = BlendOp.add,
+    write: u4 = 15,   // r, g, b, a from bit 0
 }
 
 // No vertex input state: stages pull vertices from buffers by address.
-pub struct GraphicsDesc {
-    vs:            StageCode,
-    fs:            StageCode,
-    colors:        []const ColorTarget,
-    topology:      Topology = Topology.triangle_list,
-    polygon:       Polygon = Polygon.fill,
-    cull:          Cull = Cull.back,
-    front_face:    FrontFace = FrontFace.ccw,
-    depth_format:  Format = Format.none,          // none: no depth target
-    depth_test:    bool = false,
-    depth_write:   bool = false,
-    depth_compare: Compare = Compare.greater,     // reverse-Z
-    depth_clamp:   bool = false,
-    depth_bias:    f32 = 0.0,                     // constant and slope factors
-    depth_slope:   f32 = 0.0,
-    samples:       u32 = 1,
+pub struct GraphicsDesc
+{
+    vs: StageCode,
+    fs: StageCode,
+    colors: []const ColorTarget,
+    topology: Topology = Topology.triangle_list,
+    polygon: Polygon = Polygon.fill,
+    cull: Cull = Cull.back,
+    front_face: FrontFace = FrontFace.ccw,
+    depth_format: Format = Format.none,         // none: no depth target
+    depth_test: bool = false,
+    depth_write: bool = false,
+    depth_compare: Compare = Compare.greater,   // reverse-Z
+    depth_clamp: bool = false,
+    depth_bias: f32 = 0.0,                      // constant and slope factors
+    depth_slope: f32 = 0.0,
+    samples: u32 = 1,
     alpha_to_coverage: bool = false,
-    name:          []const u8,
+    name: []const u8,
 }
 
 // ---------------------------------------------------------------------------
 // Commands
 
-pub enum Record : u8 {
-    once,        // submitted once, then recorded again
-    reusable,    // recorded once and submitted many times (not while a submit is pending)
+pub enum Record : u8
+{
+    once,       // submitted once, then recorded again
+    reusable,   // recorded once and submitted many times (not while a submit is pending)
 }
 
 pub enum IndexType : u8 { uint32, uint16 }
@@ -299,134 +321,146 @@ pub enum IndexType : u8 { uint32, uint16 }
 pub enum Load : u8 { clear, load, dont_care }
 pub enum Store : u8 { store, dont_care }
 
-pub struct Attachment {
-    image:         Image,        // none: no attachment (for Rendering.depth)
-    load:          Load = Load.clear,
-    store:         Store = Store.store,
-    clear:         f32x4,
-    clear_uint:    u32x4,                        // for integer formats
-    clear_depth:   f32 = 0.0,                    // reverse-Z: 0 is far
+pub struct Attachment
+{
+    image: Image,             // none: no attachment (for Rendering.depth)
+    load: Load = Load.clear,
+    store: Store = Store.store,
+    clear: f32x4,
+    clear_uint: u32x4,        // for integer formats
+    clear_depth: f32 = 0.0,   // reverse-Z: 0 is far
     clear_stencil: u32 = 0,
-    resolve:       Image,                        // multisample resolve target, or none
+    resolve: Image,           // multisample resolve target, or none
 }
 
-pub struct Rendering {
-    width:  u32,
+pub struct Rendering
+{
+    width: u32,
     height: u32,
-    x:      i32 = 0,
-    y:      i32 = 0,
+    x: i32 = 0,
+    y: i32 = 0,
     colors: []const Attachment,
-    depth:  Attachment,          // image none: no depth target
+    depth: Attachment,   // image none: no depth target
 }
 
-pub struct Viewport {
-    x:         f32 = 0.0,
-    y:         f32 = 0.0,
-    width:     f32,
-    height:    f32,
+pub struct Viewport
+{
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    width: f32,
+    height: f32,
     min_depth: f32 = 0.0,
     max_depth: f32 = 1.0,
 }
 
 // A box of an image, for copies to and from buffers. width 0: the whole mip level.
-pub struct ImageRegion {
-    mip:    u32 = 0,
-    layer:  u32 = 0,
+pub struct ImageRegion
+{
+    mip: u32 = 0,
+    layer: u32 = 0,
     layers: u32 = 1,
-    x:      u32 = 0,
-    y:      u32 = 0,
-    z:      u32 = 0,
-    width:  u32 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    z: u32 = 0,
+    width: u32 = 0,
     height: u32 = 0,
-    depth:  u32 = 0,
-    row_texels: u32 = 0,         // texels per row in the buffer; 0: tightly packed
+    depth: u32 = 0,
+    row_texels: u32 = 0,   // texels per row in the buffer; 0: tightly packed
 }
 
 // ---------------------------------------------------------------------------
 // Synchronization
 
-pub packed struct Stages : u32 {
-    draw_indirect:   u1,
-    index_input:     u1,
-    vertex_shader:   u1,
+pub packed struct Stages : u32
+{
+    draw_indirect: u1,
+    index_input: u1,
+    vertex_shader: u1,
     fragment_shader: u1,
-    early_tests:     u1,     // depth and stencil before fragment shading
-    late_tests:      u1,
-    color_output:    u1,
-    compute_shader:  u1,
-    copy:            u1,
-    host:            u1,
-    all_commands:    u1,
-    _:               u21,
+    early_tests: u1,   // depth and stencil before fragment shading
+    late_tests: u1,
+    color_output: u1,
+    compute_shader: u1,
+    copy: u1,
+    host: u1,
+    all_commands: u1,
+    _: u21,
 }
 
-pub packed struct Access : u32 {
+pub packed struct Access : u32
+{
     indirect_read: u1,
-    index_read:    u1,
-    sampled_read:  u1,       // textures through samplers
-    storage_read:  u1,       // buffers by address, storage images
+    index_read: u1,
+    sampled_read: u1,   // textures through samplers
+    storage_read: u1,   // buffers by address, storage images
     storage_write: u1,
-    color_read:    u1,
-    color_write:   u1,
-    depth_read:    u1,
-    depth_write:   u1,
-    copy_read:     u1,
-    copy_write:    u1,
-    host_read:     u1,
-    host_write:    u1,
-    memory_read:   u1,       // any read
-    memory_write:  u1,       // any write
-    _:             u17,
+    color_read: u1,
+    color_write: u1,
+    depth_read: u1,
+    depth_write: u1,
+    copy_read: u1,
+    copy_write: u1,
+    host_read: u1,
+    host_write: u1,
+    memory_read: u1,    // any read
+    memory_write: u1,   // any write
+    _: u17,
 }
 
-pub struct MemoryBarrier {
+pub struct MemoryBarrier
+{
     src_stages: Stages,
     src_access: Access,
     dst_stages: Stages,
     dst_access: Access,
 }
 
-pub struct ImageBarrier {
-    image:      Image,
+pub struct ImageBarrier
+{
+    image: Image,
     src_stages: Stages,
     src_access: Access,
     dst_stages: Stages,
     dst_access: Access,
     old_layout: Layout,
     new_layout: Layout,
-    base_mip:   u32 = 0,
-    mips:       u32 = 0,     // 0: every mip from base_mip
+    base_mip: u32 = 0,
+    mips: u32 = 0,     // 0: every mip from base_mip
     base_layer: u32 = 0,
-    layers:     u32 = 0,     // 0: every layer from base_layer
+    layers: u32 = 0,   // 0: every layer from base_layer
 }
 
-pub struct Wait {
+pub struct Wait
+{
     semaphore: Semaphore,
-    value:     u64 = 0,      // timeline semaphores
-    stages:    Stages,       // what waits
+    value: u64 = 0,   // timeline semaphores
+    stages: Stages,   // what waits
 }
 
-pub struct Signal {
+pub struct Signal
+{
     semaphore: Semaphore,
-    value:     u64 = 0,      // timeline semaphores
+    value: u64 = 0,   // timeline semaphores
 }
 
 // ---------------------------------------------------------------------------
 // Presentation
 
-pub struct SwapchainDesc {
-    surface:    Surface,
-    width:      u32,
-    height:     u32,
-    format:     Format = Format.bgra8_srgb,
-    images:     u32 = 3,
-    low_latency: bool = true,    // mailbox when the surface offers it, otherwise FIFO
-    old:        Swapchain,       // retired once the new one exists, or none
+pub struct SwapchainDesc
+{
+    surface: Surface,
+    width: u32,
+    height: u32,
+    format: Format = Format.bgra8_srgb,
+    images: u32 = 3,
+    low_latency: bool = true,   // mailbox when the surface offers it, otherwise FIFO
+    old: Swapchain,             // retired once the new one exists, or none
 }
 
-pub enum Acquire : u8 {
+pub enum Acquire : u8
+{
     ok,
-    suboptimal,      // an image was acquired, but recreate the swapchain after presenting it
-    out_of_date,     // no image: recreate the swapchain, then acquire again
+    suboptimal,    // an image was acquired, but recreate the swapchain after presenting it
+    out_of_date,   // no image: recreate the swapchain, then acquire again
     failed,
 }

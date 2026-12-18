@@ -1,6 +1,7 @@
 // expect: L0214
 fn g() -> u32 { return 1; }
 
-fn f() {
+fn f()
+{
     g() = 2;
 }

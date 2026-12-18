@@ -5,32 +5,36 @@ fn idi8(x: i8) -> i8 { return x; }
 fn id32(x: u32) -> u32 { return x; }
 fn idi32(x: i32) -> i32 { return x; }
 
-test "wrapping arithmetic" {
+test "wrapping arithmetic"
+{
     expect(id8(250) + id8(10) == 4);
     expect(id8(3) - id8(5) == 254);
     expect(idi8(127) + idi8(1) == -128);
-    expect(id8(16) * id8(17) == 16);          // 272 mod 256
+    expect(id8(16) * id8(17) == 16);   // 272 mod 256
     expect(-idi8(-128) == -128);
 }
 
-test "division by zero and overflow" {
+test "division by zero and overflow"
+{
     expect(id32(7) / id32(0) == 0);
     expect(id32(7) % id32(0) == 7);
-    expect(idi32(-7) / idi32(2) == -3);       // truncates toward zero
+    expect(idi32(-7) / idi32(2) == -3);      // truncates toward zero
     expect(idi32(-7) % idi32(2) == -1);
-    expect(idi8(-128) / idi8(-1) == -128);    // wraps
+    expect(idi8(-128) / idi8(-1) == -128);   // wraps
     expect(idi8(-128) % idi8(-1) == 0);
 }
 
-test "shifts" {
+test "shifts"
+{
     expect(id32(1) << id32(31) == 0x80000000);
-    expect(id32(1) << id32(32) == 0);         // at least the width: 0
+    expect(id32(1) << id32(32) == 0);       // at least the width: 0
     expect(id32(0x80000000) >> id32(40) == 0);
-    expect(idi32(-16) >> idi32(2) == -4);     // signed shifts fill with the sign
+    expect(idi32(-16) >> idi32(2) == -4);   // signed shifts fill with the sign
     expect(idi32(-1) >> idi32(99) == -1);
 }
 
-test "saturating" {
+test "saturating"
+{
     expect(id8(250) +| id8(10) == 255);
     expect(id8(3) -| id8(5) == 0);
     expect(id8(20) *| id8(20) == 255);
@@ -39,7 +43,8 @@ test "saturating" {
     expect(idi8(-100) *| idi8(2) == -128);
 }
 
-test "conversions" {
+test "conversions"
+{
     let big: u32 = 0x1234;
     expect(trunc(u8, big) == 0x34);
     expect(sat(u8, big) == 255);
@@ -47,19 +52,20 @@ test "conversions" {
     expect(sat(i8, idi32(-500)) == -128);
     expect(bitcast(u8, idi8(-1)) == 255);
     expect(bitcast(i8, id8(200)) == -56);
-    let w: u64 = id8(200);                    // widening keeps the value
+    let w: u64 = id8(200);                       // widening keeps the value
     expect(w == 200);
     let s: i64 = idi8(-3);
     expect(s == -3);
     expect(u32(f32(3.99)) == 3);
     expect(i32(f32(-2.5)) == -2);
-    expect(u8(f32(1000.0)) == 255);           // float to int saturates
+    expect(u8(f32(1000.0)) == 255);              // float to int saturates
     expect(u8(f32(-5.0)) == 0);
-    expect(i32(f32(0.0) / f32(0.0)) == 0);    // NaN gives 0
-    expect(f32(id32(16777217)) == 16777216.0); // rounds to nearest even
+    expect(i32(f32(0.0) / f32(0.0)) == 0);       // NaN gives 0
+    expect(f32(id32(16777217)) == 16777216.0);   // rounds to nearest even
 }
 
-test "bit counting" {
+test "bit counting"
+{
     expect(popcount(id32(0xF0F0)) == 8);
     expect(clz(id32(1)) == 31);
     expect(ctz(id32(8)) == 3);

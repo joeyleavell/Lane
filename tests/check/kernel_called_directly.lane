@@ -1,6 +1,7 @@
 // expect: L0027
 kernel k(xs: []f32) grid(1) group(64) {}
 
-fn f(xs: []f32) {
+fn f(xs: []f32)
+{
     k(xs);
 }

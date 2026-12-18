@@ -5,7 +5,8 @@
 import std.mem;
 import std.cpu;
 
-fn mix(i: u32) -> u32 {
+fn mix(i: u32) -> u32
+{
     var h = i * 0x9E3779B1 + 0x7F4A7C15;
     h = (h ^ (h >> 15)) * 0x85EBCA77;
     h = (h ^ (h >> 13)) * 0xC2B2AE3D;
@@ -13,28 +14,51 @@ fn mix(i: u32) -> u32 {
 }
 
 // A spread of f64 values: denormals, zeros, infinities, NaN, huge, tiny and ordinary.
-fn sample(i: u32) -> f64 {
+fn sample(i: u32) -> f64
+{
     let h = mix(i);
-    switch (h % 8) {
-        case 0: { return bitcast(f64, u64(h % 1000 + 1)); }   // denormal
+    switch (h % 8)
+    {
+        case 0: { return bitcast(f64, u64(h % 1000 + 1)); }         // denormal
         case 1: { return -0.0; }
         case 2: { return f64(h) * 1e300; }
         case 3: { return bitcast(f64, u64(0x7FF8000000000000)); }   // NaN
         case 4: { return 1.0 / 0.0; }
         case 5: { return f64(i32(bitcast(i32, h))) / 3.0; }
-        case 6: { return bitcast(f64, u64(0x0010000000000000)) * f64(h % 7); }   // near the smallest normal
+        // near the smallest normal
+        case 6: { return bitcast(f64, u64(0x0010000000000000)) * f64(h % 7); }
         default: { return f64(h % 10000) * 0.001 - 5.0; }
     }
 }
 
-kernel doubles(xs: []f64, ys: []f64, out: []f64, ints: []i64, words: []u32, flags: []bool) grid(1) group(64) {
+kernel doubles(
+    xs: []f64,
+    ys: []f64,
+    out: []f64,
+    ints: []i64,
+    words: []u32,
+    flags: []bool,
+) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(xs)) {
+    if (i < len(xs))
+    {
         let x = xs[i];
         let y = ys[i];
         var r = x + y - x * y + x / (y + 1.0) + x % 7.5;
-        r += sqrt(abs(x)) + floor(y) + ceil(x) + round(y * 0.5) + min(x, y) - max(x, y) + clamp(x, -2.0, 3.0);
-        r += fma(x, y, 0.25) + sin(y) + cos(x) + exp(min(x, 50.0)) + log(abs(y) + 1.0) + pow(abs(x), 0.5);
+        r += sqrt(abs(x))
+            + floor(y)
+            + ceil(x)
+            + round(y * 0.5)
+            + min(x, y)
+            - max(x, y)
+            + clamp(x, -2.0, 3.0);
+        r += fma(x, y, 0.25)
+            + sin(y)
+            + cos(x)
+            + exp(min(x, 50.0))
+            + log(abs(y) + 1.0)
+            + pow(abs(x), 0.5);
         out[i] = r * 0.5 + -y;
         ints[i] = i64(x) + i64(u32(y)) + i64(sat(i16, i64(y)));
         words[i] = u32(f32(x) * 2.0) + u32(u1(f64(f32(y)) == y));
@@ -42,9 +66,11 @@ kernel doubles(xs: []f64, ys: []f64, out: []f64, ints: []i64, words: []u32, flag
     }
 }
 
-kernel double_vectors(ps: []f64x3, out: []f64x3, sums: []f64) grid(1) group(64) {
+kernel double_vectors(ps: []f64x3, out: []f64x3, sums: []f64) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(ps)) {
+    if (i < len(ps))
+    {
         let p = ps[i];
         let q = p.yzx * 0.5 + f64x3(1.0, -2.0, 0.125);
         out[i] = cross(p, q) + normalize(q) * dot(p, q) + f64x3(length(p));
@@ -62,16 +88,19 @@ var dispatches: u32 = 0;
 const WEIGHTS: [4]f64 = [0.5, -1.25, 1e-310, 4.0];
 const OFFSET: f32x3 = f32x3(1.0, 2.0, 3.0);
 
-kernel use_globals(xs: []f64, ys: []f32x3) grid(1) group(64) {
+kernel use_globals(xs: []f64, ys: []f32x3) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(xs)) {
+    if (i < len(xs))
+    {
         xs[i] = xs[i] * scale + WEIGHTS[i % 4];
         ys[i] = ys[i] + OFFSET;
     }
     if (local_id.x == 0) { dispatches += 1; }   // once per workgroup
 }
 
-test "f64 arithmetic, math and conversions" {
+test "f64 arithmetic, math and conversions"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let n: u32 = 300;
@@ -81,7 +110,8 @@ test "f64 arithmetic, math and conversions" {
     let ints = mem.alloc(&arena, i64, n);
     let words = mem.alloc(&arena, u32, n);
     let flags = mem.alloc(&arena, bool, n);
-    for (i in 0..n) {
+    for (i in 0..n)
+    {
         xs[i] = sample(i);
         ys[i] = sample(i + 1000);
     }
@@ -89,26 +119,34 @@ test "f64 arithmetic, math and conversions" {
     expect(out[0] == out[0] || out[0] != out[0]);
 }
 
-test "f64 vectors and reductions" {
+test "f64 vectors and reductions"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let n: u32 = 100;
     let ps = mem.alloc(&arena, f64x3, n);
     let out = mem.alloc(&arena, f64x3, n);
     let sums = mem.alloc(&arena, f64, n);
-    for (i in 0..n) {
-        ps[i] = f64x3(f64(mix(i) % 2000) / 16.0 - 60.0, f64(mix(i + 1) % 300) / 3.0, bitcast(f64, u64(i + 1)));
+    for (i in 0..n)
+    {
+        ps[i] = f64x3(
+            f64(mix(i) % 2000) / 16.0 - 60.0,
+            f64(mix(i + 1) % 300) / 3.0,
+            bitcast(f64, u64(i + 1)),
+        );
     }
     cpu.dispatch(&pool, double_vectors, n, ps, out, sums);
 }
 
-test "module variables and constants in kernels" {
+test "module variables and constants in kernels"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let n: u32 = 70;
     let xs = mem.alloc(&arena, f64, n);
     let ys = mem.alloc(&arena, f32x3, n);
-    for (i in 0..n) {
+    for (i in 0..n)
+    {
         xs[i] = f64(i);
         ys[i] = f32x3(f32(i));
     }
@@ -122,35 +160,50 @@ test "module variables and constants in kernels" {
 // and conflicting scatters, struct elements of a size that is not a power of
 // two, and fields through varying pointers.
 
-struct Item {
+struct Item
+{
     weight: f32,
-    id:     u32,
-    big:    u64,
-    val:    f64,
-    pad:    [3]u8,
+    id: u32,
+    big: u64,
+    val: f64,
+    pad: [3]u8,
 }
 
 spmd fn weight_of(p: varying *const Item) -> varying f32 { return p.weight + f32(p.id); }
 
-kernel permute(perm: []const u32, src: []const u32, fs: []const f32, wide: []const u64, dbl: []const f64,
-               items: []const Item, out: []u32, fout: []f32, wout: []u64, dout: []f64, last: []u32, picked: []f32)
-    grid(1) group(64)
+kernel permute(
+    perm: []const u32,
+    src: []const u32,
+    fs: []const f32,
+    wide: []const u64,
+    dbl: []const f64,
+    items: []const Item,
+    out: []u32,
+    fout: []f32,
+    wout: []u64,
+    dout: []f64,
+    last: []u32,
+    picked: []f32,
+) grid(1) group(64)
 {
     let i = global_id.x;
-    if (i < len(perm)) {
+    if (i < len(perm))
+    {
         let j = perm[i];
         out[i] = gather(src, j) * 3 + gather(src, bitcast(i32, j));
         fout[i] = gather(fs, j) * 2.0;
         dout[i] = gather(dbl, j) + 0.5;
         scatter(wout, j, gather(wide, j) ^ (u64(i) << 33));
-        if (i % 3 != 0) { scatter(last, i % 7, i); }        // conflicts: the highest lane's write wins here
+        // conflicts: the highest lane's write wins here
+        if (i % 3 != 0) { scatter(last, i % 7, i); }
         let it = gather(items, j);
         picked[i] = it.weight + f32(it.id) + f32(it.big % 1000) + f32(it.val);
         picked[i] += weight_of(select(j % 2 == 0, &items[1], &items[2]));   // a varying pointer
     }
 }
 
-test "gathers and scatters" {
+test "gathers and scatters"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let n: u32 = 203;
@@ -166,14 +219,37 @@ test "gathers and scatters" {
     let dout = mem.alloc(&arena, f64, n);
     let last = mem.alloc(&arena, u32, 7);
     let picked = mem.alloc(&arena, f32, n);
-    for (i in 0..n) {
+    for (i in 0..n)
+    {
         perm[i] = (i * 37 + 11) % n;   // a permutation: 37 and 203 are coprime
         src[i] = mix(i);
         fs[i] = f32(mix(i + 1) % 1000) * 0.25;
         wide[i] = u64(mix(i + 2)) << 20;
         dbl[i] = f64(mix(i + 3)) * 1e-3;
-        items[i] = Item{ weight = f32(i) * 0.5, id = i * 3, big = u64(mix(i)) * 977, val = f64(i) / 7.0, pad = [1, 2, 3] };
+        items[i] = Item{
+            weight = f32(i) * 0.5,
+            id = i * 3,
+            big = u64(mix(i)) * 977,
+            val = f64(i) / 7.0,
+            pad = [1, 2, 3],
+        };
     }
-    cpu.dispatch(&pool, permute, n, perm, src, fs, wide, dbl, items, out, fout, wout, dout, last, picked);
+    cpu.dispatch(
+        &pool,
+        permute,
+        n,
+        perm,
+        src,
+        fs,
+        wide,
+        dbl,
+        items,
+        out,
+        fout,
+        wout,
+        dout,
+        last,
+        picked,
+    );
     expect(out[0] == src[11] * 4);
 }

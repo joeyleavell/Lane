@@ -8,7 +8,8 @@ const KIND_B: Kind = 7;
 
 struct Inner { a: u32, b: [3]f32 }
 
-struct Info {
+struct Info
+{
     kind: Kind = KIND_B,
     next: *const void = null,
     scale: f32 = 1.5,
@@ -19,13 +20,14 @@ struct Info {
     handle: Handle,
 }
 
-fn first_byte(p: *const u8) -> u8 {
+fn first_byte(p: *const u8) -> u8
+{
     let s = slice(p, 1);
     return s[0];
 }
 
-
-test "defaults and zeros" {
+test "defaults and zeros"
+{
     let i = Info{ count = 3, .. };
     expect(i.kind == KIND_B && i.scale == 1.5 && i.on);
     expect(i.count == 3 && i.inner.a == 0 && i.inner.b[2] == 0.0 && i.handle == 0);
@@ -34,9 +36,17 @@ test "defaults and zeros" {
     expect(z.a == 0 && z.b[0] == 0.0);
 }
 
-test "pointers" {
+test "pointers"
+{
     let x: u32 = 9;
-    let j = Info{ count = 1, next = &x, inner = Inner{ a = 2, .. }, name = "hey".ptr, kind = 1, .. };
+    let j = Info{
+        count = 1,
+        next = &x,
+        inner = Inner{ a = 2, .. },
+        name = "hey".ptr,
+        kind = 1,
+        ..
+    };
     expect(j.next != null && j.kind == 1 && j.inner.a == 2);
     expect(first_byte(j.name) == 'h');
     let s: []const u8 = "hello";

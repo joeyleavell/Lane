@@ -7,15 +7,17 @@ import std.mem;
 // Handle tables: an index plus a generation. Index 0 is never handed out, so
 // the zero handle is "none".
 
-struct Slots {
+struct Slots
+{
     generation: []u8,
-    live:       []bool,
-    next_free:  []u32,
-    free:       u32,          // head of the free list; 0: empty
-    top:        u32,          // the next never-used index
+    live: []bool,
+    next_free: []u32,
+    free: u32,   // head of the free list; 0: empty
+    top: u32,    // the next never-used index
 }
 
-fn slots(arena: *mem.Arena, cap: u32) -> Slots {
+fn slots(arena: *mem.Arena, cap: u32) -> Slots
+{
     return Slots{
         generation = mem.alloc(arena, u8, u64(cap) + 1),
         live = mem.alloc(arena, bool, u64(cap) + 1),
@@ -25,12 +27,16 @@ fn slots(arena: *mem.Arena, cap: u32) -> Slots {
     };
 }
 
-fn take(s: *Slots) -> (u32, bool) {
+fn take(s: *Slots) -> (u32, bool)
+{
     var index: u32 = 0;
-    if (s.free != 0) {
+    if (s.free != 0)
+    {
         index = s.free;
         s.free = s.next_free[index];
-    } else {
+    }
+    else
+    {
         if (u64(s.top) >= len(s.live)) { return (0, false); }
         index = s.top;
         s.top += 1;
@@ -39,19 +45,22 @@ fn take(s: *Slots) -> (u32, bool) {
     return (index, true);
 }
 
-fn give(s: *Slots, index: u32) {
+fn give(s: *Slots, index: u32)
+{
     s.live[index] = false;
     s.generation[index] = s.generation[index] + 1;
     s.next_free[index] = s.free;
     s.free = index;
 }
 
-fn handle_of(s: *const Slots, index: u32) -> u32 {
+fn handle_of(s: *const Slots, index: u32) -> u32
+{
     return bitcast(u32, Handle{ index = trunc(u24, index), generation = s.generation[index] });
 }
 
 // The index a handle names, if it is live and current.
-fn index_of(s: *const Slots, handle: u32) -> (u32, bool) {
+fn index_of(s: *const Slots, handle: u32) -> (u32, bool)
+{
     let h = bitcast(Handle, handle);
     let index = u32(h.index);
     if (index == 0 || u64(index) >= len(s.live)) { return (0, false); }
@@ -62,119 +71,132 @@ fn index_of(s: *const Slots, handle: u32) -> (u32, bool) {
 // ---------------------------------------------------------------------------
 // The device
 
-struct BufferSlot {
-    buffer:  vk.VkBuffer,
-    memory:  vk.VkDeviceMemory,
+struct BufferSlot
+{
+    buffer: vk.VkBuffer,
+    memory: vk.VkDeviceMemory,
     address: u64,
-    size:    u64,
-    mapped:  *u8,
+    size: u64,
+    mapped: *u8,
 }
 
-struct ImageSlot {
-    image:   vk.VkImage,
-    view:    vk.VkImageView,
-    memory:  vk.VkDeviceMemory,   // VK_NULL_HANDLE for swapchain images
-    format:  Format,
-    aspect:  u32,                 // every aspect, for barriers
-    width:   u32,
-    height:  u32,
-    depth:   u32,
-    mips:    u32,
-    layers:  u32,
+struct ImageSlot
+{
+    image: vk.VkImage,
+    view: vk.VkImageView,
+    memory: vk.VkDeviceMemory,   // VK_NULL_HANDLE for swapchain images
+    format: Format,
+    aspect: u32,                 // every aspect, for barriers
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    layers: u32,
 }
 
-struct PipelineSlot {
+struct PipelineSlot
+{
     pipeline: vk.VkPipeline,
-    point:    vk.VkPipelineBindPoint,
+    point: vk.VkPipelineBindPoint,
 }
 
-struct QuerySlot {
-    pool:  vk.VkQueryPool,
+struct QuerySlot
+{
+    pool: vk.VkQueryPool,
     count: u32,
 }
 
-struct SwapchainSlot {
+struct SwapchainSlot
+{
     swapchain: vk.VkSwapchainKHR,
-    surface:   u32,
-    count:     u32,
-    images:    [8]Image,
-    format:    Format,
-    width:     u32,
-    height:    u32,
+    surface: u32,
+    count: u32,
+    images: [8]Image,
+    format: Format,
+    width: u32,
+    height: u32,
 }
 
-pub struct Device {
+pub struct Device
+{
     instance: vk.VkInstance,
     physical: vk.VkPhysicalDevice,
-    device:   vk.VkDevice,
-    queue:    vk.VkQueue,
-    family:   u32,
-    memory:   vk.VkPhysicalDeviceMemoryProperties,
-    props:    Properties,
+    device: vk.VkDevice,
+    queue: vk.VkQueue,
+    family: u32,
+    memory: vk.VkPhysicalDeviceMemoryProperties,
+    props: Properties,
     swapchain_enabled: bool,
 
-    name:        [256]u8,
-    message:     [512]u8,
+    name: [256]u8,
+    message: [512]u8,
     message_len: u32,
 
     // One layout for every pipeline: the bindless set and 128 bytes of push constants.
-    set_layout:  vk.VkDescriptorSetLayout,
-    set_pool:    vk.VkDescriptorPool,
-    set:         vk.VkDescriptorSet,
-    layout:      vk.VkPipelineLayout,
-    cmd_pool:    vk.VkCommandPool,
+    set_layout: vk.VkDescriptorSetLayout,
+    set_pool: vk.VkDescriptorPool,
+    set: vk.VkDescriptorSet,
+    layout: vk.VkPipelineLayout,
+    cmd_pool: vk.VkCommandPool,
 
-    buffer_slots:    Slots,
-    buffers:         []BufferSlot,
-    image_slots:     Slots,
-    images:          []ImageSlot,
-    sampler_slots:   Slots,
-    samplers:        []vk.VkSampler,
-    pipeline_slots:  Slots,
-    pipelines:       []PipelineSlot,
-    cmd_slots:       Slots,
-    cmds:            []vk.VkCommandBuffer,
+    buffer_slots: Slots,
+    buffers: []BufferSlot,
+    image_slots: Slots,
+    images: []ImageSlot,
+    sampler_slots: Slots,
+    samplers: []vk.VkSampler,
+    pipeline_slots: Slots,
+    pipelines: []PipelineSlot,
+    cmd_slots: Slots,
+    cmds: []vk.VkCommandBuffer,
     semaphore_slots: Slots,
-    semaphores:      []vk.VkSemaphore,
-    query_slots:     Slots,
-    queries:         []QuerySlot,
-    surface_slots:   Slots,
-    surfaces:        []vk.VkSurfaceKHR,
+    semaphores: []vk.VkSemaphore,
+    query_slots: Slots,
+    queries: []QuerySlot,
+    surface_slots: Slots,
+    surfaces: []vk.VkSurfaceKHR,
     swapchain_slots: Slots,
-    swapchains:      []SwapchainSlot,
+    swapchains: []SwapchainSlot,
 }
 
 pub const PUSH_BYTES: u32 = 128;
 
 // What went wrong last, in words: the Vulkan call and its result, or the
 // feature a GPU lacks.
-pub fn message(dev: *const Device) -> []const u8 {
-    return dev.message[0 .. dev.message_len];
+pub fn message(dev: *const Device) -> []const u8
+{
+    return dev.message[0..dev.message_len];
 }
 
-pub fn properties(dev: *const Device) -> Properties {
+pub fn properties(dev: *const Device) -> Properties
+{
     return dev.props;
 }
 
 // ---------------------------------------------------------------------------
 // Messages, without an allocator.
 
-fn say(dev: *Device, text: []const u8) {
-    for (i in 0..len(text)) {
-        if (u64(dev.message_len) < 511) {
+fn say(dev: *Device, text: []const u8)
+{
+    for (i in 0..len(text))
+    {
+        if (u64(dev.message_len) < 511)
+        {
             dev.message[dev.message_len] = text[i];
             dev.message_len += 1;
         }
     }
 }
 
-fn say_int(dev: *Device, v: i64) {
+fn say_int(dev: *Device, v: i64)
+{
     var digits: [24]u8 = undefined;
     var n: u32 = 0;
     var x = v;
     let negative = x < 0;
     if (negative) { x = -x; }
-    while (x > 9 || n == 0) {
+    while (x > 9 || n == 0)
+    {
         digits[n] = trunc(u8, bitcast(u64, x % 10)) + '0';
         x = x / 10;
         n += 1;
@@ -183,26 +205,32 @@ fn say_int(dev: *Device, v: i64) {
     if (x > 0) { digits[n] = trunc(u8, bitcast(u64, x)) + '0'; n += 1; }
     if (negative) { say(dev, "-"); }
     var i = n;
-    while (i > 0) {
+    while (i > 0)
+    {
         i -= 1;
-        say(dev, digits[i .. i + 1]);
+        say(dev, digits[i..i + 1]);
     }
 }
 
-fn fail(dev: *Device, e: Error, text: []const u8) -> Error {
+fn fail(dev: *Device, e: Error, text: []const u8) -> Error
+{
     dev.message_len = 0;
     say(dev, text);
     return e;
 }
 
 // A failed Vulkan call: the error it maps to, and its name and result in the message.
-fn vk_fail(dev: *Device, r: vk.VkResult, call: []const u8) -> Error {
+fn vk_fail(dev: *Device, r: vk.VkResult, call: []const u8) -> Error
+{
     dev.message_len = 0;
     say(dev, call);
     say(dev, " failed (VkResult ");
     say_int(dev, i64(r));
     say(dev, ")");
-    if (r == vk.VK_ERROR_OUT_OF_HOST_MEMORY || r == vk.VK_ERROR_OUT_OF_DEVICE_MEMORY) { return Error.out_of_memory; }
+    if (r == vk.VK_ERROR_OUT_OF_HOST_MEMORY || r == vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
+    {
+        return Error.out_of_memory;
+    }
     if (r == vk.VK_ERROR_DEVICE_LOST) { return Error.device_lost; }
     if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return Error.out_of_date; }
     return Error.failed;
@@ -248,12 +276,17 @@ const VK_FORMATS: [32]vk.VkFormat = [
 ];
 
 // Bytes per texel, or per 4x4 block for the BC formats.
-const FORMAT_BYTES: [32]u32 = [0, 1, 1, 2, 4, 4, 4, 4, 2, 2, 4, 4, 4, 8, 8, 4, 4, 8, 8, 16, 16, 4, 4, 2, 4, 8, 8, 16, 8, 16, 16, 16];
+const FORMAT_BYTES: [32]u32 = [
+    0, 1, 1, 2, 4, 4, 4, 4, 2, 2, 4, 4, 4, 8, 8, 4, 4, 8, 8, 16, 16, 4, 4, 2, 4, 8, 8, 16, 8, 16,
+    16, 16,
+];
 
 fn vk_format(f: Format) -> vk.VkFormat { return VK_FORMATS[bitcast(u8, f)]; }
 
-fn format_of(v: vk.VkFormat) -> Format {
-    for (i in 0..len(VK_FORMATS)) {
+fn format_of(v: vk.VkFormat) -> Format
+{
+    for (i in 0..len(VK_FORMATS))
+    {
         if (VK_FORMATS[i] == v) { return bitcast(Format, trunc(u8, i)); }
     }
     return Format.none;
@@ -261,77 +294,86 @@ fn format_of(v: vk.VkFormat) -> Format {
 
 pub fn format_bytes(f: Format) -> u32 { return FORMAT_BYTES[bitcast(u8, f)]; }
 
-pub fn is_depth(f: Format) -> bool {
+pub fn is_depth(f: Format) -> bool
+{
     return f == Format.d16_unorm || f == Format.d32_float || f == Format.d32_float_s8_uint;
 }
 
-pub fn is_compressed(f: Format) -> bool {
+pub fn is_compressed(f: Format) -> bool
+{
     return bitcast(u8, f) >= bitcast(u8, Format.bc1_srgb);
 }
 
-fn vk_layout(l: Layout) -> vk.VkImageLayout {
-    switch (l) {
-        case Layout.discard:  { return vk.VK_IMAGE_LAYOUT_UNDEFINED; }
-        case Layout.general:  { return vk.VK_IMAGE_LAYOUT_GENERAL; }
-        case Layout.read:     { return vk.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL; }
-        case Layout.target:   { return vk.VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL; }
+fn vk_layout(l: Layout) -> vk.VkImageLayout
+{
+    switch (l)
+    {
+        case Layout.discard: { return vk.VK_IMAGE_LAYOUT_UNDEFINED; }
+        case Layout.general: { return vk.VK_IMAGE_LAYOUT_GENERAL; }
+        case Layout.read: { return vk.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL; }
+        case Layout.target: { return vk.VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL; }
         case Layout.copy_src: { return vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; }
         case Layout.copy_dst: { return vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; }
-        default:              { return vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; }
+        default: { return vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; }
     }
 }
 
-fn vk_stages(s: Stages) -> u64 {
+fn vk_stages(s: Stages) -> u64
+{
     var v: u64 = 0;
-    if (s.draw_indirect == 1)   { v |= vk.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT; }
-    if (s.index_input == 1)     { v |= vk.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT; }
-    if (s.vertex_shader == 1)   { v |= vk.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT; }
+    if (s.draw_indirect == 1) { v |= vk.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT; }
+    if (s.index_input == 1) { v |= vk.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT; }
+    if (s.vertex_shader == 1) { v |= vk.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT; }
     if (s.fragment_shader == 1) { v |= vk.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; }
-    if (s.early_tests == 1)     { v |= vk.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT; }
-    if (s.late_tests == 1)      { v |= vk.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT; }
-    if (s.color_output == 1)    { v |= vk.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; }
-    if (s.compute_shader == 1)  { v |= vk.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; }
-    if (s.copy == 1)            { v |= vk.VK_PIPELINE_STAGE_2_COPY_BIT | vk.VK_PIPELINE_STAGE_2_CLEAR_BIT; }
-    if (s.host == 1)            { v |= vk.VK_PIPELINE_STAGE_2_HOST_BIT; }
-    if (s.all_commands == 1)    { v |= vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
+    if (s.early_tests == 1) { v |= vk.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT; }
+    if (s.late_tests == 1) { v |= vk.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT; }
+    if (s.color_output == 1) { v |= vk.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT; }
+    if (s.compute_shader == 1) { v |= vk.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; }
+    if (s.copy == 1) { v |= vk.VK_PIPELINE_STAGE_2_COPY_BIT | vk.VK_PIPELINE_STAGE_2_CLEAR_BIT; }
+    if (s.host == 1) { v |= vk.VK_PIPELINE_STAGE_2_HOST_BIT; }
+    if (s.all_commands == 1) { v |= vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
     return v;
 }
 
-fn vk_access(a: Access) -> u64 {
+fn vk_access(a: Access) -> u64
+{
     var v: u64 = 0;
     if (a.indirect_read == 1) { v |= vk.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT; }
-    if (a.index_read == 1)    { v |= vk.VK_ACCESS_2_INDEX_READ_BIT; }
-    if (a.sampled_read == 1)  { v |= vk.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT; }
-    if (a.storage_read == 1)  { v |= vk.VK_ACCESS_2_SHADER_STORAGE_READ_BIT; }
+    if (a.index_read == 1) { v |= vk.VK_ACCESS_2_INDEX_READ_BIT; }
+    if (a.sampled_read == 1) { v |= vk.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT; }
+    if (a.storage_read == 1) { v |= vk.VK_ACCESS_2_SHADER_STORAGE_READ_BIT; }
     if (a.storage_write == 1) { v |= vk.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT; }
-    if (a.color_read == 1)    { v |= vk.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT; }
-    if (a.color_write == 1)   { v |= vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT; }
-    if (a.depth_read == 1)    { v |= vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT; }
-    if (a.depth_write == 1)   { v |= vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; }
-    if (a.copy_read == 1)     { v |= vk.VK_ACCESS_2_TRANSFER_READ_BIT; }
-    if (a.copy_write == 1)    { v |= vk.VK_ACCESS_2_TRANSFER_WRITE_BIT; }
-    if (a.host_read == 1)     { v |= vk.VK_ACCESS_2_HOST_READ_BIT; }
-    if (a.host_write == 1)    { v |= vk.VK_ACCESS_2_HOST_WRITE_BIT; }
-    if (a.memory_read == 1)   { v |= vk.VK_ACCESS_2_MEMORY_READ_BIT; }
-    if (a.memory_write == 1)  { v |= vk.VK_ACCESS_2_MEMORY_WRITE_BIT; }
+    if (a.color_read == 1) { v |= vk.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT; }
+    if (a.color_write == 1) { v |= vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT; }
+    if (a.depth_read == 1) { v |= vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT; }
+    if (a.depth_write == 1) { v |= vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; }
+    if (a.copy_read == 1) { v |= vk.VK_ACCESS_2_TRANSFER_READ_BIT; }
+    if (a.copy_write == 1) { v |= vk.VK_ACCESS_2_TRANSFER_WRITE_BIT; }
+    if (a.host_read == 1) { v |= vk.VK_ACCESS_2_HOST_READ_BIT; }
+    if (a.host_write == 1) { v |= vk.VK_ACCESS_2_HOST_WRITE_BIT; }
+    if (a.memory_read == 1) { v |= vk.VK_ACCESS_2_MEMORY_READ_BIT; }
+    if (a.memory_write == 1) { v |= vk.VK_ACCESS_2_MEMORY_WRITE_BIT; }
     return v;
 }
 
-fn vk_compare(c: Compare) -> vk.VkCompareOp {
-    return vk.VK_COMPARE_OP_NEVER + i32(bitcast(u8, c));       // same order as Vulkan
+fn vk_compare(c: Compare) -> vk.VkCompareOp
+{
+    return vk.VK_COMPARE_OP_NEVER + i32(bitcast(u8, c));   // same order as Vulkan
 }
 
 // ---------------------------------------------------------------------------
 // Creation
 
-struct Features {
+struct Features
+{
     f10: vk.VkPhysicalDeviceFeatures,
     f11: vk.VkPhysicalDeviceVulkan11Features,
     f12: vk.VkPhysicalDeviceVulkan12Features,
     f13: vk.VkPhysicalDeviceVulkan13Features,
 }
 
-fn features_of(physical: vk.VkPhysicalDevice) -> Features {
+fn features_of(physical: vk.VkPhysicalDevice) -> Features
+{
     var f13 = vk.VkPhysicalDeviceVulkan13Features{ .. };
     var f12 = vk.VkPhysicalDeviceVulkan12Features{ pNext = &f13, .. };
     var f11 = vk.VkPhysicalDeviceVulkan11Features{ pNext = &f12, .. };
@@ -341,44 +383,60 @@ fn features_of(physical: vk.VkPhysicalDevice) -> Features {
 }
 
 // The first feature Lane code or this API needs that `f` lacks, or "".
-fn missing(f: Features) -> []const u8 {
-    if (f.f10.shaderInt64 == 0)                       { return "shaderInt64"; }
-    if (f.f10.shaderInt16 == 0)                       { return "shaderInt16"; }
-    if (f.f10.multiDrawIndirect == 0)                 { return "multiDrawIndirect"; }
-    if (f.f10.drawIndirectFirstInstance == 0)         { return "drawIndirectFirstInstance"; }
-    if (f.f11.storageBuffer16BitAccess == 0)          { return "storageBuffer16BitAccess"; }
-    if (f.f11.storagePushConstant16 == 0)             { return "storagePushConstant16"; }
-    if (f.f11.shaderDrawParameters == 0)              { return "shaderDrawParameters"; }
-    if (f.f12.shaderInt8 == 0)                        { return "shaderInt8"; }
-    if (f.f12.storageBuffer8BitAccess == 0)           { return "storageBuffer8BitAccess"; }
-    if (f.f12.storagePushConstant8 == 0)              { return "storagePushConstant8"; }
-    if (f.f12.bufferDeviceAddress == 0)               { return "bufferDeviceAddress"; }
-    if (f.f12.scalarBlockLayout == 0)                 { return "scalarBlockLayout"; }
-    if (f.f12.timelineSemaphore == 0)                 { return "timelineSemaphore"; }
-    if (f.f12.hostQueryReset == 0)                    { return "hostQueryReset"; }
-    if (f.f12.drawIndirectCount == 0)                 { return "drawIndirectCount"; }
-    if (f.f12.shaderSubgroupExtendedTypes == 0)       { return "shaderSubgroupExtendedTypes"; }
-    if (f.f12.runtimeDescriptorArray == 0)            { return "runtimeDescriptorArray"; }
-    if (f.f12.descriptorBindingPartiallyBound == 0)   { return "descriptorBindingPartiallyBound"; }
-    if (f.f12.descriptorBindingSampledImageUpdateAfterBind == 0) { return "descriptorBindingSampledImageUpdateAfterBind"; }
-    if (f.f12.descriptorBindingStorageImageUpdateAfterBind == 0) { return "descriptorBindingStorageImageUpdateAfterBind"; }
-    if (f.f12.descriptorBindingUpdateUnusedWhilePending == 0)    { return "descriptorBindingUpdateUnusedWhilePending"; }
-    if (f.f12.shaderSampledImageArrayNonUniformIndexing == 0)    { return "shaderSampledImageArrayNonUniformIndexing"; }
-    if (f.f13.subgroupSizeControl == 0)               { return "subgroupSizeControl"; }
-    if (f.f13.computeFullSubgroups == 0)              { return "computeFullSubgroups"; }
-    if (f.f13.dynamicRendering == 0)                  { return "dynamicRendering"; }
-    if (f.f13.synchronization2 == 0)                  { return "synchronization2"; }
-    if (f.f13.shaderDemoteToHelperInvocation == 0)    { return "shaderDemoteToHelperInvocation"; }
+fn missing(f: Features) -> []const u8
+{
+    if (f.f10.shaderInt64 == 0) { return "shaderInt64"; }
+    if (f.f10.shaderInt16 == 0) { return "shaderInt16"; }
+    if (f.f10.multiDrawIndirect == 0) { return "multiDrawIndirect"; }
+    if (f.f10.drawIndirectFirstInstance == 0) { return "drawIndirectFirstInstance"; }
+    if (f.f11.storageBuffer16BitAccess == 0) { return "storageBuffer16BitAccess"; }
+    if (f.f11.storagePushConstant16 == 0) { return "storagePushConstant16"; }
+    if (f.f11.shaderDrawParameters == 0) { return "shaderDrawParameters"; }
+    if (f.f12.shaderInt8 == 0) { return "shaderInt8"; }
+    if (f.f12.storageBuffer8BitAccess == 0) { return "storageBuffer8BitAccess"; }
+    if (f.f12.storagePushConstant8 == 0) { return "storagePushConstant8"; }
+    if (f.f12.bufferDeviceAddress == 0) { return "bufferDeviceAddress"; }
+    if (f.f12.scalarBlockLayout == 0) { return "scalarBlockLayout"; }
+    if (f.f12.timelineSemaphore == 0) { return "timelineSemaphore"; }
+    if (f.f12.hostQueryReset == 0) { return "hostQueryReset"; }
+    if (f.f12.drawIndirectCount == 0) { return "drawIndirectCount"; }
+    if (f.f12.shaderSubgroupExtendedTypes == 0) { return "shaderSubgroupExtendedTypes"; }
+    if (f.f12.runtimeDescriptorArray == 0) { return "runtimeDescriptorArray"; }
+    if (f.f12.descriptorBindingPartiallyBound == 0) { return "descriptorBindingPartiallyBound"; }
+    if (f.f12.descriptorBindingSampledImageUpdateAfterBind == 0)
+    {
+        return "descriptorBindingSampledImageUpdateAfterBind";
+    }
+    if (f.f12.descriptorBindingStorageImageUpdateAfterBind == 0)
+    {
+        return "descriptorBindingStorageImageUpdateAfterBind";
+    }
+    if (f.f12.descriptorBindingUpdateUnusedWhilePending == 0)
+    {
+        return "descriptorBindingUpdateUnusedWhilePending";
+    }
+    if (f.f12.shaderSampledImageArrayNonUniformIndexing == 0)
+    {
+        return "shaderSampledImageArrayNonUniformIndexing";
+    }
+    if (f.f13.subgroupSizeControl == 0) { return "subgroupSizeControl"; }
+    if (f.f13.computeFullSubgroups == 0) { return "computeFullSubgroups"; }
+    if (f.f13.dynamicRendering == 0) { return "dynamicRendering"; }
+    if (f.f13.synchronization2 == 0) { return "synchronization2"; }
+    if (f.f13.shaderDemoteToHelperInvocation == 0) { return "shaderDemoteToHelperInvocation"; }
     return "";
 }
 
-fn has_extension(physical: vk.VkPhysicalDevice, name: []const u8) -> bool {
+fn has_extension(physical: vk.VkPhysicalDevice, name: []const u8) -> bool
+{
     var exts: [512]vk.VkExtensionProperties = undefined;
     var count: u32 = 512;
     vk.vkEnumerateDeviceExtensionProperties(physical, null, &count, &exts[0]);
-    for (i in 0..count) {
+    for (i in 0..count)
+    {
         var same = true;
-        for (k in 0..len(name)) {
+        for (k in 0..len(name))
+        {
             if (exts[i].extensionName[k] != name[k]) { same = false; break; }
         }
         if (same && exts[i].extensionName[len(name)] == 0) { return true; }
@@ -388,12 +446,18 @@ fn has_extension(physical: vk.VkPhysicalDevice, name: []const u8) -> bool {
 
 // Creates the device. Everything the device holds is allocated from `arena`,
 // once: the arena must outlive the device.
-pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
+pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
+{
     let dev = &mem.alloc(arena, Device, 1)[0];
     dev.swapchain_enabled = desc.swapchain;
 
     // The instance.
-    let app = vk.VkApplicationInfo{ pApplicationName = "lane".ptr, pEngineName = "std.gpu".ptr, apiVersion = vk.VK_API_VERSION_1_3, .. };
+    let app = vk.VkApplicationInfo{
+        pApplicationName = "lane".ptr,
+        pEngineName = "std.gpu".ptr,
+        apiVersion = vk.VK_API_VERSION_1_3,
+        ..
+    };
     let layers: [1]*const u8 = ["VK_LAYER_KHRONOS_validation".ptr];
     let instance_exts: [2]*const u8 = ["VK_KHR_surface".ptr, "VK_KHR_win32_surface".ptr];
     let instance_info = vk.VkInstanceCreateInfo{
@@ -405,7 +469,10 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
         ..
     };
     let ri = vk.vkCreateInstance(&instance_info, null, &dev.instance);
-    if (ri == vk.VK_ERROR_INCOMPATIBLE_DRIVER) { return (dev, fail(dev, Error.no_vulkan, "no Vulkan 1.3 driver")); }
+    if (ri == vk.VK_ERROR_INCOMPATIBLE_DRIVER)
+    {
+        return (dev, fail(dev, Error.no_vulkan, "no Vulkan 1.3 driver"));
+    }
     if (ri != vk.VK_SUCCESS) { return (dev, vk_fail(dev, ri, "vkCreateInstance")); }
 
     // The best GPU with every feature: discrete first.
@@ -415,18 +482,27 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
     var best: u32 = 0xFFFFFFFF;
     var best_score: i32 = -1;
     var lacking: []const u8 = "no GPU";
-    for (i in 0..gpu_count) {
+    for (i in 0..gpu_count)
+    {
         var p = vk.VkPhysicalDeviceProperties{ .. };
         vk.vkGetPhysicalDeviceProperties(gpus[i], &p);
         if (p.apiVersion < vk.VK_API_VERSION_1_3) { lacking = "Vulkan 1.3"; continue; }
         let m = missing(features_of(gpus[i]));
         if (len(m) != 0) { lacking = m; continue; }
-        if (desc.swapchain && !has_extension(gpus[i], "VK_KHR_swapchain")) { lacking = "VK_KHR_swapchain"; continue; }
-        let score = select(p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 2,
-                           select(p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1, 0));
+        if (desc.swapchain && !has_extension(gpus[i], "VK_KHR_swapchain"))
+        {
+            lacking = "VK_KHR_swapchain";
+            continue;
+        }
+        let score = select(
+            p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+            2,
+            select(p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1, 0),
+        );
         if (score > best_score) { best = i; best_score = score; }
     }
-    if (best == 0xFFFFFFFF) {
+    if (best == 0xFFFFFFFF)
+    {
         dev.message_len = 0;
         say(dev, "no GPU has what Lane needs (missing: ");
         say(dev, lacking);
@@ -443,27 +519,37 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
     vk.vkGetPhysicalDeviceProperties2(dev.physical, &props2);
     let p = props2.properties;
     var name_len: u64 = 0;
-    while (name_len < 255 && p.deviceName[name_len] != 0) {
+    while (name_len < 255 && p.deviceName[name_len] != 0)
+    {
         dev.name[name_len] = trunc(u8, bitcast(u32, i32(p.deviceName[name_len])));
         name_len += 1;
     }
     dev.props = Properties{
-        name = dev.name[0 .. name_len],
+        name = dev.name[0..name_len],
         vendor = p.vendorID,
         device_id = p.deviceID,
         discrete = p.deviceType == vk.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
         min_lanes = sizes.minSubgroupSize,
-        max_lanes = select((sizes.requiredSubgroupSizeStages & vk.VK_SHADER_STAGE_COMPUTE_BIT) != 0, sizes.maxSubgroupSize, sizes.minSubgroupSize),
+        max_lanes = select(
+            (sizes.requiredSubgroupSizeStages & vk.VK_SHADER_STAGE_COMPUTE_BIT) != 0,
+            sizes.maxSubgroupSize,
+            sizes.minSubgroupSize,
+        ),
         max_push_bytes = p.limits.maxPushConstantsSize,
         timestamp_ns = p.limits.timestampPeriod,
         max_texture_size = p.limits.maxImageDimension2D,
         upload_in_vram = false,
     };
     // Upload memory is in VRAM when a device-local, host-visible type has a large heap.
-    for (i in 0..dev.memory.memoryTypeCount) {
+    for (i in 0..dev.memory.memoryTypeCount)
+    {
         let t = dev.memory.memoryTypes[i];
         let want = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        if ((t.propertyFlags & want) == want && dev.memory.memoryHeaps[t.heapIndex].size > (1 << 30)) { dev.props.upload_in_vram = true; }
+        if ((t.propertyFlags & want) == want
+            && dev.memory.memoryHeaps[t.heapIndex].size > (1 << 30))
+        {
+            dev.props.upload_in_vram = true;
+        }
     }
 
     // One queue for graphics, compute and copies.
@@ -472,35 +558,62 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
     vk.vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &family_count, &families[0]);
     let want_queue = vk.VK_QUEUE_GRAPHICS_BIT | vk.VK_QUEUE_COMPUTE_BIT;
     dev.family = 0xFFFFFFFF;
-    for (i in 0..family_count) {
-        if (dev.family == 0xFFFFFFFF && (families[i].queueFlags & want_queue) == want_queue) { dev.family = i; }
+    for (i in 0..family_count)
+    {
+        if (dev.family == 0xFFFFFFFF && (families[i].queueFlags & want_queue) == want_queue)
+        {
+            dev.family = i;
+        }
     }
-    if (dev.family == 0xFFFFFFFF) { return (dev, fail(dev, Error.no_gpu, "no queue family does both graphics and compute")); }
+    if (dev.family == 0xFFFFFFFF)
+    {
+        return (dev, fail(dev, Error.no_gpu, "no queue family does both graphics and compute"));
+    }
 
     // The device, with what Lane code needs and what is optional but present.
     var e13 = vk.VkPhysicalDeviceVulkan13Features{
-        subgroupSizeControl = vk.VK_TRUE, computeFullSubgroups = vk.VK_TRUE, dynamicRendering = vk.VK_TRUE,
-        synchronization2 = vk.VK_TRUE, shaderDemoteToHelperInvocation = vk.VK_TRUE, ..
+        subgroupSizeControl = vk.VK_TRUE,
+        computeFullSubgroups = vk.VK_TRUE,
+        dynamicRendering = vk.VK_TRUE,
+        synchronization2 = vk.VK_TRUE,
+        shaderDemoteToHelperInvocation = vk.VK_TRUE,
+        ..
     };
     var e12 = vk.VkPhysicalDeviceVulkan12Features{
         pNext = &e13,
-        shaderInt8 = vk.VK_TRUE, storageBuffer8BitAccess = vk.VK_TRUE, storagePushConstant8 = vk.VK_TRUE,
+        shaderInt8 = vk.VK_TRUE,
+        storageBuffer8BitAccess = vk.VK_TRUE,
+        storagePushConstant8 = vk.VK_TRUE,
         shaderFloat16 = have.f12.shaderFloat16,
-        bufferDeviceAddress = vk.VK_TRUE, scalarBlockLayout = vk.VK_TRUE, timelineSemaphore = vk.VK_TRUE, hostQueryReset = vk.VK_TRUE,
-        drawIndirectCount = vk.VK_TRUE, shaderSubgroupExtendedTypes = vk.VK_TRUE,
-        runtimeDescriptorArray = vk.VK_TRUE, descriptorBindingPartiallyBound = vk.VK_TRUE,
-        descriptorBindingSampledImageUpdateAfterBind = vk.VK_TRUE, descriptorBindingStorageImageUpdateAfterBind = vk.VK_TRUE,
+        bufferDeviceAddress = vk.VK_TRUE,
+        scalarBlockLayout = vk.VK_TRUE,
+        timelineSemaphore = vk.VK_TRUE,
+        hostQueryReset = vk.VK_TRUE,
+        drawIndirectCount = vk.VK_TRUE,
+        shaderSubgroupExtendedTypes = vk.VK_TRUE,
+        runtimeDescriptorArray = vk.VK_TRUE,
+        descriptorBindingPartiallyBound = vk.VK_TRUE,
+        descriptorBindingSampledImageUpdateAfterBind = vk.VK_TRUE,
+        descriptorBindingStorageImageUpdateAfterBind = vk.VK_TRUE,
         descriptorBindingUpdateUnusedWhilePending = vk.VK_TRUE,
         shaderSampledImageArrayNonUniformIndexing = vk.VK_TRUE,
-        shaderStorageImageArrayNonUniformIndexing = have.f12.shaderStorageImageArrayNonUniformIndexing,
+        shaderStorageImageArrayNonUniformIndexing =
+            have.f12.shaderStorageImageArrayNonUniformIndexing,
         samplerFilterMinmax = have.f12.samplerFilterMinmax,
         ..
     };
     var e11 = vk.VkPhysicalDeviceVulkan11Features{
-        pNext = &e12, storageBuffer16BitAccess = vk.VK_TRUE, storagePushConstant16 = vk.VK_TRUE, shaderDrawParameters = vk.VK_TRUE, ..
+        pNext = &e12,
+        storageBuffer16BitAccess = vk.VK_TRUE,
+        storagePushConstant16 = vk.VK_TRUE,
+        shaderDrawParameters = vk.VK_TRUE,
+        ..
     };
     let e10 = vk.VkPhysicalDeviceFeatures{
-        shaderInt64 = vk.VK_TRUE, shaderInt16 = vk.VK_TRUE, multiDrawIndirect = vk.VK_TRUE, drawIndirectFirstInstance = vk.VK_TRUE,
+        shaderInt64 = vk.VK_TRUE,
+        shaderInt16 = vk.VK_TRUE,
+        multiDrawIndirect = vk.VK_TRUE,
+        drawIndirectFirstInstance = vk.VK_TRUE,
         shaderFloat64 = have.f10.shaderFloat64,
         samplerAnisotropy = have.f10.samplerAnisotropy,
         fillModeNonSolid = have.f10.fillModeNonSolid,
@@ -516,11 +629,19 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
     };
     let enable = vk.VkPhysicalDeviceFeatures2{ pNext = &e11, features = e10 };
     let priority: f32 = 1.0;
-    let queue_info = vk.VkDeviceQueueCreateInfo{ queueFamilyIndex = dev.family, queueCount = 1, pQueuePriorities = &priority, .. };
+    let queue_info = vk.VkDeviceQueueCreateInfo{
+        queueFamilyIndex = dev.family,
+        queueCount = 1,
+        pQueuePriorities = &priority,
+        ..
+    };
     let device_exts: [1]*const u8 = ["VK_KHR_swapchain".ptr];
     let device_info = vk.VkDeviceCreateInfo{
-        pNext = &enable, queueCreateInfoCount = 1, pQueueCreateInfos = &queue_info,
-        enabledExtensionCount = select(desc.swapchain, u32(1), u32(0)), ppEnabledExtensionNames = &device_exts[0],
+        pNext = &enable,
+        queueCreateInfoCount = 1,
+        pQueueCreateInfos = &queue_info,
+        enabledExtensionCount = select(desc.swapchain, u32(1), u32(0)),
+        ppEnabledExtensionNames = &device_exts[0],
         ..
     };
     let rd = vk.vkCreateDevice(dev.physical, &device_info, null, &dev.device);
@@ -532,45 +653,100 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
     // buffers that use the set are still pending.
     let all_stages = vk.VK_SHADER_STAGE_ALL;
     let bindings: [3]vk.VkDescriptorSetLayoutBinding = [
-        vk.VkDescriptorSetLayoutBinding{ binding = 0, descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorCount = desc.max_images + 1, stageFlags = all_stages, .. },
-        vk.VkDescriptorSetLayoutBinding{ binding = 1, descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount = desc.max_images + 1, stageFlags = all_stages, .. },
-        vk.VkDescriptorSetLayoutBinding{ binding = 2, descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount = desc.max_samplers + 1, stageFlags = all_stages, .. },
+        vk.VkDescriptorSetLayoutBinding{
+            binding = 0,
+            descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            descriptorCount = desc.max_images + 1,
+            stageFlags = all_stages,
+            ..
+        },
+        vk.VkDescriptorSetLayoutBinding{
+            binding = 1,
+            descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            descriptorCount = desc.max_images + 1,
+            stageFlags = all_stages,
+            ..
+        },
+        vk.VkDescriptorSetLayoutBinding{
+            binding = 2,
+            descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+            descriptorCount = desc.max_samplers + 1,
+            stageFlags = all_stages,
+            ..
+        },
     ];
-    let binding_flag = vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-                       vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
-    let flags: [3]u32 = [binding_flag, binding_flag, vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-                                                     vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT];
-    let flags_info = vk.VkDescriptorSetLayoutBindingFlagsCreateInfo{ bindingCount = 3, pBindingFlags = &flags[0], .. };
+    let binding_flag = vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+        | vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+        | vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    let flags: [3]u32 = [
+        binding_flag,
+        binding_flag,
+        vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+            | vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+            | vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+    ];
+    let flags_info = vk.VkDescriptorSetLayoutBindingFlagsCreateInfo{
+        bindingCount = 3,
+        pBindingFlags = &flags[0],
+        ..
+    };
     let set_layout_info = vk.VkDescriptorSetLayoutCreateInfo{
-        pNext = &flags_info, flags = vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-        bindingCount = 3, pBindings = &bindings[0], ..
+        pNext = &flags_info,
+        flags = vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+        bindingCount = 3,
+        pBindings = &bindings[0],
+        ..
     };
     let rl = vk.vkCreateDescriptorSetLayout(dev.device, &set_layout_info, null, &dev.set_layout);
     if (rl != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rl, "vkCreateDescriptorSetLayout")); }
     let pool_sizes: [3]vk.VkDescriptorPoolSize = [
-        vk.VkDescriptorPoolSize{ type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorCount = desc.max_images + 1 },
-        vk.VkDescriptorPoolSize{ type_ = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount = desc.max_images + 1 },
-        vk.VkDescriptorPoolSize{ type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount = desc.max_samplers + 1 },
+        vk.VkDescriptorPoolSize{
+            type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            descriptorCount = desc.max_images + 1,
+        },
+        vk.VkDescriptorPoolSize{
+            type_ = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            descriptorCount = desc.max_images + 1,
+        },
+        vk.VkDescriptorPoolSize{
+            type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLER,
+            descriptorCount = desc.max_samplers + 1,
+        },
     ];
     let set_pool_info = vk.VkDescriptorPoolCreateInfo{
-        flags = vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, maxSets = 1, poolSizeCount = 3, pPoolSizes = &pool_sizes[0], ..
+        flags = vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+        maxSets = 1,
+        poolSizeCount = 3,
+        pPoolSizes = &pool_sizes[0],
+        ..
     };
     let rp = vk.vkCreateDescriptorPool(dev.device, &set_pool_info, null, &dev.set_pool);
     if (rp != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rp, "vkCreateDescriptorPool")); }
-    let set_alloc = vk.VkDescriptorSetAllocateInfo{ descriptorPool = dev.set_pool, descriptorSetCount = 1, pSetLayouts = &dev.set_layout, .. };
+    let set_alloc = vk.VkDescriptorSetAllocateInfo{
+        descriptorPool = dev.set_pool,
+        descriptorSetCount = 1,
+        pSetLayouts = &dev.set_layout,
+        ..
+    };
     let rs = vk.vkAllocateDescriptorSets(dev.device, &set_alloc, &dev.set);
     if (rs != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rs, "vkAllocateDescriptorSets")); }
 
     // The one pipeline layout.
     let range = vk.VkPushConstantRange{ stageFlags = all_stages, offset = 0, size = PUSH_BYTES };
     let layout_info = vk.VkPipelineLayoutCreateInfo{
-        setLayoutCount = 1, pSetLayouts = &dev.set_layout, pushConstantRangeCount = 1, pPushConstantRanges = &range, ..
+        setLayoutCount = 1,
+        pSetLayouts = &dev.set_layout,
+        pushConstantRangeCount = 1,
+        pPushConstantRanges = &range,
+        ..
     };
     let rpl = vk.vkCreatePipelineLayout(dev.device, &layout_info, null, &dev.layout);
     if (rpl != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rpl, "vkCreatePipelineLayout")); }
 
     let cmd_pool_info = vk.VkCommandPoolCreateInfo{
-        flags = vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queueFamilyIndex = dev.family, ..
+        flags = vk.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        queueFamilyIndex = dev.family,
+        ..
     };
     let rc = vk.vkCreateCommandPool(dev.device, &cmd_pool_info, null, &dev.cmd_pool);
     if (rc != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rc, "vkCreateCommandPool")); }
@@ -598,28 +774,55 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error) {
 }
 
 // Waits for the GPU, then destroys everything the device still holds.
-pub fn destroy_device(dev: *Device) {
-    if (dev.device != vk.VK_NULL_HANDLE) {
+pub fn destroy_device(dev: *Device)
+{
+    if (dev.device != vk.VK_NULL_HANDLE)
+    {
         vk.vkDeviceWaitIdle(dev.device);
-        for (i in 1..len(dev.swapchains)) {
-            if (dev.swapchain_slots.live[i]) { vk.vkDestroySwapchainKHR(dev.device, dev.swapchains[i].swapchain, null); }
+        for (i in 1..len(dev.swapchains))
+        {
+            if (dev.swapchain_slots.live[i])
+            {
+                vk.vkDestroySwapchainKHR(dev.device, dev.swapchains[i].swapchain, null);
+            }
         }
-        for (i in 1..len(dev.queries)) {
-            if (dev.query_slots.live[i]) { vk.vkDestroyQueryPool(dev.device, dev.queries[i].pool, null); }
+        for (i in 1..len(dev.queries))
+        {
+            if (dev.query_slots.live[i])
+            {
+                vk.vkDestroyQueryPool(dev.device, dev.queries[i].pool, null);
+            }
         }
-        for (i in 1..len(dev.semaphores)) {
-            if (dev.semaphore_slots.live[i]) { vk.vkDestroySemaphore(dev.device, dev.semaphores[i], null); }
+        for (i in 1..len(dev.semaphores))
+        {
+            if (dev.semaphore_slots.live[i])
+            {
+                vk.vkDestroySemaphore(dev.device, dev.semaphores[i], null);
+            }
         }
-        for (i in 1..len(dev.pipelines)) {
-            if (dev.pipeline_slots.live[i]) { vk.vkDestroyPipeline(dev.device, dev.pipelines[i].pipeline, null); }
+        for (i in 1..len(dev.pipelines))
+        {
+            if (dev.pipeline_slots.live[i])
+            {
+                vk.vkDestroyPipeline(dev.device, dev.pipelines[i].pipeline, null);
+            }
         }
-        for (i in 1..len(dev.samplers)) {
-            if (dev.sampler_slots.live[i]) { vk.vkDestroySampler(dev.device, dev.samplers[i], null); }
+        for (i in 1..len(dev.samplers))
+        {
+            if (dev.sampler_slots.live[i])
+            {
+                vk.vkDestroySampler(dev.device, dev.samplers[i], null);
+            }
         }
-        for (i in 1..len(dev.images)) {
-            if (dev.image_slots.live[i] && dev.images[i].memory != vk.VK_NULL_HANDLE) { free_image(dev, trunc(u32, i)); }
+        for (i in 1..len(dev.images))
+        {
+            if (dev.image_slots.live[i] && dev.images[i].memory != vk.VK_NULL_HANDLE)
+            {
+                free_image(dev, trunc(u32, i));
+            }
         }
-        for (i in 1..len(dev.buffers)) {
+        for (i in 1..len(dev.buffers))
+        {
             if (dev.buffer_slots.live[i]) { free_buffer(dev, trunc(u32, i)); }
         }
         vk.vkDestroyCommandPool(dev.device, dev.cmd_pool, null);
@@ -629,16 +832,22 @@ pub fn destroy_device(dev: *Device) {
         vk.vkDestroyDevice(dev.device, null);
         dev.device = vk.VK_NULL_HANDLE;
     }
-    if (dev.instance != vk.VK_NULL_HANDLE) {
-        for (i in 1..len(dev.surfaces)) {
-            if (dev.surface_slots.live[i]) { vk.vkDestroySurfaceKHR(dev.instance, dev.surfaces[i], null); }
+    if (dev.instance != vk.VK_NULL_HANDLE)
+    {
+        for (i in 1..len(dev.surfaces))
+        {
+            if (dev.surface_slots.live[i])
+            {
+                vk.vkDestroySurfaceKHR(dev.instance, dev.surfaces[i], null);
+            }
         }
         vk.vkDestroyInstance(dev.instance, null);
         dev.instance = vk.VK_NULL_HANDLE;
     }
 }
 
-pub fn wait_idle(dev: *Device) -> Error {
+pub fn wait_idle(dev: *Device) -> Error
+{
     let r = vk.vkDeviceWaitIdle(dev.device);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkDeviceWaitIdle"); }
     return Error.ok;

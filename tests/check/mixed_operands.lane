@@ -1,4 +1,5 @@
 // expect: L0204
-fn f(a: f32, b: i32) -> f32 {
+fn f(a: f32, b: i32) -> f32
+{
     return a + b;
 }

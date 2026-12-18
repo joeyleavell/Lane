@@ -1,5 +1,6 @@
 // expect: L0023
-fn f(x: u32) -> u32 {
+fn f(x: u32) -> u32
+{
     let x: u32 = 2;   // Lane has no shadowing
     return x;
 }

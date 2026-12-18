@@ -10,35 +10,68 @@ type DWORD = u32;
 @link("kernel32") extern "C" fn GetCurrentProcessId() -> DWORD;
 @link("kernel32") extern "C" fn lstrlenA(s: *const u8) -> i32;
 @link("kernel32") extern "C" fn RtlMoveMemory(dst: *void, src: *const void, n: u64);
-@link("kernel32") extern "C" fn MultiByteToWideChar(code_page: u32, flags: DWORD, text: *const u8, bytes: i32,
-                                                     out: *u16, cap: i32) -> i32;
-@link("kernel32") extern "C" fn WideCharToMultiByte(code_page: u32, flags: DWORD, wide: *const u16, chars: i32,
-                                                     out: *u8, cap: i32, default_char: *const u8, used_default: *i32) -> i32;
+@link("kernel32") extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: DWORD,
+    text: *const u8,
+    bytes: i32,
+    out: *u16,
+    cap: i32,
+) -> i32;
+@link("kernel32") extern "C" fn WideCharToMultiByte(
+    code_page: u32,
+    flags: DWORD,
+    wide: *const u16,
+    chars: i32,
+    out: *u8,
+    cap: i32,
+    default_char: *const u8,
+    used_default: *i32,
+) -> i32;
 
 const CP_UTF8: u32 = 65001;
 
-struct Request {
+struct Request
+{
     code_page: u32 = CP_UTF8,
     flags: DWORD,
     text: []const u8,
 }
 
-fn main() {
+fn main()
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     io.print(select(GetCurrentProcessId() != 0, "pid: yes\n", "pid: no\n"));
-    io.print("lstrlenA: "); io.print_int(i64(lstrlenA("seven..".ptr))); io.print("\n");
+    io.print("lstrlenA: ");
+    io.print_int(i64(lstrlenA("seven..".ptr)));
+    io.print("\n");
 
     let r = Request{ text = "naïve ✓", .. };
     let wide = mem.alloc(&arena, u16, 32);
-    let n = MultiByteToWideChar(r.code_page, r.flags, r.text.ptr, trunc(i32, len(r.text)), wide.ptr, 32);
-    io.print("utf-16 units: "); io.print_int(i64(n)); io.print("\n");
+    let n = MultiByteToWideChar(
+        r.code_page,
+        r.flags,
+        r.text.ptr,
+        trunc(i32, len(r.text)),
+        wide.ptr,
+        32,
+    );
+    io.print("utf-16 units: ");
+    io.print_int(i64(n));
+    io.print("\n");
     let back = mem.alloc(&arena, u8, 64);
     let m = WideCharToMultiByte(CP_UTF8, 0, wide.ptr, n, back.ptr, 64, null, null);
-    io.print("utf-8 bytes: "); io.print_int(i64(m)); io.print("\n");
-    io.print("round trip: "); io.print(back[0..sat(u64, m)]); io.print("\n");
+    io.print("utf-8 bytes: ");
+    io.print_int(i64(m));
+    io.print("\n");
+    io.print("round trip: ");
+    io.print(back[0..sat(u64, m)]);
+    io.print("\n");
 
     var copy: [4]u8 = [0, 0, 0, 0];
     RtlMoveMemory(&copy[0], "lane".ptr, 4);
-    io.print("moved: "); io.print(copy[..]); io.print("\n");
+    io.print("moved: ");
+    io.print(copy[..]);
+    io.print("\n");
 }

@@ -4,7 +4,8 @@
 // ---------------------------------------------------------------------------
 // Inputs: the same values in every implementation (bench/common.h).
 
-spmd fn hash(i: varying u32) -> varying u32 {
+spmd fn hash(i: varying u32) -> varying u32
+{
     var h = i * 0x9E3779B1;
     h = (h ^ (h >> 15)) * 0x2C1B3C6D;
     h = (h ^ (h >> 12)) * 0x297A2D39;
@@ -12,16 +13,19 @@ spmd fn hash(i: varying u32) -> varying u32 {
 }
 
 // In [0, 1).
-spmd fn unit(i: varying u32, stream: uniform u32) -> varying f32 {
+spmd fn unit(i: varying u32, stream: uniform u32) -> varying f32
+{
     return f32(hash(i ^ (stream * 0x85EBCA77)) >> 8) / 16777216.0;
 }
 
-pub kernel fill_unit(out: []f32, stream: u32) grid(1) group(64) {
+pub kernel fill_unit(out: []f32, stream: u32) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = unit(i, stream); }
 }
 
-pub kernel fill_index(out: []u32, stream: u32, mask: u32) grid(1) group(64) {
+pub kernel fill_index(out: []u32, stream: u32, mask: u32) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = hash(i ^ (stream * 0x85EBCA77)) & mask; }
 }
@@ -29,7 +33,8 @@ pub kernel fill_index(out: []u32, stream: u32, mask: u32) grid(1) group(64) {
 // ---------------------------------------------------------------------------
 // 1. saxpy: memory bound, contiguous.
 
-pub kernel saxpy(out: []f32, xs: []const f32, ys: []const f32, a: f32) grid(1) group(256) {
+pub kernel saxpy(out: []f32, xs: []const f32, ys: []const f32, a: f32) grid(1) group(256)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = a * xs[i] + ys[i]; }
 }
@@ -39,12 +44,15 @@ pub kernel saxpy(out: []f32, xs: []const f32, ys: []const f32, a: f32) grid(1) g
 // which divides len(xs)), so neighbouring lanes read neighbouring floats; the
 // host adds the partials.
 
-pub kernel sum_strided(partials: []f32, xs: []const f32) grid(1) group(256) {
+pub kernel sum_strided(partials: []f32, xs: []const f32) grid(1) group(256)
+{
     let i = global_id.x;
     let stride = len(partials);
-    if (i < stride) {
+    if (i < stride)
+    {
         var acc: f32 = 0.0;
-        for (k in 0..len(xs) / stride) {
+        for (k in 0..len(xs) / stride)
+        {
             acc += xs[k * stride + u64(i)];   // uniform + global_id: contiguous across lanes
         }
         partials[i] = acc;
@@ -54,11 +62,13 @@ pub kernel sum_strided(partials: []f32, xs: []const f32) grid(1) group(256) {
 // ---------------------------------------------------------------------------
 // 3. Mandelbrot: compute bound, lanes leave the loop at different times.
 
-spmd fn escape(cx: varying f32, cy: varying f32) -> varying u32 {
+spmd fn escape(cx: varying f32, cy: varying f32) -> varying u32
+{
     var x: f32 = 0.0;
     var y: f32 = 0.0;
     var n: u32 = 0;
-    while (n < 256 && x * x + y * y < 4.0) {
+    while (n < 256 && x * x + y * y < 4.0)
+    {
         let t = x * x - y * y + cx;
         y = 2.0 * x * y + cy;
         x = t;
@@ -67,9 +77,11 @@ spmd fn escape(cx: varying f32, cy: varying f32) -> varying u32 {
     return n;
 }
 
-pub kernel mandelbrot(out: []u32, w: u32, h: u32) grid(1) group(64) {
+pub kernel mandelbrot(out: []u32, w: u32, h: u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let px = f32(i % w);
         let py = f32(i / w);
         let scale = 3.0 / f32(w);
@@ -80,7 +92,8 @@ pub kernel mandelbrot(out: []u32, w: u32, h: u32) grid(1) group(64) {
 // ---------------------------------------------------------------------------
 // 4. Gather: a random index per lane into a 4 MB table.
 
-pub kernel gather_table(out: []f32, idx: []const u32, table: []const f32) grid(1) group(256) {
+pub kernel gather_table(out: []f32, idx: []const u32, table: []const f32) grid(1) group(256)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = gather(table, idx[i]) * 2.0 + 1.0; }
 }
@@ -88,25 +101,38 @@ pub kernel gather_table(out: []f32, idx: []const u32, table: []const f32) grid(1
 // ---------------------------------------------------------------------------
 // 5. A 3x3 box blur of a w x h image, edges clamped.
 
-pub kernel blur(out: []f32, src: []const f32, w: u32, h: u32) grid(1) group(64) {
+pub kernel blur(out: []f32, src: []const f32, w: u32, h: u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let x = i % w;
         let y = i / w;
         var s: f32 = 0.0;
         let inside = x > 0 && x + 1 < w && y > 0 && y + 1 < h;
-        if (inside) {
+        if (inside)
+        {
             // Nine loads at fixed offsets from i, contiguous across lanes.
-            s = src[i - w - 1] + src[i - w] + src[i - w + 1]
-              + src[i - 1]     + src[i]     + src[i + 1]
-              + src[i + w - 1] + src[i + w] + src[i + w + 1];
+            s = src[i - w - 1]
+                + src[i - w]
+                + src[i - w + 1]
+                + src[i - 1]
+                + src[i]
+                + src[i + 1]
+                + src[i + w - 1]
+                + src[i + w]
+                + src[i + w + 1];
         }
         // A varying if runs both sides (6.2): skip the edge path, nine gathers,
         // unless a lane is on the edge. Without any() this kernel took 735 ms.
-        if (any(!inside)) {
-            if (!inside) {
-                for (dy in 0..3) {
-                    for (dx in 0..3) {
+        if (any(!inside))
+        {
+            if (!inside)
+            {
+                for (dy in 0..3)
+                {
+                    for (dx in 0..3)
+                    {
                         let cx = min(max(bitcast(i32, x) + i32(dx) - 1, 0), bitcast(i32, w) - 1);
                         let cy = min(max(bitcast(i32, y) + i32(dy) - 1, 0), bitcast(i32, h) - 1);
                         s += gather(src, bitcast(u32, cy) * w + bitcast(u32, cx));
@@ -126,67 +152,83 @@ const MAX_BOUNCES: u32 = 4;
 const FAR: f32 = 1.0e30;
 const EPS: f32 = 0.001;
 
-pub struct Sphere {
-    center:  f32x3,
-    radius:  f32,
-    color:   f32x3,
+pub struct Sphere
+{
+    center: f32x3,
+    radius: f32,
+    color: f32x3,
     reflect: f32,
 }
 
-pub struct Camera {
-    eye:      f32x3,
-    forward:  f32x3,
-    right:    f32x3,
-    up:       f32x3,
+pub struct Camera
+{
+    eye: f32x3,
+    forward: f32x3,
+    right: f32x3,
+    up: f32x3,
     tan_half: f32,
 }
 
-pub struct Scene {
-    camera:        Camera,
-    sun_dir:       f32x3,
-    sun_color:     f32x3,
-    horizon:       f32x3,
-    zenith:        f32x3,
-    floor_y:       f32,
-    floor_a:       f32x3,
-    floor_b:       f32x3,
+pub struct Scene
+{
+    camera: Camera,
+    sun_dir: f32x3,
+    sun_color: f32x3,
+    horizon: f32x3,
+    zenith: f32x3,
+    floor_y: f32,
+    floor_a: f32x3,
+    floor_b: f32x3,
     floor_reflect: f32,
 }
 
-pub struct View {
-    width:   u32,
-    height:  u32,
+pub struct View
+{
+    width: u32,
+    height: u32,
     samples: u32,
 }
 
-struct Hit {
-    t:       f32,
-    normal:  f32x3,
-    color:   f32x3,
+struct Hit
+{
+    t: f32,
+    normal: f32x3,
+    color: f32x3,
     reflect: f32,
 }
 
-spmd fn rt_hash(a: varying u32, b: uniform u32, c: uniform u32) -> varying u32 {
+spmd fn rt_hash(a: varying u32, b: uniform u32, c: uniform u32) -> varying u32
+{
     var h = a * 0x9E3779B1 + b * 0x85EBCA77 + c * 0xC2B2AE3D;
     h = (h ^ (h >> 15)) * 0x2C1B3C6D;
     h = (h ^ (h >> 12)) * 0x297A2D39;
     return h ^ (h >> 15);
 }
 
-spmd fn random(a: varying u32, b: uniform u32, c: uniform u32) -> varying f32 {
+spmd fn random(a: varying u32, b: uniform u32, c: uniform u32) -> varying f32
+{
     return f32(rt_hash(a, b, c) >> 8) / 16777216.0;
 }
 
-spmd fn sky(scene: uniform Scene, d: varying f32x3) -> varying f32x3 {
+spmd fn sky(scene: uniform Scene, d: varying f32x3) -> varying f32x3
+{
     let t = sqrt(clamp(d.y, 0.0, 1.0));
     return scene.horizon + (scene.zenith - scene.horizon) * t;
 }
 
-spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: varying f32x3, d: varying f32x3) -> varying Hit {
+spmd fn intersect(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    o: varying f32x3,
+    d: varying f32x3,
+) -> varying Hit
+{
     var hit = Hit{ t = FAR, normal = f32x3(0.0, 1.0, 0.0), color = f32x3(0.0), reflect = 0.0 };
-    if (d.y < -0.0001) {
+    if (d.y < -0.0001)
+    {
         let t = (scene.floor_y - o.y) / d.y;
-        if (t > EPS) {
+        if (t > EPS)
+        {
             let p = o + d * t;
             let odd = (i32(floor(p.x)) + i32(floor(p.z))) & 1;
             hit.t = t;
@@ -195,15 +237,18 @@ spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: vary
             hit.reflect = scene.floor_reflect;
         }
     }
-    for (k in 0..len(spheres)) {
+    for (k in 0..len(spheres))
+    {
         let s = spheres[k];
         let oc = o - s.center;
         let b = dot(oc, d);
         let c = dot(oc, oc) - s.radius * s.radius;
         let disc = b * b - c;
-        if (disc > 0.0) {
+        if (disc > 0.0)
+        {
             let t = -b - sqrt(disc);
-            if (t > EPS && t < hit.t) {
+            if (t > EPS && t < hit.t)
+            {
                 hit.t = t;
                 hit.normal = (o + d * t - s.center) / s.radius;
                 hit.color = s.color;
@@ -214,9 +259,15 @@ spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: vary
     return hit;
 }
 
-spmd fn sunlit(scene: uniform Scene, spheres: uniform []const Sphere, p: varying f32x3) -> varying f32 {
+spmd fn sunlit(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    p: varying f32x3,
+) -> varying f32
+{
     var lit: f32 = 1.0;
-    for (k in 0..len(spheres)) {
+    for (k in 0..len(spheres))
+    {
         let s = spheres[k];
         let oc = p - s.center;
         let b = dot(oc, scene.sun_dir);
@@ -227,25 +278,39 @@ spmd fn sunlit(scene: uniform Scene, spheres: uniform []const Sphere, p: varying
     return lit;
 }
 
-spmd fn trace(scene: uniform Scene, spheres: uniform []const Sphere, origin: varying f32x3, dir: varying f32x3) -> varying f32x3 {
+spmd fn trace(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    origin: varying f32x3,
+    dir: varying f32x3,
+) -> varying f32x3
+{
     var color = f32x3(0.0);
     var weight = f32x3(1.0);
     var o = origin;
     var d = dir;
     var alive = true;
-    for (bounce in 0..MAX_BOUNCES) {
+    for (bounce in 0..MAX_BOUNCES)
+    {
         if (none(alive)) { break; }
         let hit = intersect(scene, spheres, o, d);
-        if (alive) {
-            if (hit.t == FAR) {
+        if (alive)
+        {
+            if (hit.t == FAR)
+            {
                 color += weight * sky(scene, d);
                 alive = false;
-            } else {
+            }
+            else
+            {
                 let p = o + d * hit.t;
                 let n = hit.normal;
                 let diffuse = max(dot(n, scene.sun_dir), 0.0) * sunlit(scene, spheres, p + n * EPS);
                 let ambient = sky(scene, n) * 0.35;
-                color += weight * hit.color * (scene.sun_color * diffuse + ambient) * (1.0 - hit.reflect);
+                color += weight
+                    * hit.color
+                    * (scene.sun_color * diffuse + ambient)
+                    * (1.0 - hit.reflect);
                 weight *= hit.color * hit.reflect;
                 d = d - n * (2.0 * dot(d, n));
                 o = p + n * EPS;
@@ -256,16 +321,21 @@ spmd fn trace(scene: uniform Scene, spheres: uniform []const Sphere, origin: var
     return color;
 }
 
-pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View) grid(1) group(64) {
+pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let x = i % view.width;
         let y = i / view.width;
         let cam = scene.camera;
         let aspect = f32(view.width) / f32(view.height);
         var acc = f32x3(0.0);
-        for (s in 0..view.samples) {
-            let u = ((f32(x) + random(i, s, 0)) / f32(view.width) * 2.0 - 1.0) * cam.tan_half * aspect;
+        for (s in 0..view.samples)
+        {
+            let u = ((f32(x) + random(i, s, 0)) / f32(view.width) * 2.0 - 1.0)
+                * cam.tan_half
+                * aspect;
             let v = (1.0 - (f32(y) + random(i, s, 1)) / f32(view.height) * 2.0) * cam.tan_half;
             let d = normalize(cam.forward + cam.right * u + cam.up * v);
             acc += trace(scene, spheres, cam.eye, d);
@@ -280,11 +350,13 @@ pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View
 
 pub const MN: u32 = 512;
 
-pub kernel matmul(c: []f32, a: []const f32, b: []const f32) grid(1) group(512) {
+pub kernel matmul(c: []f32, a: []const f32, b: []const f32) grid(1) group(512)
+{
     let row = group_id.x;
     let col = local_id.x;
     var acc: f32 = 0.0;
-    for (k in 0..MN) {
+    for (k in 0..MN)
+    {
         acc += a[row * MN + k] * b[k * MN + col];
     }
     c[row * MN + col] = acc;
@@ -294,16 +366,25 @@ pub kernel matmul(c: []f32, a: []const f32, b: []const f32) grid(1) group(512) {
 // 8. N-body: each body's acceleration from every body (a square root and a
 // division an interaction); the result is ax + ay + az.
 
-pub kernel nbody(out: []f32, px: []const f32, py: []const f32, pz: []const f32, m: []const f32) grid(1) group(64) {
+pub kernel nbody(
+    out: []f32,
+    px: []const f32,
+    py: []const f32,
+    pz: []const f32,
+    m: []const f32,
+) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let x = px[i];
         let y = py[i];
         let z = pz[i];
         var ax: f32 = 0.0;
         var ay: f32 = 0.0;
         var az: f32 = 0.0;
-        for (j in 0..len(px)) {
+        for (j in 0..len(px))
+        {
             let dx = px[j] - x;
             let dy = py[j] - y;
             let dz = pz[j] - z;
@@ -322,12 +403,15 @@ pub kernel nbody(out: []f32, px: []const f32, py: []const f32, pz: []const f32, 
 // 9. Collatz: the steps from i + 1 to 1 (integer; lanes leave the loop after
 // very different counts).
 
-pub kernel collatz(steps: []u32) grid(1) group(64) {
+pub kernel collatz(steps: []u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(steps)) {
+    if (i < len(steps))
+    {
         var n = i + 1;
         var s: u32 = 0;
-        while (n != 1) {
+        while (n != 1)
+        {
             if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
             s += 1;
         }
@@ -338,9 +422,11 @@ pub kernel collatz(steps: []u32) grid(1) group(64) {
 // ---------------------------------------------------------------------------
 // 10. RGBA8 pixels to luminance: byte unpacking, integer to float.
 
-pub kernel grayscale(out: []f32, px: []const u32) grid(1) group(256) {
+pub kernel grayscale(out: []f32, px: []const u32) grid(1) group(256)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let p = px[i];
         let r = f32(p & 0xFF);
         let g = f32((p >> 8) & 0xFF);
@@ -353,18 +439,22 @@ pub kernel grayscale(out: []f32, px: []const u32) grid(1) group(256) {
 // 11. Particles, an array of structs (24 bytes each): a step under gravity,
 // bouncing off the floor.
 
-pub struct Particle {
+pub struct Particle
+{
     pos: f32x3,
     vel: f32x3,
 }
 
-pub kernel particles(out: []Particle, ps: []const Particle, dt: f32) grid(1) group(64) {
+pub kernel particles(out: []Particle, ps: []const Particle, dt: f32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let p = ps[i];
         var vel = f32x3(p.vel.x, p.vel.y - 9.81 * dt, p.vel.z);
         var pos = p.pos + vel * dt;
-        if (pos.y < 0.0) {
+        if (pos.y < 0.0)
+        {
             pos = f32x3(pos.x, -pos.y, pos.z);
             vel = f32x3(vel.x, -vel.y * 0.9, vel.z);
         }
@@ -372,11 +462,17 @@ pub kernel particles(out: []Particle, ps: []const Particle, dt: f32) grid(1) gro
     }
 }
 
-pub kernel fill_particles(out: []Particle) grid(1) group(64) {
+pub kernel fill_particles(out: []Particle) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let pos = f32x3(unit(i, 7) * 10.0, unit(i, 8) * 10.0, unit(i, 9) * 10.0);
-        let vel = f32x3((unit(i, 10) - 0.5) * 4.0, (unit(i, 11) - 0.5) * 4.0, (unit(i, 12) - 0.5) * 4.0);
+        let vel = f32x3(
+            (unit(i, 10) - 0.5) * 4.0,
+            (unit(i, 11) - 0.5) * 4.0,
+            (unit(i, 12) - 0.5) * 4.0,
+        );
         out[i] = Particle{ pos = pos, vel = vel };
     }
 }
@@ -385,9 +481,11 @@ pub kernel fill_particles(out: []Particle) grid(1) group(64) {
 // 12. A degree-10 polynomial of each value (Horner: ten multiply-adds in a
 // chain; float throughput against memory).
 
-pub kernel horner(out: []f32, xs: []const f32) grid(1) group(256) {
+pub kernel horner(out: []f32, xs: []const f32) grid(1) group(256)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let x = xs[i];
         var r: f32 = 0.0137;
         r = r * x - 0.0421;

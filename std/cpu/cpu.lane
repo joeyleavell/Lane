@@ -6,18 +6,21 @@
 
 import std.mem;
 
-pub struct Pool {
-    handle:  *u8,
+pub struct Pool
+{
+    handle: *u8,
     threads: u32,
 }
 
-pub struct PoolDesc {
-    threads: u32,    // 0: one per core
+pub struct PoolDesc
+{
+    threads: u32,   // 0: one per core
 }
 
 extern "C" fn lane_pool_create(a: *mem.Arena, threads: u32) -> Pool;
 
-pub fn create_pool(a: *mem.Arena, desc: PoolDesc) -> Pool {
+pub fn create_pool(a: *mem.Arena, desc: PoolDesc) -> Pool
+{
     return lane_pool_create(a, desc.threads);
 }
 

@@ -1,4 +1,5 @@
 // expect: L0102
-spmd fn f(out: uniform []f32, x: varying f32) {
+spmd fn f(out: uniform []f32, x: varying f32)
+{
     out[0] = x;   // every lane writes the same address
 }

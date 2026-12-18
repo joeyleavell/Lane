@@ -1,4 +1,5 @@
 // expect: L0208
-fn f(x: u32) {
+fn f(x: u32)
+{
     if (x) {}
 }

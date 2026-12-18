@@ -7,41 +7,50 @@ import std.cpu;
 
 const MAX_ITER: u32 = 256;
 
-spmd fn escape(c: varying f32x2) -> varying u32 {
+spmd fn escape(c: varying f32x2) -> varying u32
+{
     var z: f32x2 = f32x2(0.0, 0.0);
     var n: u32 = 0;
-    while (n < MAX_ITER && dot(z, z) < 4.0) {   // varying: lanes drop out
+    while (n < MAX_ITER && dot(z, z) < 4.0)   // varying: lanes drop out
+    {
         z = f32x2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
         n += 1;
     }
     return n;
 }
 
-pub kernel mandelbrot(img: rwtex2d<f32x4>, size: u32x2, center: f32x2, scale: f32)
-    grid(2) group(64, 1)
+pub kernel mandelbrot(
+    img: rwtex2d<f32x4>,
+    size: u32x2,
+    center: f32x2,
+    scale: f32,
+) grid(2) group(64, 1)
 {
     let p = global_id.xy;
-    let inside = p.x < size.x && p.y < size.y;  // varying bool
+    let inside = p.x < size.x && p.y < size.y;   // varying bool
 
     // Groups wholly outside the image skip the work entirely (a real branch);
     // edge groups predicate per lane.
-    if (any(inside)) {
+    if (any(inside))
+    {
         let uv = (f32x2(p) - f32x2(size) * 0.5) * scale + center;
         let t = f32(escape(uv)) / f32(MAX_ITER);
-        if (inside) {
+        if (inside)
+        {
             store(img, p, f32x4(t, t * t, sqrt(t), 1.0));
         }
     }
 }
 
-test "render a small image" {
+test "render a small image"
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let size = u32x2(128, 64);
     let img = gpu.texture2d(f32x4, 128, 64);
     cpu.dispatch(&pool, mandelbrot, size, img, size, f32x2(-0.5, 0.0), 3.0 / 128.0);
-    expect(load(img, u32x2(64, 32)).x == 1.0);    // c = -0.5: inside the set, every iteration used
-    expect(load(img, u32x2(0, 0)).x < 0.1);       // c = -2 - 0.75i: escapes at once
+    expect(load(img, u32x2(64, 32)).x == 1.0);   // c = -0.5: inside the set, every iteration used
+    expect(load(img, u32x2(0, 0)).x < 0.1);      // c = -2 - 0.75i: escapes at once
     expect(load(img, u32x2(127, 63)).w == 1.0);
 }

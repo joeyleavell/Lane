@@ -1,4 +1,5 @@
 // expect: L0206
-fn f(a: bool, b: bool) -> bool {
+fn f(a: bool, b: bool) -> bool
+{
     return a + b;
 }

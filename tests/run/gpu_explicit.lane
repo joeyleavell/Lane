@@ -5,44 +5,52 @@ import std.gpu;
 
 struct Params { scale: f32, count: u32 }
 
-kernel axpy(out: []f32, x: []const f32, p: Params, bias: f32) grid(1) group(64) {
+kernel axpy(out: []f32, x: []const f32, p: Params, bias: f32) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = x[i] * p.scale + bias; }
 }
 
-fn u64_at(b: []const u8, at: u64) -> u64 {
+fn u64_at(b: []const u8, at: u64) -> u64
+{
     var v: u64 = 0;
     var i: u64 = 0;
     while (i < 8) { v |= u64(b[at + i]) << (8 * i); i += 1; }
     return v;
 }
 
-fn u32_at(b: []const u8, at: u64) -> u32 {
+fn u32_at(b: []const u8, at: u64) -> u32
+{
     var v: u32 = 0;
     var i: u32 = 0;
     while (i < 4) { v |= u32(b[at + u64(i)]) << (8 * i); i += 1; }
     return v;
 }
 
-test "kernel info" {
+test "kernel info"
+{
     let k = gpu.kernel_info(axpy);
     expect(k.group[0] == 64 && k.group[1] == 1 && k.group[2] == 1);
     expect(k.push_size == 16 + 16 + 8 + 4 && k.lanes == 32);
     expect(len(k.name) == 4 && k.name[0] == 'a' && slice(k.name.ptr, 5)[4] == 0);
 }
 
-test "push constants" {
+test "push constants"
+{
     let out = gpu.Buffer{ address = 0x10000, size = 256 };
     let x = gpu.Buffer{ address = 0x20000, size = 128 };
     var p = gpu.push_constants(axpy, out, x, Params{ scale = 2.0, count = 9 }, 0.5);
     expect(len(p) == 44);
     let b = p[..];
-    expect(u64_at(b, 0) == 0x10000 && u64_at(b, 8) == 64);    // 256 bytes of f32
+    expect(u64_at(b, 0) == 0x10000 && u64_at(b, 8) == 64);   // 256 bytes of f32
     expect(u64_at(b, 16) == 0x20000 && u64_at(b, 24) == 32);
-    expect(u32_at(b, 32) == bitcast(u32, f32(2.0)) && u32_at(b, 36) == 9 && u32_at(b, 40) == bitcast(u32, f32(0.5)));
+    expect(u32_at(b, 32) == bitcast(u32, f32(2.0))
+        && u32_at(b, 36) == 9
+        && u32_at(b, 40) == bitcast(u32, f32(0.5)));
 }
 
-test "spirv" {
+test "spirv"
+{
     let w = gpu.spirv(axpy);
     expect(len(w) > 5 && w[0] == 0x07230203);
 }

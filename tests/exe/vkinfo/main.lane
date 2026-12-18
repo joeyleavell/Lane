@@ -5,14 +5,23 @@
 import std.io;
 import std.vk;
 
-fn check(r: vk.VkResult, what: []const u8) -> bool {
+fn check(r: vk.VkResult, what: []const u8) -> bool
+{
     if (r == vk.VK_SUCCESS) { return true; }
-    io.print(what); io.print(" failed: "); io.print_int(i64(r)); io.print("\n");
+    io.print(what);
+    io.print(" failed: ");
+    io.print_int(i64(r));
+    io.print("\n");
     return false;
 }
 
-fn main() {
-    let app = vk.VkApplicationInfo{ pApplicationName = "vkinfo".ptr, apiVersion = vk.VK_API_VERSION_1_3, .. };
+fn main()
+{
+    let app = vk.VkApplicationInfo{
+        pApplicationName = "vkinfo".ptr,
+        apiVersion = vk.VK_API_VERSION_1_3,
+        ..
+    };
     let info = vk.VkInstanceCreateInfo{ pApplicationInfo = &app, .. };
     var instance: vk.VkInstance = vk.VK_NULL_HANDLE;
     if (!check(vk.vkCreateInstance(&info, null, &instance), "vkCreateInstance")) { return; }
@@ -23,14 +32,21 @@ fn main() {
     var devices: [8]vk.VkPhysicalDevice = undefined;
     if (count > 8) { count = 8; }
     vk.vkEnumeratePhysicalDevices(instance, &count, &devices[0]);
-    io.print("devices: "); io.print_uint(u64(count)); io.print("\n");
-    for (i in 0..count) {
+    io.print("devices: ");
+    io.print_uint(u64(count));
+    io.print("\n");
+    for (i in 0..count)
+    {
         var props = vk.VkPhysicalDeviceProperties{ .. };
         vk.vkGetPhysicalDeviceProperties(devices[i], &props);
         var n: u64 = 0;
         while (n < 256 && props.deviceName[n] != 0) { n += 1; }
-        io.print("  "); io.print(props.deviceName[0..n]);
-        io.print(", Vulkan "); io.print_uint(u64(props.apiVersion >> 22)); io.print(".");
-        io.print_uint(u64((props.apiVersion >> 12) & 0x3FF)); io.print("\n");
+        io.print("  ");
+        io.print(props.deviceName[0..n]);
+        io.print(", Vulkan ");
+        io.print_uint(u64(props.apiVersion >> 22));
+        io.print(".");
+        io.print_uint(u64((props.apiVersion >> 12) & 0x3FF));
+        io.print("\n");
     }
 }

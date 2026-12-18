@@ -3,29 +3,34 @@
 import std.mem;
 import std.str;
 
-fn fmt_float(a: *mem.Arena, v: f64) -> []const u8 {
+fn fmt_float(a: *mem.Arena, v: f64) -> []const u8
+{
     var b = str.builder(a, 4);
     str.append_float(&b, v);
     return str.text(&b);
 }
 
-fn fmt_fixed(a: *mem.Arena, v: f64, decimals: u32) -> []const u8 {
+fn fmt_fixed(a: *mem.Arena, v: f64, decimals: u32) -> []const u8
+{
     var b = str.builder(a, 4);
     str.append_fixed(&b, v, decimals);
     return str.text(&b);
 }
 
-fn fmt_int(a: *mem.Arena, v: i64) -> []const u8 {
+fn fmt_int(a: *mem.Arena, v: i64) -> []const u8
+{
     var b = str.builder(a, 1);
     str.append_int(&b, v);
     return str.text(&b);
 }
 
-test "a builder grows in its arena" {
+test "a builder grows in its arena"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var b = str.builder(&arena, 4);
-    for (i in 0..u32(100)) {
+    for (i in 0..u32(100))
+    {
         str.append(&b, "ab");
         str.append_uint(&b, u64(i));
         str.append_byte(&b, ' ');
@@ -39,7 +44,8 @@ test "a builder grows in its arena" {
     expect(str.equal(str.text(&b), "x"));
 }
 
-test "integers to text" {
+test "integers to text"
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     expect(str.equal(fmt_int(&arena, 0), "0"));
@@ -51,7 +57,8 @@ test "integers to text" {
     expect(str.equal(str.text(&b), "18446744073709551615"));
 }
 
-test "floats to text" {
+test "floats to text"
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     expect(str.equal(fmt_float(&arena, 0.5), "0.5"));
@@ -61,14 +68,16 @@ test "floats to text" {
     expect(str.equal(fmt_float(&arena, 0.0 / 0.0), "nan"));
     expect(str.equal(fmt_float(&arena, 1.0 / 0.0), "inf"));
     expect(str.equal(fmt_float(&arena, -1.0 / 0.0), "-inf"));
-    expect(str.equal(fmt_float(&arena, bitcast(f64, u64(1))), "4.94065646e-324"));   // f64 keeps denormals
+    // f64 keeps denormals
+    expect(str.equal(fmt_float(&arena, bitcast(f64, u64(1))), "4.94065646e-324"));
     expect(str.equal(fmt_fixed(&arena, 3.14159, 2), "3.14"));
-    expect(str.equal(fmt_fixed(&arena, 2.5, 0), "2"));          // ties to even
+    expect(str.equal(fmt_fixed(&arena, 2.5, 0), "2"));   // ties to even
     expect(str.equal(fmt_fixed(&arena, -0.004, 2), "-0.00"));
     expect(str.equal(fmt_fixed(&arena, 1.0, 3), "1.000"));
 }
 
-test "parsing numbers" {
+test "parsing numbers"
+{
     let (a, ok_a) = str.parse_uint("12345");
     expect(ok_a && a == 12345);
     let (b, ok_b) = str.parse_uint("18446744073709551615");
@@ -107,7 +116,8 @@ test "parsing numbers" {
     expect(!ok_5);
 }
 
-test "finding and picking apart" {
+test "finding and picking apart"
+{
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
     let (at, found) = str.find("hello world", "o w");
@@ -119,9 +129,16 @@ test "finding and picking apart" {
     expect(str.equal(str.trim("  \t padded \r\n"), "padded"));
     expect(len(str.trim(" \n ")) == 0);
     let parts = str.split(&arena, "a,,b,", ',');
-    expect(len(parts) == 4 && str.equal(parts[0], "a") && len(parts[1]) == 0 && str.equal(parts[2], "b") && len(parts[3]) == 0);
+    expect(len(parts) == 4
+        && str.equal(parts[0], "a")
+        && len(parts[1]) == 0
+        && str.equal(parts[2], "b")
+        && len(parts[3]) == 0);
     let ls = str.lines(&arena, "one\r\ntwo\nthree\n");
-    expect(len(ls) == 3 && str.equal(ls[0], "one") && str.equal(ls[1], "two") && str.equal(ls[2], "three"));
+    expect(len(ls) == 3
+        && str.equal(ls[0], "one")
+        && str.equal(ls[1], "two")
+        && str.equal(ls[2], "three"));
     expect(len(str.lines(&arena, "")) == 0);
     let ws = str.words(&arena, "  sphere 0 1.5\t-2  ");
     expect(len(ws) == 4 && str.equal(ws[0], "sphere") && str.equal(ws[3], "-2"));

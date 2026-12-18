@@ -5,12 +5,15 @@
 import std.mem;
 import std.cpu;
 
-kernel picky(out: []u32, sums: []f32, src: []const f32) grid(1) group(64) {
+kernel picky(out: []u32, sums: []f32, src: []const f32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         var hit: u32 = 0;
         var s: f32 = 0.0;
-        if (i % 3 == 0) {
+        if (i % 3 == 0)
+        {
             let v = src[i];
             if (any(v > 50.0)) { hit = 1; }
             if (all(v < 1000.0)) { hit += 2; }
@@ -21,7 +24,8 @@ kernel picky(out: []u32, sums: []f32, src: []const f32) grid(1) group(64) {
     }
 }
 
-test "masked contiguous loads" {
+test "masked contiguous loads"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });

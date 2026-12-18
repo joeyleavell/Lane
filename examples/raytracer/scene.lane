@@ -10,22 +10,26 @@
 import std.mem;
 import std.str;
 
-pub struct Problem {
-    line:    u32,          // 0: none
+pub struct Problem
+{
+    line: u32,   // 0: none
     message: []const u8,
 }
 
 // The words of a line before any `#` comment.
-fn statement(a: *mem.Arena, line: []const u8) -> [][]const u8 {
+fn statement(a: *mem.Arena, line: []const u8) -> [][]const u8
+{
     let (hash, has_comment) = str.find_byte(line, '#');
     return str.words(a, select(has_comment, line[0..hash], line));
 }
 
 // The numbers after the statement's name, into out; false unless there are
 // exactly len(out) of them.
-fn numbers(words: [][]const u8, out: []f32) -> bool {
+fn numbers(words: [][]const u8, out: []f32) -> bool
+{
     if (len(words) != len(out) + 1) { return false; }
-    for (k in 0..len(out)) {
+    for (k in 0..len(out))
+    {
         let (v, ok) = str.parse_float(words[k + 1]);
         if (!ok) { return false; }
         out[k] = f32(v);
@@ -35,17 +39,25 @@ fn numbers(words: [][]const u8, out: []f32) -> bool {
 
 fn vec3(n: []const f32, at: u64) -> f32x3 { return f32x3(n[at], n[at + 1], n[at + 2]); }
 
-fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera {
+fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera
+{
     let forward = normalize(target - eye);
     let right = normalize(cross(f32x3(0.0, 1.0, 0.0), forward));
     let up = cross(forward, right);
     let half = fov_degrees * 0.5 * 3.14159265 / 180.0;
-    return Camera{ eye = eye, forward = forward, right = right, up = up, tan_half = sin(half) / cos(half) };
+    return Camera{
+        eye = eye,
+        forward = forward,
+        right = right,
+        up = up,
+        tan_half = sin(half) / cos(half),
+    };
 }
 
 // Parses a scene and its spheres (in the arena). On a problem, the scene is
 // the default one and `Problem.line` says where.
-pub fn parse_scene(a: *mem.Arena, text: []const u8) -> (Scene, []const Sphere, Problem) {
+pub fn parse_scene(a: *mem.Arena, text: []const u8) -> (Scene, []const Sphere, Problem)
+{
     var scene = Scene{
         camera = camera_from(f32x3(0.0, 1.0, -4.0), f32x3(0.0, 0.5, 0.0), 45.0),
         sun_dir = normalize(f32x3(-0.5, 1.0, -0.4)),
@@ -59,45 +71,105 @@ pub fn parse_scene(a: *mem.Arena, text: []const u8) -> (Scene, []const Sphere, P
     };
     let lines = str.lines(a, text);
     var count: u64 = 0;
-    for (i in 0..len(lines)) {
+    for (i in 0..len(lines))
+    {
         let words = statement(a, lines[i]);
         if (len(words) > 0 && str.equal(words[0], "sphere")) { count += 1; }
     }
     let spheres = mem.alloc(a, Sphere, count);
     var k: u64 = 0;
-    for (i in 0..len(lines)) {
+    for (i in 0..len(lines))
+    {
         let words = statement(a, lines[i]);
         if (len(words) == 0) { continue; }
         let line = trunc(u32, i + 1);
         let name = words[0];
-        if (str.equal(name, "camera")) {
+        if (str.equal(name, "camera"))
+        {
             var n: [7]f32 = undefined;
-            if (!numbers(words, n[..])) { return (scene, spheres[0..k], Problem{ line = line, message = "camera needs: ex ey ez  tx ty tz  fov" }); }
+            if (!numbers(words, n[..]))
+            {
+                return (
+                    scene,
+                    spheres[0..k],
+                    Problem{ line = line, message = "camera needs: ex ey ez  tx ty tz  fov" },
+                );
+            }
             scene.camera = camera_from(vec3(n[..], 0), vec3(n[..], 3), n[6]);
-        } else if (str.equal(name, "sun")) {
+        }
+        else if (str.equal(name, "sun"))
+        {
             var n: [6]f32 = undefined;
-            if (!numbers(words, n[..])) { return (scene, spheres[0..k], Problem{ line = line, message = "sun needs: dx dy dz  r g b" }); }
+            if (!numbers(words, n[..]))
+            {
+                return (
+                    scene,
+                    spheres[0..k],
+                    Problem{ line = line, message = "sun needs: dx dy dz  r g b" },
+                );
+            }
             scene.sun_dir = normalize(vec3(n[..], 0));
             scene.sun_color = vec3(n[..], 3);
-        } else if (str.equal(name, "sky")) {
+        }
+        else if (str.equal(name, "sky"))
+        {
             var n: [6]f32 = undefined;
-            if (!numbers(words, n[..])) { return (scene, spheres[0..k], Problem{ line = line, message = "sky needs: r g b (horizon)  r g b (zenith)" }); }
+            if (!numbers(words, n[..]))
+            {
+                return (
+                    scene,
+                    spheres[0..k],
+                    Problem{ line = line, message = "sky needs: r g b (horizon)  r g b (zenith)" },
+                );
+            }
             scene.horizon = vec3(n[..], 0);
             scene.zenith = vec3(n[..], 3);
-        } else if (str.equal(name, "floor")) {
+        }
+        else if (str.equal(name, "floor"))
+        {
             var n: [8]f32 = undefined;
-            if (!numbers(words, n[..])) { return (scene, spheres[0..k], Problem{ line = line, message = "floor needs: y  r g b  r g b  reflect" }); }
+            if (!numbers(words, n[..]))
+            {
+                return (
+                    scene,
+                    spheres[0..k],
+                    Problem{ line = line, message = "floor needs: y  r g b  r g b  reflect" },
+                );
+            }
             scene.floor_y = n[0];
             scene.floor_a = vec3(n[..], 1);
             scene.floor_b = vec3(n[..], 4);
             scene.floor_reflect = n[7];
-        } else if (str.equal(name, "sphere")) {
+        }
+        else if (str.equal(name, "sphere"))
+        {
             var n: [8]f32 = undefined;
-            if (!numbers(words, n[..])) { return (scene, spheres[0..k], Problem{ line = line, message = "sphere needs: x y z  radius  r g b  reflect" }); }
-            spheres[k] = Sphere{ center = vec3(n[..], 0), radius = n[3], color = vec3(n[..], 4), reflect = n[7] };
+            if (!numbers(words, n[..]))
+            {
+                return (
+                    scene,
+                    spheres[0..k],
+                    Problem{ line = line, message = "sphere needs: x y z  radius  r g b  reflect" },
+                );
+            }
+            spheres[k] = Sphere{
+                center = vec3(n[..], 0),
+                radius = n[3],
+                color = vec3(n[..], 4),
+                reflect = n[7],
+            };
             k += 1;
-        } else {
-            return (scene, spheres[0..k], Problem{ line = line, message = "unknown statement (camera, sun, sky, floor, sphere)" });
+        }
+        else
+        {
+            return (
+                scene,
+                spheres[0..k],
+                Problem{
+                    line = line,
+                    message = "unknown statement (camera, sun, sky, floor, sphere)",
+                },
+            );
         }
     }
     return (scene, spheres, Problem{ line = 0, message = "" });

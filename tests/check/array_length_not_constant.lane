@@ -1,4 +1,5 @@
 // expect: L0218
-fn f(n: u32) {
+fn f(n: u32)
+{
     var xs: [n]u32 = undefined;
 }

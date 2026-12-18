@@ -4,16 +4,19 @@
 
 import std.io;
 
-fn depth(n: u64) -> u64 {
+fn depth(n: u64) -> u64
+{
     if (n == 0) { return 0; }
     return descend(n) + 1;
 }
 
-fn descend(n: u64) -> u64 {
+fn descend(n: u64) -> u64
+{
     return depth(n + 1);   // never reaches 0: n grows
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     io.print("recursing\n");
     return bitcast(i32, trunc(u32, depth(1)));
 }

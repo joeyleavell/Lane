@@ -1,6 +1,7 @@
 // expect: L0213
 struct P { x: f32, y: f32 }
 
-fn f() -> P {
+fn f() -> P
+{
     return P{ x = 1.0 };
 }

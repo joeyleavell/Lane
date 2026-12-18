@@ -1,4 +1,5 @@
 // expect: L0104
-fn f() -> u32 {
+fn f() -> u32
+{
     return lane_id;
 }

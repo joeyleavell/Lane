@@ -16,30 +16,44 @@ import std.os;
 import std.time;
 import std.str;
 
-fn usage() -> i32 {
-    io.print("usage: raytracer <scene file> <output .ppm> [width height samples] [--gpu | --gpu-check]\n");
+fn usage() -> i32
+{
+    io.print(
+        "usage: raytracer <scene file> <output .ppm> [width height samples] [--gpu | --gpu-check]\n",
+    );
     return 2;
 }
 
 enum Mode : u8 { cpu, gpu, check }
 
 // A positive count that fits a u32.
-fn parse_count(w: []const u8) -> (u32, bool) {
+fn parse_count(w: []const u8) -> (u32, bool)
+{
     let (v, ok) = str.parse_uint(w);
     return (trunc(u32, v), ok && v > 0 && v <= 0xFFFFFFFF);
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     var arena = mem.arena_reserve(u64(1) << 34);
     defer mem.arena_release(&arena);
     let all = os.args(&arena);
     var mode = Mode.cpu;
     var args = all;
-    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu")) { mode = Mode.gpu; args = all[0..len(all) - 1]; }
-    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu-check")) { mode = Mode.check; args = all[0..len(all) - 1]; }
+    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu"))
+    {
+        mode = Mode.gpu;
+        args = all[0..len(all) - 1];
+    }
+    if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu-check"))
+    {
+        mode = Mode.check;
+        args = all[0..len(all) - 1];
+    }
     if (len(args) != 2 && len(args) != 5) { return usage(); }
     var view = View{ width = 640, height = 360, samples = 4 };
-    if (len(args) == 5) {
+    if (len(args) == 5)
+    {
         let (w, ok_w) = parse_count(args[2]);
         let (h, ok_h) = parse_count(args[3]);
         let (s, ok_s) = parse_count(args[4]);
@@ -49,7 +63,8 @@ pub fn main() -> i32 {
 
     let (text, err) = fs.read_file(&arena, args[0]);
     var msg = str.builder(&arena, 256);
-    if (err != fs.Error.ok) {
+    if (err != fs.Error.ok)
+    {
         str.append(&msg, "cannot read ");
         str.append(&msg, args[0]);
         str.append(&msg, ": ");
@@ -59,7 +74,8 @@ pub fn main() -> i32 {
         return 1;
     }
     let (scene, spheres, problem) = parse_scene(&arena, text);
-    if (problem.line != 0) {
+    if (problem.line != 0)
+    {
         str.append(&msg, args[0]);
         str.append(&msg, ":");
         str.append_uint(&msg, u64(problem.line));
@@ -75,9 +91,12 @@ pub fn main() -> i32 {
     let pixels = mem.alloc(&arena, u32, count);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let t0 = time.now_ns();
-    if (mode == Mode.cpu) {
+    if (mode == Mode.cpu)
+    {
         cpu.dispatch(&pool, shade, view.width * view.height, colors, spheres, scene, view);
-    } else {
+    }
+    else
+    {
         let (times, ok) = render_gpu(spheres, scene, view, colors);
         if (!ok) { return 1; }
         str.append(&msg, "GPU: setup ");
@@ -86,13 +105,15 @@ pub fn main() -> i32 {
         str.append_fixed(&msg, times.render_ms, 1);
         str.append(&msg, " ms\n");
     }
-    if (mode == Mode.check) {
+    if (mode == Mode.check)
+    {
         // The same image on the CPU: the GPU must match it within rounding.
         let cpu_colors = mem.alloc(&arena, f32x4, count);
         cpu.dispatch(&pool, shade, view.width * view.height, cpu_colors, spheres, scene, view);
         var worst: f32 = 0.0;
         var off: u64 = 0;
-        for (i in 0..count) {
+        for (i in 0..count)
+        {
             let d = abs(colors[i] - cpu_colors[i]);
             let m = max(max(d.x, d.y), max(d.z, d.w));
             worst = max(worst, m);
@@ -120,14 +141,16 @@ pub fn main() -> i32 {
     str.append(&ppm, " ");
     str.append_uint(&ppm, u64(view.height));
     str.append(&ppm, "\n255\n");
-    for (i in 0..count) {
+    for (i in 0..count)
+    {
         let p = pixels[i];
         str.append_byte(&ppm, trunc(u8, p));
         str.append_byte(&ppm, trunc(u8, p >> 8));
         str.append_byte(&ppm, trunc(u8, p >> 16));
     }
     let werr = fs.write_file(args[1], str.text(&ppm));
-    if (werr != fs.Error.ok) {
+    if (werr != fs.Error.ok)
+    {
         str.append(&msg, "cannot write ");
         str.append(&msg, args[1]);
         str.append(&msg, ": ");

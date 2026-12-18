@@ -7,13 +7,15 @@ import std.io;
 import std.fs;
 import std.os;
 
-fn line(label: []const u8, text: []const u8) {
+fn line(label: []const u8, text: []const u8)
+{
     io.print(label);
     io.print(text);
     io.print("\n");
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     var arena = mem.arena_reserve(1 << 24);
     defer mem.arena_release(&arena);
     let args = os.args(&arena);
@@ -21,7 +23,8 @@ pub fn main() -> i32 {
     io.print_uint(len(args));
     io.print("\n");
     for (i in 0..len(args)) { line("  ", args[i]); }
-    if (len(args) < 2) {
+    if (len(args) < 2)
+    {
         io.print("usage: files <output directory> <word> ...\n");
         return 2;
     }
@@ -31,7 +34,8 @@ pub fn main() -> i32 {
     for (i in 1..len(args)) { size += len(args[i]) + 1; }
     let text = mem.alloc(&arena, u8, size);
     var at: u64 = 0;
-    for (i in 1..len(args)) {
+    for (i in 1..len(args))
+    {
         let w = args[i];
         for (k in 0..len(w)) { text[at + k] = w[k]; }
         at += len(w);

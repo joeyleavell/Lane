@@ -1,4 +1,5 @@
 // expect: L0227
-fn f() {
+fn f()
+{
     break;
 }

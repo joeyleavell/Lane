@@ -6,27 +6,32 @@
 import std.mem;
 import std.cpu;
 
-kernel ids64(out: []u32) grid(1) group(64) {
+kernel ids64(out: []u32) grid(1) group(64)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000 + group_count.x * 1000000; }
 }
 
-kernel ids16(out: []u32) grid(1) group(16) {
+kernel ids16(out: []u32) grid(1) group(16)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000 + group_count.x * 1000000; }
 }
 
-kernel ids8(out: []u32) grid(1) group(8) {
+kernel ids8(out: []u32) grid(1) group(8)
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000; }
 }
 
-kernel ids12(out: []u32) grid(1) group(12) {   // not whole gangs: a call per workgroup
+kernel ids12(out: []u32) grid(1) group(12)   // not whole gangs: a call per workgroup
+{
     let i = global_id.x;
     if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000; }
 }
 
-test "workgroups run in one call" {
+test "workgroups run in one call"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });

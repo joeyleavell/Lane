@@ -9,50 +9,56 @@ const MAX_BOUNCES: u32 = 4;
 const FAR: f32 = 1.0e30;
 const EPS: f32 = 0.001;
 
-pub struct Sphere {
-    center:  f32x3,
-    radius:  f32,
-    color:   f32x3,
+pub struct Sphere
+{
+    center: f32x3,
+    radius: f32,
+    color: f32x3,
     reflect: f32,
 }
 
-pub struct Camera {
-    eye:     f32x3,
+pub struct Camera
+{
+    eye: f32x3,
     forward: f32x3,
-    right:   f32x3,
-    up:      f32x3,
-    tan_half: f32,      // tan(vertical field of view / 2)
+    right: f32x3,
+    up: f32x3,
+    tan_half: f32,   // tan(vertical field of view / 2)
 }
 
-pub struct Scene {
-    camera:        Camera,
-    sun_dir:       f32x3,   // toward the sun, normalized
-    sun_color:     f32x3,
-    horizon:       f32x3,
-    zenith:        f32x3,
-    floor_y:       f32,
-    floor_a:       f32x3,
-    floor_b:       f32x3,
+pub struct Scene
+{
+    camera: Camera,
+    sun_dir: f32x3,   // toward the sun, normalized
+    sun_color: f32x3,
+    horizon: f32x3,
+    zenith: f32x3,
+    floor_y: f32,
+    floor_a: f32x3,
+    floor_b: f32x3,
     floor_reflect: f32,
 }
 
-pub struct View {
-    width:   u32,
-    height:  u32,
+pub struct View
+{
+    width: u32,
+    height: u32,
     samples: u32,
 }
 
 // What a ray hits first. t == FAR: nothing.
-struct Hit {
-    t:       f32,
-    normal:  f32x3,
-    color:   f32x3,
+struct Hit
+{
+    t: f32,
+    normal: f32x3,
+    color: f32x3,
     reflect: f32,
 }
 
 // A hash of a pixel, a sample and a stream: the same on every target and
 // for every lane count, so the image never depends on how it was run.
-spmd fn hash(a: varying u32, b: uniform u32, c: uniform u32) -> varying u32 {
+spmd fn hash(a: varying u32, b: uniform u32, c: uniform u32) -> varying u32
+{
     var h = a * 0x9E3779B1 + b * 0x85EBCA77 + c * 0xC2B2AE3D;
     h = (h ^ (h >> 15)) * 0x2C1B3C6D;
     h = (h ^ (h >> 12)) * 0x297A2D39;
@@ -60,21 +66,31 @@ spmd fn hash(a: varying u32, b: uniform u32, c: uniform u32) -> varying u32 {
 }
 
 // In [0, 1).
-spmd fn random(a: varying u32, b: uniform u32, c: uniform u32) -> varying f32 {
+spmd fn random(a: varying u32, b: uniform u32, c: uniform u32) -> varying f32
+{
     return f32(hash(a, b, c) >> 8) / 16777216.0;
 }
 
-spmd fn sky(scene: uniform Scene, d: varying f32x3) -> varying f32x3 {
+spmd fn sky(scene: uniform Scene, d: varying f32x3) -> varying f32x3
+{
     let t = sqrt(clamp(d.y, 0.0, 1.0));   // most of the gradient near the horizon
     return scene.horizon + (scene.zenith - scene.horizon) * t;
 }
 
-spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: varying f32x3, d: varying f32x3) -> varying Hit {
+spmd fn intersect(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    o: varying f32x3,
+    d: varying f32x3,
+) -> varying Hit
+{
     var hit = Hit{ t = FAR, normal = f32x3(0.0, 1.0, 0.0), color = f32x3(0.0), reflect = 0.0 };
     // The floor: the plane y = floor_y, checkered in 1-unit squares.
-    if (d.y < -0.0001) {
+    if (d.y < -0.0001)
+    {
         let t = (scene.floor_y - o.y) / d.y;
-        if (t > EPS) {
+        if (t > EPS)
+        {
             let p = o + d * t;
             let odd = (i32(floor(p.x)) + i32(floor(p.z))) & 1;
             hit.t = t;
@@ -84,15 +100,18 @@ spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: vary
         }
     }
     // Spheres: the same one for every lane at a time (a uniform loop).
-    for (k in 0..len(spheres)) {
+    for (k in 0..len(spheres))
+    {
         let s = spheres[k];
         let oc = o - s.center;
         let b = dot(oc, d);
         let c = dot(oc, oc) - s.radius * s.radius;
         let disc = b * b - c;
-        if (disc > 0.0) {
+        if (disc > 0.0)
+        {
             let t = -b - sqrt(disc);
-            if (t > EPS && t < hit.t) {
+            if (t > EPS && t < hit.t)
+            {
                 hit.t = t;
                 hit.normal = (o + d * t - s.center) / s.radius;
                 hit.color = s.color;
@@ -104,9 +123,15 @@ spmd fn intersect(scene: uniform Scene, spheres: uniform []const Sphere, o: vary
 }
 
 // 1 when nothing stands between p and the sun, else 0.
-spmd fn sunlit(scene: uniform Scene, spheres: uniform []const Sphere, p: varying f32x3) -> varying f32 {
+spmd fn sunlit(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    p: varying f32x3,
+) -> varying f32
+{
     var lit: f32 = 1.0;
-    for (k in 0..len(spheres)) {
+    for (k in 0..len(spheres))
+    {
         let s = spheres[k];
         let oc = p - s.center;
         let b = dot(oc, scene.sun_dir);
@@ -117,25 +142,39 @@ spmd fn sunlit(scene: uniform Scene, spheres: uniform []const Sphere, p: varying
     return lit;
 }
 
-spmd fn trace(scene: uniform Scene, spheres: uniform []const Sphere, origin: varying f32x3, dir: varying f32x3) -> varying f32x3 {
+spmd fn trace(
+    scene: uniform Scene,
+    spheres: uniform []const Sphere,
+    origin: varying f32x3,
+    dir: varying f32x3,
+) -> varying f32x3
+{
     var color = f32x3(0.0);
     var weight = f32x3(1.0);
     var o = origin;
     var d = dir;
     var alive = true;
-    for (bounce in 0..MAX_BOUNCES) {
+    for (bounce in 0..MAX_BOUNCES)
+    {
         if (none(alive)) { break; }
         let hit = intersect(scene, spheres, o, d);
-        if (alive) {
-            if (hit.t == FAR) {
+        if (alive)
+        {
+            if (hit.t == FAR)
+            {
                 color += weight * sky(scene, d);
                 alive = false;
-            } else {
+            }
+            else
+            {
                 let p = o + d * hit.t;
                 let n = hit.normal;
                 let diffuse = max(dot(n, scene.sun_dir), 0.0) * sunlit(scene, spheres, p + n * EPS);
                 let ambient = sky(scene, n) * 0.35;
-                color += weight * hit.color * (scene.sun_color * diffuse + ambient) * (1.0 - hit.reflect);
+                color += weight
+                    * hit.color
+                    * (scene.sun_color * diffuse + ambient)
+                    * (1.0 - hit.reflect);
                 // A mirror bounce for what the surface reflects.
                 weight *= hit.color * hit.reflect;
                 d = d - n * (2.0 * dot(d, n));
@@ -150,7 +189,8 @@ spmd fn trace(scene: uniform Scene, spheres: uniform []const Sphere, origin: var
 const EXPOSURE: f32 = 1.8;
 
 // Linear color to a byte: exposure, a soft shoulder, then gamma 2.
-spmd fn to_byte(c: varying f32) -> varying u32 {
+spmd fn to_byte(c: varying f32) -> varying u32
+{
     let e = c * EXPOSURE;
     let mapped = e / (1.0 + e);
     return u32(clamp(sqrt(mapped) * 255.0 + 0.5, 0.0, 255.0));
@@ -158,16 +198,21 @@ spmd fn to_byte(c: varying f32) -> varying u32 {
 
 // One lane per pixel: its linear color (w = 1). The spheres are a parameter
 // of their own: on the GPU they are a buffer (gpu.lane).
-pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View) grid(1) group(64) {
+pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let x = i % view.width;
         let y = i / view.width;
         let cam = scene.camera;
         let aspect = f32(view.width) / f32(view.height);
         var acc = f32x3(0.0);
-        for (s in 0..view.samples) {
-            let u = ((f32(x) + random(i, s, 0)) / f32(view.width) * 2.0 - 1.0) * cam.tan_half * aspect;
+        for (s in 0..view.samples)
+        {
+            let u = ((f32(x) + random(i, s, 0)) / f32(view.width) * 2.0 - 1.0)
+                * cam.tan_half
+                * aspect;
             let v = (1.0 - (f32(y) + random(i, s, 1)) / f32(view.height) * 2.0) * cam.tan_half;
             let d = normalize(cam.forward + cam.right * u + cam.up * v);
             acc += trace(scene, spheres, cam.eye, d);
@@ -177,9 +222,11 @@ pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View
 }
 
 // Linear colors to bytes, 0xAABBGGRR.
-pub kernel encode(out: []u32, colors: []const f32x4) grid(1) group(64) {
+pub kernel encode(out: []u32, colors: []const f32x4) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(out)) {
+    if (i < len(out))
+    {
         let c = colors[i];
         out[i] = to_byte(c.x) | (to_byte(c.y) << 8) | (to_byte(c.z) << 16) | 0xFF000000;
     }
@@ -187,13 +234,24 @@ pub kernel encode(out: []u32, colors: []const f32x4) grid(1) group(64) {
 
 // A small render with lane test: at lane counts 4 to 64, natively (--native)
 // and on the GPU (--gpu), which must agree within 1e-3.
-test "a small render" {
+test "a small render"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let spheres = mem.alloc(&arena, Sphere, 2);
-    spheres[0] = Sphere{ center = f32x3(0.0, 0.8, 0.0), radius = 0.8, color = f32x3(0.9, 0.2, 0.1), reflect = 0.3 };
-    spheres[1] = Sphere{ center = f32x3(-1.6, 0.5, 0.5), radius = 0.5, color = f32x3(0.9, 0.9, 0.9), reflect = 0.9 };
+    spheres[0] = Sphere{
+        center = f32x3(0.0, 0.8, 0.0),
+        radius = 0.8,
+        color = f32x3(0.9, 0.2, 0.1),
+        reflect = 0.3,
+    };
+    spheres[1] = Sphere{
+        center = f32x3(-1.6, 0.5, 0.5),
+        radius = 0.5,
+        color = f32x3(0.9, 0.9, 0.9),
+        reflect = 0.9,
+    };
     let scene = Scene{
         camera = camera_from(f32x3(0.0, 1.2, -4.0), f32x3(0.0, 0.6, 0.0), 45.0),
         sun_dir = normalize(f32x3(-0.5, 1.0, -0.4)),
@@ -208,8 +266,8 @@ test "a small render" {
     let view = View{ width = 32, height = 18, samples = 2 };
     let colors = mem.alloc(&arena, f32x4, 32 * 18);
     cpu.dispatch(&pool, shade, 32 * 18, colors, spheres, scene, view);
-    let sky_px = colors[0];              // top left: sky, bluer than red
-    let ball = colors[9 * 32 + 16];      // the middle: the red sphere
+    let sky_px = colors[0];           // top left: sky, bluer than red
+    let ball = colors[9 * 32 + 16];   // the middle: the red sphere
     expect(sky_px.z > sky_px.x);
     expect(ball.x > ball.y && ball.x > ball.z);
     let bytes = mem.alloc(&arena, u32, 32 * 18);

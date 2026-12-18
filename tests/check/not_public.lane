@@ -1,6 +1,7 @@
 // expect: L0029
 import std.mem;
 
-fn f(a: *mem.Arena) -> *u8 {
+fn f(a: *mem.Arena) -> *u8
+{
     return mem.lane_arena_push(a, 16, 8);   // private to std.mem
 }

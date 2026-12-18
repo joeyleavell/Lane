@@ -1,6 +1,7 @@
 // expect: L0105
 spmd fn sq(x: varying f32) -> varying f32 { return x * x; }
 
-fn f(v: f32) -> f32 {
+fn f(v: f32) -> f32
+{
     return sq(v);
 }

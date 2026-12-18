@@ -13,50 +13,58 @@ extern "C" fn lane_parse_f64(text: []const u8, out: *f64) -> u32;
 // ---------------------------------------------------------------------------
 // Building text
 
-pub struct Builder {
+pub struct Builder
+{
     arena: *mem.Arena,
-    buf:   []u8,
-    len:   u64,
+    buf: []u8,
+    len: u64,
 }
 
 // An empty builder with room for `capacity` bytes; it grows (in the arena) when needed.
-pub fn builder(a: *mem.Arena, capacity: u64) -> Builder {
+pub fn builder(a: *mem.Arena, capacity: u64) -> Builder
+{
     return Builder{ arena = a, buf = mem.alloc(a, u8, max(capacity, 16)), len = 0 };
 }
 
 // The text so far: a view, valid until the builder grows or is cleared.
-pub fn text(b: *const Builder) -> []const u8 {
+pub fn text(b: *const Builder) -> []const u8
+{
     return b.buf[0..b.len];
 }
 
 pub fn clear(b: *Builder) { b.len = 0; }
 
 // Room for n more bytes: a buffer twice as large (or more) when full.
-fn reserve(b: *Builder, n: u64) {
+fn reserve(b: *Builder, n: u64)
+{
     if (b.len + n <= len(b.buf)) { return; }
     let grown = mem.alloc(b.arena, u8, max(len(b.buf) * 2, b.len + n));
     for (i in 0..b.len) { grown[i] = b.buf[i]; }
     b.buf = grown;
 }
 
-pub fn append(b: *Builder, s: []const u8) {
+pub fn append(b: *Builder, s: []const u8)
+{
     reserve(b, len(s));
     for (i in 0..len(s)) { b.buf[b.len + i] = s[i]; }
     b.len += len(s);
 }
 
-pub fn append_byte(b: *Builder, c: u8) {
+pub fn append_byte(b: *Builder, c: u8)
+{
     reserve(b, 1);
     b.buf[b.len] = c;
     b.len += 1;
 }
 
 // Decimal, no separators.
-pub fn append_uint(b: *Builder, v: u64) {
+pub fn append_uint(b: *Builder, v: u64)
+{
     var digits: [20]u8 = undefined;
     var n: u64 = 0;
     var rest = v;
-    while (true) {
+    while (true)
+    {
         digits[n] = trunc(u8, rest % 10) + '0';
         n += 1;
         rest /= 10;
@@ -67,24 +75,30 @@ pub fn append_uint(b: *Builder, v: u64) {
     b.len += n;
 }
 
-pub fn append_int(b: *Builder, v: i64) {
-    if (v < 0) {
+pub fn append_int(b: *Builder, v: i64)
+{
+    if (v < 0)
+    {
         append_byte(b, '-');
         append_uint(b, 0 - bitcast(u64, v));   // the magnitude, i64's minimum included
-    } else {
+    }
+    else
+    {
         append_uint(b, bitcast(u64, v));
     }
 }
 
 // As io.print_float prints it: up to 9 significant digits (C's %.9g), enough
 // to read an f32 back exactly. nan and inf are written as such.
-pub fn append_float(b: *Builder, v: f64) {
+pub fn append_float(b: *Builder, v: f64)
+{
     reserve(b, 32);
     b.len += lane_fmt_f64(b.buf[b.len..], v, 0, 9);
 }
 
 // With exactly `decimals` digits after the point (C's %.*f), rounded.
-pub fn append_fixed(b: *Builder, v: f64, decimals: u32) {
+pub fn append_fixed(b: *Builder, v: f64, decimals: u32)
+{
     reserve(b, 352 + u64(min(decimals, 100)));
     b.len += lane_fmt_f64(b.buf[b.len..], v, 1, min(decimals, 100));
 }
@@ -92,33 +106,41 @@ pub fn append_fixed(b: *Builder, v: f64, decimals: u32) {
 // ---------------------------------------------------------------------------
 // Comparing and finding
 
-pub fn equal(a: []const u8, b: []const u8) -> bool {
+pub fn equal(a: []const u8, b: []const u8) -> bool
+{
     if (len(a) != len(b)) { return false; }
-    for (i in 0..len(a)) {
+    for (i in 0..len(a))
+    {
         if (a[i] != b[i]) { return false; }
     }
     return true;
 }
 
-pub fn starts_with(s: []const u8, prefix: []const u8) -> bool {
+pub fn starts_with(s: []const u8, prefix: []const u8) -> bool
+{
     return len(prefix) <= len(s) && equal(s[0..len(prefix)], prefix);
 }
 
-pub fn ends_with(s: []const u8, suffix: []const u8) -> bool {
+pub fn ends_with(s: []const u8, suffix: []const u8) -> bool
+{
     return len(suffix) <= len(s) && equal(s[len(s) - len(suffix)..], suffix);
 }
 
 // The first position of `needle` in `s`, and whether it is there.
-pub fn find(s: []const u8, needle: []const u8) -> (u64, bool) {
+pub fn find(s: []const u8, needle: []const u8) -> (u64, bool)
+{
     if (len(needle) > len(s)) { return (0, false); }
-    for (i in 0..len(s) - len(needle) + 1) {
+    for (i in 0..len(s) - len(needle) + 1)
+    {
         if (equal(s[i..i + len(needle)], needle)) { return (i, true); }
     }
     return (0, false);
 }
 
-pub fn find_byte(s: []const u8, c: u8) -> (u64, bool) {
-    for (i in 0..len(s)) {
+pub fn find_byte(s: []const u8, c: u8) -> (u64, bool)
+{
+    for (i in 0..len(s))
+    {
         if (s[i] == c) { return (i, true); }
     }
     return (0, false);
@@ -131,7 +153,8 @@ pub fn is_space(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c 
 pub fn is_digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
 
 // Without spaces, tabs and line breaks at either end.
-pub fn trim(s: []const u8) -> []const u8 {
+pub fn trim(s: []const u8) -> []const u8
+{
     var lo: u64 = 0;
     var hi = len(s);
     while (lo < hi && is_space(s[lo])) { lo += 1; }
@@ -141,14 +164,17 @@ pub fn trim(s: []const u8) -> []const u8 {
 
 // The pieces between separators: "a,,b" split at "," is "a", "", "b".
 // The list is in the arena; the pieces are views.
-pub fn split(a: *mem.Arena, s: []const u8, sep: u8) -> [][]const u8 {
+pub fn split(a: *mem.Arena, s: []const u8, sep: u8) -> [][]const u8
+{
     var count: u64 = 1;
     for (i in 0..len(s)) { count += u64(u1(s[i] == sep)); }
     let parts = mem.alloc(a, []const u8, count);
     var start: u64 = 0;
     var k: u64 = 0;
-    for (i in 0..len(s)) {
-        if (s[i] == sep) {
+    for (i in 0..len(s))
+    {
+        if (s[i] == sep)
+        {
             parts[k] = s[start..i];
             k += 1;
             start = i + 1;
@@ -160,12 +186,14 @@ pub fn split(a: *mem.Arena, s: []const u8, sep: u8) -> [][]const u8 {
 
 // The lines, without their line breaks ("\n" or "\r\n"). A final line break
 // does not start an empty last line.
-pub fn lines(a: *mem.Arena, s: []const u8) -> [][]const u8 {
+pub fn lines(a: *mem.Arena, s: []const u8) -> [][]const u8
+{
     var body = s;
     if (len(body) > 0 && body[len(body) - 1] == '\n') { body = body[0..len(body) - 1]; }
     if (len(s) == 0) { return mem.alloc(a, []const u8, 0); }
     let parts = split(a, body, '\n');
-    for (i in 0..len(parts)) {
+    for (i in 0..len(parts))
+    {
         let p = parts[i];
         if (len(p) > 0 && p[len(p) - 1] == '\r') { parts[i] = p[0..len(p) - 1]; }
     }
@@ -173,10 +201,12 @@ pub fn lines(a: *mem.Arena, s: []const u8) -> [][]const u8 {
 }
 
 // The runs of characters between spaces, tabs and line breaks.
-pub fn words(a: *mem.Arena, s: []const u8) -> [][]const u8 {
+pub fn words(a: *mem.Arena, s: []const u8) -> [][]const u8
+{
     var count: u64 = 0;
     var in_word = false;
-    for (i in 0..len(s)) {
+    for (i in 0..len(s))
+    {
         let blank = is_space(s[i]);
         if (!blank && !in_word) { count += 1; }
         in_word = !blank;
@@ -185,10 +215,12 @@ pub fn words(a: *mem.Arena, s: []const u8) -> [][]const u8 {
     var k: u64 = 0;
     var start: u64 = 0;
     in_word = false;
-    for (i in 0..len(s)) {
+    for (i in 0..len(s))
+    {
         let blank = is_space(s[i]);
         if (!blank && !in_word) { start = i; }
-        if (blank && in_word) {
+        if (blank && in_word)
+        {
             parts[k] = s[start..i];
             k += 1;
         }
@@ -202,10 +234,12 @@ pub fn words(a: *mem.Arena, s: []const u8) -> [][]const u8 {
 // Parsing numbers. The whole text must be the number (trim it first if needed).
 
 // Decimal digits; false when empty, not digits, or above u64's maximum.
-pub fn parse_uint(s: []const u8) -> (u64, bool) {
+pub fn parse_uint(s: []const u8) -> (u64, bool)
+{
     if (len(s) == 0) { return (0, false); }
     var v: u64 = 0;
-    for (i in 0..len(s)) {
+    for (i in 0..len(s))
+    {
         if (!is_digit(s[i])) { return (0, false); }
         let d = u64(s[i] - '0');
         if (v > (0xFFFFFFFFFFFFFFFF - d) / 10) { return (0, false); }
@@ -215,13 +249,15 @@ pub fn parse_uint(s: []const u8) -> (u64, bool) {
 }
 
 // An optional sign, then decimal digits; false outside i64.
-pub fn parse_int(s: []const u8) -> (i64, bool) {
+pub fn parse_int(s: []const u8) -> (i64, bool)
+{
     if (len(s) == 0) { return (0, false); }
     let negative = s[0] == '-';
     let digits = select(s[0] == '-' || s[0] == '+', s[1..], s);
     let (mag, ok) = parse_uint(digits);
     if (!ok) { return (0, false); }
-    if (negative) {
+    if (negative)
+    {
         if (mag > 0x8000000000000000) { return (0, false); }
         return (bitcast(i64, 0 - mag), true);
     }
@@ -231,17 +267,20 @@ pub fn parse_int(s: []const u8) -> (i64, bool) {
 
 // [+-] digits [. digits] [(e|E) [+-] digits], with at least one digit
 // before the exponent; correctly rounded. Not "inf", "nan" or hex.
-pub fn parse_float(s: []const u8) -> (f64, bool) {
+pub fn parse_float(s: []const u8) -> (f64, bool)
+{
     var i: u64 = 0;
     if (i < len(s) && (s[i] == '-' || s[i] == '+')) { i += 1; }
     var digits: u64 = 0;
     while (i < len(s) && is_digit(s[i])) { i += 1; digits += 1; }
-    if (i < len(s) && s[i] == '.') {
+    if (i < len(s) && s[i] == '.')
+    {
         i += 1;
         while (i < len(s) && is_digit(s[i])) { i += 1; digits += 1; }
     }
     if (digits == 0) { return (0.0, false); }
-    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E'))
+    {
         i += 1;
         if (i < len(s) && (s[i] == '-' || s[i] == '+')) { i += 1; }
         var exp_digits: u64 = 0;

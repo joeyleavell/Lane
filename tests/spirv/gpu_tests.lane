@@ -6,16 +6,19 @@ import std.mem;
 import std.cpu;
 
 // A deterministic stream of awkward numbers: small, huge, negative, zero.
-fn mix(i: u32) -> u32 {
+fn mix(i: u32) -> u32
+{
     var h = i * 0x9E3779B1 + 0x7F4A7C15;
     h = (h ^ (h >> 15)) * 0x85EBCA77;
     h = (h ^ (h >> 13)) * 0xC2B2AE3D;
     return h ^ (h >> 16);
 }
 
-fn interesting(i: u32) -> u32 {
+fn interesting(i: u32) -> u32
+{
     let h = mix(i);
-    switch (h % 8) {
+    switch (h % 8)
+    {
         case 0: { return 0; }
         case 1: { return 1; }
         case 2: { return 0xFFFFFFFF; }
@@ -27,23 +30,42 @@ fn interesting(i: u32) -> u32 {
 
 const N: u32 = 200;
 
-test "integer operations" {
+test "integer operations"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let xs = mem.alloc(&arena, Ints, N);
     let ys = mem.alloc(&arena, Ints, N);
-    for (i in 0..N) {
+    for (i in 0..N)
+    {
         let a = interesting(2 * i);
         let b = interesting(2 * i + 1);
-        xs[i] = Ints{ a8 = trunc(u8, a), b8 = bitcast(i8, trunc(u8, a >> 8)), a16 = trunc(u16, a), b16 = bitcast(i16, trunc(u16, a >> 3)),
-                      a32 = a, b32 = bitcast(i32, a), a64 = u64(a) << 20 | u64(b), b64 = bitcast(i64, u64(b) << 33 | u64(a)) };
-        ys[i] = Ints{ a8 = trunc(u8, b), b8 = bitcast(i8, trunc(u8, b >> 4)), a16 = trunc(u16, b >> 2), b16 = bitcast(i16, trunc(u16, b)),
-                      a32 = b, b32 = bitcast(i32, b), a64 = u64(b), b64 = bitcast(i64, u64(a) * 3) };
+        xs[i] = Ints{
+            a8 = trunc(u8, a),
+            b8 = bitcast(i8, trunc(u8, a >> 8)),
+            a16 = trunc(u16, a),
+            b16 = bitcast(i16, trunc(u16, a >> 3)),
+            a32 = a,
+            b32 = bitcast(i32, a),
+            a64 = u64(a) << 20 | u64(b),
+            b64 = bitcast(i64, u64(b) << 33 | u64(a)),
+        };
+        ys[i] = Ints{
+            a8 = trunc(u8, b),
+            b8 = bitcast(i8, trunc(u8, b >> 4)),
+            a16 = trunc(u16, b >> 2),
+            b16 = bitcast(i16, trunc(u16, b)),
+            a32 = b,
+            b32 = bitcast(i32, b),
+            a64 = u64(b),
+            b64 = bitcast(i64, u64(a) * 3),
+        };
     }
     cpu.dispatch(&pool, int_ops, N, xs, ys);
 }
 
-test "bits, packed structs and switch" {
+test "bits, packed structs and switch"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let words = mem.alloc(&arena, u32, N);
@@ -52,14 +74,16 @@ test "bits, packed structs and switch" {
     cpu.dispatch(&pool, bit_ops, N, words, out);
 }
 
-test "conversions" {
+test "conversions"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let fs = mem.alloc(&arena, f32, N);
     let ints = mem.alloc(&arena, i32, N);
     let bytes = mem.alloc(&arena, u8, N);
     let halves = mem.alloc(&arena, u16, N);
-    for (i in 0..N) {
+    for (i in 0..N)
+    {
         let h = interesting(i + 2000);
         fs[i] = f32(bitcast(i32, h)) / 65536.0;
         ints[i] = bitcast(i32, mix(i));
@@ -67,32 +91,42 @@ test "conversions" {
     cpu.dispatch(&pool, conversions, N, fs, ints, bytes, halves);
 }
 
-test "cross-lane operations and varying control flow" {
+test "cross-lane operations and varying control flow"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let xs = mem.alloc(&arena, f32, N);
     let ns = mem.alloc(&arena, u32, N);
     let flags = mem.alloc(&arena, Flags, N);
     let out = mem.alloc(&arena, f32, N);
-    for (i in 0..N) {
+    for (i in 0..N)
+    {
         xs[i] = f32(mix(i) % 1000) / 8.0;
         ns[i] = mix(i + 7) % 50;
     }
     cpu.dispatch(&pool, cross_lane, N, xs, ns, flags, out);
 }
 
-test "vectors and matrices" {
+test "vectors and matrices"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let ps = mem.alloc(&arena, f32x4, N);
     let out = mem.alloc(&arena, f32x3, N);
-    for (i in 0..N) {
-        ps[i] = f32x4(f32(mix(i) % 100) - 50.0, f32(mix(i + 1) % 64) / 4.0, 1.5, f32(mix(i + 2) % 9) - 4.0);
+    for (i in 0..N)
+    {
+        ps[i] = f32x4(
+            f32(mix(i) % 100) - 50.0,
+            f32(mix(i + 1) % 64) / 4.0,
+            1.5,
+            f32(mix(i + 2) % 9) - 4.0,
+        );
     }
     cpu.dispatch(&pool, vectors, N, ps, out);
 }
 
-test "workgroup sums with shared memory" {
+test "workgroup sums with shared memory"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let xs = mem.alloc(&arena, f32, 512);
@@ -103,9 +137,11 @@ test "workgroup sums with shared memory" {
     expect(sums[0] + sums[1] + sums[2] + sums[3] == 1533.0);
 }
 
-fn awkward_float(i: u32) -> f32 {
+fn awkward_float(i: u32) -> f32
+{
     let h = mix(i);
-    switch (h % 10) {
+    switch (h % 10)
+    {
         case 0: { return 0.0; }
         case 1: { return -0.0; }
         case 2: { return bitcast(f32, u32(1)); }            // a denormal: flushes to zero
@@ -116,7 +152,8 @@ fn awkward_float(i: u32) -> f32 {
     }
 }
 
-test "float arithmetic, bit for bit" {
+test "float arithmetic, bit for bit"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let xs = mem.alloc(&arena, f32, N);
@@ -124,7 +161,8 @@ test "float arithmetic, bit for bit" {
     let out = mem.alloc(&arena, f32, N);
     let ints = mem.alloc(&arena, i32, N);
     let flags = mem.alloc(&arena, u32, N);
-    for (i in 0..N) {
+    for (i in 0..N)
+    {
         xs[i] = awkward_float(3 * i);
         ys[i] = awkward_float(3 * i + 1);
         ints[i] = bitcast(i32, mix(i));
@@ -132,18 +170,26 @@ test "float arithmetic, bit for bit" {
     cpu.dispatch(&pool, float_ops, N, xs, ys, out, ints, flags);
 }
 
-test "matrices, dot and cross, bit for bit" {
+test "matrices, dot and cross, bit for bit"
+{
     var arena = mem.arena_reserve(1 << 20);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let ps = mem.alloc(&arena, f32x4, N);
     let out = mem.alloc(&arena, f32x4, N);
-    for (i in 0..N) {
-        ps[i] = f32x4(f32(mix(i) % 2000) / 16.0 - 60.0, f32(mix(i + 1) % 300) / 3.0, -1.75, f32(mix(i + 2) % 50));
+    for (i in 0..N)
+    {
+        ps[i] = f32x4(
+            f32(mix(i) % 2000) / 16.0 - 60.0,
+            f32(mix(i + 1) % 300) / 3.0,
+            -1.75,
+            f32(mix(i + 2) % 50),
+        );
     }
     cpu.dispatch(&pool, linear_algebra, N, ps, out);
 }
 
-test "a texture per lane" {
+test "a texture per lane"
+{
     var arena = mem.arena_reserve(1 << 16);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     for (i in 0..u32(3)) { gpu.texture1d(u32, 1); }        // so the pages start at index 3, not 0
@@ -153,17 +199,36 @@ test "a texture per lane" {
     cpu.dispatch(&pool, fill_pages, u32x2(16, 64), base, 4, 16);
     let out = mem.alloc(&arena, u32, 256);
     cpu.dispatch(&pool, gather_pages, 256, base, 4, 16, out);
-    expect(out[5] == 5 * 1000 + 1 % 16 + 16 * (5 % 4));   // page 1, texel (5, 1), plus 0 from out of range
+    // page 1, texel (5, 1), plus 0 from out of range
+    expect(out[5] == 5 * 1000 + 1 % 16 + 16 * (5 % 4));
 }
 
-test "sampling a two-channel texture" {
+test "sampling a two-channel texture"
+{
     var arena = mem.arena_reserve(1 << 16);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
     let src = gpu.texture2d(f32x2, 8, 4);
-    for (x in 0..u32(8)) {
+    for (x in 0..u32(8))
+    {
         for (y in 0..u32(4)) { store(src, u32x2(x, y), f32x2(f32(x), f32(y * 10))); }
     }
     let dst = gpu.texture1d(f32x2, 32);
-    cpu.dispatch(&pool, resample, 32, src, gpu.sampler(gpu.Filter.linear, gpu.Wrap.mirror), dst, 32);
-    cpu.dispatch(&pool, resample, 32, src, gpu.sampler(gpu.Filter.nearest, gpu.Wrap.repeat), dst, 32);
+    cpu.dispatch(
+        &pool,
+        resample,
+        32,
+        src,
+        gpu.sampler(gpu.Filter.linear, gpu.Wrap.mirror),
+        dst,
+        32,
+    );
+    cpu.dispatch(
+        &pool,
+        resample,
+        32,
+        src,
+        gpu.sampler(gpu.Filter.nearest, gpu.Wrap.repeat),
+        dst,
+        32,
+    );
 }

@@ -6,9 +6,11 @@
 import std.mem;
 import std.cpu;
 
-kernel divide(quo: []u32, rem: []u32, w: u32, base: u32) grid(1) group(64) {
+kernel divide(quo: []u32, rem: []u32, w: u32, base: u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(quo)) {
+    if (i < len(quo))
+    {
         let j = i + base;
         quo[i] = j / w + (i / 32) * 7;
         rem[i] = j % w + i % 32;
@@ -17,20 +19,24 @@ kernel divide(quo: []u32, rem: []u32, w: u32, base: u32) grid(1) group(64) {
 
 // global_id.x itself: lane 0's quotient and remainder carried from gang to
 // gang (and from workgroup to workgroup in one call).
-kernel divide_ids(quo: []u32, rem: []u32, w: u32) grid(1) group(64) {
+kernel divide_ids(quo: []u32, rem: []u32, w: u32) grid(1) group(64)
+{
     let i = global_id.x;
-    if (i < len(quo)) {
+    if (i < len(quo))
+    {
         quo[i] = i / w;
         rem[i] = i % w;
     }
 }
 
-kernel divide_ids16(quo: []u32, rem: []u32, w: u32) grid(1) group(16) {
+kernel divide_ids16(quo: []u32, rem: []u32, w: u32) grid(1) group(16)
+{
     let i = global_id.x;
     if (i < len(quo)) { quo[i] = i / w + i % w * 1000; }
 }
 
-test "global ids by uniform divisors" {
+test "global ids by uniform divisors"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
@@ -52,7 +58,8 @@ test "global ids by uniform divisors" {
     expect(quo[999] == 999 / 3 + (999 % 3) * 1000);
 }
 
-test "linear indices by uniform divisors" {
+test "linear indices by uniform divisors"
+{
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });

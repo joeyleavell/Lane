@@ -1,5 +1,6 @@
 // expect: L0216
-enum Op : u2 {
+enum Op : u2
+{
     add,
     sub,
     mul,

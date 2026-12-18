@@ -1,6 +1,7 @@
 // expect: L0105
 spmd fn ramp(base: uniform u32) -> varying u32 { return base + lane_id; }
 
-fn f() -> u32 {
+fn f() -> u32
+{
     return ramp(4);   // fn code has no lanes to hold the result
 }
