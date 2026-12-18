@@ -11,7 +11,7 @@
 // inlined into first (bottom up); a function in a recursion is not inlined. A
 // failure or crash in inlined code names the caller (and the callee's line).
 
-enum { NINL_MAX_INSTS = 400 };
+enum { NINL_MAX_INSTS = 400, NINL_SINGLE_MAX_INSTS = 2000 };
 
 static IrFunc *ninl_clone(IrModule *m, IrFunc *f) {
     Arena *A = m->arena;
@@ -61,14 +61,15 @@ static IrFunc *ninl_func(NGen *G, u32 fi);
 // Whether call v (in f) to g can be inlined, g being g's own inlined copy.
 static bool ninl_ok(NGen *G, IrFunc *f, IrInst *call, IrFunc *g, IrFunc *orig) {
     if (!orig->built || orig->broken || orig->kind == FK_KERNEL) return false;
-    if (ninl_size(g) > NINL_MAX_INSTS) return false;
+    u32 lim = G->inl_callers && G->inl_callers[call->imm] == 1 ? NINL_SINGLE_MAX_INSTS : NINL_MAX_INSTS;
+    if (ninl_size(g) > lim) return false;
     u32 n = ir_list_count(f, call->list);
     u32 *args = ir_list_items(f, call->list);
     if (n != orig->param_count) return false;
     for (u32 i = 0; i < n; i++) {
         bool pv = orig->kind != FK_FN && orig->param_varying[i];
-        if (pv && !f->insts[args[i]].varying) return false;   // a uniform argument for a varying parameter
         if (!pv && f->insts[args[i]].varying) return false;
+        if (pv && !f->insts[args[i]].varying && !call->c) return false;
     }
     if (!call->c && ninl_uses(g, IR_ENTRY_MASK)) return false;
     if (G->inl_rec[call->imm]) return false;   // part of a recursion: no call would go away
@@ -114,6 +115,20 @@ static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g, 
     }
     B = &f->blocks[bi];
     B->count = pos;
+    // Promote any uniform argument passed to a varying parameter (select(mask, arg, arg) -> broadcast).
+    for (u32 i = 0; i < nargs && i < 64; i++) {
+        bool pv = g->kind != FK_FN && g->param_varying[i];
+        if (pv && !f->insts[args[i]].varying) {
+            IR_GROW(A, f->insts, f->inst_count, f->inst_cap, 1);
+            IrValue bid = f->inst_count++;
+            f->insts[bid] = (IrInst){ .op = IR_SELECT, .type = g->param_types[i], .a = call.c, .b = args[i], .c = args[i],
+                                      .node = call.node, .block = bi, .varying = 1 };
+            B = &f->blocks[bi];
+            IR_GROW(A, B->insts, B->count, B->cap, 1);
+            B->insts[B->count++] = bid;
+            args[i] = bid;
+        }
+    }
     {   // its successors come from the rest now
         IrBlock *C = &f->blocks[cb];
         IrInst *t = C->count ? &f->insts[C->insts[C->count - 1]] : NULL;
@@ -217,7 +232,17 @@ static IrFunc *ninl_func(NGen *G, u32 fi) {
         G->inl = arena_array(G->arena, IrFunc *, m->fn_count + 1);
         G->inl_state = arena_array(G->arena, u8, m->fn_count + 1);
         G->inl_rec = arena_array(G->arena, u8, m->fn_count + 1);
+        G->inl_callers = arena_array(G->arena, u32, m->fn_count + 1);
         G->inl_stack = arena_array(G->arena, u32, m->fn_count + 1);
+        for (u32 k = 0; k < m->fn_count; k++) {
+            IrFunc *mf = m->fns[k];
+            if (!mf || !mf->built || mf->broken) continue;
+            for (u32 b = 0; b < mf->block_count; b++)
+                for (u32 i = 0; i < mf->blocks[b].count; i++) {
+                    IrInst *in = &mf->insts[mf->blocks[b].insts[i]];
+                    if (in->op == IR_CALL && !in->removed && in->imm < m->fn_count) G->inl_callers[in->imm]++;
+                }
+        }
     }
     IrFunc *orig = m->fns[fi];
     if (G->inl_state[fi] == 2) return G->inl[fi];

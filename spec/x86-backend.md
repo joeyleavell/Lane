@@ -228,6 +228,19 @@ are written before every operand is read.
   `vpsubd(s, m)` for canonical 0/-1 masks; vector `vpmulld` by 0, 1, powers of
   two, 3, 5 and 9 becomes shifts and adds. Collatz 9.06 -> 4.99 ms (ISPC 5.48),
   ray tracer 28.1 -> 22.8 ms.
+- **Coherent mask skipping, single-caller inlining and FMA variants.**
+  Expensive masked vector regions (`vdivps`, `vsqrtps`, `vroundps`, gathers,
+  math calls) whose results only feed blends under a mask `M` (or masks implied
+  by `M`) are split behind `any(M)`, sinking store-free scalar loads and
+  self-updating loop-latch phi copies into the `then` block so missed paths do
+  zero moves; versioned loops under a single loop-invariant mask that is a
+  no-op when all-zero skip straight to the loop exit. Single-caller functions
+  up to 2000 IR instructions inline (promoting uniform arguments for varying
+  parameters via broadcasts); `vfmsub`/`vfnmadd`/`vfnmsub` fold negated FMA
+  operands and spilled memory operands; `n2_fold_loads` folds non-adjacent
+  scalar loads into `vpbroadcastd ymm, [m]`; power-of-two `imul` becomes `shl`;
+  and register-to-spill copies emit direct loads/stores. Ray tracer 22.8 ->
+  11.2 ms (ISPC 11.1), scalar Mandelbrot 118 -> 102 ms, Horner 8.7 -> 8.0 ms.
 
 ## Compile time
 
