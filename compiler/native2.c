@@ -2761,6 +2761,12 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             }
             return true;
         }
+        if (ts->n != ss->n && !in->varying && !vy2(N, in->a) && type_size(N->G->c, in->type) <= SCRATCH_SIZE) {
+            // uniform, split differently (u8x4 <-> u32, a struct <-> its words): through its memory image
+            n2_mem_write(N, in->a, VR_RSP, F_SCRATCH);
+            n2_mem_read(N, v, in->type, VR_RSP, F_SCRATCH);
+            return true;
+        }
         if (ts->n != ss->n || in->varying != vy2(N, in->a)) return n2_no(N, "this bitcast");
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
         u32 *src = n2_parts(N, in->a);
@@ -2964,7 +2970,9 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (!n2_type_ok(N, vt)) return n2_no(N, "loading this type");
         IrInst *ea = &f->insts[in->a];
         u32 mask = in->c ? (vy2(N, in->c) ? n2_parts(N, in->c)[0] : 0) : 0;
-        if (in->c && !vy2(N, in->c) && (in->flags != ACC_SCALAR || vy2(N, in->a))) return n2_no(N, "a uniform mask on a vector access");
+        // A uniform mask on a vector access (an spmd fn's body called from fn code, outside
+        // foreach): every lane on or every lane off, as a bool is held (0 or -1), broadcast.
+        if (in->c && !vy2(N, in->c) && (in->flags != ACC_SCALAR || vy2(N, in->a))) mask = n2_y_bcast(N, n2_parts(N, in->c)[0], false);
         NLeaves *ls = leaves(N->G, vt);
         bool narrow = ls->n == 1 && (ls->l[0].mem_size < 4 || ls->l[0].kind == LF_BOOL);
         if (in->flags == ACC_CONTIGUOUS && N->folded[in->a] && ls->n == 1 && ls->l[0].size == 8 && ls->l[0].mem_size == 8) {
@@ -3570,12 +3578,22 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
         IrValue src = ir_list_items(f, f->insts[p].list)[pi];
         u32 *pd = n2_parts(N, p);
         u32 np = n2_nparts(N, f->insts[p].type, f->insts[p].varying);
+        if (!n2_parts(N, src)) return n2_no(N, "a phi of a value not yet selected");
+        u32 *wide = NULL;   // a uniform value into a varying phi: its lanes, leaf by leaf (64-bit: two parts)
+        if (!vy2(N, src) && f->insts[p].varying) {
+            NLeaves *ls = leaves(N->G, f->insts[p].type);
+            wide = arena_array(N->G->arena, u32, np + 1);
+            u32 w = 0;
+            for (u32 li = 0; li < ls->n && w < np; li++) {
+                if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, src, li, q); wide[w++] = q[0]; if (w < np) wide[w++] = q[1]; }
+                else wide[w++] = n2_y(N, src, li);
+            }
+        }
         for (u32 k = 0; k < np && n < total; k++) {
             u32 s;
-            if (!n2_parts(N, src)) return n2_no(N, "a phi of a value not yet selected");
             if (vy2(N, src) == f->insts[p].varying) s = n2_parts(N, src)[k];
-            else if (n2_nparts(N, f->insts[p].type, true) == leaves(N->G, f->insts[p].type)->n) s = n2_y(N, src, k);
-            else return n2_no(N, "a uniform 64-bit value into a varying phi");
+            else if (wide) s = wide[k];
+            else return n2_no(N, "a varying value into a uniform phi");
             u32 t = n2_vreg(N, N->vclass[pd[k]]);
             MInst *m = n2_emit(N, N->vclass[t] == RC_GP ? M_MOV : M_VMOV);
             m->d = t; m->u[0] = s; m->nu = 1;

@@ -391,6 +391,57 @@ fn phase5()
     check("atomic_cas", old == 5 && ok && x == 9 && cpu.atomic_exchange(&x, 1, .seq_cst) == 9);
 }
 
+// ---------------------------------------------------------------------------
+// x86 shapes LaneEngine met (each once refused, "not supported by the x86 backend yet",
+// or by lowering): a zero struct with a [2048]u32 field, a uniform bitcast whose sides
+// split differently (u8x4 <-> u32), and an spmd fn's gathers when fn code calls it
+// (a uniform mask on a vector access).
+
+struct BigZero
+{
+    tag: u32,
+    words: [2048]u32,
+}
+
+fn big_zero(t: u32) -> u32
+{
+    var b = BigZero{ tag = t, .. };
+    b.words[2047] = t + 1;
+    return b.words[2047] + b.words[5] + b.tag;
+}
+
+fn bytes_of(a: u32) -> i32x4 { return i32x4(bitcast(u8x4, a)); }
+
+fn word_of(b: u8x4) -> u32 { return bitcast(u32, b); }
+
+spmd fn band_sum(raw: uniform []const u8, out: uniform []u32, h: uniform u32)
+{
+    let lid: varying u32 = lane_id;
+    for (band in 0..h)
+    {
+        let k = u64(band * lane_count + lid);
+        out[0] += reduce_add(u32(gather(raw, k)));
+    }
+    out[1] = lane_count;
+}
+
+fn phase6()
+{
+    check("zero struct with [2048]u32", big_zero(3) == 7);
+    let b = bytes_of(0x04030201);
+    check("bitcast u32 -> u8x4", b.x == 1 && b.y == 2 && b.z == 3 && b.w == 4);
+    check("bitcast u8x4 -> u32", word_of(u8x4(0xAA, 0xBB, 0xCC, 0xDD)) == 0xDDCCBBAA);
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    let raw = mem.alloc(&arena, u8, 256);
+    for (k in 0..256) { raw[k] = trunc(u8, k); }
+    let o = mem.alloc(&arena, u32, 2);
+    o[0] = 0;
+    band_sum(raw, o, 2);
+    let n = 2 * o[1];   // the sum of 0 .. n - 1
+    check("spmd fn gathers from fn code", o[0] == n * (n - 1) / 2);
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -398,5 +449,6 @@ pub fn main() -> i32
     phase3();
     phase4();
     phase5();
+    phase6();
     return failures;
 }

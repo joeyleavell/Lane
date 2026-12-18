@@ -1,0 +1,42 @@
+// A uniform 64-bit value into a varying phi: `var idx: u64 = 0` packed from a
+// varying array in an spmd fn's loop (LaneEngine's BC encoder). x86 once refused
+// it ("a uniform 64-bit value into a varying phi"); lane test --native compares
+// the kernel with the interpreter bit for bit.
+
+import std.mem;
+import std.cpu;
+
+spmd fn pack(v: varying [16]u32) -> varying u64
+{
+    var idx: u64 = 0;
+    for (i in u32(0)..16) { idx |= u64(v[i]) << u64(3 * i); }
+    return idx;
+}
+
+spmd fn sum_wide(v: varying u32) -> varying u64
+{
+    var s: u64 = 0x1_0000_0000;   // uniform, 64-bit, into the loop's varying phi
+    for (i in u32(0)..4) { s += u64(v + i); }
+    return s;
+}
+
+kernel k_pack(out: []u64, sums: []u64) grid(1) group(8)
+{
+    let i = global_id.x;
+    var v: [16]u32 = undefined;
+    for (k in u32(0)..16) { v[k] = (i + k) & 7; }
+    out[i] = pack(v);
+    sums[i] = sum_wide(i);
+}
+
+test "uniform 64-bit values into varying phis"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let out = mem.alloc(&arena, u64, 8);
+    let sums = mem.alloc(&arena, u64, 8);
+    cpu.dispatch(&pool, k_pack, 8, out, sums);
+    expect(out[0] == 0o76543210_76543210);
+    expect(sums[2] == 0x1_0000_0000 + 2 + 3 + 4 + 5);
+}

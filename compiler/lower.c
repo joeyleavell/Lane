@@ -947,7 +947,7 @@ static IrValue e_zero(Lower *L, TypeId T) {
         return e_list(L, IR_MAKE, T, members, s->field_count, 0);
     }
     case TY_ARRAY: {
-        if (ty.count > 1024) break;
+        if (ty.count > (1u << 20)) break;   // (one list entry an element: the backends take what fits them)
         IrValue z = e_zero(L, ty.elem);
         IrValue *vals = arena_array(L->c->arena, IrValue, ty.count + 1);
         for (u32 i = 0; i < ty.count; i++) vals[i] = z;
