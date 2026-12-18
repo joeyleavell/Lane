@@ -35,6 +35,7 @@
 #include "x86.c"
 #include "native.c"
 #include "native_gen.c"
+#include "native2.c"
 #include "native_run.c"
 #include "native_exe.c"
 #include "driver.c"

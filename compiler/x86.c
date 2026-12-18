@@ -89,16 +89,20 @@ static bool x_finish(X86 *x) {
 typedef struct XMem {
     i8  base, index;
     i32 disp;
+    u8  scale;      // of the index: 1, 2, 4 or 8 (0 means 1)
 } XMem;
 
-static XMem xm(int base, i32 disp) { return (XMem){ (i8)base, -1, disp }; }
-static XMem xmi(int base, int index, i32 disp) { return (XMem){ (i8)base, (i8)index, disp }; }
+static XMem xm(int base, i32 disp) { return (XMem){ (i8)base, -1, disp, 1 }; }
+static XMem xmi(int base, int index, i32 disp) { return (XMem){ (i8)base, (i8)index, disp, 1 }; }
+static XMem xmis(int base, int index, u8 scale, i32 disp) { return (XMem){ (i8)base, (i8)index, disp, scale }; }
+
+static u8 x_scale_bits(u8 scale) { return scale == 8 ? 3 : scale == 4 ? 2 : scale == 2 ? 1 : 0; }
 
 // ModRM (+ SIB) + disp32 for a memory operand, with `reg` in the reg field.
 static void x_modrm_mem(X86 *x, int reg, XMem m) {
     if (m.index >= 0) {
         x_byte(x, (u8)(0x80 | (reg & 7) << 3 | 4));
-        x_byte(x, (u8)(0 << 6 | (m.index & 7) << 3 | (m.base & 7)));
+        x_byte(x, (u8)(x_scale_bits(m.scale) << 6 | (m.index & 7) << 3 | (m.base & 7)));
     } else {
         x_byte(x, (u8)(0x80 | (reg & 7) << 3 | (m.base & 7)));
         if ((m.base & 7) == RSP) x_byte(x, 0x24);
@@ -384,6 +388,15 @@ static void x_vgatherq(X86 *x, bool q, int dst, int mask, int idx) {
     x_byte(x, 0x91);
     x_byte(x, (u8)(0x00 | (dst & 7) << 3 | 4));
     x_byte(x, (u8)(0 << 6 | (idx & 7) << 3 | 5));
+    x_u32(x, 0);
+}
+// vpgatherqd xmm dst, [base + ymm idx * scale], xmm mask: four dwords at
+// 64-bit indices (the mask is cleared as lanes complete).
+static void x_vpgatherqd(X86 *x, int dst, int mask, int base, int idx, u8 scale) {
+    x_vex(x, VEX_0F38, VEX_66, false, true, dst, mask, idx, base);
+    x_byte(x, 0x91);
+    x_byte(x, (u8)(0x80 | (dst & 7) << 3 | 4));
+    x_byte(x, (u8)(x_scale_bits(scale) << 6 | (idx & 7) << 3 | (base & 7)));
     x_u32(x, 0);
 }
 static void x_vpsllq_imm(X86 *x, int y, u8 imm) { x_vex(x, VEX_0F, VEX_66, false, true, 6, y, -1, y); x_byte(x, 0x73); x_modrm_reg(x, 6, y); x_byte(x, imm); }

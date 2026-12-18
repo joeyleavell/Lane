@@ -202,6 +202,7 @@ static bool computes_f64(NGen *G, IrInst *in) {
 
 static void ng_inst_body(NGen *G, IrValue v, IrInst *in);
 static u32 gang_prefix(IrFunc *f);
+static bool nx_function(NGen *G, u32 fi);
 static u32 native_fn_label(NGen *G, u32 fi);
 
 // Whether a type is passed in a register by the Windows x64 ABI: 1, 2, 4 or 8 bytes.
@@ -1865,6 +1866,10 @@ static void ng_function(NGen *G, u32 fi) {
     G->f = f;
     G->fi = fi;
     if (!f->built || f->broken) { ng_fail(G, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr); return; }
+    // The second backend first (native2.c); the first one for what it does not cover yet.
+    static int use2 = -1;
+    if (use2 < 0) { const char *e = getenv("LANE_NATIVE2"); use2 = !(e && e[0] == '0'); }
+    if (use2 && !G->debug_locals && nx_function(G, fi)) return;
     for (u32 i = 0; i < f->param_count; i++) {
         if (!leaves(G, f->param_types[i])->ok) { char tn[96]; ng_fail(G, 0, "parameters of type %s", TN(G->c, f->param_types[i], tn)); return; }
     }
