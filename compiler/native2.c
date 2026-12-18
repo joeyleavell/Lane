@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -80,7 +80,9 @@ typedef struct N2 {
     u32     *hoisted;       // per IR value: its eight-lane broadcast, made once in the entry block
     u32      call_area, ret_area, call_size, ret_size;
     u8       csr_mode;      // stamped on instructions selected now
+    IrValue  sel_v, why_v;  // the IR instruction being selected; the one refused (for the trace)
     u32      ext_area, ext_size, alloca_area, alloca_size;
+    u32      aos_area, aos_size;   // elements accessed lane by lane: each leaf's lanes, one after another
     u32     *alloca_off;    // per IR value (alloca): frame offset
     bool     uses_f64;
     u32     *lay;           // the order blocks are laid out in (hot), then the cold ones
@@ -107,7 +109,7 @@ static u32 n2_vreg(N2 *N, int cls) {
     return N->nvreg++;
 }
 
-static bool n2_no(N2 *N, const char *why) { if (!N->why) N->why = why; return false; }
+static bool n2_no(N2 *N, const char *why) { if (!N->why) { N->why = why; N->why_v = N->sel_v; } return false; }
 
 static u32 n2_block(N2 *N) {
     if (N->nb == N->bcap) {
@@ -140,6 +142,12 @@ static void n2_lay_after(N2 *N, u32 b, u32 after) {
 
 static void n2_jump(N2 *N, u32 to);
 static u32 n2_y_const64(N2 *N, u64 bits);
+static u32 n2_iminmax(N2 *N, u32 a, u32 b, bool is_max, bool sg);
+static void n2_call_lanes(N2 *N, bool varying, bool dbl, u32 args[][2], u32 nargs, const void *fn, u32 out[2]);
+static void n2_leaf_regs(N2 *N, IrValue o, u32 idx, bool varying, u32 out[2]);
+enum { IL_POPCNT, IL_CLZ, IL_CTZ, IL_DIVU, IL_REMU, IL_DIVS, IL_REMS, IL_BITOP, IL_MIN, IL_MAX, IL_ABS, IL_CLAMP, IL_SATC, IL_I2F };   // M_ILANES
+typedef struct N2Sat { i64 lo; u64 hi; u8 ssg, tsg, tbits; } N2Sat;
+static void n2_int_lanes(N2 *N, u8 op, u32 code, IrValue *ops, u32 *lis, u32 nargs, NLeaf *sl, NLeaf *rl, u32 *out);
 static MInst *n2_emit(N2 *N, u16 op) {
     MBlock *bl = &N->b[N->cur];
     if (bl->n == bl->cap) {
@@ -162,7 +170,7 @@ static MInst *n2_emit(N2 *N, u16 op) {
 static bool n2_leaf_ok(NLeaf *l) {
     if (l->kind == LF_BOOL) return true;
     if (l->kind == LF_FLOAT) return l->bits == 32 || l->bits == 64;
-    return l->bits <= 32 || l->bits == 64;
+    return true;   // 33..63 bits are held in qwords, re-normalized where they can leave their width
 }
 
 static bool n2_type_ok(N2 *N, TypeId t) {
@@ -435,6 +443,29 @@ static u32 n2_ynorm(N2 *N, u32 r, NLeaf *l) {
     return n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, r, n2_y_const(N, (1u << l->bits) - 1, false));
 }
 
+// vpsllq (/6) / vpsrlq (/2) by an immediate.
+static u32 n2_vshiftq(N2 *N, u32 a, u8 sub, u8 amount) {
+    u32 d = n2_vreg(N, RC_Y);
+    MInst *i = n2_emit(N, M_VSHIFTQ);
+    i->d = d; i->u[0] = a; i->nu = 1; i->sub = sub; i->imm8 = amount;
+    return d;
+}
+
+// x >> k (arithmetic) on qwords, which AVX2 lacks: ((x ^ s) >>> k) ^ s, s the sign.
+static u32 n2_sraq_v(N2 *N, u32 x, u32 k, bool var) {
+    u32 sgn = n2_y_op(N, VEX_0F38, VEX_66, 0x37, false, n2_y_const(N, 0, false), x);   // vpcmpgtq 0 > x
+    u32 t = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, x, sgn);
+    t = var ? n2_y_op(N, VEX_0F38, VEX_66, 0x45, true, t, k) : n2_vshiftq(N, t, 2, (u8)k);
+    return n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, t, sgn);
+}
+
+// A narrow integer in qword lanes (33..63 bits) re-normalized.
+static u32 n2_ynorm64(N2 *N, u32 r, NLeaf *l) {
+    if (l->kind != LF_INT || l->bits >= 64) return r;
+    if (!l->sg) return n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, r, n2_y_const64(N, (1ull << l->bits) - 1));
+    return n2_sraq_v(N, n2_vshiftq(N, r, 6, (u8)(64 - l->bits)), 64 - l->bits, false);
+}
+
 // Two qword halves -> eight dwords (their low halves).
 static u32 n2_packq(N2 *N, u32 lo, u32 hi) {
     u32 d = n2_vreg(N, RC_Y);
@@ -483,6 +514,16 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
         u32 bl = leaves(N->G, vt2(N, in->b))->n == 1 ? 0 : li;
         bool fl = l->kind == LF_FLOAT, bo = l->kind == LF_BOOL;
         bool wraps = in->op == IR_ADD || in->op == IR_SUB || in->op == IR_MUL || in->op == IR_SHL;   // can leave a narrow width
+        if (fl && in->op == IR_REM) {   // fmod, as the interpreter: the C helper, lane by lane
+            u32 args[2][2], out[2];
+            n2_leaf_regs(N, in->a, li, in->varying, args[0]);
+            n2_leaf_regs(N, in->b, bl, in->varying, args[1]);
+            bool dbl = l->size == 8;
+            n2_call_lanes(N, in->varying, dbl, args, 2, dbl ? (const void *)nh_fmod : (const void *)nh_fmodf, out);
+            d[k++] = out[0];
+            if (in->varying && dbl) d[k++] = out[1];
+            continue;
+        }
         if (in->varying) {
             if (l->size == 8) {   // two halves of four lanes: 64-bit integers, f64
                 u8 opc = 0;
@@ -490,12 +531,47 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                 if (fl) opc = in->op == IR_ADD ? 0x58 : in->op == IR_SUB ? 0x5C : in->op == IR_MUL ? 0x59 : in->op == IR_DIV ? 0x5E : 0;
                 else opc = in->op == IR_ADD ? 0xD4 : in->op == IR_SUB ? 0xFB : in->op == IR_AND ? 0xDB : in->op == IR_OR ? 0xEB
                          : in->op == IR_XOR ? 0xEF : 0;
-                if (!opc) return n2_no(N, "this 64-bit vector operation");
+                bool shift = in->op == IR_SHL || in->op == IR_SHR;
+                if (!fl && !bo && (in->op == IR_DIV || in->op == IR_REM)) {   // lane by lane
+                    IrValue ops[2] = { in->a, in->b };
+                    u32 lis[2] = { li, bl };
+                    u8 op = in->op == IR_DIV ? (l->sg ? IL_DIVS : IL_DIVU) : (l->sg ? IL_REMS : IL_REMU);
+                    n2_int_lanes(N, op, 0, ops, lis, 2, l, l, &d[k]);
+                    k += 2;
+                    continue;
+                }
+                if (!opc && (fl || bo || !(in->op == IR_MUL || shift))) return n2_no(N, "this 64-bit vector operation");
                 u32 a[2], b[2];
                 n2_yq(N, in->a, n2_leaf_part(N, vt2(N, in->a), vy2(N, in->a), li), a);
-                n2_yq(N, in->b, n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), bl), b);
-                d[k++] = n2_y_op(N, VEX_0F, pp, opc, false, a[0], b[0]);
-                d[k++] = n2_y_op(N, VEX_0F, pp, opc, false, a[1], b[1]);
+                NLeaf *cl = lf2(N, in->b, bl);
+                if (shift && cl->size == 4) {   // a narrower count, widened (negative: huge, so past the width)
+                    u32 c = n2_y(N, in->b, n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), bl));
+                    b[0] = n2_y_op(N, VEX_0F38, VEX_66, cl->sg ? 0x25 : 0x35, false, 0, c);
+                    b[1] = n2_vreg(N, RC_Y);
+                    MInst *z = n2_emit(N, M_ZEXTQ);
+                    z->d = b[1]; z->u[0] = c; z->nu = 1; z->sub = cl->sg;
+                } else {
+                    n2_yq(N, in->b, n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), bl), b);
+                }
+                for (u32 h = 0; h < 2; h++) {
+                    u32 r;
+                    if (opc) {
+                        r = n2_y_op(N, VEX_0F, pp, opc, false, a[h], b[h]);
+                    } else if (in->op == IR_MUL) {   // lo*lo + ((hi*lo + lo*hi) << 32)
+                        u32 lo = n2_y_op(N, VEX_0F, VEX_66, 0xF4, false, a[h], b[h]);   // vpmuludq
+                        u32 c1 = n2_y_op(N, VEX_0F, VEX_66, 0xF4, false, n2_vshiftq(N, a[h], 2, 32), b[h]);
+                        u32 c2 = n2_y_op(N, VEX_0F, VEX_66, 0xF4, false, a[h], n2_vshiftq(N, b[h], 2, 32));
+                        u32 c = n2_vshiftq(N, n2_y_op(N, VEX_0F, VEX_66, 0xD4, false, c1, c2), 6, 32);
+                        r = n2_y_op(N, VEX_0F, VEX_66, 0xD4, false, lo, c);
+                    } else if (in->op == IR_SHL) {
+                        r = n2_y_op(N, VEX_0F38, VEX_66, 0x47, true, a[h], b[h]);   // vpsllvq: counts past 63 give 0
+                    } else if (!l->sg) {
+                        r = n2_y_op(N, VEX_0F38, VEX_66, 0x45, true, a[h], b[h]);   // vpsrlvq
+                    } else {
+                        r = n2_sraq_v(N, a[h], b[h], true);                          // past 63: the sign
+                    }
+                    d[k++] = wraps && !fl ? n2_ynorm64(N, r, l) : r;
+                }
                 continue;
             }
             u32 a = n2_y(N, in->a, n2_leaf_part(N, vt2(N, in->a), vy2(N, in->a), li));
@@ -513,6 +589,21 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
             case IR_SHL: if (!fl && !bo) { opc = 0x47; map = VEX_0F38; } break;
             case IR_SHR: if (!fl && !bo) { opc = l->sg ? 0x46 : 0x45; map = VEX_0F38; } break;
             default: break;
+            }
+            if ((in->op == IR_DIV || in->op == IR_REM) && !fl && !bo && l->sg) {
+                // Through f64, exact for 32-bit operands (a quotient just below an integer
+                // stays below it); x / 0 is 0, x % 0 is x, MIN / -1 is MIN (the conversion's overflow).
+                u32 h[2];
+                for (u32 q = 0; q < 2; q++) {
+                    u32 xa = q ? n2_hi128(N, a) : a, xb = q ? n2_hi128(N, b) : b;
+                    u32 fa = n2_y_op(N, VEX_0F, VEX_F3, 0xE6, false, 0, xa), fb = n2_y_op(N, VEX_0F, VEX_F3, 0xE6, false, 0, xb);   // vcvtdq2pd
+                    h[q] = n2_y_op(N, VEX_0F, VEX_66, 0xE6, false, 0, n2_y_op(N, VEX_0F, VEX_66, 0x5E, false, fa, fb));            // vcvttpd2dq(a / b)
+                }
+                u32 zero = n2_y_op(N, VEX_0F, VEX_66, 0x76, false, b, n2_y_const(N, 0, false));
+                u32 quo = n2_y_op(N, VEX_0F, VEX_66, 0xDF, false, zero, n2_join128(N, h[0], h[1]));   // vpandn: 0 where b == 0
+                if (in->op == IR_DIV) { d[k++] = n2_ynorm(N, quo, l); continue; }
+                d[k++] = n2_y_op(N, VEX_0F, VEX_66, 0xFA, false, a, n2_y_op(N, VEX_0F38, VEX_66, 0x40, false, quo, b));   // a - q * b
+                continue;
             }
             if ((in->op == IR_DIV || in->op == IR_REM) && !fl && !bo && !l->sg) {
                 u32 r = n2_vreg(N, RC_Y);
@@ -538,7 +629,14 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
             continue;
         }
         if (in->op == IR_DIV || in->op == IR_REM) {
-            if (l->sg || bo) return n2_no(N, "signed division");
+            if (bo) return n2_no(N, "dividing bools");
+            if (l->sg) {
+                u32 r = n2_vreg(N, RC_GP);
+                MInst *i = n2_emit(N, M_DIVS);
+                i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = in->op == IR_REM;
+                d[k++] = n2_gp_norm(N, r, l);
+                continue;
+            }
             u32 r = n2_vreg(N, RC_GP);
             MInst *i = n2_emit(N, M_DIVU);
             i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = in->op == IR_REM; i->w = l->size == 8;
@@ -555,7 +653,15 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
         }
         if (in->op == IR_SHL || in->op == IR_SHR) {
             IrInst *bi = &N->f->insts[in->b];
-            if (bi->op != IR_CONST) return n2_no(N, "a shift by a variable");
+            if (bi->op != IR_CONST) {   // counts past the width give 0 (or the sign), as the interpreter
+                u32 r = n2_vreg(N, RC_GP);
+                MInst *i = n2_emit(N, M_SHIFTV);
+                i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2;
+                i->sub = in->op == IR_SHL ? SH_SHL : l->sg ? SH_SAR : SH_SHR;
+                i->imm8 = (u8)l->bits;
+                d[k++] = n2_gp_norm(N, r, l);
+                continue;
+            }
             u64 c = N->f->consts[bi->imm];
             u32 r;
             if (c >= l->bits) {
@@ -587,25 +693,143 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// Saturating add, subtract and multiply, as the interpreter: exact, then
+// clamped to the type's range.
+static bool n2_sat(N2 *N, IrValue v, IrInst *in) {
+    if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->b))) return n2_no(N, "saturating this type");
+    NLeaves *ls = leaves(N->G, in->type);
+    u32 nb = leaves(N->G, vt2(N, in->b))->n;
+    if (nb != 1 && nb != ls->n) return n2_no(N, "mixed operand shapes");
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
+    u8 op = in->op;
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *l = &ls->l[li];
+        if (l->kind != LF_INT || l->size != 4) return n2_no(N, "saturating these leaves");
+        u32 bli = nb == 1 ? 0 : li;
+        i64 lo = l->sg ? -(i64)(1ull << (l->bits - 1)) : 0;
+        i64 hi = l->sg ? (i64)((1ull << (l->bits - 1)) - 1) : (i64)((1ull << l->bits) - 1);
+        if (!in->varying) {
+            u32 a = n2_parts(N, in->a)[li], b = n2_parts(N, in->b)[bli];
+            u32 r = n2_vreg(N, RC_GP);   // exact in 64 bits (u32 * u32 as unsigned)
+            if (op == IR_SAT_MUL) {
+                MInst *i = n2_emit(N, M_IMUL);
+                i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2;
+            } else {
+                MInst *i = n2_emit(N, M_ALU);
+                i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = op == IR_SAT_ADD ? A_ADD : A_SUB;
+            }
+            if (l->sg) {
+                r = n2_iminmax(N, r, n2_gp_imm(N, lo), true, true);
+                r = n2_iminmax(N, r, n2_gp_imm(N, hi), false, true);
+            } else {
+                if (op == IR_SAT_SUB) r = n2_iminmax(N, r, n2_gp_imm(N, 0), true, true);
+                r = n2_iminmax(N, r, n2_gp_imm(N, hi), false, false);
+            }
+            d[li] = r;
+            continue;
+        }
+        u32 a = n2_y(N, in->a, li), b = n2_y(N, in->b, bli);
+        u8 opc = op == IR_SAT_ADD ? 0xFE : op == IR_SAT_SUB ? 0xFA : 0x40;
+        int map = op == IR_SAT_MUL ? VEX_0F38 : VEX_0F;
+        if (l->bits < 32) {   // exact in 32 bits (a product needs 16 bits or fewer)
+            if (op == IR_SAT_MUL && l->bits > 16) return n2_no(N, "a saturating multiply this wide");
+            u32 r = n2_y_op(N, map, VEX_66, opc, false, a, b);
+            if (l->sg) {
+                r = n2_y_op(N, VEX_0F38, VEX_66, 0x3D, false, r, n2_y_const(N, (u32)lo, false));   // vpmaxsd
+                r = n2_y_op(N, VEX_0F38, VEX_66, 0x39, false, r, n2_y_const(N, (u32)hi, false));   // vpminsd
+            } else {
+                if (op == IR_SAT_SUB) r = n2_y_op(N, VEX_0F38, VEX_66, 0x3D, false, r, n2_y_const(N, 0, false));
+                else r = n2_y_op(N, VEX_0F38, VEX_66, 0x3B, false, r, n2_y_const(N, (u32)hi, false));   // vpminud
+            }
+            d[li] = r;
+            continue;
+        }
+        if (op == IR_SAT_MUL) return n2_no(N, "a saturating 32-bit multiply");
+        if (!l->sg) {   // a + min(b, ~a); a - min(a, b)
+            if (op == IR_SAT_ADD) {
+                u32 na = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, n2_y_const(N, ~0u, false));
+                d[li] = n2_y_op(N, VEX_0F, VEX_66, 0xFE, false, a, n2_y_op(N, VEX_0F38, VEX_66, 0x3B, false, b, na));
+            } else {
+                d[li] = n2_y_op(N, VEX_0F, VEX_66, 0xFA, false, a, n2_y_op(N, VEX_0F38, VEX_66, 0x3B, false, a, b));
+            }
+            continue;
+        }
+        // Signed: overflowed where the sign came out wrong; then a < 0 ? min : max.
+        u32 r = n2_y_op(N, VEX_0F, VEX_66, opc, false, a, b);
+        u32 x1 = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, r);
+        u32 x2 = op == IR_SAT_ADD ? n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, b, r) : n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, b);
+        u32 ovf = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, x1, x2);
+        u32 sat = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, n2_vshift(N, a, 4, 31), n2_y_const(N, 0x7FFFFFFFu, false));
+        d[li] = n2_y_blend(N, ovf, sat, r);
+    }
+    return true;
+}
+
+// Bit fields joined, the first highest: r = (r << bits) | (item & mask).
+static bool n2_concat(N2 *N, IrValue v, IrInst *in) {
+    u32 *items = ir_list_items(N->f, in->list);
+    u32 n = ir_list_count(N->f, in->list);
+    if (!n2_type_ok(N, in->type) || leaves(N->G, in->type)->n != 1) return n2_no(N, "concat of this type");
+    NLeaf *rl = lf2(N, v, 0);
+    if (rl->kind != LF_INT) return n2_no(N, "concat of this type");
+    u32 *d = n2_parts_new(N, v, 1);
+    u32 r = 0;
+    for (u32 j = 0; j < n; j++) {
+        IrValue it = items[j];
+        if (!n2_type_ok(N, vt2(N, it)) || leaves(N->G, vt2(N, it))->n != 1) return n2_no(N, "concat of these items");
+        NLeaf *pl = lf2(N, it, 0);
+        if (pl->kind == LF_FLOAT) return n2_no(N, "a concat of floats");
+        if (in->varying) {
+            if (rl->size != 4 || pl->size != 4) return n2_no(N, "a varying concat this wide");
+            u32 t = n2_y(N, it, 0);
+            if (pl->bits < 32) t = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, t, n2_y_const(N, (u32)((1ull << pl->bits) - 1), false));
+            r = !r || pl->bits >= 32 ? t : n2_y_op(N, VEX_0F, VEX_66, 0xEB, false, n2_vshift(N, r, 6, (u8)pl->bits), t);
+            continue;
+        }
+        u32 t = n2_parts(N, it)[0];
+        if (pl->bits < 64) {
+            u32 m = n2_gp_imm(N, (i64)((1ull << pl->bits) - 1)), tt = n2_vreg(N, RC_GP);
+            MInst *i = n2_emit(N, M_ALU);
+            i->d = tt; i->u[0] = t; i->u[1] = m; i->nu = 2; i->sub = A_AND;
+            t = tt;
+        }
+        if (!r || pl->bits >= 64) { r = t; continue; }
+        u32 sh = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_SHIFTI);
+        i->d = sh; i->u[0] = r; i->nu = 1; i->sub = SH_SHL; i->imm8 = (u8)pl->bits;
+        u32 o = n2_vreg(N, RC_GP);
+        MInst *k = n2_emit(N, M_ALU);
+        k->d = o; k->u[0] = sh; k->u[1] = t; k->nu = 2; k->sub = A_OR;
+        r = o;
+    }
+    if (!r) r = in->varying ? n2_y_const(N, 0, false) : n2_gp_imm(N, 0);
+    d[0] = in->varying ? n2_ynorm(N, r, rl) : n2_gp_norm(N, r, rl);
+    return true;
+}
+
 static bool n2_compare(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, vt2(N, in->a)) || !n2_type_ok(N, vt2(N, in->b))) return n2_no(N, "a compared type");
     NLeaves *ls = leaves(N->G, vt2(N, in->a));
-    if (ls->n != 1) return n2_no(N, "comparing aggregates");
-    NLeaf *l = &ls->l[0];
-    u32 *d = n2_parts_new(N, v, 1);
+    u32 nb = leaves(N->G, vt2(N, in->b))->n;
+    if (nb != 1 && nb != ls->n) return n2_no(N, "comparing mixed shapes");
+    u32 *d = n2_parts_new(N, v, ls->n);
+    for (u32 li = 0; li < ls->n; li++) {   // leaf by leaf (vectors compare per component)
+    NLeaf *l = &ls->l[li];
+    u32 bl = nb == 1 ? 0 : li;
+    u32 pa = n2_leaf_part(N, vt2(N, in->a), vy2(N, in->a), li), pb = n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), bl);
     bool fl = l->kind == LF_FLOAT;
     if (in->varying) {
         if (l->size == 8) {
             // i < len(s): a u32 widened against a uniform 64-bit length, in 32 bits
             IrInst *cv = &N->f->insts[in->a];
-            bool wide = cv->op == IR_CONVERT && vy2(N, cv->a) && !vy2(N, in->b) && !l->sg &&
+            bool wide = ls->n == 1 && cv->op == IR_CONVERT && vy2(N, cv->a) && !vy2(N, in->b) && !l->sg &&
                         leaves(N->G, vt2(N, cv->a))->n == 1 && lf2(N, cv->a, 0)->size == 4 && !lf2(N, cv->a, 0)->sg &&
                         lf2(N, cv->a, 0)->kind == LF_INT && (in->op == IR_LT || in->op == IR_GE || in->op == IR_GT || in->op == IR_LE);
             if (!wide) {
                 // two halves of four lanes, packed to one mask
                 u32 a[2], b[2], h[2];
-                n2_yq(N, in->a, 0, a);
-                n2_yq(N, in->b, 0, b);
+                n2_yq(N, in->a, pa, a);
+                n2_yq(N, in->b, pb, b);
                 bool neg = false;
                 for (u32 q = 0; q < 2; q++) {
                     if (fl) {
@@ -630,29 +854,29 @@ static bool n2_compare(N2 *N, IrValue v, IrInst *in) {
                 }
                 u32 r = n2_packq(N, h[0], h[1]);
                 if (neg) r = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, r, n2_y_const(N, ~0u, false));
-                d[0] = r;
-                return true;
+                d[li] = r;
+                continue;
             }
             u32 r = n2_vreg(N, RC_Y);
             MInst *i = n2_emit(N, M_VCMPWIDE);
             i->d = r; i->u[0] = n2_parts(N, cv->a)[0]; i->u[1] = n2_parts(N, in->b)[0]; i->nu = 2; i->sub = (u8)in->op;
             i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
-            d[0] = r;
-            return true;
+            d[li] = r;
+            continue;
         }
-        u32 a = n2_y(N, in->a, 0), b = n2_y(N, in->b, 0);
+        u32 a = n2_y(N, in->a, pa), b = n2_y(N, in->b, pb);
         if (fl) {
             static const u8 pred[] = { 0x00, 0x04, 0x11, 0x12, 0x1E, 0x1D };   // EQ_OQ NEQ_UQ LT_OQ LE_OQ GT_OQ GE_OQ
-            d[0] = n2_y_opi(N, VEX_0F, VEX_NP, 0xC2, a, b, pred[in->op - IR_EQ]);
-            return true;
+            d[li] = n2_y_opi(N, VEX_0F, VEX_NP, 0xC2, a, b, pred[in->op - IR_EQ]);
+            continue;
         }
         if (!l->sg && l->kind == LF_INT && in->op != IR_EQ && in->op != IR_NE) {
             // unsigned order through signed: flip the sign bits (of a constant, now)
             u32 s = n2_y_const(N, 0x80000000u, false);
             IrInst *ia = &N->f->insts[in->a], *ib = &N->f->insts[in->b];
-            a = ia->op == IR_CONST && !vy2(N, in->a) ? n2_y_const(N, n2_const_bits(N, in->a) ^ 0x80000000u, false)
+            a = ls->n == 1 && ia->op == IR_CONST && !vy2(N, in->a) ? n2_y_const(N, n2_const_bits(N, in->a) ^ 0x80000000u, false)
                                                       : n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, s);
-            b = ib->op == IR_CONST && !vy2(N, in->b) ? n2_y_const(N, n2_const_bits(N, in->b) ^ 0x80000000u, false)
+            b = ls->n == 1 && ib->op == IR_CONST && !vy2(N, in->b) ? n2_y_const(N, n2_const_bits(N, in->b) ^ 0x80000000u, false)
                                                       : n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, b, s);
         }
         u32 r;
@@ -666,36 +890,131 @@ static bool n2_compare(N2 *N, IrValue v, IrInst *in) {
         default:    r = n2_y_op(N, VEX_0F, VEX_66, 0x66, false, b, a); negate = true; break;   // GE
         }
         if (negate) r = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, r, n2_y_const(N, ~0u, false));
-        d[0] = r;
-        return true;
+        d[li] = r;
+        continue;
     }
     if (fl) {
         static const u8 pred[] = { 0x00, 0x04, 0x11, 0x12, 0x1E, 0x1D };
         bool dbl = l->bits == 64;
-        u32 m = n2_y_opi(N, VEX_0F, dbl ? VEX_F2 : VEX_F3, 0xC2, n2_parts(N, in->a)[0], n2_parts(N, in->b)[0], pred[in->op - IR_EQ]);
+        u32 m = n2_y_opi(N, VEX_0F, dbl ? VEX_F2 : VEX_F3, 0xC2, n2_parts(N, in->a)[pa], n2_parts(N, in->b)[pb], pred[in->op - IR_EQ]);
         u32 r = n2_vreg(N, RC_GP);
         MInst *i = n2_emit(N, M_VTOGP);
         i->d = r; i->u[0] = m; i->nu = 1; i->sub = 1; i->w = dbl;   // -1 or 0
-        d[0] = r;
-        return true;
+        d[li] = r;
+        continue;
     }
     static const u8 cc_s[] = { CC_E, CC_NE, 0xC, 0xE, 0xF, 0xD };   // e ne l le g ge
     static const u8 cc_u[] = { CC_E, CC_NE, CC_B, CC_BE, CC_A, CC_AE };
     u32 r = n2_vreg(N, RC_GP);
     MInst *i = n2_emit(N, M_SETCC);
-    i->d = r; i->u[0] = n2_parts(N, in->a)[0]; i->u[1] = n2_parts(N, in->b)[0]; i->nu = 2;
+    i->d = r; i->u[0] = n2_parts(N, in->a)[pa]; i->u[1] = n2_parts(N, in->b)[pb]; i->nu = 2;
     i->sub = (l->sg ? cc_s : cc_u)[in->op - IR_EQ];
-    d[0] = r;
+    d[li] = r;
+    }
     return true;
 }
 
 // One leaf: the source's parts sp (one, or two qword halves) into d.
 static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32 *sp, NLeaf *s, NLeaf *t, u32 *d) {
-    if (in->imm == CONV_SAT && !(t->kind == LF_INT && s->kind == LF_INT && t->bits >= s->bits && (t->sg || !s->sg)))
-        return n2_no(N, "a saturating conversion");
-    if (in->varying && !svary && (s->size == 8 || s->kind != LF_INT)) return n2_no(N, "converting a uniform value to a varying one");
+    if (in->varying && !svary && (s->size == 8 || s->kind == LF_FLOAT)) return n2_no(N, "converting a uniform value to a varying one");
     // The source's lanes (4-byte leaves); a scalar source broadcast (hoisted when constant).
     u32 a4 = !in->varying ? 0 : svary ? sp[0] : whole ? n2_y(N, whole, 0) : n2_y_bcast(N, sp[0], false);
+    bool fits = (t->sg == s->sg && t->bits >= s->bits) || (t->sg && !s->sg && t->bits > s->bits);
+    if (in->varying && s->kind == LF_INT && s->size == 8 && t->kind == LF_FLOAT) {
+        // 64-bit integers to floats lane by lane, as the interpreter: through f64
+        if (!whole) return n2_no(N, "converting this aggregate");
+        IrValue ops[1] = { whole };
+        u32 lis[1] = { 0 };
+        n2_int_lanes(N, IL_I2F, 0, ops, lis, 1, s, t, d);
+        return true;
+    }
+    if (in->imm == CONV_SAT && t->kind == LF_INT && s->kind == LF_INT && !fits) {
+        // Clamped to the target's range: unsigned sources compared unsigned, negatives to 0 for unsigned targets.
+        i64 lo = t->sg ? (t->bits >= 64 ? INT64_MIN : -(i64)(1ull << (t->bits - 1))) : 0;
+        u64 hi = t->sg ? (t->bits >= 64 ? (u64)INT64_MAX : (1ull << (t->bits - 1)) - 1) : (t->bits >= 64 ? ~0ull : (1ull << t->bits) - 1);
+        if (in->varying && (s->size == 8 || t->size == 8)) {   // lane by lane
+            if (!whole) return n2_no(N, "converting this aggregate");
+            N2Sat *st = arena_item(N->G->arena, N2Sat);
+            st->lo = lo; st->hi = hi; st->ssg = s->sg; st->tsg = t->sg; st->tbits = (u8)t->bits;
+            IrValue ops[1] = { whole };
+            u32 lis[1] = { 0 };
+            n2_int_lanes(N, IL_SATC, 0, ops, lis, 1, s, t, d);
+            for (u32 q = N->b[N->cur].n; q-- > 0;) {   // the bounds, on the expansion just emitted
+                if (N->b[N->cur].ins[q].op == M_ILANES) { N->b[N->cur].ins[q].imm = (i64)(uintptr_t)st; break; }
+            }
+            return true;
+        }
+        if (in->varying) {
+            u32 r = a4;
+            if (t->sg && !s->sg) r = n2_y_op(N, VEX_0F38, VEX_66, 0x3B, false, r, n2_y_const(N, (u32)hi, false));
+            else if (t->sg) {
+                r = n2_y_op(N, VEX_0F38, VEX_66, 0x3D, false, r, n2_y_const(N, (u32)lo, false));
+                r = n2_y_op(N, VEX_0F38, VEX_66, 0x39, false, r, n2_y_const(N, (u32)hi, false));
+            } else {
+                if (s->sg) r = n2_y_op(N, VEX_0F38, VEX_66, 0x3D, false, r, n2_y_const(N, 0, false));
+                if (t->bits < 32) r = n2_y_op(N, VEX_0F38, VEX_66, 0x3B, false, r, n2_y_const(N, (u32)hi, false));
+            }
+            d[0] = r;
+            return true;
+        }
+        u32 r = sp[0];
+        if (t->sg && !s->sg) r = n2_iminmax(N, r, n2_gp_imm(N, (i64)hi), false, false);
+        else if (t->sg) {
+            r = n2_iminmax(N, r, n2_gp_imm(N, lo), true, true);
+            r = n2_iminmax(N, r, n2_gp_imm(N, (i64)hi), false, true);
+        } else {
+            if (s->sg) r = n2_iminmax(N, r, n2_gp_imm(N, 0), true, true);
+            if (t->bits < 64) r = n2_iminmax(N, r, n2_gp_imm(N, (i64)hi), false, false);
+        }
+        d[0] = r;
+        return true;
+    }
+    if (s->kind == LF_BOOL && t->kind != LF_BOOL) {   // 0 or 1
+        if (in->varying) {
+            if (t->size != 4) return n2_no(N, "a bool to this type");
+            u32 one = n2_vshift(N, a4, 2, 31);
+            d[0] = t->kind == LF_FLOAT ? n2_y_op(N, VEX_0F, VEX_NP, 0x5B, false, 0, one) : one;   // vcvtdq2ps
+            return true;
+        }
+        u32 one = n2_vreg(N, RC_GP), z = n2_gp_imm(N, 0);
+        MInst *i = n2_emit(N, M_ALU);
+        i->d = one; i->u[0] = z; i->u[1] = sp[0]; i->nu = 2; i->sub = A_SUB;
+        if (t->kind == LF_INT) { d[0] = one; return true; }
+        u32 r = n2_vreg(N, RC_Y);
+        MInst *c = n2_emit(N, M_CVTI2F);
+        c->d = r; c->u[0] = one; c->nu = 1; c->w = t->bits == 64;
+        d[0] = r;
+        return true;
+    }
+    if (t->kind == LF_BOOL && s->kind != LF_BOOL) {   // != 0 (NaN too)
+        if (in->varying) {
+            if (s->size != 4) return n2_no(N, "this type to a bool");
+            if (s->kind == LF_FLOAT) { d[0] = n2_y_opi(N, VEX_0F, VEX_NP, 0xC2, a4, n2_y_const(N, 0, false), 4); return true; }   // vcmpps neq_uq
+            u32 eq = n2_y_op(N, VEX_0F, VEX_66, 0x76, false, a4, n2_y_const(N, 0, false));
+            d[0] = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, eq, n2_y_const(N, ~0u, false));
+            return true;
+        }
+        u32 r = n2_vreg(N, RC_GP);
+        if (s->kind == LF_FLOAT) {
+            u32 c = n2_y_opi(N, VEX_0F, s->bits == 64 ? VEX_F2 : VEX_F3, 0xC2, sp[0], n2_y_const(N, 0, false), 4);
+            MInst *i = n2_emit(N, M_VTOGP);
+            i->d = r; i->u[0] = c; i->nu = 1; i->w = s->bits == 64; i->sub = 1;
+        } else {
+            u32 z = n2_gp_imm(N, 0);
+            MInst *i = n2_emit(N, M_SETCC);
+            i->d = r; i->u[0] = sp[0]; i->u[1] = z; i->nu = 2; i->sub = CC_NE;
+        }
+        d[0] = r;
+        return true;
+    }
+    if (!in->varying && t->kind == LF_FLOAT && s->kind == LF_INT && s->bits == 64) {
+        // As the interpreter: through f64 (u64 correctly rounded), then to f32.
+        u32 r = n2_vreg(N, RC_Y);
+        MInst *i = n2_emit(N, s->sg ? M_CVTI2F : M_U64F);
+        i->d = r; i->u[0] = sp[0]; i->nu = 1; i->w = 1;
+        d[0] = t->bits == 64 ? r : n2_y_op(N, VEX_0F, VEX_F2, 0x5A, false, 0, r);   // vcvtsd2ss
+        return true;
+    }
     if (t->kind == LF_INT && s->kind == LF_INT) {
         if (in->varying) {
             if (s->size == 4 && t->size == 8) {   // widen: two qword halves (the source is already normalized)
@@ -708,7 +1027,12 @@ static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32
                 d[1] = hi;
                 return true;
             }
-            if (s->size == 8 && t->size == 8) { d[0] = sp[0]; d[1] = sp[1]; return true; }
+            if (s->size == 8 && t->size == 8) {
+                bool same = s->bits == t->bits && s->sg == t->sg;
+                d[0] = same ? sp[0] : n2_ynorm64(N, sp[0], t);
+                d[1] = same ? sp[1] : n2_ynorm64(N, sp[1], t);
+                return true;
+            }
             if (s->size == 8) {   // narrow: the low dwords
                 d[0] = n2_ynorm(N, n2_packq(N, sp[0], sp[1]), t);
                 return true;
@@ -772,6 +1096,28 @@ static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32
         u32 r = n2_vreg(N, RC_Y);
         MInst *i = n2_emit(N, M_VF2I);
         i->d = r; i->u[0] = a4; i->nu = 1; i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
+        d[0] = r;
+        return true;
+    }
+    if (t->kind == LF_INT && s->kind == LF_FLOAT && t->bits == 64 && in->varying) {
+        u32 lo, hi;
+        if (s->bits == 64) { lo = sp[0]; hi = sp[1]; }
+        else { lo = n2_y_op(N, VEX_0F, VEX_NP, 0x5A, false, 0, a4); hi = n2_y_op(N, VEX_0F, VEX_NP, 0x5A, false, 0, n2_hi128(N, a4)); }
+        n2_y_store(N, VR_RSP, F_SCRATCH, lo);
+        n2_y_store(N, VR_RSP, F_SCRATCH + 32, hi);
+        MInst *i = n2_emit(N, M_F2I64V);
+        i->sub = t->sg; i->t[0] = n2_vreg(N, RC_Y); i->t[1] = n2_vreg(N, RC_Y); i->nt = 2;
+        d[0] = n2_y_load(N, VR_RSP, F_SCRATCH + 64);
+        d[1] = n2_y_load(N, VR_RSP, F_SCRATCH + 96);
+        return true;
+    }
+    if (t->kind == LF_INT && s->kind == LF_FLOAT && t->bits > 32 && !in->varying) {
+        // To a 64-bit integer (or 33..63 bits, saturating at 64 and then narrowed: only i64/u64 are exact here)
+        if (t->bits != 64) return n2_no(N, "a float to this integer");
+        u32 x = s->bits == 64 ? sp[0] : n2_y_op(N, VEX_0F, VEX_F3, 0x5A, false, 0, sp[0]);   // vcvtss2sd
+        u32 r = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_F2I64);
+        i->d = r; i->u[0] = x; i->nu = 1; i->sub = t->sg; i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
         d[0] = r;
         return true;
     }
@@ -897,7 +1243,7 @@ static u32 n2_iminmax(N2 *N, u32 a, u32 b, bool is_max, bool sg) {
 static bool n2_math_uniform(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "math on this type");
     NLeaves *la = leaves(N->G, vt2(N, in->a));
-    for (u32 i = 0; i < la->n; i++) if (la->l[i].size != 4 || la->l[i].kind == LF_BOOL) return n2_no(N, "math on these leaves");
+    for (u32 i = 0; i < la->n; i++) if ((la->l[i].kind == LF_FLOAT && la->l[i].size != 4) || la->l[i].kind == LF_BOOL) return n2_no(N, "math on these leaves");
     bool fl = la->l[0].kind == LF_FLOAT, sg = la->l[0].sg;
     u32 kind = in->imm, n = la->n;
     u32 *d = n2_parts_new(N, v, leaves(N->G, in->type)->n);
@@ -949,8 +1295,16 @@ static bool n2_math_uniform(N2 *N, IrValue v, IrInst *in) {
     for (u32 li = 0; li < leaves(N->G, in->type)->n; li++) {
         u32 a = pa[li], b = pb ? pb[nb == 1 ? 0 : li] : 0, c = pc ? pc[nc == 1 ? 0 : li] : 0;
         NLeaf *l = lf2(N, v, li);
-        if (l->bits != 32) return n2_no(N, "math on narrow integers");
+        // Held normalized in 64 bits: comparisons there are the type's.
         switch (kind) {
+        case MATH_POPCOUNT: case MATH_CLZ: case MATH_CTZ: {
+            u32 r = n2_vreg(N, RC_GP);
+            MInst *i = n2_emit(N, M_BITCNT);
+            i->d = r; i->u[0] = a; i->nu = 1; i->sub = (u8)(kind == MATH_POPCOUNT ? 0 : kind == MATH_CLZ ? 1 : 2);
+            i->imm8 = (u8)la->l[li].bits;
+            d[li] = r;
+            break;
+        }
         case MATH_MIN: d[li] = n2_iminmax(N, a, b, false, sg); break;
         case MATH_MAX: d[li] = n2_iminmax(N, a, b, true, sg); break;
         case MATH_CLAMP: d[li] = n2_iminmax(N, n2_iminmax(N, a, b, true, sg), c, false, sg); break;
@@ -968,10 +1322,54 @@ static bool n2_math_uniform(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
-// sin, cos, exp, log, pow and fma: the C helpers the first backend calls,
-// lane by lane. Operands go to the scratch area (operand j at + 64 j), the
-// results come back from + 192; f32 values are flushed on the way, as the
-// interpreter reads and writes them.
+// A C helper (float in, float out) on each lane of one leaf: operand j's
+// lanes go to the scratch area at + 64 j, the results come back from + 192.
+// args[j]: the operand's register (two qword halves for varying f64). f32
+// values are flushed on the way, as the interpreter reads and writes them.
+static void n2_call_lanes(N2 *N, bool varying, bool dbl, u32 args[][2], u32 nargs, const void *fn, u32 out[2]) {
+    u32 one = dbl ? 0 : n2_y_const(N, 0x3F800000u, false);
+    for (u32 j = 0; j < nargs; j++) {
+        i32 at = F_SCRATCH + 64 * (i32)j;
+        if (varying && dbl) {
+            n2_y_store(N, VR_RSP, at, args[j][0]);
+            n2_y_store(N, VR_RSP, at + 32, args[j][1]);
+        } else if (varying) {
+            n2_y_store(N, VR_RSP, at, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, args[j][0], one));
+        } else {
+            u32 r = dbl ? args[j][0] : n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, args[j][0], one);
+            MInst *st = n2_emit(N, M_SSTORE);
+            st->u[0] = r; st->nu = 1; st->has_m = 1; st->m = (MMem){ VR_RSP, 0, 1, at }; st->w = dbl;
+        }
+    }
+    MInst *c = n2_emit(N, M_MATHCALL);
+    c->imm = (i64)(uintptr_t)fn;
+    c->aux = varying ? NL : 1;
+    c->aux2 = nargs;
+    c->w = dbl;
+    if (varying && dbl) {
+        out[0] = n2_y_load(N, VR_RSP, F_SCRATCH + 192);
+        out[1] = n2_y_load(N, VR_RSP, F_SCRATCH + 224);
+    } else if (varying) {
+        out[0] = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, n2_y_load(N, VR_RSP, F_SCRATCH + 192), one);
+    } else {
+        u32 r = n2_vreg(N, RC_Y);
+        MInst *ld = n2_emit(N, M_SLOAD);
+        ld->d = r; ld->has_m = 1; ld->m = (MMem){ VR_RSP, 0, 1, F_SCRATCH + 192 }; ld->w = dbl;
+        out[0] = dbl ? r : n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, r, one);
+    }
+}
+
+// The operand's register(s) for leaf idx: two halves for varying 8-byte leaves.
+static void n2_leaf_regs(N2 *N, IrValue o, u32 idx, bool varying, u32 out[2]) {
+    NLeaf *l = &leaves(N->G, vt2(N, o))->l[idx];
+    u32 part = n2_leaf_part(N, vt2(N, o), vy2(N, o), idx);
+    out[1] = 0;
+    if (!varying) { out[0] = n2_parts(N, o)[part]; return; }
+    if (l->size == 8) { n2_yq(N, o, part, out); return; }
+    out[0] = n2_y(N, o, part);
+}
+
+// sin, cos, exp, log, pow and fma: the C helpers the first backend calls.
 static bool n2_math_call(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, in->type)) return n2_no(N, "math of this type");
     NLeaves *ls = leaves(N->G, in->type);
@@ -980,49 +1378,92 @@ static bool n2_math_call(N2 *N, IrValue v, IrInst *in) {
     u32 kind = in->imm;
     IrValue ops[3] = { in->a, in->b, in->c };
     u32 nargs = kind == MATH_FMA ? 3 : kind == MATH_POW ? 2 : 1;
-    for (u32 j = 0; j < nargs; j++) if (!ops[j] || (in->varying ? 0 : vy2(N, ops[j]))) return n2_no(N, "math operands");
+    for (u32 j = 0; j < nargs; j++) if (!ops[j] || (!in->varying && vy2(N, ops[j]))) return n2_no(N, "math operands");
     const void *fn = dbl ? (kind == MATH_FMA ? (const void *)nh_fma : kind == MATH_SIN ? (const void *)nh_sin : kind == MATH_COS ? (const void *)nh_cos
                                 : kind == MATH_EXP ? (const void *)nh_exp : kind == MATH_LOG ? (const void *)nh_log : (const void *)nh_pow)
                          : (kind == MATH_FMA ? (const void *)nh_fmaf : kind == MATH_SIN ? (const void *)nh_sinf : kind == MATH_COS ? (const void *)nh_cosf
                                 : kind == MATH_EXP ? (const void *)nh_expf : kind == MATH_LOG ? (const void *)nh_logf : (const void *)nh_powf);
-    u32 one = dbl ? 0 : n2_y_const(N, 0x3F800000u, false);
     u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
     u32 k = 0;
     for (u32 li = 0; li < ls->n; li++) {
-        for (u32 j = 0; j < nargs; j++) {
-            IrValue o = ops[j];
-            u32 idx = leaves(N->G, vt2(N, o))->n == 1 ? 0 : li;
-            i32 at = F_SCRATCH + 64 * (i32)j;
-            if (in->varying && dbl) {
-                u32 q[2];
-                n2_yq(N, o, n2_leaf_part(N, vt2(N, o), vy2(N, o), idx), q);
-                n2_y_store(N, VR_RSP, at, q[0]);
-                n2_y_store(N, VR_RSP, at + 32, q[1]);
-            } else if (in->varying) {
-                n2_y_store(N, VR_RSP, at, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, n2_y(N, o, idx), one));
-            } else {
-                u32 r = n2_parts(N, o)[idx];
-                if (!dbl) r = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, r, one);
-                MInst *st = n2_emit(N, M_SSTORE);
-                st->u[0] = r; st->nu = 1; st->has_m = 1; st->m = (MMem){ VR_RSP, 0, 1, at }; st->w = dbl;
-            }
+        u32 args[3][2];
+        for (u32 j = 0; j < nargs; j++) n2_leaf_regs(N, ops[j], leaves(N->G, vt2(N, ops[j]))->n == 1 ? 0 : li, in->varying, args[j]);
+        u32 out[2];
+        n2_call_lanes(N, in->varying, dbl, args, nargs, fn, out);
+        d[k++] = out[0];
+        if (in->varying && dbl) d[k++] = out[1];
+    }
+    return true;
+}
+
+// Integer operations AVX2 has no instruction for, lane by lane in GP
+// registers: operand j's lanes as qwords at F_SCRATCH + 64 j, the results
+// (qwords) back from F_SCRATCH + 192.
+
+// The qword halves of operand o's leaf li (4-byte lanes widened by their sign).
+static void n2_qhalves(N2 *N, IrValue o, u32 li, u32 out[2]) {
+    NLeaf *l = lf2(N, o, li);
+    u32 part = n2_leaf_part(N, vt2(N, o), vy2(N, o), li);
+    if (l->size == 8) { n2_yq(N, o, part, out); return; }
+    u32 c = n2_y(N, o, part);
+    out[0] = n2_y_op(N, VEX_0F38, VEX_66, l->sg ? 0x25 : 0x35, false, 0, c);
+    out[1] = n2_vreg(N, RC_Y);
+    MInst *z = n2_emit(N, M_ZEXTQ);
+    z->d = out[1]; z->u[0] = c; z->nu = 1; z->sub = l->sg;
+}
+
+static void n2_int_lanes(N2 *N, u8 op, u32 code, IrValue *ops, u32 *lis, u32 nargs, NLeaf *sl, NLeaf *rl, u32 *out) {
+    for (u32 j = 0; j < nargs; j++) {
+        u32 q[2];
+        n2_qhalves(N, ops[j], lis[j], q);
+        n2_y_store(N, VR_RSP, F_SCRATCH + 64 * (i32)j, q[0]);
+        n2_y_store(N, VR_RSP, F_SCRATCH + 64 * (i32)j + 32, q[1]);
+    }
+    MInst *i = n2_emit(N, M_ILANES);
+    i->sub = op; i->imm8 = (u8)sl->bits; i->w = sl->sg; i->aux = code; i->aux2 = nargs;
+    u32 lo = n2_y_load(N, VR_RSP, F_SCRATCH + 192), hi = n2_y_load(N, VR_RSP, F_SCRATCH + 224);
+    if (rl->kind == LF_FLOAT) {   // f64s (IL_I2F)
+        if (rl->bits == 64) { out[0] = lo; out[1] = hi; }
+        else out[0] = n2_join128(N, n2_y_op(N, VEX_0F, VEX_66, 0x5A, false, 0, lo), n2_y_op(N, VEX_0F, VEX_66, 0x5A, false, 0, hi));   // vcvtpd2ps
+        return;
+    }
+    if (rl->size == 8) { out[0] = n2_ynorm64(N, lo, rl); out[1] = n2_ynorm64(N, hi, rl); }
+    else out[0] = n2_ynorm(N, n2_packq(N, lo, hi), rl);
+}
+
+// Varying integer math done lane by lane: bit counts and bit operations, and
+// 64-bit min, max, abs and clamp.
+static bool n2_math_int_lanes(N2 *N, IrValue v, IrInst *in) {
+    NLeaves *ls = leaves(N->G, in->type), *la = leaves(N->G, vt2(N, in->a));
+    u32 kind = in->imm;
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, true));
+    u32 k = 0;
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *sl = &la->l[li < la->n ? li : 0], *rl = &ls->l[li];
+        if (sl->kind != LF_INT) return n2_no(N, "math on these leaves");
+        IrValue ops[3] = { in->a, in->b, in->c };
+        u32 lis[3] = { li, 0, 0 }, nargs = 1, code = 0;
+        u8 op;
+        switch (kind) {
+        case MATH_POPCOUNT: op = IL_POPCNT; break;
+        case MATH_CLZ:      op = IL_CLZ; break;
+        case MATH_CTZ:      op = IL_CTZ; break;
+        case MATH_BIT_REVERSE: op = IL_BITOP; code = LANE_BITOP_REVERSE; break;
+        case MATH_BYTE_SWAP:   op = IL_BITOP; code = LANE_BITOP_BYTE_SWAP; break;
+        case MATH_ROTL:        op = IL_BITOP; code = LANE_BITOP_ROTL; nargs = 2; break;   // the amount: b's first component, as the interpreter
+        case MATH_ROTR:        op = IL_BITOP; code = LANE_BITOP_ROTR; nargs = 2; break;
+        case MATH_MIN: op = IL_MIN; nargs = 2; break;
+        case MATH_MAX: op = IL_MAX; nargs = 2; break;
+        case MATH_ABS: op = IL_ABS; break;
+        case MATH_CLAMP: op = IL_CLAMP; nargs = 3; break;
+        default: return n2_no(N, "this integer math");
         }
-        MInst *c = n2_emit(N, M_MATHCALL);
-        c->imm = (i64)(uintptr_t)fn;
-        c->aux = in->varying ? NL : 1;
-        c->aux2 = nargs;
-        c->w = dbl;
-        if (in->varying && dbl) {
-            d[k++] = n2_y_load(N, VR_RSP, F_SCRATCH + 192);
-            d[k++] = n2_y_load(N, VR_RSP, F_SCRATCH + 224);
-        } else if (in->varying) {
-            d[k++] = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, n2_y_load(N, VR_RSP, F_SCRATCH + 192), one);
-        } else {
-            u32 r = n2_vreg(N, RC_Y);
-            MInst *ld = n2_emit(N, M_SLOAD);
-            ld->d = r; ld->has_m = 1; ld->m = (MMem){ VR_RSP, 0, 1, F_SCRATCH + 192 }; ld->w = dbl;
-            d[k++] = dbl ? r : n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, r, one);
+        if (op != IL_BITOP && nargs >= 2) {
+            lis[1] = leaves(N->G, vt2(N, in->b))->n == 1 ? 0 : li;
+            if (nargs == 3) lis[2] = leaves(N->G, vt2(N, in->c))->n == 1 ? 0 : li;
         }
+        n2_int_lanes(N, op, code << 8 | sl->bits, ops, lis, nargs, sl, rl, &d[k]);
+        k += rl->size == 8 ? 2 : 1;
     }
     return true;
 }
@@ -1040,6 +1481,38 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
         u32 nl = leaves(N->G, in->type)->n;
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
         u32 k = 0;
+        u32 kind = in->imm;
+        if (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE || kind == MATH_CROSS) {
+            // As the interpreter: every product and sum rounded, in order (per half when varying).
+            u32 na = leaves(N->G, vt2(N, in->a))->n, nh = in->varying ? 2 : 1;
+            u32 A[16][2], B[16][2];
+            if (na > 16) return n2_no(N, "f64 math on a vector this long");
+            for (u32 i = 0; i < na; i++) {
+                n2_leaf_regs(N, in->a, i, in->varying, A[i]);
+                if (in->b) n2_leaf_regs(N, in->b, i, in->varying, B[i]);
+            }
+            for (u32 h = 0; h < nh; h++) {
+                if (kind == MATH_CROSS) {
+                    for (u32 i = 0; i < 3; i++) {
+                        u32 j = (i + 1) % 3, q = (i + 2) % 3;
+                        u32 x1 = n2_y_op(N, VEX_0F, VEX_66, 0x59, false, A[j][h], B[q][h]);
+                        u32 x2 = n2_y_op(N, VEX_0F, VEX_66, 0x59, false, A[q][h], B[j][h]);
+                        d[i * nh + h] = n2_y_op(N, VEX_0F, VEX_66, 0x5C, false, x1, x2);
+                    }
+                    continue;
+                }
+                u32 acc = n2_y_const64(N, 0);
+                for (u32 i = 0; i < na; i++) {
+                    u32 y = kind == MATH_DOT ? B[i][h] : A[i][h];
+                    acc = n2_y_op(N, VEX_0F, VEX_66, 0x58, false, acc, n2_y_op(N, VEX_0F, VEX_66, 0x59, false, A[i][h], y));
+                }
+                if (kind == MATH_DOT) { d[h] = acc; continue; }
+                u32 len = n2_y_op(N, VEX_0F, VEX_66, 0x51, false, 0, acc);
+                if (kind == MATH_LENGTH) { d[h] = len; continue; }
+                for (u32 i = 0; i < na; i++) d[i * nh + h] = n2_y_op(N, VEX_0F, VEX_66, 0x5E, false, A[i][h], len);
+            }
+            return true;
+        }
         for (u32 li = 0; li < nl; li++) {
             u32 nb = in->b ? leaves(N->G, vt2(N, in->b))->n : 0, nc = in->c ? leaves(N->G, vt2(N, in->c))->n : 0;
             if (in->varying) {
@@ -1063,6 +1536,15 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
         return true;
     }
     if (!in->varying) return n2_math_uniform(N, v, in);
+    if (n2_type_ok(N, vt2(N, in->a)) && n2_type_ok(N, in->type) && lf2(N, in->a, 0)->kind == LF_INT) {
+        u32 kind = in->imm;
+        bool wide = false;
+        NLeaves *la = leaves(N->G, vt2(N, in->a));
+        for (u32 i = 0; i < la->n; i++) wide |= la->l[i].size == 8;
+        if (wide || kind == MATH_POPCOUNT || kind == MATH_CLZ || kind == MATH_CTZ || kind == MATH_BIT_REVERSE ||
+            kind == MATH_BYTE_SWAP || kind == MATH_ROTL || kind == MATH_ROTR)
+            return n2_math_int_lanes(N, v, in);
+    }
     if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "math on this type");
     NLeaves *la = leaves(N->G, vt2(N, in->a));
     for (u32 i = 0; i < la->n; i++) if (la->l[i].size != 4 || la->l[i].kind == LF_BOOL) return n2_no(N, "math on these leaves");
@@ -1125,7 +1607,7 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
                 break;
             default: return n2_no(N, "this integer math");
             }
-            if (lf2(N, v, li)->bits != 32) return n2_no(N, "math on narrow integers");
+            r = n2_ynorm(N, r, lf2(N, v, li));   // abs(-128) in an i8
         }
         d[li] = r;
     }
@@ -1329,13 +1811,81 @@ static bool n2_vaddr(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// One combining step of a reduction on qwords (f64 or 64-bit integers).
+static u32 n2_red64(N2 *N, NLeaf *l, u32 kind, u32 a, u32 b) {
+    if (l->kind == LF_FLOAT) {
+        if (kind == RED_ADD) return n2_y_op(N, VEX_0F, VEX_66, 0x58, false, a, b);
+        return n2_fminmax_w(N, a, b, kind == RED_MAX, true);
+    }
+    switch (kind) {
+    case RED_ADD: return n2_y_op(N, VEX_0F, VEX_66, 0xD4, false, a, b);
+    case RED_AND: return n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, a, b);
+    case RED_OR:  return n2_y_op(N, VEX_0F, VEX_66, 0xEB, false, a, b);
+    default: {   // min / max through a 64-bit compare (unsigned: the sign bits flipped)
+        u32 x = a, y = b;
+        if (!l->sg) {
+            u32 sgn = n2_y_const64(N, 0x8000000000000000ull);
+            x = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, sgn);
+            y = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, b, sgn);
+        }
+        u32 gt = n2_y_op(N, VEX_0F38, VEX_66, 0x37, false, x, y);   // a > b
+        return kind == RED_MIN ? n2_y_blend(N, gt, b, a) : n2_y_blend(N, gt, a, b);
+    }
+    }
+}
+
 // A reduction across the lanes, leaf by leaf, in the interpreter's order:
 // neighbours first (0+1, 2+3, ...), then pairs, then the halves; inactive
 // lanes hold the identity.
 static bool n2_reduce(N2 *N, IrValue v, IrInst *in) {
     NLeaves *ls = leaves(N->G, in->type);
-    for (u32 li = 0; li < ls->n; li++) if (ls->l[li].size != 4) return n2_no(N, "a reduction of these leaves");
     u32 kind = in->imm;
+    bool wide = false;
+    for (u32 li = 0; li < ls->n; li++) wide |= ls->l[li].size == 8;
+    if (wide) {
+        // Qword halves (lanes 0-3, 4-7), each in the same order: neighbours, then pairs; then the halves.
+        u32 m = in->c ? n2_y(N, in->c, 0) : 0, mq[2] = { 0, 0 };
+        if (m) {
+            mq[0] = n2_y_op(N, VEX_0F38, VEX_66, 0x25, false, 0, m);
+            mq[1] = n2_vreg(N, RC_Y);
+            MInst *z = n2_emit(N, M_ZEXTQ);
+            z->d = mq[1]; z->u[0] = m; z->nu = 1; z->sub = 1;
+        }
+        u32 *d = n2_parts_new(N, v, ls->n);
+        for (u32 li = 0; li < ls->n; li++) {
+            NLeaf *l = &ls->l[li];
+            if (l->size != 8) return n2_no(N, "a reduction of mixed leaves");
+            u64 id = 0;
+            if (l->kind == LF_FLOAT) {
+                double f = kind == RED_ADD ? 0.0 : kind == RED_MIN ? INFINITY : -INFINITY;
+                memcpy(&id, &f, 8);
+            } else if (kind == RED_AND) {
+                id = ~0ull;
+            } else if (kind == RED_MIN) {
+                id = l->sg ? (l->bits >= 64 ? (u64)INT64_MAX : (1ull << (l->bits - 1)) - 1) : (l->bits >= 64 ? ~0ull : (1ull << l->bits) - 1);
+            } else if (kind == RED_MAX) {
+                id = l->sg ? (u64)(l->bits >= 64 ? INT64_MIN : -(i64)(1ull << (l->bits - 1))) : 0;
+            }
+            u32 h[2];
+            n2_leaf_regs(N, in->a, li, true, h);
+            if (!vy2(N, in->a)) n2_yq(N, in->a, n2_leaf_part(N, vt2(N, in->a), false, li), h);
+            #define COMBINE(x, y) n2_red64(N, l, kind, x, y)
+            for (u32 q = 0; q < 2; q++) {
+                if (m) h[q] = n2_y_blend(N, mq[q], h[q], n2_y_const64(N, id));
+                h[q] = COMBINE(h[q], n2_y_opi(N, VEX_0F, VEX_66, 0x70, 0, h[q], 0x4E));   // the neighbouring qword
+                h[q] = COMBINE(h[q], n2_hi128(N, h[q]));                                  // the other pair
+            }
+            u32 r = COMBINE(h[0], h[1]);
+            #undef COMBINE
+            if (l->kind == LF_INT && kind == RED_ADD) r = n2_ynorm64(N, r, l);
+            if (l->kind == LF_FLOAT) { d[li] = r; continue; }
+            u32 g = n2_vreg(N, RC_GP);
+            MInst *t = n2_emit(N, M_VTOGP);
+            t->d = g; t->u[0] = r; t->nu = 1; t->w = 1;
+            d[li] = g;
+        }
+        return true;
+    }
     u32 mask = in->c ? n2_y(N, in->c, 0) : 0;
     u32 *d = n2_parts_new(N, v, ls->n);
     for (u32 li = 0; li < ls->n; li++) {
@@ -1429,6 +1979,70 @@ static bool n2_bits(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// An exclusive running sum across the lanes, in lane order as the interpreter:
+// lane k gets the sum of the active lanes before it.
+static bool n2_prefix(N2 *N, IrValue v, IrInst *in) {
+    if (!n2_type_ok(N, in->type)) return n2_no(N, "a prefix sum of this type");
+    NLeaves *ls = leaves(N->G, in->type);
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, true));
+    u32 k = 0;
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *l = &ls->l[li];
+        if (l->kind == LF_BOOL) return n2_no(N, "a prefix sum of bools");
+        u32 h[2];
+        n2_leaf_regs(N, in->a, li, true, h);
+        if (l->size == 8 && !vy2(N, in->a)) n2_yq(N, in->a, n2_leaf_part(N, vt2(N, in->a), false, li), h);
+        n2_y_store(N, VR_RSP, F_SCRATCH, h[0]);
+        if (l->size == 8) n2_y_store(N, VR_RSP, F_SCRATCH + 32, h[1]);
+        if (in->c) n2_y_store(N, VR_RSP, F_SCRATCH + 64, n2_y(N, in->c, 0));
+        MInst *i = n2_emit(N, M_PREFIX);
+        i->sub = l->kind == LF_FLOAT; i->w = l->size == 8; i->aux2 = in->c != 0;
+        i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
+        u32 lo = n2_y_load(N, VR_RSP, F_SCRATCH + 128);
+        if (l->size == 8) {
+            u32 hi = n2_y_load(N, VR_RSP, F_SCRATCH + 160);
+            d[k++] = l->kind == LF_INT ? n2_ynorm64(N, lo, l) : lo;
+            d[k++] = l->kind == LF_INT ? n2_ynorm64(N, hi, l) : hi;
+        } else {
+            d[k++] = n2_ynorm(N, lo, l);
+        }
+    }
+    return true;
+}
+
+// Matrix (and vector) products, as the interpreter: column-major, each
+// element acc = 0, acc += a[r, j] * b[j, c] in j order, every step rounded.
+static bool n2_matmul(N2 *N, IrValue v, IrInst *in) {
+    if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a)) || !n2_type_ok(N, vt2(N, in->b))) return n2_no(N, "a product of this type");
+    const Type ta = *type_get(N->G->t, vt2(N, in->a)), tb = *type_get(N->G->t, vt2(N, in->b));
+    u32 a_rows = ta.kind == TY_MATRIX ? ta.bits : 1, a_cols = (u32)ta.count;
+    u32 b_rows = tb.kind == TY_MATRIX ? tb.bits : (u32)tb.count, b_cols = tb.kind == TY_MATRIX ? (u32)tb.count : 1;
+    NLeaf *l = lf2(N, in->a, 0);
+    if (l->kind != LF_FLOAT) return n2_no(N, "a product of integers");
+    bool dbl = l->size == 8;
+    u32 na = leaves(N->G, vt2(N, in->a))->n, nb = leaves(N->G, vt2(N, in->b))->n;
+    if (na > 16 || nb > 16) return n2_no(N, "a product this large");
+    u32 A[16][2], B[16][2];
+    for (u32 i = 0; i < na; i++) { n2_leaf_regs(N, in->a, i, in->varying, A[i]); if (dbl && in->varying && !vy2(N, in->a)) n2_yq(N, in->a, i, A[i]); }
+    for (u32 i = 0; i < nb; i++) { n2_leaf_regs(N, in->b, i, in->varying, B[i]); if (dbl && in->varying && !vy2(N, in->b)) n2_yq(N, in->b, i, B[i]); }
+    u32 nh = in->varying && dbl ? 2 : 1;
+    int pp = dbl ? VEX_66 : VEX_NP;
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
+    for (u32 c = 0; c < b_cols; c++) {
+        for (u32 r = 0; r < a_rows; r++) {
+            for (u32 h = 0; h < nh; h++) {
+                u32 acc = dbl ? n2_y_const64(N, 0) : n2_y_const(N, 0, false);
+                for (u32 j = 0; j < a_cols; j++) {
+                    u32 prod = n2_y_op(N, VEX_0F, pp, 0x59, false, A[j * a_rows + r][h], B[c * b_rows + j][h]);
+                    acc = n2_y_op(N, VEX_0F, pp, 0x58, false, acc, prod);
+                }
+                d[(c * a_rows + r) * nh + h] = acc;
+            }
+        }
+    }
+    return true;
+}
+
 static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
     switch ((IrOp)in->op) {
@@ -1501,44 +2115,49 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_AND: case IR_OR: case IR_XOR:
     case IR_SHL: case IR_SHR:
         return n2_binary(N, v, in);
-    case IR_NOT: case IR_NEG: {
-        if (!n2_type_ok(N, in->type) || leaves(N->G, in->type)->n != 1) return n2_no(N, "negating this type");
-        NLeaf *l = lf2(N, v, 0);
+    case IR_NOT: case IR_NEG: {   // leaf by leaf
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "negating this type");
+        NLeaves *ls = leaves(N->G, in->type);
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
-        if (in->varying) {
-            if (l->size == 8) {   // per qword half
+        u32 k = 0;
+        for (u32 li = 0; li < ls->n; li++) {
+            NLeaf *l = &ls->l[li];
+            u32 part = n2_leaf_part(N, vt2(N, in->a), vy2(N, in->a), li);
+            if (in->varying && l->size == 8) {   // per qword half
                 u32 q[2];
-                n2_yq(N, in->a, 0, q);
+                n2_yq(N, in->a, part, q);
                 for (u32 h = 0; h < 2; h++) {
-                    if (in->op == IR_NOT) d[h] = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, q[h], n2_y_const(N, ~0u, false));
-                    else if (l->kind == LF_FLOAT) d[h] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, q[h], n2_y_const64(N, 0x8000000000000000ull));   // vxorpd: the sign
-                    else d[h] = n2_y_op(N, VEX_0F, VEX_66, 0xFB, false, n2_y_const(N, 0, false), q[h]);   // vpsubq
+                    if (in->op == IR_NOT) d[k++] = n2_ynorm64(N, n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, q[h], n2_y_const(N, ~0u, false)), l);
+                    else if (l->kind == LF_FLOAT) d[k++] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, q[h], n2_y_const64(N, 0x8000000000000000ull));   // vxorpd: the sign
+                    else d[k++] = n2_ynorm64(N, n2_y_op(N, VEX_0F, VEX_66, 0xFB, false, n2_y_const(N, 0, false), q[h]), l);   // vpsubq
                 }
-                return true;
+                continue;
             }
-            u32 a = n2_y(N, in->a, 0);
-            if (in->op == IR_NOT) d[0] = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, n2_y_const(N, ~0u, false));
-            else if (l->kind == LF_FLOAT) d[0] = n2_y_op(N, VEX_0F, VEX_NP, 0x59, false, a, n2_y_const(N, 0xBF800000u, false));
-            else d[0] = n2_y_op(N, VEX_0F, VEX_66, 0xFA, false, n2_y_const(N, 0, false), a);
-            return true;
-        }
-        if (l->kind == LF_FLOAT) {
-            if (in->op != IR_NEG) return n2_no(N, "not on a float");
-            if (l->size == 8) d[0] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, n2_parts(N, in->a)[0], n2_y_const64(N, 0x8000000000000000ull));
-            else d[0] = n2_y_op(N, VEX_0F, VEX_F3, 0x59, false, n2_parts(N, in->a)[0], n2_y_const(N, 0xBF800000u, false));
-            return true;
-        }
-        u32 a = n2_parts(N, in->a)[0];
-        u32 r = n2_vreg(N, RC_GP);
-        if (in->op == IR_NOT) {
-            MInst *i = n2_emit(N, M_ALUI);   // xor -1
-            i->d = r; i->u[0] = a; i->nu = 1; i->sub = A_XOR; i->imm = -1;
-            d[0] = l->kind == LF_BOOL ? r : n2_gp_norm(N, r, l);
-        } else {
-            u32 z = n2_gp_imm(N, 0);
-            MInst *i = n2_emit(N, M_ALU);    // 0 - a
-            i->d = r; i->u[0] = z; i->u[1] = a; i->nu = 2; i->sub = A_SUB;
-            d[0] = n2_gp_norm(N, r, l);
+            if (in->varying) {
+                u32 a = n2_y(N, in->a, part);
+                if (in->op == IR_NOT) d[k++] = n2_ynorm(N, n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, n2_y_const(N, ~0u, false)), l);
+                else if (l->kind == LF_FLOAT) d[k++] = n2_y_op(N, VEX_0F, VEX_NP, 0x59, false, a, n2_y_const(N, 0xBF800000u, false));
+                else d[k++] = n2_ynorm(N, n2_y_op(N, VEX_0F, VEX_66, 0xFA, false, n2_y_const(N, 0, false), a), l);
+                continue;
+            }
+            u32 a = n2_parts(N, in->a)[part];
+            if (l->kind == LF_FLOAT) {
+                if (in->op != IR_NEG) return n2_no(N, "not on a float");
+                if (l->size == 8) d[k++] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, a, n2_y_const64(N, 0x8000000000000000ull));
+                else d[k++] = n2_y_op(N, VEX_0F, VEX_F3, 0x59, false, a, n2_y_const(N, 0xBF800000u, false));
+                continue;
+            }
+            u32 r = n2_vreg(N, RC_GP);
+            if (in->op == IR_NOT) {
+                MInst *i = n2_emit(N, M_ALUI);   // xor -1
+                i->d = r; i->u[0] = a; i->nu = 1; i->sub = A_XOR; i->imm = -1;
+                d[k++] = l->kind == LF_BOOL ? r : n2_gp_norm(N, r, l);
+            } else {
+                u32 z = n2_gp_imm(N, 0);
+                MInst *i = n2_emit(N, M_ALU);    // 0 - a
+                i->d = r; i->u[0] = z; i->u[1] = a; i->nu = 2; i->sub = A_SUB;
+                d[k++] = n2_gp_norm(N, r, l);
+            }
         }
         return true;
     }
@@ -1690,11 +2309,13 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (!n2_type_ok(N, in->type)) return n2_no(N, "a select of this type");
         u32 n = n2_nparts(N, in->type, in->varying);
         u32 *d = n2_parts_new(N, v, n);
+        u32 ncond = leaves(N->G, vt2(N, in->a))->n;   // a bool, or one per component (boolx3)
         if (in->varying) {
-            u32 m = n2_y(N, in->a, 0);
             NLeaves *ls = leaves(N->G, in->type);
+            if (ncond != 1 && ncond != ls->n) return n2_no(N, "a select with this condition");
             u32 k = 0;
             for (u32 li = 0; li < ls->n; li++) {
+                u32 m = n2_y(N, in->a, ncond == 1 ? 0 : li);
                 u32 kb = n2_leaf_part(N, in->type, vy2(N, in->b), li), kc = n2_leaf_part(N, in->type, vy2(N, in->c), li);
                 if (ls->l[li].size == 8) {
                     u32 yb[2], yc[2];
@@ -1712,9 +2333,10 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             }
             return true;
         }
-        u32 c = n2_parts(N, in->a)[0];
         u32 *pb = n2_parts(N, in->b), *pc = n2_parts(N, in->c);
+        if (ncond != 1 && ncond != n) return n2_no(N, "a select with this condition");
         for (u32 k = 0; k < n; k++) {
+            u32 c = n2_parts(N, in->a)[ncond == 1 ? 0 : k];
             if (N->vclass[pb[k]] != RC_GP) {
                 u32 m = n2_y_bcast(N, c, false);
                 d[k] = n2_y_blend(N, m, pb[k], pc[k]);
@@ -1769,6 +2391,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (in->flags == ACC_CONTIGUOUS && N->folded[in->a] && ls->n == 1 && ls->l[0].size == 8 && ls->l[0].mem_size == 8) {
             // eight 8-byte elements: two vector moves of four
             NLeaf *il = lf2(N, ea->b, 0);
+            u32 q[2] = { 0, 0 };
+            if (!load) n2_yq(N, in->b, 0, q);   // first: selecting it may emit (a broadcast)
             MInst *i = n2_emit(N, load ? M_CLOAD : M_CSTORE);
             i->u[0] = n2_parts(N, ea->a)[0];
             i->u[1] = n2_parts(N, ea->b)[0];
@@ -1787,30 +2411,45 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                 d[0] = i->d;
                 d[1] = i->d2;
             } else {
-                u32 q[2];
-                n2_yq(N, in->b, 0, q);
                 i->u[i->nu++] = q[0];
                 i->u[i->nu++] = q[1];
             }
             return true;
         }
-        if ((in->flags == ACC_CONTIGUOUS || in->flags == ACC_GATHER) && N->folded[in->a] && (ls->n > 1 || narrow)) {
-            // Elements of several leaves (f32x4, structs): lane by lane, through the scratch area.
-            if (ls->n > 8) return n2_no(N, "an element of more than 8 leaves");
+        bool simple4 = ls->n == 1 && ls->l[0].size == 4 && ls->l[0].mem_size == 4;
+        bool gather8 = load && ls->n == 1 && ls->l[0].size == 8 && ls->l[0].mem_size == 8;
+        bool scatter_ok = simple4 && vy2(N, ea->b) && lf2(N, ea->b, 0)->size == 4;
+        if ((in->flags == ACC_CONTIGUOUS || in->flags == ACC_GATHER) && N->folded[in->a] &&
+            (ls->n > 1 || narrow || (in->flags == ACC_GATHER && !simple4 && !gather8) || (in->flags == ACC_GATHER && !load && !scatter_ok))) {
+            // Elements of several leaves (f32x4, structs), narrow ones, scatters:
+            // lane by lane, each leaf's lanes in the function's element area.
             for (u32 li = 0; li < ls->n; li++) {
-                if (ls->l[li].size != 4 || ls->l[li].mem_size > 4) return n2_no(N, "an element with these leaves");
+                if (ls->l[li].mem_size > 8 || (ls->l[li].size == 8 && ls->l[li].mem_size != 8)) return n2_no(N, "an element with these leaves");
             }
             NLeaf *il = lf2(N, ea->b, 0);
             if (!vy2(N, ea->b) || il->kind != LF_INT) return n2_no(N, "this element index");
-            // Per leaf: offset in the element, bytes in memory, signed, bool.
+            // Per leaf: offset in the element, bytes in memory, signed (| 2 when 8 bytes a lane), bool.
             u32 *offs = arena_array(N->G->arena, u32, 4 * ls->n + 1);
             for (u32 li = 0; li < ls->n; li++) {
                 offs[4 * li] = ls->l[li].mem_off;
                 offs[4 * li + 1] = ls->l[li].mem_size;
-                offs[4 * li + 2] = ls->l[li].sg;
+                offs[4 * li + 2] = ls->l[li].sg | (ls->l[li].size == 8 ? 2 : 0);
                 offs[4 * li + 3] = ls->l[li].kind == LF_BOOL;
             }
-            if (!load) for (u32 li = 0; li < ls->n; li++) n2_y_store(N, VR_RSP, F_SCRATCH + 96 + (i32)(32 * li), n2_y(N, in->b, li));
+            if (!load) {
+                u32 at = 0;
+                for (u32 li = 0; li < ls->n; li++) {
+                    if (ls->l[li].size == 8) {
+                        u32 q[2];
+                        n2_yq(N, in->b, n2_leaf_part(N, vt, vy2(N, in->b), li), q);
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at), q[0]);
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at + 32), q[1]);
+                    } else {
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at), n2_y(N, in->b, n2_leaf_part(N, vt, vy2(N, in->b), li)));
+                    }
+                    at += ls->l[li].size * NL;
+                }
+            }
             MInst *i = n2_emit(N, M_AOS);
             i->u[0] = n2_parts(N, ea->a)[0];
             i->u[1] = n2_parts(N, ea->b)[0];
@@ -1824,13 +2463,19 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             i->imm = (i64)(uintptr_t)offs;
             i->node = in->node;
             if (load) {
-                u32 *d = n2_parts_new(N, v, ls->n);
-                for (u32 li = 0; li < ls->n; li++) d[li] = n2_y_load(N, VR_RSP, F_SCRATCH + 96 + (i32)(32 * li));
+                u32 *d = n2_parts_new(N, v, n2_nparts(N, vt, true));
+                u32 at = 0, k = 0;
+                for (u32 li = 0; li < ls->n; li++) {
+                    d[k++] = n2_y_load(N, VR_RSP, (i32)(N->aos_area + at));
+                    if (ls->l[li].size == 8) d[k++] = n2_y_load(N, VR_RSP, (i32)(N->aos_area + at + 32));
+                    at += ls->l[li].size * NL;
+                }
             }
             return true;
         }
         if (in->flags == ACC_CONTIGUOUS && N->folded[in->a]) {
             if (ls->n != 1 || ls->l[0].size != 4 || ls->l[0].mem_size != 4) return n2_no(N, "a contiguous access of this type");
+            u32 val = load ? 0 : n2_y(N, in->b, 0);   // first: selecting it may emit (a broadcast)
             MInst *i = n2_emit(N, load ? M_CLOAD : M_CSTORE);
             i->u[0] = n2_parts(N, ea->a)[0];
             NLeaf *il = lf2(N, ea->b, 0);
@@ -1842,8 +2487,30 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             i->aux2 = mask;
             if (mask) i->u[i->nu++] = mask;
             if (load) { i->d = n2_vreg(N, RC_Y); i->t[0] = n2_vreg(N, RC_Y); i->nt = 1; }
-            else { i->u[i->nu++] = n2_y(N, in->b, 0); }
+            else { i->u[i->nu++] = val; }
             if (load) { u32 *d = n2_parts_new(N, v, 1); d[0] = i->d; }
+            return true;
+        }
+        if (in->flags == ACC_GATHER && gather8 && N->folded[in->a]) {
+            // eight 8-byte elements: two vpgatherqq of four, qword masks
+            NLeaf *il = lf2(N, ea->b, 0);
+            if (!vy2(N, ea->b) || il->kind != LF_INT) return n2_no(N, "this gather index");
+            if (type_size(N->G->c, type_get(N->G->t, ea->type)->elem) != 8) return n2_no(N, "a gather of this element size");
+            MInst *i = n2_emit(N, M_GATHER);
+            i->u[0] = n2_parts(N, ea->a)[0];
+            i->u[1] = n2_parts(N, ea->b)[0];
+            i->nu = 2;
+            if (il->size == 8) { i->u[2] = n2_parts(N, ea->b)[1]; i->nu = 3; i->w = 1; }
+            i->sub = il->sg;
+            if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
+            i->imm8 = 8;
+            i->d = n2_vreg(N, RC_Y);
+            i->d2 = n2_vreg(N, RC_Y);
+            for (u32 t = 0; t < 2; t++) i->t[t] = n2_vreg(N, RC_Y);
+            i->nt = 2;
+            u32 *d = n2_parts_new(N, v, 2);
+            d[0] = i->d;
+            d[1] = i->d2;
             return true;
         }
         if (in->flags == ACC_GATHER && load && N->folded[in->a]) {
@@ -1869,8 +2536,7 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (in->flags == ACC_SCALAR && !vy2(N, in->a)) {
             u32 guard_cont = 0;
             if (in->c && vy2(N, in->c)) {
-                // Under a varying mask: only when a lane is on (else nothing is read).
-                if (!load) return n2_no(N, "a masked scalar store");
+                // Under a varying mask: only when a lane is on (else nothing is read or written).
                 u32 body = n2_block(N), cont = n2_block(N);
                 n2_lay_after(N, body, N->cur);
                 n2_lay_after(N, cont, body);
@@ -1918,6 +2584,25 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             }
             if (vy2(N, in->b)) return n2_no(N, "storing a varying value to a uniform address");
             u32 *p = n2_parts(N, in->b);
+            if (guard_cont) {   // after the stores: continue
+                for (u32 li = 0; li < ls->n; li++) {
+                    NLeaf *l = &ls->l[li];
+                    if (l->kind == LF_FLOAT) {
+                        MInst *x = n2_emit(N, M_SSTORE);
+                        x->u[0] = p[li]; x->nu = 1; x->has_m = 1; x->m = (MMem){ addr, 0, 1, (i32)l->mem_off }; x->w = l->size == 8;
+                    } else if (l->kind == LF_BOOL) {
+                        u32 one = n2_vreg(N, RC_GP);
+                        MInst *a1 = n2_emit(N, M_ALUI);
+                        a1->d = one; a1->u[0] = p[li]; a1->nu = 1; a1->sub = A_AND; a1->imm = 1;
+                        n2_gp_store(N, addr, (i32)l->mem_off, one, (u8)l->mem_size);
+                    } else {
+                        n2_gp_store(N, addr, (i32)l->mem_off, p[li], (u8)l->mem_size);
+                    }
+                }
+                n2_jump(N, guard_cont);
+                N->cur = guard_cont;
+                return true;
+            }
             for (u32 li = 0; li < ls->n; li++) {
                 NLeaf *l = &ls->l[li];
                 if (l->kind == LF_FLOAT) {
@@ -1938,10 +2623,11 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (ls->n != 1 || ls->l[0].size != 4 || ls->l[0].mem_size != 4) return n2_no(N, "a scatter of this type");
             NLeaf *il = lf2(N, ea->b, 0);
             if (!vy2(N, ea->b) || il->kind != LF_INT || il->size != 4) return n2_no(N, "this scatter index");
+            u32 val = n2_y(N, in->b, 0);   // first: selecting it may emit (a broadcast)
             MInst *i = n2_emit(N, M_SCATTER);
             i->u[0] = n2_parts(N, ea->a)[0];
             i->u[1] = n2_parts(N, ea->b)[0];
-            i->u[2] = n2_y(N, in->b, 0);
+            i->u[2] = val;
             i->nu = 3;
             i->sub = il->sg;
             if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
@@ -1950,12 +2636,9 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         }
         if (vy2(N, in->a)) {
             // Through per-lane addresses (varying allocas, pointers in vectors): lane by lane.
-            u32 total = 0;
             for (u32 li = 0; li < ls->n; li++) {
                 if (ls->l[li].mem_size > 8 || (ls->l[li].size == 8 && ls->l[li].mem_size != 8)) return n2_no(N, "an element with these leaves");
-                total += ls->l[li].size * NL;
             }
-            if (96 + total > SCRATCH_SIZE) return n2_no(N, "an element this large lane by lane");
             u32 *offs = arena_array(N->G->arena, u32, 4 * ls->n + 1);
             for (u32 li = 0; li < ls->n; li++) {
                 offs[4 * li] = ls->l[li].mem_off;
@@ -1969,10 +2652,10 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                     if (ls->l[li].size == 8) {
                         u32 q[2];
                         n2_yq(N, in->b, n2_leaf_part(N, vt, vy2(N, in->b), li), q);
-                        n2_y_store(N, VR_RSP, F_SCRATCH + 96 + (i32)at, q[0]);
-                        n2_y_store(N, VR_RSP, F_SCRATCH + 96 + (i32)at + 32, q[1]);
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at), q[0]);
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at + 32), q[1]);
                     } else {
-                        n2_y_store(N, VR_RSP, F_SCRATCH + 96 + (i32)at, n2_y(N, in->b, n2_leaf_part(N, vt, vy2(N, in->b), li)));
+                        n2_y_store(N, VR_RSP, (i32)(N->aos_area + at), n2_y(N, in->b, n2_leaf_part(N, vt, vy2(N, in->b), li)));
                     }
                     at += ls->l[li].size * NL;
                 }
@@ -1992,8 +2675,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                 u32 *d = n2_parts_new(N, v, n2_nparts(N, vt, true));
                 u32 at = 0, k = 0;
                 for (u32 li = 0; li < ls->n; li++) {
-                    d[k++] = n2_y_load(N, VR_RSP, F_SCRATCH + 96 + (i32)at);
-                    if (ls->l[li].size == 8) d[k++] = n2_y_load(N, VR_RSP, F_SCRATCH + 96 + (i32)at + 32);
+                    d[k++] = n2_y_load(N, VR_RSP, (i32)(N->aos_area + at));
+                    if (ls->l[li].size == 8) d[k++] = n2_y_load(N, VR_RSP, (i32)(N->aos_area + at + 32));
                     at += ls->l[li].size * NL;
                 }
                 if (!in->varying) return n2_no(N, "a uniform load through per-lane addresses");
@@ -2046,35 +2729,50 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_ANY: case IR_ALL: case IR_NONE: {
         u32 *d = n2_parts_new(N, v, 1);
         u32 r = n2_vreg(N, RC_GP);
+        // The operands first: selecting them may emit (a broadcast).
+        u32 a = n2_y(N, in->a, 0);
+        u32 c = !in->c ? 0 : vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false);
         MInst *i = n2_emit(N, M_MASKANY);
         i->d = r;
         i->sub = (u8)(in->op == IR_ANY ? 0 : in->op == IR_ALL ? 1 : 2);
-        i->u[0] = n2_y(N, in->a, 0);
+        i->u[0] = a;
         i->nu = 1;
-        if (in->c) i->u[i->nu++] = vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false);
+        if (c) i->u[i->nu++] = c;
         d[0] = r;
         return true;
     }
     case IR_EXPECT: {
+        u32 a = vy2(N, in->a) ? n2_parts(N, in->a)[0] : n2_y_bcast(N, n2_parts(N, in->a)[0], false);
+        u32 c = !in->c ? 0 : vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false);
         MInst *i = n2_emit(N, M_EXPECT);
         i->node = in->node;
-        i->u[0] = vy2(N, in->a) ? n2_parts(N, in->a)[0] : n2_y_bcast(N, n2_parts(N, in->a)[0], false);
+        i->u[0] = a;
         i->nu = 1;
-        if (in->c) i->u[i->nu++] = vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false);
+        if (c) i->u[i->nu++] = c;
         i->w = f->kind != FK_FN;
         return true;
     }
     case IR_SWIZZLE: {   // parts by index: imm is count | index << (4 + 2i)
         u32 count = in->imm & 15;
         if (!n2_type_ok(N, in->type)) return n2_no(N, "a swizzle of this type");
-        if (n2_nparts(N, in->type, in->varying) != count) return n2_no(N, "a swizzle of wide elements");
-        u32 *d = n2_parts_new(N, v, count);
+        if (leaves(N->G, in->type)->n != count) return n2_no(N, "a swizzle of this type");
+        u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
         u32 *src = n2_parts(N, in->a);
-        for (u32 k = 0; k < count; k++) d[k] = src[(in->imm >> (4 + 2 * k)) & 3];
+        u32 at = 0;
+        for (u32 k = 0; k < count; k++) {   // a component's parts: one, or two qword halves
+            u32 li = (in->imm >> (4 + 2 * k)) & 3;
+            u32 sp = n2_leaf_part(N, vt2(N, in->a), vy2(N, in->a), li);
+            d[at++] = src[sp];
+            if (in->varying && lf2(N, v, k)->size == 8) d[at++] = src[sp + 1];
+        }
         return true;
     }
     case IR_MATH: return n2_math(N, v, in);
     case IR_BITS_GET: case IR_BITS_SET: return n2_bits(N, v, in);
+    case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: return n2_sat(N, v, in);
+    case IR_CONCAT: return n2_concat(N, v, in);
+    case IR_PREFIX_ADD: return n2_prefix(N, v, in);
+    case IR_MATMUL: return n2_matmul(N, v, in);
     case IR_REDUCE: if (in->varying) return n2_no(N, "a varying reduction"); return n2_reduce(N, v, in);
     case IR_CALL: return n2_call(N, v, in);
     case IR_CALL_EXTERN: return n2_call_extern(N, v, in);
@@ -2227,7 +2925,18 @@ static bool n2_select_function(N2 *N) {
         if (sz > N->ext_size) N->ext_size = sz;
     }
     N->ext_area = (N->ret_area + N->ret_size + 31) & ~31u;
-    N->alloca_area = (N->ext_area + N->ext_size + 31) & ~31u;
+    for (IrValue w = 1; w < f->inst_count; w++) {
+        IrInst *in = &f->insts[w];
+        if (in->op != IR_LOAD && in->op != IR_STORE) continue;
+        TypeId t = in->op == IR_LOAD ? in->type : f->insts[in->b].type;
+        NLeaves *ls = leaves(G, t);
+        if (!ls->ok) continue;
+        u32 sz = 0;
+        for (u32 li = 0; li < ls->n; li++) sz += ls->l[li].size * NL;
+        if (sz > N->aos_size) N->aos_size = sz;
+    }
+    N->aos_area = (N->ext_area + N->ext_size + 31) & ~31u;
+    N->alloca_area = (N->aos_area + N->aos_size + 31) & ~31u;
     N->alloca_off = arena_array(G->arena, u32, nv);
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
@@ -2339,6 +3048,7 @@ static bool n2_select_function(N2 *N) {
             if (in->removed) continue;
             if (!n2_side_effect(in->op) && !N->uses[v] && in->op != IR_ENTRY_MASK) continue;   // dead
             u32 before = N->b[N->cur].n;
+            N->sel_v = v;
             N->csr_mode = n2_csr_of(N, in);
             switch (in->op) {
             case IR_JUMP:
@@ -2463,7 +3173,7 @@ static bool n2_pure(MInst *i) {
     case M_VMOV: case M_VLOAD: case M_VMOVMSK: case M_VTOGP: case M_SLOAD: case M_VUDIV: case M_VCMPWIDE: case M_LANEIDS:
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
-    case M_GLOBAL: case M_BITS: case M_CVTT2SI:
+    case M_GLOBAL: case M_BITS: case M_CVTT2SI: case M_SHIFTV: case M_U64F: case M_BITCNT: case M_F2I64: case M_DIVS:
         return true;
     default:
         return false;
@@ -2525,7 +3235,8 @@ static void n2_intervals(N2 *N) {
         bstart[b] = pos;
         for (u32 i = 0; i < N->b[b].n; i++) {
             u16 op = N->b[b].ins[i].op;
-            if (op == M_CALL || op == M_CALLX || op == M_MATHCALL) n2_calls[n2_ncalls++] = pos + 2 * i;
+            if (op == M_CALL || op == M_CALLX || op == M_MATHCALL || (op == M_ILANES && N->b[b].ins[i].sub == IL_BITOP))
+                n2_calls[n2_ncalls++] = pos + 2 * i;
         }
         pos += 2 * N->b[b].n;
         bend[b] = N->b[b].n ? pos - 1 : bstart[b];
@@ -2569,8 +3280,12 @@ static void n2_intervals(N2 *N) {
             u32 dp = n2_early(mi) ? pos : pos + 1;
             for (u32 k = 0; k < nd; k++) {
                 u32 v = ds[k];
-                if (dp < N->lo[v]) N->lo[v] = dp;
-                u32 h = k >= (u32)((mi->d ? 1 : 0) + (mi->d2 ? 1 : 0)) ? pos + 1 : dp;   // temporaries: this instruction
+                // Temporaries are written before every operand is read: they
+                // start at the uses (and so never share an operand's register).
+                bool temp = k >= (u32)((mi->d ? 1 : 0) + (mi->d2 ? 1 : 0));
+                u32 l = temp ? pos : dp;
+                if (l < N->lo[v]) N->lo[v] = l;
+                u32 h = temp ? pos + 1 : dp;
                 if (h > N->hi[v]) N->hi[v] = h;
             }
         }
@@ -2755,6 +3470,52 @@ static void n2_fail_bounds_lane(NGen *G, int idx_reg, int len_reg, u32 node, u32
     fail_exit(G, 1, node, lane);
 }
 
+// f64 (in xmm a) -> i64 / u64 in GP d, as the interpreter: NaN 0, saturating,
+// else toward zero. Uses t and rax.
+static void n2_x_f2i64(X86 *x, int d, int a, int t, bool sg) {
+    // f64 -> i64 / u64 as the interpreter: NaN 0, saturating, else toward zero.
+    u32 zero = x_label(x), top = x_label(x), done = x_label(x), high = x_label(x);
+    x_ucomis(x, true, a, a);
+    x_jcc(x, CC_P, zero);
+    if (sg) {
+        x_mov_imm64(x, RAX, 0x43E0000000000000ull);   // 2^63
+        x_movq_x_r(x, t, RAX);
+        x_ucomis(x, true, a, t);
+        x_jcc(x, CC_AE, top);
+        x_cvtts2si(x, true, d, a);   // at or below -2^63: 0x8000... = the minimum
+        x_jmp(x, done);
+        x_place(x, top);
+        x_mov_imm64(x, d, (u64)INT64_MAX);
+        x_jmp(x, done);
+    } else {
+        x_vop_rrr(x, VEX_0F, VEX_NP, VPS_XOR, t, t, t);
+        x_ucomis(x, true, a, t);
+        x_jcc(x, CC_BE, zero);
+        x_mov_imm64(x, RAX, 0x43F0000000000000ull);   // 2^64
+        x_movq_x_r(x, t, RAX);
+        x_ucomis(x, true, a, t);
+        x_jcc(x, CC_AE, top);
+        x_mov_imm64(x, RAX, 0x43E0000000000000ull);   // 2^63
+        x_movq_x_r(x, t, RAX);
+        x_ucomis(x, true, a, t);
+        x_jcc(x, CC_AE, high);
+        x_cvtts2si(x, true, d, a);
+        x_jmp(x, done);
+        x_place(x, high);
+        x_vop_rrr(x, VEX_0F, VEX_F2, 0x5C, t, a, t);   // exact: doubles here are multiples of 2^11
+        x_cvtts2si(x, true, d, t);
+        x_mov_imm64(x, RAX, 0x8000000000000000ull);
+        x_alu_rr(x, ALU_XOR, d, RAX);
+        x_jmp(x, done);
+        x_place(x, top);
+        x_mov_imm64(x, d, ~0ull);
+        x_jmp(x, done);
+    }
+    x_place(x, zero);
+    x_alu_rr(x, ALU_XOR, d, d);
+    x_place(x, done);
+}
+
 static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     N2 *N = E->N;
     NGen *G = N->G;
@@ -2764,9 +3525,9 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     // MXCSR: switched when an instruction's floating point needs the other
     // mode, and back to flush-to-zero before anything leaves the block.
     {
-        bool arith = i->op == M_VOP || i->op == M_CVTT2SI || i->op == M_VMINMAX || i->op == M_CVTI2F || i->op == M_VF2I || i->op == M_U2F;
+        bool arith = i->op == M_VOP || i->op == M_CVTT2SI || i->op == M_U64F || i->op == M_F2I64 || i->op == M_F2I64V || i->op == M_PREFIX || i->op == M_VMINMAX || i->op == M_CVTI2F || i->op == M_VF2I || i->op == M_U2F;
         bool leaves_block = i->op == M_JMP || i->op == M_BR || i->op == M_BRMASK || i->op == M_EXIT || i->op == M_LATCH ||
-                            i->op == M_BOUNDS_FAST || i->op == M_CALL || i->op == M_CALLX || i->op == M_MATHCALL || i->op == M_FAIL || i->op == M_BOUNDS ||
+                            i->op == M_BOUNDS_FAST || i->op == M_CALL || i->op == M_CALLX || i->op == M_MATHCALL || i->op == M_ILANES || i->op == M_FAIL || i->op == M_BOUNDS ||
                             i->op == M_EXPECT || i->op == M_CLOAD || i->op == M_CSTORE;
         int want = arith && i->csr ? i->csr : (leaves_block ? 2 : 0);
         if (want && want != E->csr) {
@@ -3125,6 +3886,30 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         u32 at = i->w ? 3 : 2;
         int idx_hi = i->w ? P(i->u[2]) : -1;
         int mask = i->aux2 ? P(i->u[at]) : -1;
+        if (i->imm8 == 8) {   // vpgatherqq: qword elements, qword masks
+            int d2 = P(i->d2), t0 = P(i->t[0]), t1 = P(i->t[1]);
+            for (u32 h = 0; h < 2; h++) {
+                int dst = h ? d2 : d;
+                if (i->w) x_vmov_yy(x, t0, h ? idx_hi : idx);
+                else {
+                    if (h) { x_vextracti128(x, t0, idx, 1); if (i->sub) x_vpmovsxdq(x, t0, t0); else x_vpmovzxdq(x, t0, t0); }
+                    else if (i->sub) x_vpmovsxdq(x, t0, idx); else x_vpmovzxdq(x, t0, idx);
+                }
+                if (mask >= 0) {
+                    if (h) { x_vextracti128(x, t1, mask, 1); x_vpmovsxdq(x, t1, t1); }
+                    else x_vpmovsxdq(x, t1, mask);
+                } else {
+                    x_vop_rrr(x, VEX_0F, VEX_66, 0x76, t1, t1, t1);
+                }
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, dst, dst, dst);
+                x_vex(x, VEX_0F38, VEX_66, true, true, dst, t1, t0, base);
+                x_byte(x, 0x91);
+                x_byte(x, (u8)(0x80 | (dst & 7) << 3 | 4));
+                x_byte(x, (u8)(x_scale_bits(8) << 6 | (t0 & 7) << 3 | (base & 7)));
+                x_u32(x, 0);
+            }
+            break;
+        }
         int t0 = P(i->t[0]), t1 = P(i->t[1]), t2 = P(i->t[2]);
         // lanes 0-3
         if (i->w) x_vmov_yy(x, t0, idx);
@@ -3260,7 +4045,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_AOS: {
         // Each active lane's element (at base + index * stride, or at the lane's
-        // own address): leaves between it and the scratch area (F_SCRATCH + 96 +
+        // own address): leaves between it and the element area (aos_area +
         // the leaves before * lanes), which the code around fills or reads.
         bool addrs = i->map == 1;
         int base = addrs ? -1 : P(i->u[0]);
@@ -3287,7 +4072,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             for (u32 j = 0; j < i->imm8; j++) {
                 bool wide = (offs[4 * j + 2] & 2) != 0, sg = (offs[4 * j + 2] & 1) != 0, bo = offs[4 * j + 3] != 0;
                 u32 lsz = wide ? 8 : 4;
-                XMem lane = xm(RSP, F_SCRATCH + 96 + (i32)(at + lsz * k));
+                XMem lane = xm(RSP, (i32)(N->aos_area + at + lsz * k));
                 XMem mem = xm(RAX, (i32)offs[4 * j]);
                 u32 size = offs[4 * j + 1];
                 if (load) {
@@ -3322,6 +4107,193 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             XMem r = xm(RSP, F_SCRATCH + 192 + (i32)(es * k));
             if (i->w) x_movsd_store(x, r, 0); else x_movss_store(x, r, 0);
         }
+        break;
+    }
+    case M_SHIFTV: {
+        int d = P(i->d);
+        u32 big = x_label(x), done = x_label(x);
+        x_mov_rr(x, RCX, P(i->u[1]));
+        x_mov_rr(x, d, P(i->u[0]));
+        x_alu_imm(x, ALU_CMP, RCX, i->imm8);
+        x_jcc(x, CC_AE, big);
+        x_shift_cl(x, i->sub, d);
+        x_jmp(x, done);
+        x_place(x, big);
+        if (i->sub == SH_SAR) x_shift_imm(x, SH_SAR, d, 63); else x_alu_rr(x, ALU_XOR, d, d);
+        x_place(x, done);
+        break;
+    }
+    case M_U64F: {   // u64 -> f64 correctly rounded: halved (keeping the low bit) when the top bit is set
+        int d = P(i->d);
+        u32 big = x_label(x), done = x_label(x);
+        x_vop_rrr(x, VEX_0F, VEX_NP, VPS_XOR, d, d, d);
+        x_mov_rr(x, RAX, P(i->u[0]));
+        x_test_rr(x, RAX, RAX);
+        x_jcc(x, CC_S, big);
+        x_cvtsi2s(x, true, d, RAX);
+        x_jmp(x, done);
+        x_place(x, big);
+        x_mov_rr(x, RCX, RAX);
+        x_shift_imm(x, SH_SHR, RAX, 1);
+        x_alu_imm(x, ALU_AND, RCX, 1);
+        x_alu_rr(x, ALU_OR, RAX, RCX);
+        x_cvtsi2s(x, true, d, RAX);
+        x_vop_rrr(x, VEX_0F, VEX_F2, 0x58, d, d, d);
+        x_place(x, done);
+        break;
+    }
+    case M_BITCNT: {   // popcount, clz, ctz of the low `bits`
+        u32 bits = i->imm8;
+        x_mov_rr(x, RAX, P(i->u[0]));
+        if (bits < 64) { x_mov_imm64(x, RCX, (1ull << bits) - 1); x_alu_rr(x, ALU_AND, RAX, RCX); }
+        if (i->sub == 0) x_popcnt(x, RAX, RAX);
+        else if (i->sub == 1) { x_lzcnt(x, RAX, RAX); x_alu_imm(x, ALU_SUB, RAX, (i32)(64 - bits)); }
+        else { x_tzcnt(x, RAX, RAX); x_mov_imm64(x, RCX, bits); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_A, RAX, RCX); }
+        x_mov_rr(x, P(i->d), RAX);
+        break;
+    }
+    case M_F2I64: n2_x_f2i64(x, P(i->d), P(i->u[0]), P(i->t[0]), i->sub != 0); break;
+    case M_F2I64V: {   // eight lanes: f64s at F_SCRATCH, the integers to F_SCRATCH + 64
+        int t0 = P(i->t[0]), t1 = P(i->t[1]);
+        for (u32 k = 0; k < NL; k++) {
+            x_movsd_load(x, t0, xm(RSP, F_SCRATCH + (i32)(8 * k)));
+            n2_x_f2i64(x, RDX, t0, t1, i->sub != 0);
+            x_mov_store64(x, xm(RSP, F_SCRATCH + 64 + (i32)(8 * k)), RDX);
+        }
+        break;
+    }
+    case M_ILANES: {
+        u32 bits = i->imm8;
+        bool sg = i->w != 0;
+        for (u32 k = 0; k < NL; k++) {
+            u32 zero = x_label(x), neg1 = x_label(x), done = x_label(x);
+            x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + (i32)(8 * k)));
+            if (i->aux2 >= 2) x_mov_load64(x, RCX, xm(RSP, F_SCRATCH + 64 + (i32)(8 * k)));
+            switch (i->sub) {
+            case IL_POPCNT: case IL_CLZ: case IL_CTZ:
+                if (bits < 64) { x_mov_imm64(x, RCX, (1ull << bits) - 1); x_alu_rr(x, ALU_AND, RAX, RCX); }
+                if (i->sub == IL_POPCNT) x_popcnt(x, RAX, RAX);
+                else if (i->sub == IL_CLZ) { x_lzcnt(x, RAX, RAX); x_alu_imm(x, ALU_SUB, RAX, (i32)(64 - bits)); }
+                else { x_tzcnt(x, RAX, RAX); x_mov_imm64(x, RCX, bits); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_A, RAX, RCX); }
+                break;
+            case IL_DIVU: case IL_REMU:   // a / 0 is 0, a % 0 is a
+                x_test_rr(x, RCX, RCX);
+                x_jcc(x, CC_E, zero);
+                x_alu_rr(x, ALU_XOR, RDX, RDX);
+                x_f7(x, 6, RCX);
+                if (i->sub == IL_REMU) x_mov_rr(x, RAX, RDX);
+                x_jmp(x, done);
+                x_place(x, zero);
+                if (i->sub == IL_DIVU) x_alu_rr(x, ALU_XOR, RAX, RAX);
+                break;
+            case IL_DIVS: case IL_REMS:   // and a / -1 is -a, a % -1 is 0
+                x_test_rr(x, RCX, RCX);
+                x_jcc(x, CC_E, zero);
+                x_alu_imm(x, ALU_CMP, RCX, -1);
+                x_jcc(x, CC_E, neg1);
+                x_cqo(x);
+                x_f7(x, 7, RCX);
+                if (i->sub == IL_REMS) x_mov_rr(x, RAX, RDX);
+                x_jmp(x, done);
+                x_place(x, neg1);
+                if (i->sub == IL_REMS) x_alu_rr(x, ALU_XOR, RAX, RAX); else x_neg(x, RAX);
+                x_jmp(x, done);
+                x_place(x, zero);
+                if (i->sub == IL_DIVS) x_alu_rr(x, ALU_XOR, RAX, RAX);
+                break;
+            case IL_BITOP:
+                if (i->aux2 >= 2) x_mov_rr(x, RDX, RCX); else x_alu_rr(x, ALU_XOR, RDX, RDX);
+                x_mov_rr(x, RCX, RAX);
+                x_mov_imm64(x, R8, i->aux);
+                call_c(G, (const void *)nh_bitop);
+                break;
+            case IL_MIN: case IL_MAX:
+                x_alu_rr(x, ALU_CMP, RCX, RAX);
+                x_cmov(x, i->sub == IL_MIN ? (sg ? CC_L : CC_B) : (sg ? CC_G : CC_A), RAX, RCX);
+                break;
+            case IL_ABS:
+                if (sg) { x_mov_rr(x, RCX, RAX); x_neg(x, RCX); x_test_rr(x, RAX, RAX); x_cmov(x, CC_S, RAX, RCX); }
+                break;
+            case IL_SATC: {
+                const N2Sat *st = (const N2Sat *)(uintptr_t)i->imm;
+                if (st->tsg && !st->ssg) { x_mov_imm64(x, RCX, st->hi); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_A, RAX, RCX); }
+                else if (st->tsg) {
+                    x_mov_imm64(x, RCX, (u64)st->lo); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_L, RAX, RCX);
+                    x_mov_imm64(x, RCX, st->hi); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_G, RAX, RCX);
+                } else {
+                    if (st->ssg) { x_alu_rr(x, ALU_XOR, RCX, RCX); x_test_rr(x, RAX, RAX); x_cmov(x, CC_S, RAX, RCX); }
+                    if (st->tbits < 64) { x_mov_imm64(x, RCX, st->hi); x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, CC_A, RAX, RCX); }
+                }
+                break;
+            }
+            case IL_I2F: {   // to f64 (u64 correctly rounded), its bits back in rax
+                u32 big = x_label(x);
+                x_vop_rrr(x, VEX_0F, VEX_NP, VPS_XOR, 15, 15, 15);
+                if (!sg) { x_test_rr(x, RAX, RAX); x_jcc(x, CC_S, big); }
+                x_cvtsi2s(x, true, 15, RAX);
+                if (!sg) {
+                    u32 out = x_label(x);
+                    x_jmp(x, out);
+                    x_place(x, big);
+                    x_mov_rr(x, RCX, RAX);
+                    x_shift_imm(x, SH_SHR, RAX, 1);
+                    x_alu_imm(x, ALU_AND, RCX, 1);
+                    x_alu_rr(x, ALU_OR, RAX, RCX);
+                    x_cvtsi2s(x, true, 15, RAX);
+                    x_vop_rrr(x, VEX_0F, VEX_F2, 0x58, 15, 15, 15);
+                    x_place(x, out);
+                }
+                x_movq_r_x(x, RAX, 15);
+                break;
+            }
+            case IL_CLAMP:   // min(max(x, lo), hi), as the interpreter's x < lo ? lo : x > hi ? hi : x
+                x_mov_load64(x, RDX, xm(RSP, F_SCRATCH + 128 + (i32)(8 * k)));
+                x_alu_rr(x, ALU_CMP, RAX, RCX); x_cmov(x, sg ? CC_L : CC_B, RAX, RCX);
+                x_alu_rr(x, ALU_CMP, RAX, RDX); x_cmov(x, sg ? CC_G : CC_A, RAX, RDX);
+                break;
+            }
+            x_place(x, done);
+            x_mov_store64(x, xm(RSP, F_SCRATCH + 192 + (i32)(8 * k)), RAX);
+        }
+        break;
+    }
+    case M_PREFIX: {   // lanes at F_SCRATCH (+ 32: the upper half), mask at + 64, sums to + 128
+        u32 es = i->w ? 8 : 4;
+        int t = P(i->t[0]);
+        if (i->sub) x_vop_rrr(x, VEX_0F, VEX_NP, VPS_XOR, t, t, t); else x_alu_rr(x, ALU_XOR, RAX, RAX);
+        for (u32 k = 0; k < NL; k++) {
+            XMem o = xm(RSP, F_SCRATCH + 128 + (i32)(es * k)), a = xm(RSP, F_SCRATCH + (i32)(es * k));
+            if (i->sub) { if (i->w) x_movsd_store(x, o, t); else x_movss_store(x, o, t); }
+            else if (i->w) x_mov_store64(x, o, RAX); else x_mov_store32(x, o, RAX);
+            u32 skip = x_label(x);
+            if (i->aux2) { x_cmp_mem32_imm(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
+            if (i->sub) x_vop_rrm(x, VEX_0F, i->w ? VEX_F2 : VEX_F3, 0x58, t, t, a);   // vaddss / vaddsd
+            else if (i->w) { x_mov_load64(x, RCX, a); x_alu_rr(x, ALU_ADD, RAX, RCX); }
+            else { x_mov_load32(x, RCX, a); x_alu_rr(x, ALU_ADD, RAX, RCX); }
+            x_place(x, skip);
+        }
+        break;
+    }
+    case M_DIVS: {
+        // Signed, as the interpreter: a / 0 is 0, a % 0 is a, a / -1 is -a (MIN stays MIN), a % -1 is 0.
+        u32 zero = x_label(x), neg1 = x_label(x), done = x_label(x);
+        int d = P(i->d);
+        x_mov_rr(x, RCX, P(i->u[1]));
+        x_mov_rr(x, RAX, P(i->u[0]));
+        x_test_rr(x, RCX, RCX);
+        x_jcc(x, CC_E, zero);
+        x_alu_imm(x, ALU_CMP, RCX, -1);
+        x_jcc(x, CC_E, neg1);
+        x_cqo(x);
+        x_f7(x, 7, RCX);   // idiv
+        x_mov_rr(x, d, i->sub ? RDX : RAX);
+        x_jmp(x, done);
+        x_place(x, neg1);
+        if (i->sub) x_alu_rr(x, ALU_XOR, d, d); else { x_neg(x, RAX); x_mov_rr(x, d, RAX); }
+        x_jmp(x, done);
+        x_place(x, zero);
+        if (i->sub) x_mov_rr(x, d, RAX); else x_alu_rr(x, ALU_XOR, d, d);
+        x_place(x, done);
         break;
     }
     case M_CVTT2SI: {   // cvttsd2si r64, xmm
@@ -3365,11 +4337,11 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_vmovdqu_load(x, P(i->d2), xm(RSP, F_SCRATCH + 32));
         break;
     }
-    case M_VSHIFTQ: {   // vpsllq ymm, ymm, imm
-        int d = P(i->d), a = P(i->u[0]);
-        x_vex(x, VEX_0F, VEX_66, false, true, 6, d, -1, a);
+    case M_VSHIFTQ: {   // vpsllq (/6) or vpsrlq (/2) ymm, ymm, imm
+        int d = P(i->d), a = P(i->u[0]), op = i->sub ? i->sub : 6;
+        x_vex(x, VEX_0F, VEX_66, false, true, op, d, -1, a);
         x_byte(x, 0x73);
-        x_modrm_reg(x, 6, a);
+        x_modrm_reg(x, op, a);
         x_byte(x, i->imm8);
         break;
     }
@@ -3598,7 +4570,19 @@ static bool nx_function(NGen *G, u32 fi) {
     for (u32 i = 0; i < f->param_count; i++) if (!n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     if (!N->why) n2_select_function(N);
     if (N->why) {
-        if (getenv("LANE_NATIVE2_TRACE")) fprintf(stderr, "native2: %.*s: %s\n", (int)f->name.len, f->name.ptr, N->why);
+        if (getenv("LANE_NATIVE2_TRACE")) {
+            char tb[128] = "";
+            const char *detail = "";
+            if (N->why_v) {
+                IrInst *wi = &f->insts[N->why_v];
+                type_name(G->t, wi->type, tb, sizeof tb);
+                if (wi->op == IR_INTRINSIC) detail = builtin_info[wi->imm].name;
+                fprintf(stderr, "native2: %.*s: %s [%s %s%s %s]\n", (int)f->name.len, f->name.ptr, N->why, ir_op_names[wi->op],
+                        wi->varying ? "varying " : "", tb, detail);
+            } else {
+                fprintf(stderr, "native2: %.*s: %s\n", (int)f->name.len, f->name.ptr, N->why);
+            }
+        }
         return false;
     }
     n2_dce(N);

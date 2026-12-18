@@ -1,0 +1,87 @@
+// Integer operations at the edges, varying and uniform: saturating
+// arithmetic and conversions, concat, 64-bit multiplies and shifts (counts
+// past the width too), f64 remainders, bit counts, u64 -> f64 (lane test
+// --native compares native code with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+pub kernel narrow_ops(o32: []i32, ou: []u32, o8: []i8, ob: []u8, o16: []i16, a: []const i32, b: []const i32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(a)) {
+        let x = a[i];
+        let y = b[i];
+        let ux = bitcast(u32, x);
+        let uy = bitcast(u32, y);
+        o32[i] = (x +| y) ^ (x -| y);
+        ou[i] = (ux +| uy) + (ux -| uy) * 3;
+        o8[i] = (trunc(i8, x) +| trunc(i8, y)) ^ (trunc(i8, x) -| trunc(i8, y)) ^ sat(i8, x);
+        ob[i] = (trunc(u8, ux) +| trunc(u8, uy)) ^ (trunc(u8, ux) -| trunc(u8, uy)) ^ sat(u8, x) ^ sat(u8, ux) ^ u8(concat(trunc(u5, ux), trunc(u3, uy)));
+        o16[i] = (trunc(i16, x) *| trunc(i16, y)) ^ sat(i16, ux) ^ i16(u1(x < y));
+    }
+}
+
+pub kernel wide_ops(oq: []u64, os: []i64, of: []f64, qa: []const u64, qb: []const u64, fa: []const f64, fb: []const f64) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(qa)) {
+        let x = qa[i];
+        let y = qb[i];
+        oq[i] = x * y + (x << (y & 127)) + (x >> (y & 127)) + u64(trunc(u40, x) * trunc(u40, y));
+        let sx = bitcast(i64, x);
+        let sy = bitcast(i64, y);
+        os[i] = (sx >> (sy & 127)) - sx * sy + i64(trunc(i40, sx) << trunc(i40, sy & 7));
+        of[i] = fa[i] % fb[i];
+    }
+}
+
+pub kernel uniform_ops(out: []u64, s: u32, q: u64, n: i32, m: u64) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let un = bitcast(u32, n);
+        let shifted = (q >> u64(s)) ^ bitcast(u64, i64(n) >> i64(s)) ^ u64(un << s);
+        let counts = popcount(q) + clz(q) * 100 + ctz(m) * 10000 + u64(clz(un)) * 1000000;
+        let mixed = max(q, m) - min(q, m) + bitcast(u64, i64(abs(n)));
+        let sats = u64(sat(u8, n)) + bitcast(u64, i64(sat(i16, q))) + u64(un +| s) + bitcast(u64, i64(n -| bitcast(i32, s)));
+        let joined = u64(concat(trunc(u7, s), trunc(u9, q)));
+        let f = f64(q) + f64(m);
+        out[i] = shifted ^ counts ^ mixed ^ sats ^ joined ^ u64(f / 1024.0) ^ u64(i);
+    }
+}
+
+test "integer operations at the edges" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let e32: [12]i32 = [0, 1, -1, 2147483647, -2147483647 - 1, 100, -100, 127, -128, 65535, 70000, -70000];
+    let a = mem.alloc(&arena, i32, 144);
+    let b = mem.alloc(&arena, i32, 144);
+    for (i in 0..144) { a[i] = e32[i % 12]; b[i] = e32[i / 12]; }
+    let o32 = mem.alloc(&arena, i32, 144);
+    let ou = mem.alloc(&arena, u32, 144);
+    let o8 = mem.alloc(&arena, i8, 144);
+    let ob = mem.alloc(&arena, u8, 144);
+    let o16 = mem.alloc(&arena, i16, 144);
+    cpu.dispatch(&pool, narrow_ops, 144, o32, ou, o8, ob, o16, a, b);
+    expect(o32[3 + 12 * 1] == (2147483647 ^ 2147483646));   // max +| 1, max -| 1
+
+    let e64: [10]u64 = [0, 1, 63, 64, 65, 0xFFFFFFFF, 0x100000000, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF, 0x123456789ABCDEF];
+    let qa = mem.alloc(&arena, u64, 100);
+    let qb = mem.alloc(&arena, u64, 100);
+    let fa = mem.alloc(&arena, f64, 100);
+    let fb = mem.alloc(&arena, f64, 100);
+    let ef: [10]f64 = [0.0, 1.5, -7.25, 1.0e300, -0.0, 3.0, 1.0 / 0.0, 0.0 / 0.0, 1.0e-310, 2.5];
+    for (i in 0..100) { qa[i] = e64[i % 10]; qb[i] = e64[i / 10]; fa[i] = ef[i % 10]; fb[i] = ef[i / 10]; }
+    let oq = mem.alloc(&arena, u64, 100);
+    let os = mem.alloc(&arena, i64, 100);
+    let of = mem.alloc(&arena, f64, 100);
+    cpu.dispatch(&pool, wide_ops, 100, oq, os, of, qa, qb, fa, fb);
+    expect(of[2 + 10 * 5] == -1.25);   // -7.25 % 3
+
+    let out = mem.alloc(&arena, u64, 16);
+    for (k in 0..6) {
+        let ss: [6]u32 = [0, 5, 31, 32, 63, 200];
+        let qs: [6]u64 = [0, 1, 0x8000000000000001, 0xFFFFFFFFFFFFFFFF, 12345, 0x7FFFFFFFFFFFFFFF];
+        let ns: [6]i32 = [0, -1, 300, -300, 2147483647, -2147483647 - 1];
+        cpu.dispatch(&pool, uniform_ops, 16, out, ss[k], qs[k], ns[k], qs[5 - k]);
+    }
+}
