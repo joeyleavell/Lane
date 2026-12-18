@@ -1,0 +1,72 @@
+// Uniform if/else whose ways are a few pure instructions: both computed and a
+// cmov per value they set (one set in one way only, several in both, the
+// condition's operands set too); u32 arithmetic in 32-bit forms (wrapping);
+// multiplications by 3, 5 and 9 as lea, with a constant added (lane test
+// --native compares bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel steps(out: []u32, wide: []u64, signed: []i32, seeds: []const u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var acc: uniform u32 = 0;
+    var w: uniform u64 = 1;
+    var sv: uniform i32 = -5;
+    var x: uniform u32 = 0;
+    var y: uniform u32 = 1;
+    var m: uniform u32 = 2;
+    for (j in 0..len(seeds))
+    {
+        var n: uniform u32 = seeds[j];
+        var s: uniform u32 = 0;
+        while (n != 1 && s < 500)
+        {
+            if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
+            s += 1;
+        }
+        var a: uniform u32 = seeds[j];
+        var b: uniform u32 = 7;
+        if (a > 0x80000000) { a = a * 5 + 0xFFFFFFF0; b = a ^ 3; } else { a = a * 9 - 4; }
+        if (b == 7) { b = a << 3; }
+        w = w * 9 + u64(a);
+        if (w > (u64(1) << 60)) { w = w * 3 + 11; } else { w = w + u64(b); }
+        if (sv < 0) { sv = sv * 3 + 1; } else { sv = sv - bitcast(i32, b & 0xFFFF); }
+        acc = acc * 5 + s + a + b;
+        if (s > 20) { x = x + 1; y = y ^ 5; } else { y = y + 2; }
+        if (m > 3) { m = m - 3; } else { m = m + 7; }
+        acc = acc + x * 3 + y + m;
+    }
+    if (i < len(out))
+    {
+        out[i] = acc + i;
+        wide[i] = w + u64(i);
+        signed[i] = sv + bitcast(i32, i);
+    }
+}
+
+test "if-conversion and 32-bit forms"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let seeds = mem.alloc(&arena, u32, 12);
+    seeds[0] = 1;
+    seeds[1] = 27;
+    seeds[2] = 97;
+    seeds[3] = 0xFFFFFFFF;
+    seeds[4] = 0x80000001;
+    seeds[5] = 6171;
+    seeds[6] = 0x55555555;
+    seeds[7] = 2;
+    seeds[8] = 0x80000000;
+    seeds[9] = 871;
+    seeds[10] = 0xAAAAAAAB;
+    seeds[11] = 3;
+    let n: u32 = 20;
+    let out = mem.alloc(&arena, u32, 20);
+    let wide = mem.alloc(&arena, u64, 20);
+    let signed = mem.alloc(&arena, i32, 20);
+    cpu.dispatch(&pool, steps, n, out, wide, signed, seeds);
+    expect(out[1] == out[0] + 1 && wide[19] == wide[0] + 19 && signed[2] == signed[0] + 2);
+}

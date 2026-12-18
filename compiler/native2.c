@@ -41,6 +41,7 @@ typedef struct MInst {
     u8  nu, nt, has_m;
     u8  csr;               // the MXCSR its floating point needs: 0 any, 1 default (f64), 2 flush-to-zero (f32)
     u8  l0;                // contiguous access or bounds check: the index operand is lane 0's, in a GPR
+    u8  n32;               // a general register operation in its 32-bit form (the result zero-extended)
     u32 d, d2;             // results
     u32 u[5];              // operands
     u32 t[5];              // temporaries (registers for the expansion's own use)
@@ -4597,6 +4598,64 @@ static void n2_bounds_facts(N2 *N) {
     if (gone) n2_doms(N, &rpo);
 }
 
+// Multiplications by 3, 5 or 9: lea [a + a*2/4/8]; a constant added to the
+// result only (3n + 1): the lea's displacement.
+static void n2_mul_lea(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1), *ndef = arena_array(A, u32, nv + 1);
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = m; }
+    }
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op != M_IMUL || m->nu != 2 || m->nt) continue;
+        for (u32 k = 0; k < 2; k++) {
+            u32 c = m->u[k], a = m->u[1 - k];
+            if (c >= nv || ndef[c] != 1 || def[c]->op != M_MOVI) continue;
+            i64 f = def[c]->imm;
+            if (f != 3 && f != 5 && f != 9) continue;
+            u32 d = m->d;
+            memset(m, 0, sizeof *m);
+            m->op = M_LEA; m->d = d; m->has_m = 1; m->m = (MMem){ a, a, (u8)(f - 1), 0 };
+            break;
+        }
+    }
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op != M_ALUI || (m->sub != A_ADD && m->sub != A_SUB) || m->u[0] >= nv) continue;
+        u32 r = m->u[0];
+        MInst *l = ndef[r] == 1 ? def[r] : NULL, *z = NULL;
+        // through a zero-extension from 32 bits, when the sum is only zero-extended too
+        // (zext(zext(3n) + 1) = zext(3n + 1))
+        if (l && l->op == M_NORM && !l->sub && l->imm8 == 32 && nuse[r] == 1 && l->u[0] < nv && ndef[l->u[0]] == 1 &&
+            ndef[m->d] == 1 && nuse[m->d] == 1) {
+            bool only_zext = false;
+            for (u32 b2 = 0; b2 < N->nb && !only_zext; b2++) for (u32 i2 = 0; i2 < N->b[b2].n; i2++) {
+                MInst *q = &N->b[b2].ins[i2];
+                if (q->op == M_NORM && q->u[0] == m->d) { only_zext = !q->sub && q->imm8 == 32; break; }
+            }
+            if (only_zext) { z = l; r = l->u[0]; l = def[r]; }
+        }
+        if (!l || l->op != M_LEA || nuse[r] != 1 || l->m.base == VR_RSP) continue;
+        i64 disp = (i64)l->m.disp + (m->sub == A_ADD ? m->imm : -m->imm);
+        if (disp != (i32)disp) continue;
+        u32 d = m->d;
+        MMem mm = l->m;
+        mm.disp = (i32)disp;
+        memset(m, 0, sizeof *m);
+        m->op = M_LEA; m->d = d; m->has_m = 1; m->m = mm;
+        memset(l, 0, sizeof *l);
+        l->op = M_NOP;
+        if (z) { memset(z, 0, sizeof *z); z->op = M_NOP; }
+    }
+}
+
 // An address made by lea and only used, in its block, as the base of memory
 // operands: they take its base, index and displacement (one instruction less,
 // and no register for the address).
@@ -4864,6 +4923,44 @@ static void n2_fold_loads(N2 *N) {
     }
 }
 
+// 32-bit forms: an operation whose result is only zero-extended from 32 bits
+// (a u32 add, its normalization after) is done in 32 bits, which zero-extends:
+// the normalization is a move. Exact where the low 32 bits of the result
+// depend only on those of the operands (add, sub, and, or, xor, imul, shl, lea).
+static void n2_narrow32(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1), *ndef = arena_array(A, u32, nv + 1);
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = m; }
+    }
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *z = &N->b[b].ins[i];
+        if (z->op != M_NORM || z->sub || z->imm8 != 32) continue;
+        u32 v = z->u[0];
+        if (v >= nv || ndef[v] != 1 || nuse[v] != 1) continue;
+        MInst *x = def[v];
+        if (x->d != v || x->d2 || x->nt) continue;
+        bool ok;
+        switch (x->op) {
+        case M_ALU: case M_ALUI: ok = x->sub == A_ADD || x->sub == A_SUB || x->sub == A_AND || x->sub == A_OR || x->sub == A_XOR; break;
+        case M_IMUL: case M_LEA: ok = true; break;
+        case M_SHIFTI: ok = x->sub == SH_SHL && x->imm8 < 32; break;
+        default: ok = false; break;
+        }
+        if (!ok) continue;
+        x->n32 = 1;
+        u32 d = z->d;
+        memset(z, 0, sizeof *z);
+        z->op = M_MOV; z->d = d; z->u[0] = v; z->nu = 1;
+    }
+}
+
 // Straight-line blocks merged: a block that ends by jumping to a block only
 // it leads to takes that block's instructions (one jump less, and code that
 // was split across them, a load and its use, side by side).
@@ -4971,6 +5068,124 @@ static void n2_dce_live(N2 *N) {
             }
         }
     }
+}
+
+// If-conversion: a uniform if whose two ways are a few pure instructions each
+// (no load, store, division or call), each entered only from the test and
+// both going on to the same block, becomes both ways computed and a cmov per
+// value they set: no branch to mispredict (collatz's n & 1). What a way sets
+// that is set elsewhere too (a phi's copy) is renamed in it, and the cmov
+// writes the name.
+static bool n2_arm_ok(N2 *N, u32 x, u32 from, u32 *join) {
+    MBlock *X = &N->b[x];
+    if (X->cold || X->nsucc != 1 || N->pcount[x + 1] - N->pcount[x] != 1 || N->preds[N->pcount[x]] != from || !X->n) return false;
+    if (X->ins[X->n - 1].op != M_JMP) return false;
+    u32 count = 0, moves = 0;   // (moves: a phi's copies, the cmovs' inputs)
+    for (u32 i = 0; i + 1 < X->n; i++) {
+        MInst *m = &X->ins[i];
+        if (m->op == M_MOV) { if (++moves > 4) return false; continue; }
+        switch (m->op) {
+        case M_NOP: continue;
+        case M_MOVI: case M_ALU: case M_ALUI: case M_SHIFTI: case M_NORM: case M_SETCC: case M_SETCCI: case M_LEA: case M_IMUL: break;
+        default: return false;
+        }
+        if (m->has_m && (m->m.base == VR_RSP)) return false;
+        if (++count > 6) return false;
+    }
+    *join = X->succ[0];
+    return true;
+}
+
+static void n2_if_convert(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 *rpo;
+    n2_doms(N, &rpo);
+    u32 nv0 = N->nvreg;
+    u32 *ndef = arena_array(A, u32, nv0 + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) ndef[ds[k]]++;
+    }
+    bool changed = false;
+    for (u32 b = 0; b < N->nb; b++) {
+        MBlock *B = &N->b[b];
+        if (!B->n || B->cold || N->idom[b] == UINT32_MAX) continue;
+        MInst *br = &B->ins[B->n - 1];
+        if (br->op != M_BR) continue;
+        u32 arm[2] = { br->tgt[0], br->tgt[1] }, j0, j1;
+        if (arm[0] == arm[1] || arm[0] == b || arm[1] == b) continue;
+        if (!n2_arm_ok(N, arm[0], b, &j0) || !n2_arm_ok(N, arm[1], b, &j1) || j0 != j1 || j0 == b) continue;
+        // the ways, renamed, then a cmov per name set elsewhere too
+        u32 cap = B->n + N->b[arm[0]].n + N->b[arm[1]].n + 16;
+        MInst *ins = arena_array(A, MInst, cap);
+        u32 at = B->n - 1;
+        memcpy(ins, B->ins, sizeof(MInst) * at);
+        u32 from[2][16], to[2][16], nmap[2] = { 0, 0 };
+        bool ok = true;
+        for (u32 s2 = 0; s2 < 2 && ok; s2++) {
+            MBlock *X = &N->b[arm[s2]];
+            for (u32 i = 0; i + 1 < X->n && ok; i++) {
+                MInst m = X->ins[i];
+                if (m.op == M_NOP) continue;
+                for (u32 k = 0; k < m.nu; k++)
+                    for (u32 q = 0; q < nmap[s2]; q++) if (m.u[k] == from[s2][q]) m.u[k] = to[s2][q];
+                if (m.has_m)
+                    for (u32 q = 0; q < nmap[s2]; q++) {
+                        if (m.m.base == from[s2][q]) m.m.base = to[s2][q];
+                        if (m.m.index == from[s2][q]) m.m.index = to[s2][q];
+                    }
+                u32 *dp[2] = { &m.d, &m.d2 };
+                for (u32 k = 0; k < 2 && ok; k++) {
+                    u32 d = *dp[k];
+                    if (!d || d >= nv0 || ndef[d] <= 1) continue;
+                    u32 q = 0;
+                    while (q < nmap[s2] && from[s2][q] != d) q++;
+                    if (q == nmap[s2]) { if (q == 16) { ok = false; break; } from[s2][q] = d; nmap[s2]++; }
+                    to[s2][q] = n2_vreg(N, N->vclass[d]);
+                    *dp[k] = to[s2][q];
+                }
+                ins[at++] = m;
+            }
+        }
+        if (!ok) continue;
+        u32 c = br->u[0];
+        u32 names[32], nn = 0;
+        for (u32 s2 = 0; s2 < 2; s2++)
+            for (u32 q = 0; q < nmap[s2]; q++) {
+                bool seen = false;
+                for (u32 k = 0; k < nn && !seen; k++) seen = names[k] == from[s2][q];
+                if (!seen) names[nn++] = from[s2][q];
+            }
+        bool gp = true;
+        for (u32 k = 0; k < nn; k++) gp = gp && N->vclass[names[k]] == RC_GP && names[k] != c;   // (c: the cmovs read it)
+        if (!gp) continue;   // (a cmov moves general registers)
+        // the condition's compare, made again at each cmov (its flags), unless it reads what they set
+        MInst *cmp = NULL;
+        if (c < nv0 && ndef[c] == 1)
+            for (u32 i = 0; i + 1 < B->n; i++) if (B->ins[i].op == M_SETCC && B->ins[i].d == c && B->ins[i].nu == 2) cmp = &B->ins[i];
+        for (u32 k = 0; k < nn && cmp; k++) if (names[k] == cmp->u[0] || names[k] == cmp->u[1]) cmp = NULL;
+        for (u32 k = 0; k < nn; k++) {
+            u32 v[2];
+            for (u32 s2 = 0; s2 < 2; s2++) {
+                v[s2] = names[k];
+                for (u32 q = 0; q < nmap[s2]; q++) if (from[s2][q] == names[k]) v[s2] = to[s2][q];
+            }
+            MInst *m = &ins[at++];
+            memset(m, 0, sizeof *m);
+            m->op = M_CMOV; m->d = names[k]; m->u[0] = c; m->u[1] = v[0]; m->u[2] = v[1]; m->nu = 3;
+            if (cmp) { m->aux = 1; m->sub = cmp->sub; m->u[0] = cmp->u[0]; m->u[3] = cmp->u[1]; m->nu = 4; }
+        }
+        MInst *jm = &ins[at++];
+        memset(jm, 0, sizeof *jm);
+        jm->op = M_JMP; jm->tgt[0] = j0; jm->node = br->node;
+        B->ins = ins; B->n = at; B->cap = cap;
+        B->succ[0] = j0; B->nsucc = 1;
+        for (u32 s2 = 0; s2 < 2; s2++) { N->b[arm[s2]].n = 0; N->b[arm[s2]].nsucc = 0; }
+        changed = true;
+        n2_doms(N, &rpo);   // (the arms' preds and the join's: this pass reads them)
+    }
+    (void)changed;
 }
 
 // A test whether any lane of a mask is on, in a block the same test's way on
@@ -5550,7 +5765,7 @@ static void n2_dce(N2 *N) {
 // share a register with an operand).
 static bool n2_early(MInst *i) {
     switch (i->op) {
-    case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
+    case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC:
     case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
     case M_LDIVS:
         return true;
@@ -6408,6 +6623,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     if (!n2_early(i)) { E->next_gp = 0; E->next_y = 0; }   // operands are read before results are written
     for (u32 k = 0; k < nd; k++) if (N->phys[ds[k]] < 0) n2_spilled(E, ds[k], false);
     #define P(v) n2_r(E, (v))
+    x->narrow = i->n32;   // (the instruction itself: not the spills around it)
     switch ((MKind)i->op) {
     case M_MOV: if (P(i->d) != P(i->u[0])) x_mov_rr(x, P(i->d), P(i->u[0])); break;
     case M_MOVI: x_mov_imm64(x, P(i->d), (u64)i->imm); break;
@@ -6506,10 +6722,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         break;
     }
     case M_CMOV: {
-        x_mov_rr(x, RAX, P(i->u[2]));
-        x_test_rr(x, P(i->u[0]), P(i->u[0]));
-        x_cmov(x, CC_NE, RAX, P(i->u[1]));
-        x_mov_rr(x, P(i->d), RAX);
+        // d = u0 ? u1 : u2, or with the condition's compare (aux 1: cmp u0, u3; cc sub). The
+        // flags first, then d: d may share a register with any operand (no scratch register).
+        int cd = P(i->d), cc = i->aux == 1 ? i->sub : CC_NE, a = P(i->u[1]), b = P(i->u[2]);
+        if (i->aux == 1) x_alu_rr(x, ALU_CMP, P(i->u[0]), P(i->u[3]));
+        else x_test_rr(x, P(i->u[0]), P(i->u[0]));
+        if (cd == b) { if (a != b) x_cmov(x, cc, cd, a); }
+        else if (cd == a) x_cmov(x, cc ^ 1, cd, b);
+        else { x_mov_rr(x, cd, b); x_cmov(x, cc, cd, a); }
         break;
     }
     case M_LEA: x_lea(x, P(i->d), n2_mem(E, i->m)); break;
@@ -7804,6 +8024,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     default:
         break;
     }
+    x->narrow = false;
     #undef P
     // Spilled results back to their slots (and still in their registers for the next instruction).
     memset(E->held, 0, sizeof E->held);
@@ -7986,6 +8207,9 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_lvn(N);
     n2_known_any(N);
     if (n2_thread(N)) n2_dce_live(N);   // (what threading left dead)
+    n2_if_convert(N);
+    n2_dump(N, "after if-conversion");
+    n2_dump(N, "after if-conversion");
     n2_dump(N, "after threading");
     n2_hoist(N);
     n2_group_checks(N);
@@ -7998,8 +8222,10 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_dce(N);
     n2_rotate(N);
     n2_merge_blocks(N);
+    n2_mul_lea(N);
     n2_fold_lea(N);
     n2_fold_loads(N);
+    n2_narrow32(N);
     n2_mark_remat(N);
     n2_intervals(N);
     n2_allocate(N);

@@ -35,6 +35,7 @@ typedef struct X86 {
     struct X86Piece { u32 start, end; bool cold; } *pieces;
     u32       piece_count, piece_cap;
     u32       hot_end;     // after x_relayout: where the cold code starts
+    bool      narrow;      // general register operations in their 32-bit form (no REX.W)
 } X86;
 
 static void x_byte(X86 *x, u8 b) {
@@ -229,6 +230,7 @@ static void x_modrm_mem(X86 *x, int reg, XMem m) {
 static void x_modrm_reg(X86 *x, int reg, int rm) { x_byte(x, (u8)(0xC0 | (reg & 7) << 3 | (rm & 7))); }
 
 static void x_rex(X86 *x, bool w, int reg, int index, int base, bool force) {
+    w = w && !x->narrow;
     u8 rex = (u8)(0x40 | (w ? 8 : 0) | ((reg >> 3) & 1) << 2 | ((index >= 0 ? (index >> 3) & 1 : 0)) << 1 | ((base >> 3) & 1));
     if (rex != 0x40 || force) x_byte(x, rex);
 }
