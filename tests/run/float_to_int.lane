@@ -1,0 +1,41 @@
+// Floats to integers at the edges: NaN gives 0, the rest is truncated toward
+// zero and saturates to the target's range, for f32 and f64, varying and
+// uniform (lane test --native compares native code with the interpreter).
+
+import std.mem;
+import std.cpu;
+
+pub kernel to_ints(o8: []u8, oi8: []i8, o16: []u16, ou: []u32, oi: []i32, a: []const f32, b: []const f64, s: f64) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(a)) {
+        o8[i] = u8(a[i]);
+        oi8[i] = i8(b[i]);
+        o16[i] = u16(b[i]) + u16(s);
+        ou[i] = u32(a[i]) + u32(b[i] * 0.5) + u32(s);
+        oi[i] = i32(b[i]) + i32(f32(s));
+    }
+}
+
+test "floats to integers at the edges" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let edges: [16]f64 = [0.0, -0.0, 0.5, -0.5, 1.5, -1.5, 127.9, -128.9, 255.5, 256.0, 2147483647.5, 2147483648.0,
+                          4294967295.9, 4294967296.0, 1.0 / 0.0, 0.0 / 0.0];
+    let a = mem.alloc(&arena, f32, 64);
+    let b = mem.alloc(&arena, f64, 64);
+    for (i in 0..64) {
+        let e = edges[i % 16];
+        b[i] = select(i >= 32, -e, e);
+        a[i] = f32(b[i]);
+    }
+    let o8 = mem.alloc(&arena, u8, 64);
+    let oi8 = mem.alloc(&arena, i8, 64);
+    let o16 = mem.alloc(&arena, u16, 64);
+    let ou = mem.alloc(&arena, u32, 64);
+    let oi = mem.alloc(&arena, i32, 64);
+    cpu.dispatch(&pool, to_ints, 64, o8, oi8, o16, ou, oi, a, b, 3.75);
+    expect(o8[2] == 0 && o8[8] == 255 && o8[9] == 255 && o8[15] == 0 && o8[32 + 6] == 0);
+    expect(oi8[6] == 127 && oi8[7] == -128 && oi8[15] == 0 && oi8[32 + 14] == -128);
+    expect(ou[13] == 2147483650 && ou[32 + 13] == 3 && oi[15] == 3);
+}

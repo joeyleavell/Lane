@@ -99,9 +99,19 @@ register before the instruction, its definition stores after.
    and uniform; f32 -> i32; swizzles, inserts; elements of several leaves
    (lane by lane); uniform loads under a varying mask. (Mandelbrot, blur, the
    ray tracer.)
-3. f64 (MXCSR switching), narrow integers, structs in memory (allocas),
-   module variables, the remaining math, cross-lane operations, bit fields,
-   textures, extern calls. (The test suite, `main` and std.)
+3. Most of it done: f64 (each instruction carries the MXCSR mode its floating
+   point needs; emission switches lazily and is back to flush-to-zero before
+   anything leaves a block), narrow integers (normalized after arithmetic that
+   can leave their width, and on bitcasts), 8-byte elements, allocas (varying
+   ones as a copy per lane and a vector of addresses), module variables,
+   extern calls, reductions (in registers, in the interpreter's order), bit
+   fields, sin/cos/exp/log/pow/fma (the C helpers, lane by lane), conversions
+   of vectors and saturating float -> integer. 110 of the 140 functions in the
+   tests, examples and bench compile; the rest fall back to the first backend.
+   Still to do: textures (`intrinsic`), `concat`, `prefix_add`, matrix
+   products, integer saturating arithmetic and conversions, 64-bit vector
+   shifts and gathers, scatters with 64-bit indices, elements of more than
+   8 leaves, `dispatch`, `gpu.spirv`.
 4. Locals in the debug info; then the first backend is removed.
 5. Move coalescing (phi copies), common subexpressions (`i / w` and `i % w`),
    loads folded into instructions, `f32x4` elements by shuffles instead of
