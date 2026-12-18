@@ -117,6 +117,21 @@ fn phase1()
     );
     check("struct array runtime index", front(&c) == 9 && copy_out(&c, 9).count == 9);
     check("struct array copies in a loop", sum_frames(&c) == 515396075520 + 120 + 24 + 1000);
+    var local = Ctx{ z_top = 1, .. };   // written and read by run-time index in a local value
+    for (i in 0..u32(16))
+    {
+        local.windows[i].shapes = ids[0..i % 4];
+        local.windows[i].frame = u64(i) << 33;
+        local.windows[i].pos.y = f32(i);
+    }
+    var lsum: u64 = 0;
+    for (i in 0..u32(16))
+    {
+        lsum += u64(len(local.windows[i].shapes))
+            + (local.windows[i].frame >> 33)
+            + u64(local.windows[i].pos.y);
+    }
+    check("struct array in a local, run-time index", lsum == 24 + 120 + 120);
 
     var (q, r) = divmod(23, 4);
     q += 1;

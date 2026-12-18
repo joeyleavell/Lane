@@ -2339,8 +2339,8 @@ static bool n2_dyn(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, agg)) return n2_no(N, "indexing this type");
     const Type *ty = type_get(N->G->t, agg);
     if (ty->kind != TY_ARRAY && ty->kind != TY_VECTOR) return n2_no(N, "indexing this type at run time");
-    NLeaves *el = leaves(N->G, ty->elem);
-    for (u32 j = 0; j < el->n; j++) if (el->l[j].size != el->l[0].size) return n2_no(N, "elements of mixed leaf sizes");
+    // An element's leaves are consecutive in the slot layout (4 or 8 bytes each, mixed or not),
+    // so element k is the esz bytes at k * esz.
     u32 esz = slot_size(N->G, ty->elem, false);
     u32 area = N->dyn_area, spot = area + (slot_size(N->G, agg, false) + 7) / 8 * 8;
     n2_slot_write(N, in->a, VR_RSP, (i32)area);
