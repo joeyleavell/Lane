@@ -122,8 +122,10 @@ Milestones are ordered so that each one produces something that runs.
       gang loops (it found a bug the allocator exposed); blur 8.7x -> 5.2x of AVX2 C, Mandelbrot 1.40x
 - [x] x86 code quality, second round: value numbering over the dominator tree, gang-loop hoisting, inlining of
       small same-unit functions (native only): the ray tracer 0.96x of C (faster), blur 5.6x
-- x86, next: Mandelbrot's loop (1.39x; goal 1.2x), saxpy and gather toward parity (memory-bound), `f32x4`
-  elements by shuffles
+- [x] x86: reassociation of and/or/xor chains (found with bench/tools/loopshape.c), loop rotation, commutative
+      operands folded from memory: Mandelbrot 1.39x -> 1.27x of AVX2 C
+- x86, next: Mandelbrot to 1.2x (the per-gang u32 division), saxpy and gather toward parity (memory-bound),
+  `f32x4` elements by shuffles
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

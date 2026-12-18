@@ -92,6 +92,7 @@ typedef struct N2 {
     u32     *ir_mb, *ir_n;         // per IR value: the MIR block its code ended in, and that block's length then
     u32     *lane0;                // per linear varying index: lane 0's value in a GPR (lane k's is it + k)
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
+    MInst  **vconst;               // per vreg: the vector constant defining it, if one does (and nothing else)
     u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
     float   *bw;                   // per MIR block: 10 to the loops around it
     u32     *idom;                 // per MIR block: its immediate dominator (UINT32_MAX: unreachable)
@@ -3867,6 +3868,178 @@ static void n2_hoist(N2 *N) {
     e->cap = n;
 }
 
+// Chains of one bitwise operation (and, or, xor: exactly associative) are
+// rebuilt so the operand ready last is combined last: in Mandelbrot's loop,
+// mask & (n < 256 & |z|^2 < 4) becomes (mask & n < 256) & |z|^2 < 4, one
+// operation less after the float compare that ends the loop's critical path.
+// Ready times are estimates within a block (float arithmetic and compares 3,
+// division 13, loads 5, the rest 1; values from other blocks at 0).
+static bool n2_logic_op(MInst *i) {
+    if (i->op != M_VOP || i->aux || i->w || i->has_imm8 || i->nu != 2 || i->has_m) return false;
+    if (i->map == VEX_0F && i->pp == VEX_66) return i->opc == 0xDB || i->opc == 0xEB || i->opc == 0xEF;   // vpand vpor vpxor
+    if (i->map == VEX_0F && i->pp == VEX_NP) return i->opc == VPS_AND || i->opc == VPS_OR || i->opc == VPS_XOR;
+    return false;
+}
+
+static u32 n2_latency(MInst *i) {
+    switch (i->op) {
+    case M_VOP:
+        if (i->map == VEX_0F && (i->opc == 0x5E || i->opc == 0x51)) return 13;   // division, sqrt
+        if (i->map == VEX_0F && (i->opc == 0x58 || i->opc == 0x59 || i->opc == 0x5C || i->opc == 0xC2 || i->opc == 0x5A || i->opc == 0x5B || i->opc == 0xE6)) return 3;
+        if (i->map == VEX_0F38 && i->opc == 0x40) return 4;   // vpmulld
+        return 1;
+    case M_VLOAD: case M_SLOAD: case M_LOAD: case M_CLOAD: case M_GATHER: return 5;
+    case M_VMINMAX: return 3;
+    default: return 1;
+    }
+}
+
+static void n2_reassoc(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1), *ready = arena_array(A, u32, nv + 1), *defat = arena_array(A, u32, nv + 1);
+    MInst **defi = arena_array(A, MInst *, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            u32 us[8];
+            u32 n = n2_uses(&N->b[b].ins[i], us);
+            for (u32 k = 0; k < n; k++) nuse[us[k]]++;
+        }
+    }
+    for (u32 b = 0; b < N->nb; b++) {
+        MBlock *B = &N->b[b];
+        for (u32 i = 0; i < B->n; i++) {   // ready times and positions, within this block
+            MInst *mi = &B->ins[i];
+            u32 us[8];
+            u32 n = n2_uses(mi, us), r = 0;
+            for (u32 k = 0; k < n; k++) if (defi[us[k]] && defat[us[k]] < i + 1 && ready[us[k]] > r) r = ready[us[k]];
+            if (mi->d) { ready[mi->d] = r + n2_latency(mi); defat[mi->d] = i + 1; defi[mi->d] = mi; }
+        }
+        for (u32 i = B->n; i-- > 0;) {
+            MInst *root = &B->ins[i];
+            if (!n2_logic_op(root)) continue;
+            // The tree: same operation, inner nodes used once and made in this block.
+            u32 leaves[16], nl = 0, inner[16], ni = 0, stack[16], sp = 0;
+            stack[sp++] = root->u[0];
+            stack[sp++] = root->u[1];
+            bool ok = true;
+            while (sp && ok) {
+                u32 v = stack[--sp];
+                MInst *d = v < nv ? defi[v] : NULL;
+                bool here = d && d >= B->ins && d < B->ins + B->n;
+                if (here && n2_logic_op(d) && d->opc == root->opc && d->map == root->map && d->pp == root->pp && nuse[v] == 1 && ni < 16 && sp + 2 <= 16) {
+                    inner[ni++] = (u32)(d - B->ins);
+                    stack[sp++] = d->u[0];
+                    stack[sp++] = d->u[1];
+                } else if (nl < 16) {
+                    leaves[nl++] = v;
+                } else {
+                    ok = false;
+                }
+            }
+            if (!ok || ni == 0) continue;
+            // leaves by ready time (stable); the inner nodes by position, then the root
+            for (u32 x = 1; x < nl; x++) {
+                u32 key = leaves[x], j = x;
+                u32 rk = defi[key] && defi[key] >= B->ins && defi[key] < B->ins + B->n ? ready[key] : 0;
+                while (j > 0) {
+                    u32 p = leaves[j - 1];
+                    u32 rp = defi[p] && defi[p] >= B->ins && defi[p] < B->ins + B->n ? ready[p] : 0;
+                    if (rp <= rk) break;
+                    leaves[j] = p;
+                    j--;
+                }
+                leaves[j] = key;
+            }
+            for (u32 x = 1; x < ni; x++) { u32 key = inner[x], j = x; while (j > 0 && inner[j - 1] > key) { inner[j] = inner[j - 1]; j--; } inner[j] = key; }
+            // node k (inner ones, then the root) combines the chain so far with leaf k + 1;
+            // each leaf must be made before the node that takes it
+            u32 pos[17];
+            for (u32 k = 0; k < ni; k++) pos[k] = inner[k];
+            pos[ni] = i;
+            bool fits = true;
+            for (u32 k = 0; k <= ni && fits; k++) {
+                u32 need = k == 0 ? 2 : 1;
+                for (u32 q = 0; q < need; q++) {
+                    u32 leaf = leaves[k == 0 ? q : k + 1];
+                    MInst *d = defi[leaf];
+                    bool here = d && d >= B->ins && d < B->ins + B->n;
+                    if (here && (u32)(d - B->ins) >= pos[k]) fits = false;
+                }
+            }
+            if (!fits) continue;
+            u32 prev = 0;
+            for (u32 k = 0; k <= ni; k++) {
+                MInst *node = &B->ins[pos[k]];
+                if (k == 0) { node->u[0] = leaves[0]; node->u[1] = leaves[1]; }
+                else { node->u[0] = prev; node->u[1] = leaves[k + 1]; }
+                prev = node->d;
+            }
+        }
+        for (u32 i = 0; i < B->n; i++) if (B->ins[i].d) defi[B->ins[i].d] = NULL;   // positions are per block
+    }
+}
+
+// Loop rotation: a block that ends by jumping to a small loop header (pure
+// instructions and its branch) gets a copy of the header instead, so the loop
+// takes one branch an iteration (back to itself), not a jump and a branch.
+// After value numbering: the header's results are then defined twice.
+static bool n2_rotatable(MInst *i) {
+    switch (i->op) {
+    case M_VOP: case M_VBLEND: case M_VMOV: case M_MOV: case M_MOVI: case M_VCONST: case M_ALU: case M_ALUI: case M_VMOVMSK:
+    case M_SHIFTI: case M_NORM: case M_SETCC: case M_NOP:
+        return i->nt == 0;
+    default:
+        return false;
+    }
+}
+
+// Where a jump to block t really goes: through blocks that only jump.
+static u32 n2_jump_dest(N2 *N, u32 t) {
+    for (u32 hop = 0; hop < 8; hop++) {
+        MBlock *T = &N->b[t];
+        u32 q = 0;
+        while (q < T->n && T->ins[q].op == M_NOP) q++;
+        if (q + 1 != T->n || T->ins[q].op != M_JMP || T->ins[q].tgt[0] == t) break;
+        t = T->ins[q].tgt[0];
+    }
+    return t;
+}
+
+static void n2_rotate(N2 *N) {
+    Arena *A = N->G->arena;
+    for (u32 b = 0; b < N->nb; b++) {
+        MBlock *B = &N->b[b];
+        if (!B->n || B->ins[B->n - 1].op != M_JMP) continue;
+        u32 h = n2_jump_dest(N, B->ins[B->n - 1].tgt[0]);
+        if (h == b) continue;
+        MBlock *H = &N->b[h];
+        if (!H->n || H->n > 40 || H->nsucc != 2) continue;
+        MInst *br = &H->ins[H->n - 1];
+        if (br->op != M_BRMASK && br->op != M_BR) continue;
+        // a loop's back edge: the header dominates this block (then the copy branches back into the loop)
+        bool back = false;
+        for (u32 x = b, hops = 0; x != UINT32_MAX && hops <= N->nb; hops++) {
+            if (x == h) { back = true; break; }
+            if (N->idom[x] == x) break;
+            x = N->idom[x];
+        }
+        if (!back) continue;
+        bool ok = true;
+        for (u32 i = 0; i + 1 < H->n && ok; i++) ok = n2_rotatable(&H->ins[i]);
+        if (!ok) continue;
+        MInst *ins = arena_array(A, MInst, B->n + H->n);
+        memcpy(ins, B->ins, sizeof(MInst) * (B->n - 1));
+        memcpy(ins + B->n - 1, H->ins, sizeof(MInst) * H->n);
+        B->ins = ins;
+        B->n = B->n - 1 + H->n;
+        B->cap = B->n;
+        B->succ[0] = H->succ[0];
+        B->succ[1] = H->succ[1];
+        B->nsucc = 2;
+    }
+}
+
 // Constants a register is defined by and nothing else: if spilled, made again
 // where used instead (no stack traffic).
 static void n2_mark_remat(N2 *N) {
@@ -3885,6 +4058,9 @@ static void n2_mark_remat(N2 *N) {
         }
     }
     for (u32 v = 0; v <= nv; v++) if (ndef[v] != 1) N->remat[v] = NULL;
+    N->vconst = arena_array(A, MInst *, nv + 1);
+    for (u32 b = 0; b < N->nb; b++)
+        for (u32 i = 0; i < N->b[b].n; i++) if (N->b[b].ins[i].op == M_VCONST && ndef[N->b[b].ins[i].d] == 1) N->vconst[N->b[b].ins[i].d] = &N->b[b].ins[i];
 }
 
 static void n2_dce(N2 *N) {
@@ -4343,6 +4519,17 @@ static void n2_x_vconst(X86 *x, int d, i64 imm, bool q) {
     else { x_vmovd_xr(x, d, RAX); x_vpbroadcastd_rr(x, d, d); }
 }
 
+// Whether v is a vector constant none of whose lanes is a NaN (f32 lanes, or f64 when dbl).
+static bool n2_not_nan(N2 *N, u32 v, bool dbl) {
+    MInst *c = N->vconst ? N->vconst[v] : NULL;
+    if (!c) return false;
+    u64 bits = (u64)c->imm;
+    if (dbl) { if (!c->w) return false; return ((bits >> 52) & 0x7FF) != 0x7FF || !(bits & 0xFFFFFFFFFFFFFull); }
+    if (c->w) return false;
+    u32 f = (u32)bits;
+    return ((f >> 23) & 0xFF) != 0xFF || !(f & 0x7FFFFF);
+}
+
 static int n2_spilled(N2Emit *E, u32 v, bool load) {
     for (u32 i = 0; i < E->nmap; i++) if (E->vr[i] == v) return E->pr[i];
     X86 *x = &E->N->G->x;
@@ -4460,6 +4647,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     if ((i->op == M_MOVI || i->op == M_VCONST) && N->phys[i->d] < 0 && N->remat[i->d]) return;   // made at its uses
     // A vector instruction's spilled source (its r/m operand) is read from its slot, when nothing else reads it.
     E->fold = 0;
+    if (i->op == M_VOP && !i->aux && i->nu == 2 && !i->has_imm8 && i->map == VEX_0F && N->phys[i->u[0]] < 0 && N->phys[i->u[1]] >= 0 &&
+        i->u[0] != VR_RSP && !N->remat[i->u[0]] &&
+        (i->pp == VEX_NP ? (i->opc == 0x54 || i->opc == 0x56 || i->opc == 0x57 || ((i->opc == 0x58 || i->opc == 0x59) && n2_not_nan(N, i->u[0], false)))
+         : i->pp == VEX_66 && (i->opc == 0xFE || i->opc == 0xD4 || i->opc == 0xDB || i->opc == 0xEB || i->opc == 0xEF ||
+                               ((i->opc == 0x58 || i->opc == 0x59) && n2_not_nan(N, i->u[0], true))))) {
+        // float add and multiply return the first operand's NaN when both are: swapped only for a constant that is not one
+        u32 t = i->u[0]; i->u[0] = i->u[1]; i->u[1] = t;   // commutative: the spilled one as the source read from memory
+    }
     if (i->op == M_VOP) {
         u32 rmv = i->aux ? i->u[0] : (i->nu > 1 ? i->u[1] : 0);
         if (rmv && rmv != VR_RSP && N->phys[rmv] < 0 && !N->remat[rmv] && (i->aux || i->u[0] != rmv)) E->fold = rmv;
@@ -5816,7 +6011,9 @@ static bool nx_function(NGen *G, u32 fi) {
     }
     n2_lvn(N);
     n2_hoist(N);
+    n2_reassoc(N);
     n2_dce(N);
+    n2_rotate(N);
     n2_mark_remat(N);
     n2_intervals(N);
     n2_allocate(N);

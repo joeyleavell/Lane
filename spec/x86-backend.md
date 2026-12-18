@@ -93,6 +93,13 @@ are written before every operand is read.
   dominator tree (a block reuses what dominating blocks computed: constants,
   broadcasts, `i / w` and `i % w`'s shared division, a loop condition's
   `x * x` in its body); vector constants are made once in the entry block.
+- **Critical paths.** Chains of and/or/xor are rebuilt so the operand ready
+  last (by estimated latency in its block) is combined last: Mandelbrot's
+  `mask & (n < 256 & |z|^2 < 4)` becomes `(mask & n < 256) & |z|^2 < 4`.
+  `bench/tools/loopshape.c` times C versions of the loop that differ in one
+  thing each; this order was most of the gap to clang.
+- **Loop rotation.** A loop's back edge jumping to a small header gets a copy
+  of the header: one branch an iteration.
 - **Gang-loop hoisting.** In kernels, what blocks every gang runs compute from
   values made before the gang loop is made once per workgroup.
 - **Spills cost little.** A vector instruction reads a spilled source from
@@ -151,9 +158,9 @@ are written before every operand is read.
    slot), and the first backend removed.
 5. In progress. Done: live ranges with holes and copy coalescing, value
    numbering over the dominator tree, gang-loop hoisting, inlining, lane 0
-   indices, folded spill loads, one gather, jump threading (blur 8.7x ->
-   5.6x of AVX2 C, the ray tracer 1.33x -> 0.96x: faster than C, Mandelbrot
-   1.52x -> 1.39x). Mandelbrot's loop has the same dependency chain as
-   clang's but runs about 1.3x longer per iteration; what is left there needs
-   a closer look (loop rotation, the branch on vmovmskps). Next as well:
+   indices, folded spill loads, one gather, jump threading, reassociation,
+   loop rotation (blur 8.7x -> 5.3x of AVX2 C, the ray tracer 1.33x ->
+   0.94x: faster than C, Mandelbrot 1.52x -> 1.27x). What is left in
+   Mandelbrot: its `n < 256` is a vector compare where C has a scalar
+   counter, and each gang's exact u32 `i / w` (two vdivpd). Next as well:
    `f32x4` elements by shuffles instead of lane by lane, interval splitting.
