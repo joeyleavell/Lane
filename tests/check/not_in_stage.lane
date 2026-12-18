@@ -1,0 +1,12 @@
+// expect: L0233 L0233 L0233
+// A stage's gang size is not fixed: no lane_count, no reductions, no foreach.
+
+struct V { @position clip: f32x4, x: f32 }
+
+vertex vs() -> V {
+    let n = lane_count;
+    let s = reduce_add(1.0);
+    var acc: f32 = 0.0;
+    foreach (i in 0..4) { acc += 1.0; }
+    return V{ clip = f32x4(0.0), x = 0.0 };
+}

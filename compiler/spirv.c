@@ -616,6 +616,7 @@ static u32 builtin_var(SpvGen *G, SpvBuiltinVar which) {
     if (which == BV_SPV_SUBGROUP_ID || which == BV_SPV_LANE_ID) spv_cap(G, SpvCapGroupNonUniform);
     if (which == BV_SPV_DRAW_INDEX) spv_cap(G, 4427);        // DrawParameters
     if (which == BV_SPV_SAMPLE_ID) spv_cap(G, 35);           // SampleRateShading
+    if (which == BV_SPV_SAMPLE_ID) SPV(G, &G->annot, SpvOpDecorate, id, 14);   // Flat: fragment integer inputs need it
     G->builtins[which] = id;
     G->interface[G->interface_count++] = id;
     return id;

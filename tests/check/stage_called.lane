@@ -1,0 +1,9 @@
+// expect: L0027
+struct V { @position clip: f32x4 }
+
+vertex vs() -> V { return V{ clip = f32x4(0.0) }; }
+
+spmd fn f() -> varying f32x4 {
+    let v = vs();
+    return v.clip;
+}

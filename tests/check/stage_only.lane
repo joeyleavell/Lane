@@ -1,0 +1,20 @@
+// expect: L0232 L0232 L0232
+// vertex_id, discard and ddx belong to their stages.
+
+struct V { @position clip: f32x4 }
+struct T { @target(0) color: f32x4 }
+
+kernel k(out: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = vertex_id; }          // a vertex stage's input
+}
+
+vertex vs() -> V {
+    discard;                                          // fragment stages only
+    let d = ddx(1.0);                                 // needs a fragment's neighbors
+    return V{ clip = f32x4(0.0) };
+}
+
+fragment fs(input: V) -> T {
+    return T{ color = input.clip };
+}
