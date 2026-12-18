@@ -1,0 +1,60 @@
+// Small x86 lowerings checked against the interpreter (lane test --native, bit
+// for bit): varying u32 / and % by a power-of-two constant (a shift, a mask),
+// varying f32 -> u32 in f32 (NaN 0, toward zero, saturating), a compare made
+// an integer (u32(u1(a != b)): 0 or 1), and lane_id as a value.
+
+import std.mem;
+import std.cpu;
+
+kernel small(out: []u32, src: []const f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let q = i * 2654435761;
+        let d = q / 8 + q % 8 * 3 + q / 1 + q % 1 + q / 2147483648 + (q % 2147483648 >> 7);
+        let f = gather(src, i % 16);
+        let c = u32(f);
+        out[i] = d ^ c ^ (lane_id << 24) ^ u32(u1(c != d));
+    }
+}
+
+fn count_changes(xs: []const u32) -> u32
+{
+    var n: u32 = 0;
+    for (k in 1..len(xs)) { n += u32(u1(xs[k] != xs[k - 1])); }
+    return n;
+}
+
+test "small x86 lowerings"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let src = mem.alloc(&arena, f32, 16);
+    let edges: [16]f32 = [
+        0.0,
+        -0.0,
+        -0.5,
+        0.75,
+        1.5,
+        255.9,
+        2147483520.0,
+        2147483648.0,
+        3000000000.0,
+        4294967040.0,
+        4294967296.0,
+        1.0e20,
+        -1.0e20,
+        0.0 / 0.0,
+        1.0 / 0.0,
+        -1.0 / 0.0,
+    ];
+    for (k in 0..16) { src[k] = edges[k]; }
+    let n: u32 = 100;
+    let out = mem.alloc(&arena, u32, 100);
+    cpu.dispatch(&pool, small, n, out, src);
+    expect(count_changes(out) > 50);
+    let three = [u32(1), 1, 2, 2, 3];
+    expect(count_changes(three[..]) == 2);
+}

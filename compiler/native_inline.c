@@ -1,5 +1,5 @@
-// native_inline.c: native code only. Small functions called from the same
-// unit are inlined into a private copy of the caller, so a call no longer
+// native_inline.c: native code only. Small functions are inlined into a
+// private copy of the caller, so a call no longer
 // costs its argument block, its frame and every vector register live across
 // it (Lane-to-Lane calls keep no ymm). The interpreter and SPIR-V keep the
 // module's IR as it is.
@@ -61,7 +61,6 @@ static IrFunc *ninl_func(NGen *G, u32 fi);
 // Whether call v (in f) to g can be inlined, g being g's own inlined copy.
 static bool ninl_ok(NGen *G, IrFunc *f, IrInst *call, IrFunc *g, IrFunc *orig) {
     if (!orig->built || orig->broken || orig->kind == FK_KERNEL) return false;
-    if (orig->module != f->module || orig->unit != f->unit) return false;   // messages and lines name the caller's unit
     if (ninl_size(g) > NINL_MAX_INSTS) return false;
     u32 n = ir_list_count(f, call->list);
     u32 *args = ir_list_items(f, call->list);
@@ -91,7 +90,9 @@ static void ninl_set_pred(IrFunc *f, u32 block, u32 from, u32 to) {
 }
 
 // Inlines call v, at index pos of block bi of f, to g (an inlined copy).
-static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g) {
+// foreign: g is from another unit, whose node numbers mean nothing in f's: its instructions take
+// the call's node (a failure in them names the call's line; a debugger does not step into them).
+static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g, bool foreign) {
     IrModule *m = G->m;
     Arena *A = m->arena;
     IrInst call = f->insts[v];
@@ -154,6 +155,7 @@ static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g) 
             in.b = in.b ? vmap[in.b] : 0;
             in.c = in.c ? vmap[in.c] : 0;
             in.block = nb;
+            if (foreign) in.node = call.node;
             if (in.list) {
                 u32 n = ir_list_count(g, in.list);
                 u32 *items = ir_list_items(g, in.list);
@@ -168,7 +170,7 @@ static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g) 
             case IR_PHI: in.imm = UINT32_MAX; break;   // not a named local of the caller
             case IR_RETURN:
                 if (nret < 256) { rets[nret] = in.a; rblocks[nret++] = nb; }
-                in = (IrInst){ .op = IR_JUMP, .imm = cb, .node = in.node, .block = nb };
+                in = (IrInst){ .op = IR_JUMP, .imm = cb, .node = foreign ? call.node : in.node, .block = nb };
                 break;
             default: break;
             }
@@ -208,7 +210,7 @@ static void ninl_one(NGen *G, IrFunc *f, u32 bi, u32 pos, IrValue v, IrFunc *g) 
     }
 }
 
-// f's copy with its small same-unit callees inlined (memoized; f itself while it is being made).
+// f's copy with its small callees inlined (memoized; f itself while it is being made).
 static IrFunc *ninl_func(NGen *G, u32 fi) {
     IrModule *m = G->m;
     if (!G->inl) {
@@ -241,7 +243,7 @@ static IrFunc *ninl_func(NGen *G, u32 fi) {
             IrFunc *g = ninl_func(G, in->imm);
             if (!ninl_ok(G, f, in, g, gorig)) continue;
             if (ninl_size(f) + ninl_size(g) > 20000) continue;
-            ninl_one(G, f, b, i, v, g);
+            ninl_one(G, f, b, i, v, g, gorig->module != orig->module || gorig->unit != orig->unit);
             break;   // the rest of this block moved: go on with the next block (the rest comes later)
         }
     }

@@ -635,6 +635,17 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                 d[k++] = n2_y_op(N, VEX_0F, VEX_66, 0xFA, false, a, n2_y_op(N, VEX_0F38, VEX_66, 0x40, false, quo, b));   // a - q * b
                 continue;
             }
+            if ((in->op == IR_DIV || in->op == IR_REM) && !fl && !bo && !l->sg && l->bits == 32 && !vy2(N, in->b) &&
+                N->f->insts[in->b].op == IR_CONST && n2_const_bits(N, in->b) &&
+                !(n2_const_bits(N, in->b) & (n2_const_bits(N, in->b) - 1))) {
+                // by a power of two: a shift, or a mask (i / lane_count, i % 8)
+                u32 dc = n2_const_bits(N, in->b);
+                u8 sh = 0;
+                while ((1u << sh) != dc) sh++;
+                if (in->op == IR_DIV) d[k++] = sh ? n2_vshift(N, a, 2, sh) : a;
+                else d[k++] = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, a, n2_y_const(N, dc - 1, false));   // vpand
+                continue;
+            }
             if ((in->op == IR_DIV || in->op == IR_REM) && !fl && !bo && !l->sg) {
                 // Through f64 (exact for u32): q = floor(a / b), x / 0 = 0, x % 0 = x. As plain
                 // vector instructions, so a % b and a / b share the division, and a uniform
@@ -1234,6 +1245,19 @@ static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32
         MInst *i = n2_emit(N, M_VF2I);
         i->d = r; i->u[0] = a4; i->nu = 1; i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
         d[0] = r;
+        return true;
+    }
+    if (t->kind == LF_INT && s->kind == LF_FLOAT && in->varying && t->bits == 32 && !t->sg && s->bits == 32) {
+        // f32 -> u32 as the interpreter (NaN 0, toward zero, saturating), in f32: m = max(x, 0) (NaN and
+        // negatives: 0); from 2^31 on, 2^31 off first (exact there) and bit 31 back after; 2^32 on: all ones
+        u32 m = n2_y_op(N, VEX_0F, VEX_NP, 0x5F, false, a4, n2_y_const(N, 0, false));              // vmaxps
+        u32 c31 = n2_y_const(N, 0x4F000000u, false);                                                // 2^31
+        u32 big = n2_y_opi(N, VEX_0F, VEX_NP, 0xC2, m, c31, 0x1D);                                  // m >= 2^31
+        u32 y = n2_y_op(N, VEX_0F, VEX_NP, 0x5C, false, m, n2_y_op(N, VEX_0F, VEX_NP, 0x54, false, big, c31));
+        u32 r = n2_y_op(N, VEX_0F, VEX_F3, 0x5B, false, 0, y);                                     // vcvttps2dq
+        r = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, r, n2_vshift(N, big, 6, 31));                   // bit 31 back
+        u32 sat = n2_y_opi(N, VEX_0F, VEX_NP, 0xC2, m, n2_y_const(N, 0x4F800000u, false), 0x1D);   // m >= 2^32
+        d[0] = n2_y_op(N, VEX_0F, VEX_66, 0xEB, false, r, sat);
         return true;
     }
     if (t->kind == LF_INT && s->kind == LF_FLOAT && t->bits == 64 && in->varying) {
@@ -4698,6 +4722,32 @@ static void n2_bounds_facts(N2 *N) {
     if (gone) n2_doms(N, &rpo);
 }
 
+// A bool made only to become an integer 0 or 1 (u32(u1(a != b)): 0 - b, b a compare's
+// 0 or -1): the compare makes 0 or 1 itself, and the subtraction is a move.
+static void n2_bool01(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1), *ndef = arena_array(A, u32, nv + 1);
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = m; }
+    }
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op != M_ALU || m->sub != A_SUB || m->nu != 2 || m->u[0] >= nv || m->u[1] >= nv) continue;
+        MInst *z = ndef[m->u[0]] == 1 ? def[m->u[0]] : NULL, *c = ndef[m->u[1]] == 1 ? def[m->u[1]] : NULL;
+        if (!z || z->op != M_MOVI || z->imm != 0 || !c || c->op != M_SETCC || c->aux || nuse[m->u[1]] != 1) continue;
+        c->aux = 1;
+        u32 d = m->d, v = m->u[1];
+        memset(m, 0, sizeof *m);
+        m->op = M_MOV; m->d = d; m->u[0] = v; m->nu = 1;
+    }
+}
+
 // Multiplications by 3, 5 or 9: lea [a + a*2/4/8]; a constant added to the
 // result only (3n + 1): the lea's displacement.
 static void n2_mul_lea(N2 *N) {
@@ -6818,7 +6868,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         x_setcc(x, i->sub, RAX);
         x_movzx8_rr(x, RAX, RAX);
-        x_neg(x, RAX);
+        if (!i->aux) x_neg(x, RAX);   // a bool is 0 or -1; aux: 0 or 1 (it became an integer: n2_bool01)
         x_mov_rr(x, P(i->d), RAX);
         break;
     }
@@ -7076,13 +7126,11 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         if (i->sub) x_vpmovsxdq(x, d, d); else x_vpmovzxdq(x, d, d);
         break;
     }
-    case M_LANEIDS: {
+    case M_LANEIDS: {   // 0, 1, ..., 7: the bytes in a register, widened (no store and reload through memory)
         int d = P(i->d);
-        for (u32 k = 0; k < NL; k += 2) {
-            x_mov_imm64(x, RAX, (u64)k | (u64)(k + 1) << 32);
-            x_mov_store64(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
-        }
-        x_vmovdqu_load(x, d, xm(RSP, F_SCRATCH));
+        x_mov_imm64(x, RAX, 0x0706050403020100ull);
+        x_vmovq_xr(x, d, RAX);
+        x_vop_rrr(x, VEX_0F38, VEX_66, 0x31, d, 0, d);   // vpmovzxbd ymm, xmm
         break;
     }
     case M_U2F: {   // u32 -> f32 correctly rounded: hi * 65536 + lo, each exact
@@ -8363,6 +8411,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_rotate(N);
     n2_merge_blocks(N);
     n2_mul_lea(N);
+    n2_bool01(N);
     n2_fold_lea(N);
     n2_fold_loads(N);
     n2_narrow32(N);
