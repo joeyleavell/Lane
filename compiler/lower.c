@@ -60,6 +60,8 @@ typedef struct Lower {
     bool      static_memory;  // initializers: allocations outlive the function
     IrValue   entry_mask;
     u32       v_mask, v_ret_mask, v_ret_val, v_cont;
+    IrValue  *decl_mask;      // per variable: the mask it was declared under (0: none recorded)
+    u32       decl_mask_cap;
     LocalSlot *slots;
     u32       slot_cap, slot_count;
     u32       vcf;
@@ -179,12 +181,30 @@ static void write_var(Lower *L, u32 var, IrValue v) {
     ir_record_var_write(L->m, L->f, var, L->block, v);
 }
 
+// Records the mask a local is declared under (see assign_var).
+static void note_decl_mask(Lower *L, u32 var) {
+    if (!L->spmd) return;
+    if (var >= L->decl_mask_cap) {
+        u32 cap = L->decl_mask_cap ? L->decl_mask_cap * 2 : 64;
+        while (cap <= var) cap *= 2;
+        IrValue *d = arena_array(L->m->arena, IrValue, cap);
+        if (L->decl_mask_cap) memcpy(d, L->decl_mask, sizeof(IrValue) * L->decl_mask_cap);
+        L->decl_mask = d;
+        L->decl_mask_cap = cap;
+    }
+    L->decl_mask[var] = mask_now(L);
+}
+
 // Assigns a variable. A varying variable assigned under a partial mask keeps
-// its old value in the inactive lanes.
+// its old value in the inactive lanes, unless the mask is the one it was
+// declared under: a local is read only in its scope, where the mask is that
+// one or narrower, so its lanes outside it are never seen (a var made and
+// updated inside an `if` needs no select at each update).
 static void assign_var(Lower *L, u32 var, IrValue v) {
     if (L->spmd && L->f->vars[var].varying) {
         IrValue m = mask_now(L);
-        if (m != L->entry_mask) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
+        bool own = var < L->decl_mask_cap && L->decl_mask[var] && L->decl_mask[var] == m;
+        if (m != L->entry_mask && !own) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
     }
     write_var(L, var, v);
 }
@@ -305,6 +325,7 @@ static void declare(Lower *L, u32 node, TypeId type, bool varying, IrValue init)
     }
     s->var = ir_new_var(L->m, L->f, type, varying) + 1;
     L->f->vars[s->var - 1].decl = node;
+    note_decl_mask(L, s->var - 1);
     write_var(L, s->var - 1, init ? init : ir_undef(L->m, L->f, type));
 }
 
