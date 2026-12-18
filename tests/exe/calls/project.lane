@@ -1,0 +1,7 @@
+import std.build;
+pub const project = build.Project{
+    name = "calls",
+    outputs = [build.exe("calls", ".")],
+    cpu_targets = [build.avx2],
+    ..
+};

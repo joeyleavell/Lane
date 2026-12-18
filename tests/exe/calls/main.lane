@@ -1,0 +1,113 @@
+// Values live into a block that starts with a call: the register allocator once
+// missed that they cross it (a segment from the block's start did not count as
+// crossing a call at that start), and kept a struct's f32x4 in xmm registers the
+// call clobbers. LaneEngine's asset header came back with garbage bounds after
+// time.now_ns(). test.bat checks the executable prints what lane run prints.
+
+import std.mem;
+import std.io;
+import std.time;
+
+struct Header
+{
+    magic: u32,
+    version: u32,
+    converter: u32,
+    section_count: u32,
+    source_hash: u32x2,
+    source_size: u32x2,
+    file_size: u32,
+    vertex_count: u32,
+    index_count: u32,
+    mesh_count: u32,
+    material_count: u32,
+    instance_count: u32,
+    flags: u32,
+    _pad: u32,
+    bounds: f32x4,
+}
+
+struct Asset
+{
+    header: Header,
+    a: []const u32,
+    b: []const u32,
+    c: []const u16,
+    d: []const u32,
+    e: []const u32,
+    f: []const u32,
+    g: []const u32,
+    h: []const u32,
+}
+
+enum Error : u8 { ok, truncated, bad }
+
+struct Loaded
+{
+    asset: Asset,
+    ok: bool,
+    converted: bool,
+    message: []const u8,
+    glb_bytes: u64,
+    file_bytes: u64,
+    read_ns: u64,
+    hash_ns: u64,
+    total_ns: u64,
+    wrote_cache: bool,
+}
+
+fn open(bytes: []const u8) -> (Asset, Error)
+{
+    var a = Asset{ .. };
+    if (len(bytes) < size_of(Header)) { return (a, .truncated); }
+    let h = slice(ptr_cast(Header, bytes.ptr), 1)[0];
+    a.header = h;
+    if (h.magic != 7) { return (a, .bad); }
+    let words = slice(ptr_cast(u32, bytes.ptr), len(bytes) / 4);
+    a.a = words[0..4];
+    a.b = words[4..8];
+    a.d = words[8..12];
+    a.e = words[1..3];
+    a.f = words[2..5];
+    a.g = words[3..9];
+    a.h = words[0..20];
+    return (a, .ok);
+}
+
+fn load(cached: []const u8, hx: u32) -> Loaded
+{
+    let t0 = time.now_ns();
+    var out = Loaded{ .. };
+    out.glb_bytes = len(cached);
+    let t1 = time.now_ns();
+    out.hash_ns = t1 - t0;
+    let (a, e) = open(cached);
+    if (e == Error.ok && a.header.source_hash.x == hx && a.header.source_size.y == 0)
+    {
+        out.asset = a;
+        out.ok = true;
+        out.file_bytes = len(cached);
+        out.total_ns = time.now_ns() - t0;
+        return out;
+    }
+    out.message = "stale";
+    return out;
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 20);
+    let bytes = mem.alloc(&arena, u8, 256);
+    let h = ptr_cast(Header, bytes.ptr);
+    h.magic = 7;
+    h.source_hash = u32x2(42, 1);
+    h.bounds = f32x4(1.5, 2.5, 3.5, 4.5);
+    let l = load(bytes, 42);
+    io.print_float(f64(l.asset.header.bounds.x));
+    io.print(" ");
+    io.print_float(f64(l.asset.header.bounds.w));
+    io.print(" ");
+    io.print_uint(u64(u1(l.ok)));
+    io.print("\n");
+    return 0;
+}

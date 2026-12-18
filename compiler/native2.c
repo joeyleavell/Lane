@@ -6775,7 +6775,8 @@ static void n2_allocate(N2 *N) {
             for (u32 c = 0; c < n2_ncalls && !across; c++) {
                 for (u32 q = 0; q < N->sg_n[v] && !across; q++) {
                     u32 s0 = N->sg[N->sg_first[v] + 2 * q], e0 = N->sg[N->sg_first[v] + 2 * q + 1];
-                    across = s0 < n2_calls[c] && n2_calls[c] < e0;
+                    // s0 == call: live into a block the call starts (a call defines at call + 1)
+                    across = s0 <= n2_calls[c] && n2_calls[c] < e0;
                 }
             }
             if (across && cls == RC_Y && !it->temp) continue;
