@@ -5,8 +5,9 @@
 Builds every implementation, runs them, checks that they computed the same
 results, and writes bench/results.md (and prints it).
 
-CPU, one thread, AVX2 (clang-cl /O2 /arch:AVX2 -ffp-contract=off: no fused
-multiply-adds, as in Lane, so the float results are the same bits):
+CPU, one thread, AVX2 + FMA (clang-cl /O2 /arch:AVX2 -mfma -ffp-contract=on, with
+fmaf / _mm256_fmadd_ps written where Lane's rule fuses a * b + c, so the float
+results are the same bits):
     c-scalar      plain C with auto-vectorization off
     c-autovec     the same C, auto-vectorized
     c-avx2        AVX2 intrinsics written by hand
@@ -67,7 +68,7 @@ def sh(cmd, **kw):
 
 def build(gpu):
     os.makedirs(OUT, exist_ok=True)
-    common = ["/nologo", "/std:c11", "/O2", "/arch:AVX2", "/clang:-ffp-contract=off", "/c"]
+    common = ["/nologo", "/std:c11", "/O2", "/arch:AVX2", "/clang:-ffp-contract=on", "/clang:-mfma", "/c"]
     c = os.path.join(BENCH, "c")
     sh([CC] + common + ["/clang:-fno-vectorize", "/clang:-fno-slp-vectorize", "/DPREFIX=scalar_",
                         os.path.join(c, "plain.c"), "/Fo" + os.path.join(OUT, "scalar.obj")])
@@ -249,7 +250,7 @@ def compile_times(gpu):
     lines += ["", "Front end: parse, check, lower to IR (std included in the lines). Link: lld-link, a process.", "",
               "| program | lines | clang-cl -O2 | clang-cl -O0 | lines/s (-O2) |", "|---|---|---|---|---|"]
     cdir = os.path.join(BENCH, "c")
-    common = ["/nologo", "/std:c11", "/arch:AVX2", "/clang:-ffp-contract=off", "/c", "/Fo" + os.path.join(OUT, "ct") + "\\"]
+    common = ["/nologo", "/std:c11", "/arch:AVX2", "/clang:-ffp-contract=on", "/clang:-mfma", "/c", "/Fo" + os.path.join(OUT, "ct") + "\\"]
     os.makedirs(os.path.join(OUT, "ct"), exist_ok=True)
     for name, files in (("bench (plain.c, avx2.c, main.c)", [os.path.join(cdir, f) for f in ("plain.c", "avx2.c", "main.c")]),
                         ("corpus (%d copies)" % CORPUS_COPIES, sorted(glob.glob(os.path.join(corpus, "c", "*.c"))))):

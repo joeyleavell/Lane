@@ -33,17 +33,18 @@ void avx2_mandelbrot(uint32_t *restrict out, uint32_t w, uint32_t h) {
         __m256 cy = _mm256_set1_ps(((float)py - (float)h * 0.5f) * scale);
         for (uint32_t px = 0; px < w; px += 8) {
             __m256 fx = _mm256_add_ps(_mm256_set1_ps((float)px), lane);
-            __m256 cx = _mm256_sub_ps(_mm256_mul_ps(_mm256_sub_ps(fx, _mm256_set1_ps((float)w * 0.5f)), _mm256_set1_ps(scale)),
-                                      _mm256_set1_ps(0.5f));
+            __m256 cx = _mm256_fmsub_ps(_mm256_sub_ps(fx, _mm256_set1_ps((float)w * 0.5f)), _mm256_set1_ps(scale),
+                                        _mm256_set1_ps(0.5f));
             __m256 x = _mm256_setzero_ps(), y = _mm256_setzero_ps();
             __m256i n = _mm256_setzero_si256();
             __m256 live = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
             for (int it = 0; it < 256; it++) {
-                __m256 xx = _mm256_mul_ps(x, x), yy = _mm256_mul_ps(y, y);
-                live = _mm256_and_ps(live, _mm256_cmp_ps(_mm256_add_ps(xx, yy), four, _CMP_LT_OQ));
+                // as Lane fuses them: x*x + y*y, (x*x - y*y) + cx, 2*x*y + cy
+                __m256 yy = _mm256_mul_ps(y, y);
+                live = _mm256_and_ps(live, _mm256_cmp_ps(_mm256_fmadd_ps(x, x, yy), four, _CMP_LT_OQ));
                 if (_mm256_testz_ps(live, live)) break;
-                __m256 t = _mm256_add_ps(_mm256_sub_ps(xx, yy), cx);
-                __m256 ny = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(two, x), y), cy);
+                __m256 t = _mm256_add_ps(_mm256_fmsub_ps(x, x, yy), cx);
+                __m256 ny = _mm256_fmadd_ps(_mm256_mul_ps(two, x), y, cy);
                 x = _mm256_blendv_ps(x, t, live);
                 y = _mm256_blendv_ps(y, ny, live);
                 n = _mm256_sub_epi32(n, _mm256_castps_si256(live));   // live lanes are -1
@@ -132,12 +133,13 @@ void avx2_nbody(float *restrict out, const float *restrict px, const float *rest
             __m256 dx = _mm256_sub_ps(_mm256_set1_ps(px[j]), x);
             __m256 dy = _mm256_sub_ps(_mm256_set1_ps(py[j]), y);
             __m256 dz = _mm256_sub_ps(_mm256_set1_ps(pz[j]), z);
-            __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)), _mm256_mul_ps(dz, dz)), eps);
+            // as Lane fuses dx*dx + dy*dy + dz*dz + 0.01: ((fma(dx, dx, dy*dy)) then fma(dz, dz, .)) + 0.01
+            __m256 d2 = _mm256_add_ps(_mm256_fmadd_ps(dz, dz, _mm256_fmadd_ps(dx, dx, _mm256_mul_ps(dy, dy))), eps);
             __m256 inv = _mm256_div_ps(one, _mm256_sqrt_ps(d2));
             __m256 s = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(m[j]), inv), inv), inv);
-            ax = _mm256_add_ps(ax, _mm256_mul_ps(dx, s));
-            ay = _mm256_add_ps(ay, _mm256_mul_ps(dy, s));
-            az = _mm256_add_ps(az, _mm256_mul_ps(dz, s));
+            ax = _mm256_fmadd_ps(dx, s, ax);
+            ay = _mm256_fmadd_ps(dy, s, ay);
+            az = _mm256_fmadd_ps(dz, s, az);
         }
         _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_add_ps(ax, ay), az));
     }

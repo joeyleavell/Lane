@@ -184,12 +184,12 @@ static u32 float_min_max(SpvGen *G, TypeId type, u32 a, u32 b, bool is_max) {
 static u32 exact_dot(SpvGen *G, TypeId vec, u32 a, u32 b) {
     TypeId e = scalar_of_t(G, vec);
     u32 ety = vt(G, e, 0);
-    u32 acc = spv_const_of(G, e, 0);
+    u32 acc = 0;   // the first product, then a fused multiply-add per element (as every backend)
     for (u32 i = 0; i < type_get(G->t, vec)->count; i++) {
         u32 x = spv_id(G), y = spv_id(G);
         SPV(G, &G->code, SpvOpCompositeExtract, ety, x, a, i);
         SPV(G, &G->code, SpvOpCompositeExtract, ety, y, b, i);
-        acc = op2(G, SpvOpFAdd, ety, acc, op2(G, SpvOpFMul, ety, x, y));
+        acc = i ? ext3(G, ety, GLSL_Fma, x, y, acc) : op2(G, SpvOpFMul, ety, x, y);
     }
     return acc;
 }

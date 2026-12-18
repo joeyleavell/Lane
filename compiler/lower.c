@@ -775,6 +775,33 @@ static IrValue lower_logical(Lower *L, u32 n, bool is_and) {
     return read_var(L, tmp);
 }
 
+// Floats whose products fuse: f32 and f64, and vectors of them (spec 4.x, "Fused multiply-add").
+static bool fusable(Lower *L, TypeId t) {
+    const Type *ty = type_get(L->t, t);
+    if (ty->kind == TY_VECTOR) ty = type_get(L->t, ty->elem);
+    return ty->kind == TY_FLOAT && (ty->bits == 32 || ty->bits == 64);
+}
+
+// A product written as an operand: x * y of the result's float type.
+static bool is_product(Lower *L, u32 n, TypeId R) {
+    Ast *ast = L->ast;
+    if (!n || ast->kind[n] != N_BINARY || L->info[n].type != R) return false;
+    if (L->info[n].flags & VF_CONST) return false;   // (a constant: folded as it is)
+    if (cur_unit(L->c)->toks.kind[ast->token[n]] != TOK_STAR) return false;
+    TypeKind fa = tk(L, L->info[ast->a[n]].final), fb = tk(L, L->info[ast->b[n]].final);
+    return fa != TY_MATRIX && fb != TY_MATRIX;
+}
+
+// fma(x, y, z) of the product node's operands: x * y + z rounded once, on every backend.
+// neg: -(x * y) + z, as fma(-x, y, z) (negation is exact).
+static IrValue e_fused(Lower *L, u32 prod, IrValue z, bool neg, TypeId R) {
+    Ast *ast = L->ast;
+    IrValue x = lv_to(L, ast->a[prod], R), y = lv_to(L, ast->b[prod], R);
+    if (neg) x = e_op(L, IR_NEG, R, x, 0, 0);
+    return emit(L, (IrInst){ .op = IR_MATH, .type = R, .a = x, .b = y, .c = z, .imm = MATH_FMA,
+                             .varying = vary(L, x) || vary(L, y) || vary(L, z) });
+}
+
 static IrValue lower_binary(Lower *L, u32 n) {
     Ast *ast = L->ast;
     NodeInfo *ni = &L->info[n];
@@ -795,6 +822,20 @@ static IrValue lower_binary(Lower *L, u32 n) {
     TypeKind fa = tk(L, L->info[an].final), fb = tk(L, L->info[bn].final);
     if (op == IR_MUL && ((fa == TY_MATRIX && (fb == TY_MATRIX || fb == TY_VECTOR)) || (fa == TY_VECTOR && fb == TY_MATRIX))) {
         return e_op(L, IR_MATMUL, R, lv(L, an), lv(L, bn), 0);
+    }
+    // a * b + c, c + a * b, a * b - c, c - a * b: one fused multiply-add (the left product
+    // when both are), its operands evaluated in source order
+    if ((op == IR_ADD || op == IR_SUB) && fusable(L, R) && !(L->info[n].flags & VF_CONST)) {
+        if (is_product(L, an, R)) {
+            IrValue x = lv_to(L, ast->a[an], R), y = lv_to(L, ast->b[an], R), z = lv_to(L, bn, R);
+            if (op == IR_SUB) z = e_op(L, IR_NEG, R, z, 0, 0);
+            return emit(L, (IrInst){ .op = IR_MATH, .type = R, .a = x, .b = y, .c = z, .imm = MATH_FMA,
+                                     .varying = vary(L, x) || vary(L, y) || vary(L, z) });
+        }
+        if (is_product(L, bn, R)) {
+            IrValue z = lv_to(L, an, R);
+            return e_fused(L, bn, z, op == IR_SUB, R);
+        }
     }
     IrValue a = lv_to(L, an, R), b = lv_to(L, bn, R);
     return e_op(L, op, R, a, b, 0);
@@ -1938,6 +1979,10 @@ static void lower_assign(Lower *L, u32 n) {
     }
     IrOp bop = binary_op(op);
     IrValue old = place_read(L, &p);
+    if ((bop == IR_ADD || bop == IR_SUB) && fusable(L, lt) && is_product(L, ast->b[n], lt)) {   // acc += a * b
+        place_write(L, &p, e_fused(L, ast->b[n], old, bop == IR_SUB, lt));
+        return;
+    }
     IrValue rhs = (bop == IR_SHL || bop == IR_SHR) ? lv(L, ast->b[n]) : lv_to(L, ast->b[n], lt);
     place_write(L, &p, e_op(L, bop, lt, old, rhs, 0));
 }

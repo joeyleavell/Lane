@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR, M_FMA,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -166,6 +166,7 @@ static u32 n2_lane0_of(N2 *N, IrValue x);
 static u32 n2_iminmax(N2 *N, u32 a, u32 b, bool is_max, bool sg);
 static void n2_call_lanes(N2 *N, bool varying, bool dbl, u32 args[][2], u32 nargs, const void *fn, u32 out[2]);
 static void n2_leaf_regs(N2 *N, IrValue o, u32 idx, bool varying, u32 out[2]);
+static u32 n2_fma3(N2 *N, u32 x, u32 y, u32 z, bool dbl, bool scalar);
 enum { IL_POPCNT, IL_CLZ, IL_CTZ, IL_DIVU, IL_REMU, IL_DIVS, IL_REMS, IL_BITOP, IL_MIN, IL_MAX, IL_ABS, IL_CLAMP, IL_SATC, IL_I2F };   // M_ILANES
 typedef struct N2Sat { i64 lo; u64 hi; u8 ssg, tsg, tbits; } N2Sat;
 static void n2_int_lanes(N2 *N, u8 op, u32 code, IrValue *ops, u32 *lis, u32 nargs, NLeaf *sl, NLeaf *rl, u32 *out);
@@ -1388,10 +1389,10 @@ static bool n2_math_uniform(N2 *N, IrValue v, IrInst *in) {
     if (fl) {
         // the vector sequences on the scalars' registers (the low lane is the value)
         if (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE) {
-            u32 acc = n2_y_const(N, 0, false);
+            u32 acc = 0;   // the first product, then a fused multiply-add per element (as the interpreter)
             for (u32 i = 0; i < n; i++) {
                 u32 b = kind == MATH_DOT ? pb[i] : pa[i];
-                acc = n2_y_op(N, VEX_0F, VEX_NP, VPS_ADD, false, acc, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, pa[i], b));
+                acc = i ? n2_fma3(N, pa[i], b, acc, false, true) : n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, pa[i], b);
             }
             if (kind == MATH_DOT) { d[0] = acc; return true; }
             u32 len = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, acc);
@@ -1604,7 +1605,34 @@ static bool n2_math_int_lanes(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// x * y + z rounded once: vfmadd (packed for a gang, scalar for a uniform).
+static u32 n2_fma3(N2 *N, u32 x, u32 y, u32 z, bool dbl, bool scalar) {
+    u32 d = n2_vreg(N, RC_Y);
+    MInst *i = n2_emit(N, M_FMA);
+    i->d = d; i->u[0] = x; i->u[1] = y; i->u[2] = z; i->nu = 3;
+    i->w = dbl; i->sub = scalar;
+    return d;
+}
+
+static bool n2_fma(N2 *N, IrValue v, IrInst *in) {
+    if (!n2_type_ok(N, in->type)) return n2_no(N, "fma of this type");
+    NLeaves *ls = leaves(N->G, in->type);
+    bool dbl = ls->l[0].size == 8;
+    for (u32 li = 0; li < ls->n; li++) if (ls->l[li].kind != LF_FLOAT || ls->l[li].size != ls->l[0].size) return n2_no(N, "fma on these leaves");
+    IrValue ops[3] = { in->a, in->b, in->c };
+    for (u32 j = 0; j < 3; j++) if (!ops[j] || (!in->varying && vy2(N, ops[j]))) return n2_no(N, "fma operands");
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
+    u32 k = 0, nh = in->varying && dbl ? 2 : 1;
+    for (u32 li = 0; li < ls->n; li++) {
+        u32 r[3][2];
+        for (u32 j = 0; j < 3; j++) n2_leaf_regs(N, ops[j], leaves(N->G, vt2(N, ops[j]))->n == 1 ? 0 : li, in->varying, r[j]);
+        for (u32 h = 0; h < nh; h++) d[k++] = n2_fma3(N, r[0][h], r[1][h], r[2][h], dbl, !in->varying);
+    }
+    return true;
+}
+
 static bool n2_math(N2 *N, IrValue v, IrInst *in) {
+    if (in->imm == MATH_FMA && n2_type_ok(N, vt2(N, in->a)) && lf2(N, in->a, 0)->kind == LF_FLOAT) return n2_fma(N, v, in);
     {
         u32 kind = in->imm;
         if ((kind == MATH_SIN || kind == MATH_COS || kind == MATH_EXP || kind == MATH_LOG || kind == MATH_POW || kind == MATH_FMA) &&
@@ -1637,10 +1665,10 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
                     }
                     continue;
                 }
-                u32 acc = n2_y_const64(N, 0);
+                u32 acc = 0;   // the first product, then a fused multiply-add per element (as the interpreter)
                 for (u32 i = 0; i < na; i++) {
                     u32 y = kind == MATH_DOT ? B[i][h] : A[i][h];
-                    acc = n2_y_op(N, VEX_0F, VEX_66, 0x58, false, acc, n2_y_op(N, VEX_0F, VEX_66, 0x59, false, A[i][h], y));
+                    acc = i ? n2_fma3(N, A[i][h], y, acc, true, !in->varying) : n2_y_op(N, VEX_0F, VEX_66, 0x59, false, A[i][h], y);
                 }
                 if (kind == MATH_DOT) { d[h] = acc; continue; }
                 u32 len = n2_y_op(N, VEX_0F, VEX_66, 0x51, false, 0, acc);
@@ -1689,12 +1717,12 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
     u32 kind = in->imm, n = la->n;
     u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, true));
     if (fl && (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE)) {
-        // acc = 0; acc += a[i] * b[i]: each product and sum rounded, as the interpreter.
-        u32 acc = n2_y_const(N, 0, false);
+        // a[0] * b[0], then a fused multiply-add per element (each rounded once), as the interpreter.
+        u32 acc = 0;
         for (u32 i = 0; i < n; i++) {
             u32 a = n2_y(N, in->a, i);
             u32 b = kind == MATH_DOT ? n2_y(N, in->b, i) : a;
-            acc = n2_y_op(N, VEX_0F, VEX_NP, VPS_ADD, false, acc, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, a, b));
+            acc = i ? n2_fma3(N, a, b, acc, false, false) : n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, a, b);
         }
         if (kind == MATH_DOT) { d[0] = acc; return true; }
         u32 len = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, acc);
@@ -3843,7 +3871,7 @@ static bool n2_pure(MInst *i) {
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
     case M_GLOBAL: case M_BITS: case M_CVTT2SI: case M_SHIFTV: case M_U64F: case M_BITCNT: case M_F2I64: case M_DIVS:
-    case M_LDIV:
+    case M_LDIV: case M_FMA:
         return true;
     default:
         return false;
@@ -3866,7 +3894,7 @@ static bool n2_lvn_ok(MInst *i) {
 static bool n2_same(MInst *a, MInst *b) {
     if (a->op != b->op || a->sub != b->sub || a->w != b->w || a->map != b->map || a->pp != b->pp || a->opc != b->opc ||
         a->imm8 != b->imm8 || a->has_imm8 != b->has_imm8 || a->nu != b->nu || a->has_m != b->has_m ||
-        (a->csr != b->csr && (a->op == M_VOP || a->op == M_VMINMAX || a->op == M_CVTI2F || a->op == M_VF2I || a->op == M_U2F ||
+        (a->csr != b->csr && (a->op == M_VOP || a->op == M_VMINMAX || a->op == M_FMA || a->op == M_CVTI2F || a->op == M_VF2I || a->op == M_U2F ||
                               a->op == M_CVTT2SI || a->op == M_U64F)) ||
         a->imm != b->imm || a->aux != b->aux || a->aux2 != b->aux2 || a->l0 != b->l0 || a->nt != b->nt)
         return false;
@@ -5633,6 +5661,7 @@ static u32 n2_latency(MInst *i) {
         return 1;
     case M_VLOAD: case M_SLOAD: case M_LOAD: case M_CLOAD: case M_GATHER: return 5;
     case M_VMINMAX: return 3;
+    case M_FMA: return 4;
     default: return 1;
     }
 }
@@ -6638,7 +6667,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     // MXCSR: switched when an instruction's floating point needs the other
     // mode, and back to flush-to-zero before anything leaves the block.
     {
-        bool arith = i->op == M_VOP || i->op == M_CVTT2SI || i->op == M_U64F || i->op == M_F2I64 || i->op == M_F2I64V || i->op == M_PREFIX || i->op == M_VMINMAX || i->op == M_CVTI2F || i->op == M_VF2I || i->op == M_U2F;
+        bool arith = i->op == M_VOP || i->op == M_FMA || i->op == M_CVTT2SI || i->op == M_U64F || i->op == M_F2I64 || i->op == M_F2I64V || i->op == M_PREFIX || i->op == M_VMINMAX || i->op == M_CVTI2F || i->op == M_VF2I || i->op == M_U2F;
         bool leaves_block = i->op == M_JMP || i->op == M_BR || i->op == M_BRMASK || i->op == M_EXIT || i->op == M_LATCH ||
                             i->op == M_BOUNDS_FAST || i->op == M_CALL || i->op == M_CALLX || i->op == M_MATHCALL || i->op == M_ILANES || i->op == M_DISPATCH || i->op == M_TEX || i->op == M_BARRIER || i->op == M_FAIL || i->op == M_BOUNDS ||
                             i->op == M_EXPECT || i->op == M_CLOAD || i->op == M_CSTORE;
@@ -7479,6 +7508,21 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_mov_rr(x, RCX, len);
             n2_fail_bounds_lane(G, RAX, RCX, node, k);
             x_place(x, ok);
+        }
+        break;
+    }
+    case M_FMA: {
+        // d = u0 * u1 + u2, rounded once (FMA3): 231 when d is the addend, 213 when it is a
+        // factor, else the addend copied in first (d is none of the operands then).
+        // sub: scalar (ss/sd), else packed (ps/pd); w: f64.
+        int d = P(i->d), a = P(i->u[0]), b = P(i->u[1]), c = P(i->u[2]);
+        u8 o231 = i->sub ? 0xB9 : 0xB8, o213 = i->sub ? 0xA9 : 0xA8;
+        if (d == c) x_vop_w(x, VEX_0F38, VEX_66, i->w, o231, d, a, b);
+        else if (d == a) x_vop_w(x, VEX_0F38, VEX_66, i->w, o213, d, b, c);
+        else if (d == b) x_vop_w(x, VEX_0F38, VEX_66, i->w, o213, d, a, c);
+        else {
+            x_vop_rrr(x, VEX_0F, VEX_NP, 0x28, d, 0, c);   // vmovaps
+            x_vop_w(x, VEX_0F38, VEX_66, i->w, o231, d, a, b);
         }
         break;
     }

@@ -232,7 +232,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 
 - Integers wrap. `+| -| *|` saturate. Dividing by 0 gives 0. A shift of at least the width gives 0.
 - Float `min`/`max` return the other operand when one is NaN. If several lanes `scatter` to the same element, which write wins is unspecified.
-- Floats never use fast-math implicitly. Write `fma()` explicitly, or wrap code in `fast { }`.
+- Floats give the same bits on every target. `a * b + c` (and `c - a * b`, `acc += a * b`, ...) is always one fused multiply-add: written that way it is faster and more accurate. To round a product on its own, name it (`let p = a * b; p + c`). `dot` is a fused chain. Never fast-math implicitly: `fast { }` adds reassociation.
 - Every operation is defined; nothing is undefined behaviour.
 
 ## Common errors and fixes

@@ -1,0 +1,51 @@
+// a * b + c is one fused multiply-add (rounded once) on every backend: the
+// interpreter, x86 (FMA3) and SPIR-V (Fma). With a = 1 + 2^-12, a * a is
+// 1 + 2^-11 + 2^-24, which f32 cannot hold: fused, a * a - (1 + 2^-11) is
+// 2^-24; rounded first, 0. lane test --native and --gpu compare bit for bit.
+
+import std.mem;
+import std.cpu;
+
+const E24: f32 = 0.000000059604644775390625;   // 2^-24
+
+kernel fused(out: []f32, wide: []f64, v: []f32x3, src: []const f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let a = src[i];                                       // 1 + 2^-12 in every lane
+        let c = 1.00048828125;                                // 1 + 2^-11
+        var r = a * a - c;                                    // fused: 2^-24
+        r += c - a * a;   // fused: -(a * a) + c, adding -2^-24: 0
+        let p = a * a;                                        // named: rounded on its own
+        r += (p - c) * 1024.0;                                // 0
+        var acc: f32 = -c;
+        acc += a * a;                                         // fused: 2^-24
+        let ua: f32 = 1.000244140625;                         // uniform
+        let u = ua * ua - c;                                  // fused, uniform: 2^-24
+        out[i] = r + acc * 2.0 + u * 4.0 + (c + a * a) * 0.0;
+        let x = f64(a) + 0.0000000000000002220446049250313;   // 1 + 2^-12 + 2^-52
+        wide[i] = x * x - f64(a) * f64(a);                    // fused (f64)
+        let va = f32x3(a, a, 1.0);
+        let vc = f32x3(c, c, 1.0);
+        v[i] = va * va - vc + f32x3(dot(va, va) - (c + c + 1.0), 0.0, 0.0);
+    }
+}
+
+test "a * b + c is fused"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 70;
+    let src = mem.alloc(&arena, f32, 70);
+    for (i in 0..n) { src[i] = 1.000244140625; }
+    let out = mem.alloc(&arena, f32, 70);
+    let wide = mem.alloc(&arena, f64, 70);
+    let v = mem.alloc(&arena, f32x3, 70);
+    cpu.dispatch(&pool, fused, n, out, wide, v, src);
+    // r = 0, acc = 2^-24, u = 2^-24: 2 * 2^-24 + 4 * 2^-24
+    expect(out[0] == E24 * 6.0 && out[69] == E24 * 6.0);
+    expect(wide[0] != 0.0);
+    expect(v[3].x == E24 && v[3].y == E24 && v[3].z == 0.0);
+}

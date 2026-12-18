@@ -156,6 +156,9 @@ Milestones are ordered so that each one produces something that runs.
 - x86, next: loop unrolling (clang unrolls scalar saxpy and sum 2x-4x), unswitching (blur's row test), strength
   reduction of addresses, registers for hot code over rarely run paths; the sum kernel's column walk (a Lane
   formulation with C's row order)
+- [x] Floats: `a * b + c` is one fused multiply-add on every target, by the language's rule (interpreter fmaf,
+      x86 FMA3, SPIR-V Fma), and `dot` a fused chain: nbody on the GPU 1.24x -> 1.05x of GLSL; the C bench mirrors
+      the rule so checksums stay equal. Next: `fast { }` / `@fast` scopes (reassociation) once an optimization uses them
 - Compile time: the link (lld-link, a process, and its PDB: about 150 ms of a 220 ms build) done in process
 - GPU: divergent control flow as structured branches instead of explicit masks (collatz 1.8x, nbody 1.5x and the
   ray tracer 2.2x slower than GLSL carry the CPU's masking: a per-iteration mask, selects, a subgroup any)

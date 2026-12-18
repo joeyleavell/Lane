@@ -91,7 +91,7 @@ static float rt_random(uint32_t a, uint32_t b, uint32_t c) { return (float)(rt_h
 
 static f3 sky(const Scene *s, f3 d) {
     float t = sqrtf(fminf(fmaxf(d.y, 0.0f), 1.0f));
-    return add3(s->horizon, scale3(sub3(s->zenith, s->horizon), t));
+    return madds3(sub3(s->zenith, s->horizon), t, s->horizon);
 }
 
 static Hit intersect(const Scene *sc, const Sphere *sp, uint32_t ns, f3 o, f3 d) {
@@ -99,7 +99,7 @@ static Hit intersect(const Scene *sc, const Sphere *sp, uint32_t ns, f3 o, f3 d)
     if (d.y < -0.0001f) {
         float t = (sc->floor_y - o.y) / d.y;
         if (t > EPS) {
-            f3 p = add3(o, scale3(d, t));
+            f3 p = madds3(d, t, o);
             int odd = ((int)floorf(p.x) + (int)floorf(p.z)) & 1;
             hit.t = t;
             hit.normal = v3(0, 1, 0);
@@ -111,13 +111,13 @@ static Hit intersect(const Scene *sc, const Sphere *sp, uint32_t ns, f3 o, f3 d)
         Sphere s = sp[k];
         f3 oc = sub3(o, s.center);
         float b = dot3(oc, d);
-        float c = dot3(oc, oc) - s.radius * s.radius;
-        float disc = b * b - c;
+        float c = fmaf(-s.radius, s.radius, dot3(oc, oc));
+        float disc = fmaf(b, b, -c);
         if (disc > 0.0f) {
             float t = -b - sqrtf(disc);
             if (t > EPS && t < hit.t) {
                 hit.t = t;
-                f3 n = sub3(add3(o, scale3(d, t)), s.center);
+                f3 n = sub3(madds3(d, t, o), s.center);
                 hit.normal = v3(n.x / s.radius, n.y / s.radius, n.z / s.radius);
                 hit.color = s.color;
                 hit.reflect = s.reflect;
@@ -133,8 +133,8 @@ static float sunlit(const Scene *sc, const Sphere *sp, uint32_t ns, f3 p) {
         Sphere s = sp[k];
         f3 oc = sub3(p, s.center);
         float b = dot3(oc, sc->sun_dir);
-        float c = dot3(oc, oc) - s.radius * s.radius;
-        float disc = b * b - c;
+        float c = fmaf(-s.radius, s.radius, dot3(oc, oc));
+        float disc = fmaf(b, b, -c);
         if (disc > 0.0f && -b - sqrtf(disc) > EPS) lit = 0.0f;
     }
     return lit;
@@ -145,17 +145,17 @@ static f3 trace(const Scene *sc, const Sphere *sp, uint32_t ns, f3 o, f3 d) {
     for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
         Hit hit = intersect(sc, sp, ns, o, d);
         if (hit.t == FAR) {
-            color = add3(color, mul3(weight, sky(sc, d)));
+            color = madd3(weight, sky(sc, d), color);
             break;
         }
-        f3 p = add3(o, scale3(d, hit.t));
+        f3 p = madds3(d, hit.t, o);
         f3 n = hit.normal;
-        float diffuse = fmaxf(dot3(n, sc->sun_dir), 0.0f) * sunlit(sc, sp, ns, add3(p, scale3(n, EPS)));
+        float diffuse = fmaxf(dot3(n, sc->sun_dir), 0.0f) * sunlit(sc, sp, ns, madds3(n, EPS, p));
         f3 ambient = scale3(sky(sc, n), 0.35f);
-        color = add3(color, scale3(mul3(mul3(weight, hit.color), add3(scale3(sc->sun_color, diffuse), ambient)), 1.0f - hit.reflect));
+        color = madds3(mul3(mul3(weight, hit.color), madds3(sc->sun_color, diffuse, ambient)), 1.0f - hit.reflect, color);
         weight = mul3(weight, scale3(hit.color, hit.reflect));
-        d = sub3(d, scale3(n, 2.0f * dot3(d, n)));
-        o = add3(p, scale3(n, EPS));
+        d = madds3(scale3(n, -1.0f), 2.0f * dot3(d, n), d);
+        o = madds3(n, EPS, p);
         if (!(hit.reflect > 0.0f && fmaxf(weight.x, fmaxf(weight.y, weight.z)) > 0.01f)) break;
     }
     return color;
@@ -169,9 +169,9 @@ void NAME(raytrace)(float *restrict out, const Sphere *sp, uint32_t ns, const Sc
         uint32_t x = i % v->width, y = i / v->width;
         f3 acc = v3(0, 0, 0);
         for (uint32_t s = 0; s < v->samples; s++) {
-            float u = (((float)x + rt_random(i, s, 0)) / (float)v->width * 2.0f - 1.0f) * cam.tan_half * aspect;
-            float w = (1.0f - ((float)y + rt_random(i, s, 1)) / (float)v->height * 2.0f) * cam.tan_half;
-            f3 d = norm3(add3(add3(cam.forward, scale3(cam.right, u)), scale3(cam.up, w)));
+            float u = fmaf(((float)x + rt_random(i, s, 0)) / (float)v->width, 2.0f, -1.0f) * cam.tan_half * aspect;
+            float w = fmaf(-(((float)y + rt_random(i, s, 1)) / (float)v->height), 2.0f, 1.0f) * cam.tan_half;
+            f3 d = norm3(madds3(cam.up, w, madds3(cam.right, u, cam.forward)));
             acc = add3(acc, trace(sc, sp, ns, cam.eye, d));
         }
         float inv = (float)v->samples;

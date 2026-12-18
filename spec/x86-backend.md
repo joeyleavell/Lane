@@ -215,6 +215,12 @@ are written before every operand is read.
   never where the bytes are. A program that wants a struct of arrays writes
   one.
 
+- **Fused multiply-adds.** `a * b + c` is one `vfmadd` (FMA3: `231` when the
+  result shares the addend's register, `213` a factor's, else the addend copied
+  in first), packed for a gang and scalar for a uniform; `fma()` and `dot`'s
+  chain too (they were lane-by-lane C calls). The rule is the language's
+  (spec 5.1), so the interpreter and SPIR-V compute the same bits.
+
 ## Compile time
 
 Compile speed is one of Lane's tenets, measured with run time in the

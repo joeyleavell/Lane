@@ -587,14 +587,14 @@ static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         const u8 *pa = lane_ptr(A, k), *pb = lane_ptr(B, k), *pc = lane_ptr(C, k);
         u8 *pr = out + (u64)rsize * k;
         switch (in->imm) {
-        // Every product and sum is rounded on its own (f32: and flushed), in
-        // a fixed order: what the SPIR-V backend emits, so both agree exactly.
+        // dot: the first product, then a fused multiply-add per element (each rounded once;
+        // f32: and flushed), in a fixed order: what every backend emits, so they agree exactly.
         #define ROUND_F(v) (f32 ? (double)ftz((float)(v)) : (v))
         case MATH_DOT: case MATH_LENGTH: case MATH_NORMALIZE: {
             double acc = 0;
             for (u32 e = 0; e < E; e++) {
                 double x = rd_float(pa + e * s.size, s), y = in->imm == MATH_DOT ? rd_float(pb + e * s.size, s) : x;
-                acc = ROUND_F(acc + ROUND_F(x * y));
+                acc = !e ? ROUND_F(x * y) : f32 ? (double)ftz(fmaf((float)x, (float)y, (float)acc)) : fma(x, y, acc);
             }
             if (in->imm == MATH_DOT) { wr_float(pr, sr, acc); continue; }
             double len = ROUND_F(sqrt(acc));
