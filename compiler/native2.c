@@ -93,6 +93,7 @@ typedef struct N2 {
     u32     *lane0;                // per linear varying index: lane 0's value in a GPR (lane k's is it + k)
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
     u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
+    float   *bw;                   // per MIR block: 10 to the loops around it
     u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
     u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
@@ -3929,9 +3930,11 @@ static void n2_intervals(N2 *N) {
         }
     }
     N->weight = arena_array(A, float, nv + 1);
+    N->bw = arena_array(A, float, N->nb + 1);
     for (u32 b = 0; b < N->nb; b++) {
         float w = 1.0f;
         for (u32 d = 0; d < depth[b] && d < 6; d++) w *= 10.0f;
+        N->bw[b] = w;
         for (u32 i = 0; i < N->b[b].n; i++) {
             u32 us[8], ds[8];
             u32 nu = n2_uses(&N->b[b].ins[i], us), nd = n2_defs(&N->b[b].ins[i], ds);
@@ -4010,22 +4013,31 @@ static void n2_allocate(N2 *N) {
             }
         }
     }
-    // Copies link values that should share a register (phis and their sources):
-    // a union of each copy's source and destination.
-    u32 *grp = arena_array(A, u32, nv + 1);
-    for (u32 v = 0; v <= nv; v++) grp[v] = v;
-    #define FIND(x_) n2_find(grp, (x_))
+    // Copies link values that should share a register (a phi, the values
+    // copied into it, the copy's temporaries): a graph, searched from each
+    // value for a register an allocated partner has (copies in loops first).
+    u32 *cdeg = arena_array(A, u32, nv + 2), ncopy = 0;
     for (u32 b = 0; b < N->nb; b++) {
         for (u32 i = 0; i < N->b[b].n; i++) {
             MInst *mi = &N->b[b].ins[i];
-            if ((mi->op != M_MOV && mi->op != M_VMOV) || !mi->d || mi->u[0] < VR_FIRST) continue;
-            if (N->vclass[mi->d] != N->vclass[mi->u[0]]) continue;
-            u32 a = FIND(mi->d), c = FIND(mi->u[0]);
-            if (a != c) grp[a] = c;
+            if ((mi->op != M_MOV && mi->op != M_VMOV) || !mi->d || mi->u[0] < VR_FIRST || N->vclass[mi->d] != N->vclass[mi->u[0]]) continue;
+            cdeg[mi->d + 1]++; cdeg[mi->u[0] + 1]++; ncopy++;
         }
     }
-    i8 *pref = arena_array(A, i8, nv + 1);
-    for (u32 v = 0; v <= nv; v++) pref[v] = -1;
+    for (u32 v = 0; v < nv; v++) cdeg[v + 1] += cdeg[v];
+    u32 *cadj = arena_array(A, u32, 2 * ncopy + 1), *cfill = arena_array(A, u32, nv + 1);
+    float *cw = arena_array(A, float, 2 * ncopy + 1);
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *mi = &N->b[b].ins[i];
+            if ((mi->op != M_MOV && mi->op != M_VMOV) || !mi->d || mi->u[0] < VR_FIRST || N->vclass[mi->d] != N->vclass[mi->u[0]]) continue;
+            u32 x = cdeg[mi->d] + cfill[mi->d]++, y = cdeg[mi->u[0]] + cfill[mi->u[0]]++;
+            cadj[x] = mi->u[0]; cw[x] = N->bw[b];
+            cadj[y] = mi->d; cw[y] = N->bw[b];
+        }
+    }
+    u32 *bfs = arena_array(A, u32, nv + 1), *seen = arena_array(A, u32, nv + 1);
+    u32 stamp = 0;
     N2Iv *iv = arena_array(A, N2Iv, nv + 1);
     u32 n = 0;
     for (u32 v = VR_FIRST; v < nv; v++) {
@@ -4076,11 +4088,33 @@ static void n2_allocate(N2 *N) {
                 }
             }
             int pick = -1;
-            i8 pr = pref[FIND(v)];
-            if (pr >= 0) {   // the register a linked value has
-                u32 r = cls == RC_Y ? (u32)pr : 0;
-                if (cls == RC_GP) while (r < nregs && n2_gp_pool[r] != pr) r++;
-                if (r < nregs && !busy[r]) pick = (int)r;
+            int pr = -1;
+            {   // a register a value copied to or from has (up to 3 copies away, by breadth; heavier copies first)
+                u32 head = 0, tail = 0;
+                stamp++;
+                bfs[tail++] = v;
+                seen[v] = stamp;
+                for (u32 depth = 0; depth < 3 && pick < 0 && head < tail; depth++) {
+                    u32 level_end = tail;
+                    while (head < level_end && pick < 0) {
+                        u32 x = bfs[head++];
+                        // this node's partners, heaviest copies first (few: a selection each time)
+                        u32 a0 = cdeg[x], a1 = cdeg[x + 1];
+                        for (u32 round = a0; round < a1 && pick < 0; round++) {
+                            u32 best = UINT32_MAX;
+                            for (u32 q = a0; q < a1; q++) if (seen[cadj[q]] != stamp && (best == UINT32_MAX || cw[q] > cw[best])) best = q;
+                            if (best == UINT32_MAX) break;
+                            u32 y = cadj[best];
+                            seen[y] = stamp;
+                            bfs[tail++] = y;
+                            if (N->phys[y] < 0) continue;
+                            u32 r = cls == RC_Y ? (u32)N->phys[y] : 0;
+                            if (cls == RC_GP) while (r < nregs && n2_gp_pool[r] != N->phys[y]) r++;
+                            if (pr < 0) pr = N->phys[y];
+                            if (r < nregs && !busy[r]) pick = (int)r;
+                        }
+                    }
+                }
             }
             for (u32 r = 0; r < nregs && pick < 0; r++) if (!busy[r]) pick = (int)r;
             if (pick < 0) {
@@ -4097,8 +4131,15 @@ static void n2_allocate(N2 *N) {
                 pick = best;
             }
             int reg = cls == RC_Y ? pick : n2_gp_pool[pick];
+            static int ra_trace = -1;   // LANE_RA_TRACE=1: each value's segments, preference and register
+            if (ra_trace < 0) ra_trace = getenv("LANE_RA_TRACE") != NULL;
+            if (ra_trace) {
+                fprintf(stderr, "ra %.*s v%u cls%d pref%d -> %d segs", (int)N->f->name.len, N->f->name.ptr, v, cls, pr, reg);
+                for (u32 q = 0; q < N->sg_n[v]; q++) fprintf(stderr, " [%u,%u]", N->sg[N->sg_first[v] + 2 * q], N->sg[N->sg_first[v] + 2 * q + 1]);
+                if (pr >= 0) for (u32 r = 0; r < nregs; r++) if (busy[r]) fprintf(stderr, " busy%u", r);
+                fprintf(stderr, "\n");
+            }
             N->phys[v] = (i8)reg;
-            if (pref[FIND(v)] < 0) pref[FIND(v)] = (i8)reg;
             if (non[pick] == oncap[pick]) {
                 u32 *nl = arena_array(A, u32, oncap[pick] * 2);
                 memcpy(nl, on[pick], sizeof(u32) * oncap[pick]);
@@ -4108,7 +4149,6 @@ static void n2_allocate(N2 *N) {
             on[pick][non[pick]++] = v;
         }
     }
-    #undef FIND
     for (u32 v = VR_FIRST; v < nv; v++) {
         if (N->phys[v] >= 0 || N->lo[v] == UINT32_MAX || N->remat[v]) continue;
         u32 size = N->vclass[v] == RC_Y ? 32 : 8;
@@ -4666,6 +4706,27 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             break;
         }
         int t0 = P(i->t[0]), t1 = P(i->t[1]), t2 = P(i->t[2]);
+        u32 slow = x_label(x), done = x_label(x);
+        if (!i->w) {
+            // One vpgatherdd when every active lane's index is below 2^31 (its indices are signed):
+            // always for i32 indices; for u32 when no active lane has the top bit (else 64-bit indices, below).
+            if (mask >= 0) x_vmov_yy(x, t1, mask); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, t1, t1, t1);
+            if (!i->sub) {
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xDB, t0, idx, t1);
+                x_vmovmskps(x, RAX, t0);
+                x_test_rr(x, RAX, RAX);
+                x_jcc(x, CC_NE, slow);
+            }
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, d, d, d);
+            x_vex(x, VEX_0F38, VEX_66, false, true, d, t1, idx, base);   // vpgatherdd d, [base + idx * 4], t1
+            x_byte(x, 0x90);
+            x_byte(x, (u8)(0x80 | (d & 7) << 3 | 4));
+            x_byte(x, (u8)(x_scale_bits(4) << 6 | (idx & 7) << 3 | (base & 7)));
+            x_u32(x, 0);
+            if (i->sub) break;
+            x_jmp(x, done);
+            x_place(x, slow);
+        }
         // lanes 0-3
         if (i->w) x_vmov_yy(x, t0, idx);
         else if (i->sub) x_vpmovsxdq(x, t0, idx); else x_vpmovzxdq(x, t0, idx);
@@ -4679,6 +4740,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, d, d, d);
         x_vpgatherqd(x, d, t1, base, t0, 4);
         x_vinserti128(x, d, t2, d, 1);
+        x_place(x, done);
         break;
     }
     case M_SCATTER: {
@@ -5670,6 +5732,22 @@ static bool nx_function(NGen *G, u32 fi) {
 
     G->exit_label = x_label(x);
     for (u32 b = 0; b < N->nb; b++) N->b[b].label = x_label(x);
+    // Jumps to a block that only jumps go straight to where it goes.
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *mi = &N->b[b].ins[i];
+            if (mi->op != M_JMP && mi->op != M_BR && mi->op != M_BRMASK && mi->op != M_BOUNDS_FAST && mi->op != M_LATCH) continue;
+            for (u32 k = 0; k < 2; k++) {
+                for (u32 hop = 0; hop < 8; hop++) {
+                    MBlock *t = &N->b[mi->tgt[k]];
+                    u32 q = 0;
+                    while (q < t->n && t->ins[q].op == M_NOP) q++;
+                    if (q + 1 != t->n || t->ins[q].op != M_JMP || t->ins[q].tgt[0] == mi->tgt[k]) break;
+                    mi->tgt[k] = t->ins[q].tgt[0];
+                }
+            }
+        }
+    }
     N2Emit E = { .N = N, .spill_base = spill_base };
     N->spill_at = spill_base;
     u32 total = 0, gi = 0;

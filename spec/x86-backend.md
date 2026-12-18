@@ -54,8 +54,11 @@ the code good:
 
 ## Registers
 
-Linear scan over intervals from a liveness dataflow on MIR blocks (positions
-in layout order; no interval splitting). `GP` gets rbx, rsi, rdi, r8, r9,
+Linear scan over live ranges with holes: from a liveness dataflow on MIR
+blocks, each value's segments (positions in layout order), so a register is
+reused in another value's holes; no interval splitting. Copies link values
+that prefer one register (searched up to three copies away, copies in loops
+first), so phi copies mostly vanish. `GP` gets rbx, rsi, rdi, r8, r9,
 r12-r15; `Y` gets ymm0-10. r10, r11, rdx, rax and ymm11-15 hold one
 instruction's spilled values (enough for every kind; results share them with
 operands, except in expansions), and expansions use rax, rcx and rdx as
@@ -76,6 +79,20 @@ are written before every operand is read.
   also save the xmm6-15 they use. Lane-to-Lane calls preserve no ymm register.
 
 ## What makes the code good (so far)
+
+- **Lane 0's index.** A contiguous access needs only lane 0's index (lane k's
+  is it + k): `global_id.x`, `lane_id` and their sums and conversions with
+  uniform values are also computed as scalars, and the index vectors are
+  usually never made; wrap-around and bounds reports rebuild lane k's index.
+- **Value numbering.** Repeated pure instructions in a block are dropped
+  (constants, broadcasts, `i / w` and `i % w`'s shared division); vector
+  constants are made once in the entry block.
+- **Spills cost little.** A vector instruction reads a spilled source from
+  its slot; a result stored to its slot is not reloaded by the next
+  instruction; GP immediates and zero/all-ones vectors are made again at
+  their uses instead of spilled.
+- **One gather.** `vpgatherdd` when every active lane's index is below 2^31
+  (always for i32 indices), else two `vpgatherqd` on 64-bit indices.
 
 - **Spill choice by use density.** When registers run out, the interval with
   the fewest uses per position held goes to the stack, each use counting 10x
@@ -124,6 +141,11 @@ are written before every operand is read.
    first backend's dataflow: in its registers for their intervals, in spill
    slots, or in pieces; `--debug` keeps every value a local takes in its own
    slot), and the first backend removed.
-5. Move coalescing (phi copies), common subexpressions (`i / w` and `i % w`),
-   loads folded into instructions, `f32x4` elements by shuffles instead of
-   lane by lane, interval splitting.
+5. In progress. Done: live ranges with holes and copy coalescing, local
+   value numbering, lane 0 indices, folded spill loads, one gather, jump
+   threading (blur 8.7x -> 5.2x of AVX2 C, Mandelbrot 1.52x -> 1.40x, the
+   ray tracer 1.33x -> 1.23x). Next: value numbering across blocks (a loop's
+   condition and body compute `x * x` twice), loop rotation (one branch per
+   iteration), the per-gang work outside loops (inlining small spmd
+   functions), `f32x4` elements by shuffles instead of lane by lane,
+   interval splitting.

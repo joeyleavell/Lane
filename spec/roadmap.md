@@ -117,8 +117,11 @@ Milestones are ordered so that each one produces something that runs.
       compiles through it, bit-exact with the interpreter
 - [x] x86: locals in the debug info from the second backend (registers, spill slots, pieces; `--debug` keeps every
       local in its own slot), checked in lldb; the first backend removed (about 3,000 lines)
-- x86, next: move coalescing, common subexpressions, folded loads; goal: saxpy and gather at parity, Mandelbrot
-  within 1.2x of AVX2
+- [x] x86 code quality, first round: live ranges with holes and copy coalescing, value numbering, lane 0 indices
+      for contiguous accesses, folded spill loads, one gather instruction; `lane test --native` now runs kernels'
+      gang loops (it found a bug the allocator exposed); blur 8.7x -> 5.2x of AVX2 C, Mandelbrot 1.40x
+- x86, next: value numbering across blocks, loop rotation, inlining small spmd functions; goal: saxpy and gather
+  at parity (both memory-bound, within noise of it), Mandelbrot within 1.2x of AVX2
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse
