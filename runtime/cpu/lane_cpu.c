@@ -236,7 +236,11 @@ static void gang_setup(Pool *p, Worker *w, u32 slot, u32 gang, const u32 group_i
     ctx->subgroup = gang;
     ctx->csr_ftz = g_csr_ftz;
     ctx->csr_default = g_csr_default;
+    ctx->gang_end = 0;   // one gang; run_group widens it
+    ctx->gang_local = &p->gang_local[0][0][0];
+    ctx->gang_mask = &p->gang_mask[0][0];
     for (u32 d = 0; d < 3; d++) {
+        ctx->group_base[d] = group_id[d] * j->group[d];
         ctx->group_id[d] = group_id[d];
         ctx->group_count[d] = p->group_count[d];
         __m256i local = _mm256_loadu_si256((const __m256i *)p->gang_local[gang][d]);
@@ -278,11 +282,11 @@ static void run_group(Pool *p, Worker *w, u32 gi) {
                         gi / (p->group_count[0] * p->group_count[1]) };
     if (w->shared) memset(w->shared, 0, j->shared_size);
     if (!j->barrier || p->gangs == 1) {
-        for (u32 g = 0; g < p->gangs; g++) {
-            gang_setup(p, w, 0, g, group_id);
-            j->fn(j->args, NULL, &w->ctx[0], (u8 *)w->masks[0]);
-            if (w->ctx[0].failed) { record_failure(p, &w->ctx[0], gi); return; }
-        }
+        // One call for the workgroup: the kernel steps through its gangs itself.
+        gang_setup(p, w, 0, 0, group_id);
+        w->ctx[0].gang_end = p->gangs;
+        j->fn(j->args, NULL, &w->ctx[0], (u8 *)w->masks[0]);
+        if (w->ctx[0].failed) record_failure(p, &w->ctx[0], gi);
         return;
     }
     // Barriers: one fiber per gang; each round runs every gang to its next barrier.

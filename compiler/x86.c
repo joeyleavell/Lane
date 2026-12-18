@@ -346,6 +346,12 @@ static void x_vps(X86 *x, u8 op, int dst, int a, int b) { x_vop_rrr(x, VEX_0F, V
 static void x_vsqrtps(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_NP, 0x51, dst, 0, src); }
 static void x_vroundps(X86 *x, int dst, int src, u8 mode) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x08, dst, 0, src); x_byte(x, mode); }
 static void x_vcvtdq2ps(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_NP, 0x5B, dst, 0, src); }
+static void x_vcvtdq2pd(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_F3, 0xE6, dst, 0, src); }   // ymm <- 4 x i32 (xmm)
+static void x_vcvttpd2dq(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_66, 0xE6, dst, 0, src); }  // xmm <- 4 x f64 (ymm)
+static void x_vroundpd(X86 *x, int dst, int src, u8 mode) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x09, dst, 0, src); x_byte(x, mode); }
+static void x_vinserti128(X86 *x, int dst, int a, int b, u8 imm) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x38, dst, a, b); x_byte(x, imm); }
+enum { VPD_ADD = 0x58, VPD_SUB = 0x5C, VPD_DIV = 0x5E };
+static void x_vpd(X86 *x, u8 op, int dst, int a, int b) { x_vop_rrr(x, VEX_0F, VEX_66, op, dst, a, b); }
 static void x_vcvttps2dq(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F, VEX_F3, 0x5B, dst, 0, src); }
 static void x_vpabsd(X86 *x, int dst, int src) { x_vop_rrr(x, VEX_0F38, VEX_66, 0x1E, dst, 0, src); }
 static void x_vmovmskps(X86 *x, int r, int y) { x_vex(x, VEX_0F, VEX_NP, false, true, r, 0, -1, y); x_byte(x, 0x50); x_modrm_reg(x, r, y); }
@@ -380,7 +386,6 @@ static void x_vgatherq(X86 *x, bool q, int dst, int mask, int idx) {
     x_byte(x, (u8)(0 << 6 | (idx & 7) << 3 | 5));
     x_u32(x, 0);
 }
-static void x_vinserti128(X86 *x, int dst, int a, int b, u8 imm) { x_vop_rrr(x, VEX_0F3A, VEX_66, 0x38, dst, a, b); x_byte(x, imm); }
 static void x_vpsllq_imm(X86 *x, int y, u8 imm) { x_vex(x, VEX_0F, VEX_66, false, true, 6, y, -1, y); x_byte(x, 0x73); x_modrm_reg(x, 6, y); x_byte(x, imm); }
 static void x_vzeroupper(X86 *x) { x_byte(x, 0xC5); x_byte(x, 0xF8); x_byte(x, 0x77); }
 // vmovdqu xmm (VEX.128): no legacy SSE next to 256-bit code.

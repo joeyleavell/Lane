@@ -11,6 +11,7 @@ import std.cpu;
 import std.io;
 import std.time;
 import std.str;
+import std.os;
 
 const WARMUP: u32 = 2;
 const REPS: u32 = 10;
@@ -102,6 +103,23 @@ pub fn main() -> i32 {
     let counts = mem.alloc(&arena, u32, u64(MW) * u64(MW));
     let blurred = mem.alloc(&arena, f32, u64(BW) * u64(BW));
     let colors = mem.alloc(&arena, f32x4, u64(RW) * u64(RH));
+
+    // bench.exe profile <kernel>: that kernel alone, on one thread, many times
+    // (for bench/tools/profile.py).
+    let args = os.args(&arena);
+    if (len(args) == 2 && str.equal(args[0], "profile")) {
+        let k = args[1];
+        for (r in 0..40) {
+            if (str.equal(k, "saxpy")) { cpu.dispatch(&one, saxpy, N, out, xs, ys, 2.5); }
+            if (str.equal(k, "sum")) { cpu.dispatch(&one, sum_strided, PARTIALS, partials, xs); }
+            if (str.equal(k, "mandelbrot")) { cpu.dispatch(&one, mandelbrot, MW * MW, counts, MW, MW); }
+            if (str.equal(k, "gather")) { cpu.dispatch(&one, gather_table, N, out, idx, table); }
+            if (str.equal(k, "blur")) { cpu.dispatch(&one, blur, BW * BW, blurred, image, BW, BW); }
+            if (str.equal(k, "saxpy-scalar")) { saxpy_scalar(out, xs, ys, 2.5); }
+            if (str.equal(k, "mandelbrot-scalar")) { mandelbrot_scalar(counts, MW, MW); }
+        }
+        return 0;
+    }
 
     // saxpy
     var s = Samples{ n = 0, .. };

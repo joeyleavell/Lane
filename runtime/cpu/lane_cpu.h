@@ -35,6 +35,13 @@ typedef struct LaneCtx {
     uint32_t    csr_ftz;          // MXCSR for f32 code: FTZ and DAZ
     uint32_t    csr_default;      // MXCSR for f64 code
     const char *fail_where;       // executables: "file:line:col: what failed"
+    // A kernel call runs gangs subgroup .. gang_end - 1 of its workgroup (one
+    // when gang_end <= subgroup + 1): between gangs it loads the next gang's
+    // local ids and mask from these tables, and adds group_base for global_id.
+    uint32_t    gang_end;
+    uint32_t    group_base[3];    // group_id * the group size, per dimension
+    const uint32_t *gang_local;   // [gang][3][LANE_CPU_LANES]
+    const uint32_t *gang_mask;    // [gang][LANE_CPU_LANES]
 } LaneCtx;
 
 typedef void (*LaneFn)(uint8_t *args, uint8_t *ret, LaneCtx *ctx, uint8_t *mask);

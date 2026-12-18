@@ -105,10 +105,14 @@ Milestones are ordered so that each one produces something that runs.
       thread, all cores and the GPU, every result checked equal; `bench/results.md`
 - [x] `cpu.dispatch` runs on the pool it is given (it used the last pool created)
 - [x] Contiguous loads and stores whose unsigned index wraps in an inactive lane (they crashed)
-- x86: memory-bound kernels (saxpy, sum) at parity with C on one thread (they are 6-18x slower); suspects are
-  per-gang overhead, values kept in frame slots, `vpmaskmov` stores (slow on AMD Zen) where every lane is on
-- x86: Mandelbrot within 1.2x of hand-written AVX2 (2.9x now); the ray tracer faster than scalar C (2.4x slower now)
-- x86: `fn` code within 1.5x of scalar C (5-20x slower now): uniform floats in registers, scalar loops
+- [x] `bench/tools/profile.py`: a sampling profiler that names samples by Lane line (PDB) and address
+- [x] x86, first pass: a kernel runs its workgroup's gangs in one call (parameters loaded once), plain moves when
+      every lane is on, scalar bounds checks for contiguous indices, three-operand AVX on allocated registers,
+      ymm6-15 allocated, constants in registers, no slots kept for cold failure code, vector u32 `/` and `%`,
+      vector 64-bit add/sub/bit operations: Lane / best C went from 2.3-39x to 1.8-15x (bench/README.md)
+- x86, next: values in registers by default (slots only for spills), instruction selection that folds address
+  arithmetic into loads and stores, common subexpressions (`i / w` and `i % w`), uniform floats in xmm registers
+  (`fn` code is 5-20x slower than scalar C); goal: saxpy and gather at parity, Mandelbrot within 1.2x of AVX2
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

@@ -432,16 +432,20 @@ static Place place_of_symbol(Lower *L, u32 sym, u32 n) {
     return place_value(e_int(L, L->t->t_u32, 0), L->info[n].type);
 }
 
-static IrValue bounds_check(Lower *L, IrValue index, IrValue len) {
-    return emit(L, (IrInst){ .op = IR_BOUNDS, .a = index, .b = len, .c = mask_now(L) });
+// flags 1: the index is contiguous across lanes (lane k's is lane 0's + k).
+static IrValue bounds_check_at(Lower *L, IrValue index, IrValue len, u32 index_node) {
+    bool linear = index_node && L->info[index_node].varying && L->info[index_node].pattern == PAT_LINEAR;
+    return emit(L, (IrInst){ .op = IR_BOUNDS, .a = index, .b = len, .c = mask_now(L), .flags = linear ? 1 : 0 });
 }
+
+static IrValue bounds_check(Lower *L, IrValue index, IrValue len) { return bounds_check_at(L, index, len, 0); }
 
 // Index into a place: memory arrays become addresses, values become steps.
 static void place_index(Lower *L, Place *p, u32 index_node) {
     TypeId bt = place_type(p);
     const Type ty = *type_get(L->t, bt);
     IrValue idx = lv(L, index_node);
-    if (ty.kind == TY_ARRAY && !(L->info[index_node].flags & VF_CONST)) bounds_check(L, idx, e_int(L, L->t->t_u64, (i64)ty.count));
+    if (ty.kind == TY_ARRAY && !(L->info[index_node].flags & VF_CONST)) bounds_check_at(L, idx, e_int(L, L->t->t_u64, (i64)ty.count), index_node);
     TypeId elem = ty.kind == TY_MATRIX ? type_vector(L->t, ty.elem, ty.bits) : ty.elem;
     if (p->kind == PL_MEM && !p->step_count && ty.kind == TY_ARRAY) {
         u8 acc = access_of_index(L, index_node, p->addr);
@@ -541,7 +545,7 @@ static Place lower_place(Lower *L, u32 n) {
             IrValue ptr = e_op(L, IR_SLICE_PTR, type_ptr(L->t, elem, false), s, 0, 0);
             IrValue len = e_op(L, IR_SLICE_LEN, L->t->t_u64, s, 0, 0);
             IrValue idx = lv(L, index);
-            bounds_check(L, idx, len);
+            bounds_check_at(L, idx, len, index);
             u8 acc = access_of_index(L, index, ptr);
             p = place_mem(L, e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), ptr, idx, 0), elem, acc);
             break;

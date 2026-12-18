@@ -65,6 +65,7 @@ typedef struct NGen {
     u32      *alloca_mem;    // per ALLOCA: frame offset of its memory
     u32      *block_labels;
     u32       exit_label;
+    u32       gang_latch;     // kernels: where a return goes, to run the workgroup's next gang
     u32       frame;
     u32       scratch, phi_stage, call_area;
     u8      **global_table;  // per module variable: its address, filled before each dispatch
@@ -93,8 +94,9 @@ typedef struct NGen {
     u8        reg_written[4096];  // per leaf of the current result: written to its register
     u32       save_area;     // frame offset: callee-saved GPRs (7 x 8 bytes), then xmm6-15
     u32       used_gprs;     // bit per GPR the function uses
-    u32       used_ymm;      // bit per ymm register allocation assigned (8-15)
+    u32       used_ymm;      // bit per ymm register allocation assigned (NG_YMM0 on)
     u32       entry_fi;      // the function C code calls, besides kernels (main), or UINT32_MAX
+    u8       *comp_used;     // per value: bit d set when component d is read (global_id.x: only bit 0)
     u8       *elided;        // per value: an elem_addr only contiguous vector accesses use (not generated)
     struct NFunc *funcs;     // every generated function, for unwind and debug data
     u32       func_count, func_cap;
@@ -187,6 +189,10 @@ static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals"
 
 // The frame, from rsp: the callee home area (32 bytes) and stack arguments
 // 5 to 20 of extern "C" calls (128), then the frame's own slots.
+// Allocation's vector registers: ymm6-15 (xmm6-15 are callee-saved for C,
+// so entry functions save the ones they use; ymm0-5 are scratch).
+enum { NG_YMM0 = 6, NG_YMMS = 10 };
+
 enum { F_OUT_ARGS = 16, F_ARGS = 32 + 8 * F_OUT_ARGS, F_RET = F_ARGS + 8, F_CTX = F_ARGS + 16, F_MASK = F_ARGS + 24,
        F_SCRATCH = F_ARGS + 32, SCRATCH_SIZE = 512 };
 
@@ -465,6 +471,7 @@ static void copy_lane_raw(NGen *G, XMem dst, XMem src, u32 size) {
 // uniform source into a varying destination.
 static void ld_y(NGen *G, int y, IrValue v, u32 li);
 static void st_y(NGen *G, IrValue v, u32 li, int y);
+static void y_const(NGen *G, int y, u32 value);
 
 static void copy_leaf(NGen *G, IrValue dst, u32 dl, IrValue src, u32 sl) {
     NLeaf *dleaf = L_(G, dst, dl);
@@ -680,10 +687,31 @@ static void st_y(NGen *G, IrValue v, u32 li, int y) {
     x_vmovdqu_store(&G->x, SA(G, v, li, 0), y);
 }
 
-static void y_const(NGen *G, int y, u32 value) {
+// Three-operand forms straight on allocated registers: a source is read from
+// its own register when it has one (else loaded into scratch y), and a
+// result is computed into its own register (else into scratch), then st_y.
+static int src_y(NGen *G, int y, IrValue v, u32 li) {   // uses RAX
+    if (vy(G, v)) { int R = yreg(G, v, li); if (R >= 0) return R; }
+    IrInst *in = &G->f->insts[v];
+    if (!vy(G, v) && in->op == IR_CONST && L_(G, v, li)->size == 4) {   // a constant: built, not read from its slot
+        u64 bits = G->f->consts[in->imm];
+        if (L_(G, v, li)->kind == LF_BOOL) bits = bits ? ~0ull : 0;
+        y_const(G, y, (u32)bits);
+        return y;
+    }
+    ld_y(G, y, v, li);
+    return y;
+}
+
+static int dst_y(NGen *G, IrValue v, u32 li, int scratch) {
+    int R = yreg(G, v, li);
+    return R >= 0 ? R : scratch;
+}
+
+static void y_const(NGen *G, int y, u32 value) {   // in registers: no store and reload
     x_mov_imm64(&G->x, RAX, value);
-    x_mov_store32(&G->x, xm(RSP, F_SCRATCH), RAX);
-    x_vpbroadcastd(&G->x, y, xm(RSP, F_SCRATCH));
+    x_vmovd_xr(&G->x, y, RAX);
+    x_vpbroadcastd_rr(&G->x, y, y);
 }
 
 static void norm_y(NGen *G, int y, NLeaf *l) {
@@ -713,11 +741,12 @@ static bool vec_binary(NGen *G, IrValue v, IrInst *in) {
     }
     if (!op) return false;
     for (u32 li = 0; li < nleaves(G, v); li++) {
-        ld_y(G, 0, in->a, li);
-        ld_y(G, 1, in->b, nleaves(G, in->b) == 1 ? 0 : li);
-        x_vop_rrr(&G->x, map, pp, op, 0, 0, 1);
-        norm_y(G, 0, L_(G, v, li));
-        st_y(G, v, li, 0);
+        int a = src_y(G, 0, in->a, li);
+        int b = src_y(G, 1, in->b, nleaves(G, in->b) == 1 ? 0 : li);
+        int d = dst_y(G, v, li, 0);
+        x_vop_rrr(&G->x, map, pp, op, d, a, b);
+        norm_y(G, d, L_(G, v, li));
+        st_y(G, v, li, d);
     }
     return true;
 }
@@ -726,12 +755,16 @@ static bool vec_compare(NGen *G, IrValue v, IrInst *in) {
     if (!in->varying || !all_leaves4(G, in->a) || !all_leaves4(G, in->b)) return false;
     NLeaf *l0 = L_(G, in->a, 0);
     for (u32 li = 0; li < nleaves(G, v); li++) {
-        ld_y(G, 0, in->a, li);
-        ld_y(G, 1, in->b, li);
         if (l0->kind == LF_FLOAT) {
             static const u8 pred[] = { 0x00, 0x04, 0x11, 0x12, 0x1E, 0x1D };   // EQ_OQ NEQ_UQ LT_OQ LE_OQ GT_OQ GE_OQ
-            x_vcmpps(&G->x, 2, 0, 1, pred[in->op - IR_EQ]);
-        } else {
+            int a = src_y(G, 0, in->a, li), b = src_y(G, 1, in->b, li), d = dst_y(G, v, li, 2);
+            x_vcmpps(&G->x, d, a, b, pred[in->op - IR_EQ]);
+            st_y(G, v, li, d);
+            continue;
+        }
+        ld_y(G, 0, in->a, li);
+        ld_y(G, 1, in->b, li);
+        {
             bool unsigned_order = l0->kind == LF_INT && !l0->sg && in->op != IR_EQ && in->op != IR_NE;
             if (unsigned_order) {   // flip the sign bits: unsigned order becomes signed order
                 y_const(G, 3, 0x80000000u);
@@ -761,11 +794,11 @@ static bool vec_select(NGen *G, IrValue v, IrInst *in) {
     if (!in->varying || !all_leaves4(G, v) || !all_leaves4(G, in->b) || !all_leaves4(G, in->c)) return false;
     u32 nc = nleaves(G, in->a);
     for (u32 li = 0; li < nleaves(G, v); li++) {
-        ld_y(G, 2, in->a, nc == 1 ? 0 : li);
-        ld_y(G, 0, in->b, li);
-        ld_y(G, 1, in->c, li);
-        x_vblendvps(&G->x, 0, 1, 0, 2);   // mask ? b : c
-        st_y(G, v, li, 0);
+        int m = src_y(G, 2, in->a, nc == 1 ? 0 : li);
+        int b = src_y(G, 0, in->b, li), c = src_y(G, 1, in->c, li);
+        int d = dst_y(G, v, li, 0);
+        x_vblendvps(&G->x, d, c, b, m);   // mask ? b : c
+        st_y(G, v, li, d);
     }
     return true;
 }
@@ -953,9 +986,129 @@ static bool leaves_int8(NGen *G, IrValue v) {
     return true;
 }
 
+// i < len(s), with i a varying u32 widened to u64 and the length uniform:
+// in 32 bits. A length of 2^32 or more is above every u32, else it fits one.
+static bool vec_compare_widened(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (in->op != IR_LT && in->op != IR_GE && in->op != IR_GT && in->op != IR_LE) return false;
+    if (!in->varying || !vy(G, in->a) || vy(G, in->b)) return false;
+    IrInst *cv = &G->f->insts[in->a];
+    if (cv->op != IR_CONVERT || !vy(G, cv->a)) return false;
+    NLeaves *src = leaves(G, vt_(G, cv->a)), *dst = leaves(G, vt_(G, in->a));
+    if (!src->ok || src->n != 1 || src->l[0].kind != LF_INT || src->l[0].size != 4 || src->l[0].sg) return false;
+    if (!dst->ok || dst->n != 1 || dst->l[0].kind != LF_INT || dst->l[0].size != 8 || dst->l[0].sg || dst->l[0].bits != 64) return false;
+    NLeaves *bl = leaves(G, vt_(G, in->b));
+    if (!bl->ok || bl->n != 1 || bl->l[0].size != 8 || bl->l[0].sg) return false;
+    bool below = in->op == IR_LT || in->op == IR_GE;   // the test is c > a (else a > c)
+    bool negate = in->op == IR_GE || in->op == IR_LE;
+    u32 big = x_label(x), done = x_label(x);
+    ld_int(G, RAX, in->b, 0, 0);
+    x_mov_imm64(x, RCX, 0xFFFFFFFFull);
+    x_alu_rr(x, ALU_CMP, RAX, RCX);
+    x_jcc(x, CC_A, big);
+    x_alu_imm(x, ALU_XOR, RAX, (i32)0x80000000);   // unsigned order through signed: flip the sign bits
+    x_vmovd_xr(x, 1, RAX);
+    x_vpbroadcastd_rr(x, 1, 1);
+    ld_y(G, 0, cv->a, 0);
+    y_const(G, 2, 0x80000000u);
+    x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 2);
+    if (below) x_vop_rrr(x, VEX_0F, VEX_66, 0x66, 0, 1, 0);   // c > a
+    else x_vop_rrr(x, VEX_0F, VEX_66, 0x66, 0, 0, 1);         // a > c
+    if (negate) { x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1); x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 1); }
+    st_y(G, v, 0, 0);
+    x_jmp(x, done);
+    x_place(x, big);   // every u32 is below the length: lt and le hold, gt and ge do not
+    if (in->op == IR_LT || in->op == IR_LE) x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 0, 0, 0);
+    else x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 0);
+    st_y(G, v, 0, 0);
+    x_place(x, done);
+    return true;
+}
+
+// Unsigned 32-bit division and remainder, eight lanes at once (AVX2 has no
+// integer division): through f64, which holds every u32 exactly, so the
+// correctly rounded a / b floors to the exact quotient. As the scalar code:
+// a / 0 is 0 and a % 0 is a. Uses ymm0-5.
+static bool vec_udiv32(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (in->op != IR_DIV && in->op != IR_REM) return false;
+    if (!in->varying || !all_leaves4(G, v) || !all_leaves4(G, in->a) || !all_leaves4(G, in->b)) return false;
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        NLeaf *l = L_(G, v, li);
+        if (l->kind != LF_INT || l->sg) return false;
+    }
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        ld_y(G, 0, in->a, li);
+        ld_y(G, 1, in->b, nleaves(G, in->b) == 1 ? 0 : li);
+        y_const(G, 2, 0x80000000u);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 3, 0, 2);   // a - 2^31 as i32
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 4, 1, 2);   // b - 2^31
+        x_mov_imm64(x, RAX, 0x41E0000000000000ull);    // 2^31 as f64
+        x_vmovq_xr(x, 5, RAX);
+        x_vpbroadcastq_rr(x, 5, 5);
+        // Lanes 0-3, then 4-7: back to [0, 2^32) as f64, divide, floor, and
+        // convert (shifted down by 2^31 into i32 range).
+        x_vcvtdq2pd(x, 0, 3);
+        x_vpd(x, VPD_ADD, 0, 0, 5);
+        x_vcvtdq2pd(x, 1, 4);
+        x_vpd(x, VPD_ADD, 1, 1, 5);
+        x_vpd(x, VPD_DIV, 0, 0, 1);
+        x_vroundpd(x, 0, 0, 0x09);                     // floor
+        x_vpd(x, VPD_SUB, 0, 0, 5);
+        x_vcvttpd2dq(x, 0, 0);
+        x_vextracti128(x, 1, 3, 1);
+        x_vcvtdq2pd(x, 1, 1);
+        x_vpd(x, VPD_ADD, 1, 1, 5);
+        x_vextracti128(x, 2, 4, 1);
+        x_vcvtdq2pd(x, 2, 2);
+        x_vpd(x, VPD_ADD, 2, 2, 5);
+        x_vpd(x, VPD_DIV, 1, 1, 2);
+        x_vroundpd(x, 1, 1, 0x09);
+        x_vpd(x, VPD_SUB, 1, 1, 5);
+        x_vcvttpd2dq(x, 1, 1);
+        x_vinserti128(x, 0, 0, 1, 1);
+        y_const(G, 2, 0x80000000u);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 0, 0, 2);   // q
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 1, 4, 2);   // b
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 5, 5, 5);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 5, 1, 5);   // b == 0
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, 0, 5, 0);   // q = 0 there (vpandn)
+        if (in->op == IR_REM) {
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, 3, 3, 2);   // a
+            x_vop_rrr(x, VEX_0F38, VEX_66, 0x40, 4, 0, 1); // q * b (vpmulld)
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, 0, 3, 4);   // a - q * b
+        }
+        st_y(G, v, li, 0);
+    }
+    return true;
+}
+
+// 64-bit integer add, sub and bit operations: eight lanes as two halves
+// (k * stride + u64(i) and other index arithmetic).
+static bool vec_binary64(NGen *G, IrValue v, IrInst *in) {
+    X86 *x = &G->x;
+    if (!in->varying || !leaves_int8(G, v) || !leaves_int8(G, in->a) || !leaves_int8(G, in->b)) return false;
+    if (nleaves(G, in->a) != nleaves(G, v) || nleaves(G, in->b) != nleaves(G, v)) return false;
+    u8 op = in->op == IR_ADD ? 0xD4 : in->op == IR_SUB ? 0xFB : in->op == IR_AND ? 0xDB : in->op == IR_OR ? 0xEB
+          : in->op == IR_XOR ? 0xEF : 0;
+    if (!op) return false;
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        if (L_(G, v, li)->bits != 64) return false;   // narrower: wrapping needs normalizing (scalar)
+    }
+    for (u32 li = 0; li < nleaves(G, v); li++) {
+        ld_yq(G, 0, 1, in->a, li);
+        ld_yq(G, 2, 3, in->b, li);
+        x_vop_rrr(x, VEX_0F, VEX_66, op, 0, 0, 2);
+        x_vop_rrr(x, VEX_0F, VEX_66, op, 1, 1, 3);
+        st_yq(G, v, li, 0, 1);
+    }
+    return true;
+}
+
 // Comparisons of 64-bit integers: eight bools from two halves.
 static bool vec_compare64(NGen *G, IrValue v, IrInst *in) {
     X86 *x = &G->x;
+    if (vec_compare_widened(G, v, in)) return true;
     if (!in->varying || !leaves_int8(G, in->a) || !leaves_int8(G, in->b)) return false;
     NLeaf *l0 = L_(G, in->a, 0);
     for (u32 li = 0; li < nleaves(G, v); li++) {

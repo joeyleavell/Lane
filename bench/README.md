@@ -12,6 +12,18 @@ python bench/run.py --no-gpu   # CPU only
 It needs `lane.exe` (build.bat), clang-cl (LLVM) and, for the GPU, the Vulkan
 SDK (`VULKAN_SDK`) and a GPU with resizable BAR.
 
+To see where a Lane kernel's time goes:
+
+```
+python bench/tools/profile.py saxpy     # or sum, mandelbrot, gather, blur, saxpy-scalar, mandelbrot-scalar
+```
+
+It runs the kernel alone on one thread (`bench.exe profile <kernel>`) under
+`tools/sample.c`, which samples the thread's instruction pointer every 250 us,
+then names the samples by Lane line and address through the PDB
+(llvm-symbolizer). Disassemble the hot addresses with
+`llvm-objdump -d --start-address=... bench/lane/lane-out/bench/bench.exe`.
+
 ## What is compared
 
 | Column | What it is |
@@ -48,6 +60,8 @@ Rules that keep it fair:
 
 ## What it showed first (December 2026)
 
+(Before the optimization pass below.)
+
 On the GPU, Lane is at parity with GLSL on five kernels (5% faster to 13%
 slower) and 2.2x slower on the ray tracer. On the CPU, Lane's code generation is well
 behind C:
@@ -63,5 +77,49 @@ behind C:
   used the last pool created), and a contiguous load whose unsigned index
   wrapped in an inactive lane crashed (`tests/run/contiguous_wrap.lane`).
 
-See results.md for the numbers and spec/roadmap.md for what is being done
-about them.
+## The first optimization pass
+
+Profiling (`tools/profile.py`) found the time in overhead around the work,
+not in the work. Fixed, each checked bit for bit against the interpreter:
+
+- **A call per gang.** The runtime called a kernel once per gang of 8 lanes,
+  and each call saved registers and reloaded every parameter. A kernel now
+  runs all the gangs of its workgroup in one call: its parameters are loaded
+  once, and between gangs only the ids change (for a 1-D group, + 8; the
+  mask is left alone when the group is whole gangs).
+- **Masked moves when every lane is on.** `vpmaskmovd` stores are slow on
+  AMD Zen; a contiguous load or store with a full mask is now a plain move.
+- **Bounds checks** of a contiguous index are one scalar compare (lane 0's
+  index + 7 below the length), for 32- and 64-bit indices; `i < len(s)` with
+  a u32 `i` compares in 32 bits.
+- **Registers**: vector operations work on allocated registers directly
+  (three-operand AVX) instead of copying through scratch registers, ymm6-7
+  are allocated too (10 vector registers, not 8), constants are built in
+  registers, values are no longer kept in stack slots for cold failure code,
+  and unread components of `global_id` are not loaded.
+- **Integer division**: unsigned 32-bit `/` and `%` run eight lanes at once
+  through f64 (exact for every u32) instead of eight `div`s.
+
+| kernel | Lane / best C before | after |
+|---|---|---|
+| saxpy | 6.5x | 2.6x |
+| sum | 18.0x | 6.0x |
+| mandelbrot | 2.9x | 1.8x |
+| gather | 4.3x | 2.5x |
+| blur | 38.8x | 15.3x |
+| raytrace | 2.3x | 2.0x |
+
+What remains is the code generator's shape: most values still pass through
+stack slots, every address is computed per access, and uniform floats (all
+of `fn` code's floats) live in memory. Closing the gap to C needs values in
+registers by default and instruction selection over the IR, not more
+patches. Two findings are not code generation:
+
+- **sum** walks memory column by column: each item adds `xs[i + k*S]` over
+  k, which the GPU coalesces across threads but one CPU thread reads with a
+  256 KB stride. C written the same way (column by column) takes 14 ms, close
+  to Lane's; the C in the table goes row by row.
+- **blur's edge path** (nine clamped gathers) costs about 100 interior gangs
+  and runs in 2 of every 256 gangs.
+
+See results.md for the numbers and spec/roadmap.md for what is next.

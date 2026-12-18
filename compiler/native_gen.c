@@ -99,13 +99,31 @@ static void gen_contiguous(NGen *G, IrValue v, IrInst *in) {
     x_imul_rr(x, RAX, RCX);
     ld_int(G, R10, ea->a, 0, 0);
     x_alu_rr(x, ALU_ADD, R10, RAX);
-    if (in->c) ld_y(G, 1, in->c, 0); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1);
     if (l->size == 4) {
-        if (in->op == IR_LOAD) { x_vpmaskmov_load(x, false, 0, 1, xm(R10, 0)); st_y(G, v, 0, 0); }
-        else { ld_y(G, 0, in->b, 0); x_vpmaskmov_store(x, false, xm(R10, 0), 1, 0); }
+        // Every lane on (the usual case): a plain move. vpmaskmov is slower,
+        // much slower for stores on AMD Zen; it is only for partial masks.
+        u32 masked = UINT32_MAX, join = UINT32_MAX;
+        if (in->c) {
+            masked = x_label(x);
+            join = x_label(x);
+            ld_y(G, 1, in->c, 0);
+            x_vmovmskps(x, RAX, 1);
+            x_alu_imm(x, ALU_CMP, RAX, 0xFF);
+            x_jcc(x, CC_NE, masked);
+        }
+        if (in->op == IR_LOAD) { x_vmovdqu_load(x, 0, xm(R10, 0)); st_y(G, v, 0, 0); }
+        else { ld_y(G, 0, in->b, 0); x_vmovdqu_store(x, xm(R10, 0), 0); }
+        if (in->c) {
+            x_jmp(x, join);
+            x_place(x, masked);
+            if (in->op == IR_LOAD) { x_vpmaskmov_load(x, false, 0, 1, xm(R10, 0)); st_y(G, v, 0, 0); }
+            else { ld_y(G, 0, in->b, 0); x_vpmaskmov_store(x, false, xm(R10, 0), 1, 0); }
+            x_place(x, join);
+        }
         if (slow) contig_lanes(G, v, in, slow, done);
         return;
     }
+    if (in->c) ld_y(G, 1, in->c, 0); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, 1, 1, 1);
     x_vextracti128(x, 2, 1, 1);   // the mask as qwords: lanes 0-3 in ymm3, 4-7 in ymm2
     x_vpmovsxdq(x, 3, 1);
     x_vpmovsxdq(x, 2, 2);
@@ -140,6 +158,23 @@ static void find_elided(NGen *G) {
         }
     }
     for (IrValue v = 1; v < f->inst_count; v++) G->elided[v] = f->insts[v].op == IR_ELEM_ADDR && !bad[v];
+    // Which components of each value are read: an extract reads one, any other use all.
+    G->comp_used = arena_array(G->arena, u8, f->inst_count + 1);
+    for (IrValue w = 1; w < f->inst_count; w++) {
+        IrInst *in = &f->insts[w];
+        if (in->removed) continue;
+        for (const char *fp = ir_op_formats[in->op]; *fp; fp++) {
+            if (*fp == 'l') {
+                u32 *items = ir_list_items(f, in->list);
+                for (u32 j = 0; j < ir_list_count(f, in->list); j++) G->comp_used[items[j]] = 0xFF;
+                continue;
+            }
+            IrValue o = *fp == 'a' ? in->a : *fp == 'b' ? in->b : *fp == 'c' ? in->c : 0;
+            if (!o) continue;
+            if (in->op == IR_EXTRACT && *fp == 'a' && in->imm < 8) G->comp_used[o] |= (u8)(1u << in->imm);
+            else G->comp_used[o] = 0xFF;
+        }
+    }
 }
 
 // Whether an instruction computes in f64 (and so runs with the default MXCSR).
@@ -166,6 +201,7 @@ static bool computes_f64(NGen *G, IrInst *in) {
 }
 
 static void ng_inst_body(NGen *G, IrValue v, IrInst *in);
+static u32 gang_prefix(IrFunc *f);
 static u32 native_fn_label(NGen *G, u32 fi);
 
 // Whether a type is passed in a register by the Windows x64 ABI: 1, 2, 4 or 8 bytes.
@@ -333,6 +369,7 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
             return;
         }
         for (u32 d = 0; d < 3; d++) {
+            if (G->comp_used && !(G->comp_used[v] >> d & 1)) continue;   // global_id.x alone: the rest unread
             if (in->op == IR_GLOBAL_ID || in->op == IR_LOCAL_ID) {
                 i32 base = in->op == IR_GLOBAL_ID ? CTX_OFF(global_id) : CTX_OFF(local_id);
                 x_vmovdqu_load(x, 0, xm(R10, base + (i32)(d * NL * 4)));
@@ -348,6 +385,8 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
     case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_AND: case IR_OR: case IR_XOR:
     case IR_SHL: case IR_SHR: case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: {
         if (vec_binary(G, v, in)) return;
+        if (vec_binary64(G, v, in)) return;
+        if (vec_udiv32(G, v, in)) return;
         for (u32 li = 0; li < nleaves(G, v); li++) {
             NLeaf *l = L_(G, v, li);
             u32 bl = nleaves(G, in->b) == 1 ? 0 : li;
@@ -650,12 +689,40 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
         return;
     case IR_BOUNDS: {
         u32 done = UINT32_MAX;
-        if (vy(G, in->a) && L_(G, in->a, 0)->size == 4 && !vy(G, in->b)) {
+        if (vy(G, in->a) && L_(G, in->a, 0)->size == 8 && !vy(G, in->b) && (in->flags & 1)) {
+            // A contiguous 64-bit index: lane 0's + NL - 1 (not wrapping) below the length.
+            u32 lanes = x_label(x);
+            done = x_label(x);
+            ld_int(G, RAX, in->a, 0, 0);
+            x_alu_imm(x, ALU_ADD, RAX, NL - 1);
+            x_jcc(x, CC_B, lanes);   // carried: wrapped
+            ld_int(G, RCX, in->b, 0, 0);
+            x_alu_rr(x, ALU_CMP, RAX, RCX);
+            x_jcc(x, CC_B, done);
+            x_place(x, lanes);
+        }
+        if (vy(G, in->a) && L_(G, in->a, 0)->size == 4 && !vy(G, in->b)) done = x_label(x);
+        if (done != UINT32_MAX && (in->flags & 1) && L_(G, in->a, 0)->size == 4) {
+            // A contiguous index: lane k's is lane 0's + k, so lane 0's + NL - 1
+            // below the length (as unsigned 64-bit, so a negative or wrapping
+            // index fails this) means every lane is in range.
+            int R = yreg(G, in->a, 0);
+            if (R >= 0) {
+                x_vmovd_rx(x, RAX, R);
+                if (L_(G, in->a, 0)->sg) { x_shift_imm(x, SH_SHL, RAX, 32); x_shift_imm(x, SH_SAR, RAX, 32); }
+            } else {
+                ld_int(G, RAX, in->a, 0, 0);
+            }
+            x_alu_imm(x, ALU_ADD, RAX, NL - 1);
+            ld_int(G, RCX, in->b, 0, 0);
+            x_alu_rr(x, ALU_CMP, RAX, RCX);
+            x_jcc(x, CC_B, done);
+        }
+        if (done != UINT32_MAX && L_(G, in->a, 0)->size == 4) {
             // Every active lane at once: unsigned idx >= len, with len below 2^31 (so a
             // negative signed index, as u32, is out of range too). Any failure (or a
             // larger length) takes the per-lane code, which reports the lane.
             u32 slow = x_label(x);
-            done = x_label(x);
             ld_int(G, RAX, in->b, 0, 0);
             x_mov_imm64(x, RCX, 0x7FFFFFFF);
             x_alu_rr(x, ALU_CMP, RAX, RCX);
@@ -676,10 +743,27 @@ static void ng_inst_body(NGen *G, IrValue v, IrInst *in) {
             x_jcc(x, CC_E, done);
             x_place(x, slow);
         }
+        // The per-lane check is the cold path: an index or mask in a register is
+        // written to its slot here, so the hot path need not keep the slot.
+        bool spill_a = done != UINT32_MAX && yreg(G, in->a, 0) >= 0;
+        bool spill_c = done != UINT32_MAX && in->c && vy(G, in->c) && yreg(G, in->c, 0) >= 0;
+        if (spill_a) x_vmovdqu_store(x, SA(G, in->a, 0, 0), yreg(G, in->a, 0));
+        if (spill_c) x_vmovdqu_store(x, SA(G, in->c, 0, 0), yreg(G, in->c, 0));
         for (u32 k = 0; k < NL; k++) {
             if (k > 0 && !vy(G, in->a) && !vy(G, in->b)) break;
-            u32 skip = lane_guard(G, in->c, k), ok = x_label(x);
-            ld_int(G, RAX, in->a, 0, vy(G, in->a) ? k : 0);
+            u32 skip = UINT32_MAX, ok = x_label(x);
+            if (spill_c) {
+                skip = x_label(x);
+                x_cmp_mem32_imm(x, SA(G, in->c, 0, k), 0);
+                x_jcc(x, CC_E, skip);
+            } else {
+                skip = lane_guard(G, in->c, k);
+            }
+            if (spill_a) {
+                if (L_(G, in->a, 0)->sg) x_movsxd_load(x, RAX, SA(G, in->a, 0, k)); else x_mov_load32(x, RAX, SA(G, in->a, 0, k));
+            } else {
+                ld_int(G, RAX, in->a, 0, vy(G, in->a) ? k : 0);
+            }
             ld_int(G, RCX, in->b, 0, vy(G, in->b) ? k : 0);
             x_alu_rr(x, ALU_CMP, RAX, RCX);
             x_jcc(x, CC_B, ok);
@@ -1325,6 +1409,15 @@ static void ng_regalloc(NGen *G) {
             if (BIT_GET(out, b, v)) { if (bend[b] > hi[v]) hi[v] = bend[b]; }
         }
     }
+    // A kernel's gang loop keeps its prefix (parameters, entry mask) for every
+    // gang: live to the end.
+    u32 prefix = gang_prefix(f);
+    if (prefix) {
+        u32 last = 0;
+        for (u32 b = 0; b < nb; b++) if (live_block[b] && bend[b] > last) last = bend[b];
+        IrBlock *b0 = &f->blocks[0];
+        for (u32 i = b0->phi_count; i < prefix; i++) hi[b0->insts[i]] = last;
+    }
     #undef BIT_SET
     #undef BIT_GET
     // The instruction at the end of each value's interval (debug info clips
@@ -1363,7 +1456,7 @@ static void ng_regalloc(NGen *G) {
     for (int cls = 0; cls < 2; cls++) {
         NUnit *active[16];
         u32 nactive = 0;
-        u32 nregs = cls ? 8 : ARRAY_COUNT(ng_gprs);
+        u32 nregs = cls ? NG_YMMS : ARRAY_COUNT(ng_gprs);   // ymm6-15 (callee-saved for C: entries save what they use)
         bool used[16] = { false };
         for (u32 i = 0; i < n; i++) {
             NUnit *u = &units[i];
@@ -1372,7 +1465,7 @@ static void ng_regalloc(NGen *G) {
                 if (active[a]->hi < u->lo) {
                     int r = G->ureg[active[a]->unit];
                     u32 idx = 0;
-                    if (cls) idx = (u32)(r - 24);
+                    if (cls) idx = (u32)(r - 16 - NG_YMM0);
                     else while (ng_gprs[idx] != r) idx++;
                     used[idx] = false;
                     active[a] = active[--nactive];
@@ -1393,12 +1486,27 @@ static void ng_regalloc(NGen *G) {
                 continue;
             }
             used[pick] = true;
-            G->ureg[u->unit] = (i8)(cls ? 16 + 8 + pick : ng_gprs[pick]);
+            G->ureg[u->unit] = (i8)(cls ? 16 + NG_YMM0 + pick : ng_gprs[pick]);
             if (!cls) G->used_gprs |= 1u << ng_gprs[pick];
-            else G->used_ymm |= 1u << (8 + pick);
+            else G->used_ymm |= 1u << (NG_YMM0 + pick);
             active[nactive++] = u;
         }
     }
+}
+
+// A kernel's gang loop re-enters its first block after this many
+// instructions: the entry mask, constants and parameters, which are the same
+// for every gang (the latch reloads the mask). 0: not a kernel.
+static u32 gang_prefix(IrFunc *f) {
+    if (f->kind != FK_KERNEL || !f->block_count) return 0;
+    IrBlock *bl = &f->blocks[0];
+    u32 i = bl->phi_count;
+    while (i < bl->count) {
+        u8 op = f->insts[bl->insts[i]].op;
+        if (op != IR_ENTRY_MASK && op != IR_PARAM && op != IR_CONST) break;
+        i++;
+    }
+    return i;
 }
 
 // Prologue, blocks, epilogue.
@@ -1443,6 +1551,9 @@ static void ng_body(NGen *G, u32 fi) {
     if (entry) for (int r = 6; r < 16; r++) if (G->used_ymm >> r & 1) x_movdqu_store128(x, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))), r);
 
     G->exit_label = x_label(x);
+    bool gang_loop = f->kind == FK_KERNEL;
+    G->gang_latch = gang_loop ? x_label(x) : 0;
+    u32 gang_top = gang_loop ? x_label(x) : 0, prefix = gang_prefix(f);
     G->block_labels = arena_array(G->arena, u32, f->block_count + 1);
     for (u32 b = 0; b < f->block_count; b++) G->block_labels[b] = x_label(x);
 
@@ -1451,6 +1562,7 @@ static void ng_body(NGen *G, u32 fi) {
         x_place(x, G->block_labels[b]);
         if (b && !bl->pred_count) { x_jmp(x, G->exit_label); if (G->block_end) G->block_end[b] = x->n; continue; }
         for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
+            if (gang_loop && b == 0 && i == prefix) x_place(x, gang_top);
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
             ng_mark_line(G, in->node);
@@ -1479,7 +1591,7 @@ static void ng_body(NGen *G, u32 fi) {
                     need_slot(G, in->a);
                     copy_layout(G, f->ret, R10, 0, rv, RSP, (i32)G->voff[in->a], vy(G, in->a));
                 }
-                x_jmp(x, G->exit_label);
+                x_jmp(x, gang_loop ? G->gang_latch : G->exit_label);
                 break;
             case IR_UNREACHABLE:
                 fail_exit(G, 2, in->node, 0);
@@ -1491,6 +1603,65 @@ static void ng_body(NGen *G, u32 fi) {
             if (G->inst_end && G->regs_on) G->inst_end[v] = x->n;
         }
         if (G->block_end) G->block_end[b] = x->n;
+    }
+    if (gang_loop) {
+        // The next gang of the workgroup, if the runtime gave more than one:
+        // what gang_setup does in runtime/cpu, then the body again from the top.
+        x_place(x, G->gang_latch);
+        x_mov_load64(x, R10, xm(RSP, F_CTX));
+        x_mov_load32(x, RAX, xm(R10, CTX_OFF(subgroup)));
+        x_alu_imm(x, ALU_ADD, RAX, 1);
+        x_mov_load32(x, RCX, xm(R10, CTX_OFF(gang_end)));
+        x_alu_rr(x, ALU_CMP, RAX, RCX);
+        x_jcc(x, CC_AE, G->exit_label);
+        x_mov_store32(x, xm(R10, CTX_OFF(subgroup)), RAX);
+        // The ids the kernel reads (a component nothing reads is left as it is).
+        u8 used_global = 0, used_local = 0;
+        for (IrValue w = 1; w < f->inst_count; w++) {
+            u8 c = G->comp_used ? G->comp_used[w] : 0xFF;
+            if (f->insts[w].op == IR_GLOBAL_ID) used_global |= c;
+            if (f->insts[w].op == IR_LOCAL_ID) used_local |= c;
+        }
+        if (f->group[1] == 1 && f->group[2] == 1) {
+            // A 1-D group: the next gang's x ids are the last one's + NL; y and z stay.
+            y_const(G, 1, NL);
+            for (int which = 0; which < 2; which++) {
+                if (!((which ? used_local : used_global) & 1)) continue;
+                i32 at = which ? CTX_OFF(local_id) : CTX_OFF(global_id);
+                x_vmovdqu_load(x, 0, xm(R10, at));
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 0, 0, 1);   // vpaddd
+                x_vmovdqu_store(x, xm(R10, at), 0);
+            }
+        } else if (used_global | used_local) {
+            x_mov_imm64(x, RCX, 3 * NL * 4);
+            x_imul_rr(x, RCX, RAX);
+            x_mov_load64(x, R11, xm(R10, CTX_OFF(gang_local)));
+            x_alu_rr(x, ALU_ADD, R11, RCX);
+            for (i32 d = 0; d < 3; d++) {
+                x_vmovdqu_load(x, 0, xm(R11, d * NL * 4));
+                x_vmovdqu_store(x, xm(R10, CTX_OFF(local_id) + d * NL * 4), 0);
+                x_vpbroadcastd(x, 1, xm(R10, CTX_OFF(group_base) + d * 4));
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 0, 0, 1);   // vpaddd
+                x_vmovdqu_store(x, xm(R10, CTX_OFF(global_id) + d * NL * 4), 0);
+            }
+        }
+        // A group of whole gangs has every lane of every gang on: the mask stays.
+        if ((f->group[0] * f->group[1] * f->group[2]) % NL) {
+            x_mov_imm64(x, RCX, NL * 4);
+            x_imul_rr(x, RCX, RAX);
+            x_mov_load64(x, R11, xm(R10, CTX_OFF(gang_mask)));
+            x_alu_rr(x, ALU_ADD, R11, RCX);
+            x_vmovdqu_load(x, 0, xm(R11, 0));
+            x_mov_load64(x, R11, xm(RSP, F_MASK));
+            x_vmovdqu_store(x, xm(R11, 0), 0);
+            // The parameters stay where they are; the entry mask is read again.
+            IrBlock *b0 = &f->blocks[0];
+            for (u32 i = b0->phi_count; i < prefix; i++) {
+                IrValue v = b0->insts[i];
+                if (f->insts[v].op == IR_ENTRY_MASK) ng_inst(G, v, &f->insts[v]);
+            }
+        }
+        x_jmp(x, gang_top);
     }
     x_place(x, G->exit_label);
     for (u32 i = 0; i < ARRAY_COUNT(ng_gprs); i++) {
