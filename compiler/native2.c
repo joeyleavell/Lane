@@ -4000,8 +4000,96 @@ static u32 n2_loop_list(N2 *N, u32 **heads, u8 ***bodies) {
 // it holds, each is an unmasked load at base + (a + offset) * 4, with no index
 // to make and no check of its own but the guard's test; else (cold) the load's
 // own index, bounds check and load, as before.
-typedef struct N2Unit { u32 p, c, ci, ci2, root, base, lenc, len; i32 off; u32 node; u8 scalar, scale; } N2Unit;
+typedef struct N2Unit { u32 p, c, ci, ci2, root, base, lenc, len; i32 off; u32 node; u8 scalar, scale; u32 f, q2; } N2Unit;
 // ci: the load's index in c (scalar: the lea's; ci2 the load's)
+
+// After a group's guard has passed, the code between its loads runs in copies
+// where it is known to hold: each later test is a jump, and a loaded value
+// used only up to the next load is the hot load's own (so it can be folded
+// into its use). The cold path (the guard failed) keeps the original blocks,
+// with their tests, and rejoins at the block after the group's last load.
+// Units in a chain: each one's continuation is the next one's block.
+static void n2_clone_hot(N2 *N, N2Unit *u, u32 *grp, u32 ng, u32 lead, u32 gv) {
+    Arena *A = N->G->arena;
+    u32 chain[64], nc = 0, cur = lead;
+    chain[nc++] = lead;
+    for (bool more = true; more && nc < 64;) {
+        more = false;
+        for (u32 g = 0; g < ng; g++) if (u[grp[g]].p == u[cur].c && grp[g] != cur) { cur = grp[g]; chain[nc++] = cur; more = true; break; }
+    }
+    if (nc < 2) return;
+    u32 nv = N->nvreg;
+    u32 *nuse = arena_array(A, u32, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 us[8];
+        u32 nu = n2_uses(&N->b[b].ins[i], us);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+    }
+    u32 *hot = arena_array(A, u32, nc + 1);   // C_k' for k < nc - 1
+    for (u32 k = 0; k + 1 < nc; k++) {
+        N2Unit *t = &u[chain[k]], *nx = &u[chain[k + 1]];
+        MBlock *C = &N->b[t->c];
+        if (!C->n || C->ins[C->n - 1].op != M_BR || C->ins[C->n - 1].u[0] != gv || C->ins[C->n - 1].tgt[0] != nx->f) return;
+        u32 c2 = n2_block(N);
+        C = &N->b[t->c];   // (n2_block may move the blocks)
+        MBlock *C2 = &N->b[c2];
+        C2->ins = arena_array(A, MInst, C->n);
+        memcpy(C2->ins, C->ins, sizeof(MInst) * C->n);
+        C2->n = C2->cap = C->n;
+        MInst *j = &C2->ins[C2->n - 1];   // the guard holds here
+        memset(j, 0, sizeof *j);
+        j->op = M_JMP; j->tgt[0] = nx->f;
+        C2->succ[0] = nx->f; C2->nsucc = 1;
+        // the hot load's value, its own name in the copy (when nothing after the copy reads it)
+        MBlock *F = &N->b[t->f];
+        u32 d = F->ins[0].d, inc = 0;
+        for (u32 i = 0; i < C->n; i++) {
+            u32 us[8];
+            u32 nu = n2_uses(&C->ins[i], us);
+            for (u32 q = 0; q < nu; q++) inc += us[q] == d;
+        }
+        if (d && inc == nuse[d]) {
+            u32 d2 = n2_vreg(N, N->vclass[d]);
+            F->ins[0].d = d2;
+            for (u32 i = 0; i < C2->n; i++) {
+                MInst *m = &C2->ins[i];
+                for (u32 q = 0; q < m->nu; q++) if (m->u[q] == d) m->u[q] = d2;
+                if (m->has_m && m->m.base == d) m->m.base = d2;
+                if (m->has_m && m->m.index == d) m->m.index = d2;
+            }
+        }
+        F->ins[F->n - 1].tgt[0] = c2;
+        F->succ[0] = c2;
+        // the original: the cold path's only, where the guard failed (its test: the next unit's cold load)
+        C = &N->b[t->c];
+        C->cold = 1;
+        MInst *cb = &C->ins[C->n - 1];
+        u32 qn = cb->tgt[1];
+        memset(cb, 0, sizeof *cb);
+        cb->op = M_JMP; cb->tgt[0] = qn;
+        C->succ[0] = qn; C->nsucc = 1;
+        hot[k] = c2;
+    }
+    // layout: the lead's block, then F_1 C_1' F_2 C_2' ... F_n (then C_n, where it was); the originals last
+    u8 *moved = arena_array(A, u8, N->nb + 1);
+    for (u32 k = 0; k < nc; k++) moved[u[chain[k]].f] = 1;
+    for (u32 k = 0; k + 1 < nc; k++) { moved[u[chain[k]].c] = 1; moved[hot[k]] = 1; }
+    u32 *order = arena_array(A, u32, N->norder + 2 * nc + 2), at = 0;
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        u32 b = N->order[oi];
+        if (moved[b]) continue;
+        order[at++] = b;
+        if (b == u[lead].p) {
+            for (u32 k = 0; k < nc; k++) {
+                order[at++] = u[chain[k]].f;
+                if (k + 1 < nc) order[at++] = hot[k];
+            }
+        }
+    }
+    for (u32 k = 0; k + 1 < nc; k++) order[at++] = u[chain[k]].c;
+    N->order = order;
+    N->norder = at;
+}
 
 static void n2_group_checks(N2 *N) {
     Arena *A = N->G->arena;
@@ -4047,7 +4135,7 @@ static void n2_group_checks(N2 *N) {
                 root = ai->u[0];
                 off = (i32)(ai->sub == A_ADD ? ai->imm : -ai->imm);
             }
-            u[nu++] = (N2Unit){ b, c, c0, c1, root, cl->m.base, bf->u[1], bf->u[1], off, bf->node, 1, cl->m.scale };
+            u[nu++] = (N2Unit){ b, c, c0, c1, root, cl->m.base, bf->u[1], bf->u[1], off, bf->node, 1, cl->m.scale, 0, 0 };
             continue;
         }
         if (bf->w != 3 || bf->imm8 != 32 || bf->sub) continue;
@@ -4062,7 +4150,7 @@ static void n2_group_checks(N2 *N) {
                 off = (i32)(ai->sub == A_ADD ? ai->imm : -ai->imm);
             }
         }
-        u[nu++] = (N2Unit){ b, c, c0, 0, root, cl->u[0], cl->u[cl->nu - 1], bf->u[1], off, bf->node, 0, 4 };
+        u[nu++] = (N2Unit){ b, c, c0, 0, root, cl->u[0], cl->u[cl->nu - 1], bf->u[1], off, bf->node, 0, 4, 0, 0 };
     }
     u8 *used = arena_array(A, u8, nu + 1);
     u32 *grp = arena_array(A, u32, nu + 1);
@@ -4108,6 +4196,7 @@ static void n2_group_checks(N2 *N) {
             MInst sl = t->scalar ? N->b[t->c].ins[t->ci2] : cl;
             u32 cold = bf.tgt[0];
             u32 f = n2_block(N), q = n2_block(N), q2 = n2_block(N);
+            t->f = f; t->q2 = q2;
             // hot: the guard's test, the load at base + (root + off) * 4
             MInst *br = &N->b[t->p].ins[N->b[t->p].n - 1];
             memset(br, 0, sizeof *br);
@@ -4173,6 +4262,7 @@ static void n2_group_checks(N2 *N) {
             N->order = order;
             N->norder = at;
         }
+        n2_clone_hot(N, u, grp, ng, lead, gv);
     }
     if (N->nb != nb0) { u32 *rpo; n2_doms(N, &rpo); }   // new blocks: dominators again (rotation reads them)
 }
@@ -4493,6 +4583,28 @@ static void n2_fold_lea(N2 *N) {
     }
 }
 
+// LANE_MIR_TRACE=name: the function's MIR (kinds by number) at this point.
+static void n2_dump(N2 *N, const char *when) {
+    const char *want = getenv("LANE_MIR_TRACE");
+    if (!want || strlen(want) != (size_t)N->f->name.len || memcmp(want, N->f->name.ptr, (size_t)N->f->name.len)) return;
+    fprintf(stderr, "== %s %s\n", want, when);
+    for (u32 b = 0; b < N->nb; b++) {
+        MBlock *B = &N->b[b];
+        if (!B->n && !B->nsucc) continue;
+        fprintf(stderr, "b%u%s succ", b, B->cold ? " cold" : "");
+        for (u32 k = 0; k < B->nsucc; k++) fprintf(stderr, " b%u", B->succ[k]);
+        fprintf(stderr, "\n");
+        for (u32 i = 0; i < B->n; i++) {
+            MInst *m = &B->ins[i];
+            if (m->op == M_NOP) continue;
+            fprintf(stderr, "   op%u d%u", m->op, m->d);
+            for (u32 k = 0; k < m->nu; k++) fprintf(stderr, " u%u", m->u[k]);
+            if (m->has_m) fprintf(stderr, " [v%u+v%u*%u+%d]", m->m.base, m->m.index, m->m.scale, m->m.disp);
+            fprintf(stderr, " sub%u imm%lld t%u/%u\n", m->sub, (long long)m->imm, m->tgt[0], m->tgt[1]);
+        }
+    }
+}
+
 // Jump threading over a block that only branches on v (a && b and a || b
 // lower to a bool set on each way in, then tested): a block that sets v by a
 // compare and jumps there branches itself; a block that branched on v already
@@ -4509,15 +4621,55 @@ static void n2_thread(N2 *N) {
         for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
     }
     for (u32 b = 0; b < nb; b++) for (u32 i = 0; i + 1 < N->b[b].n; i++) {
-        MInst *c = &N->b[b].ins[i], *m = &N->b[b].ins[i + 1];
-        if (c->op == M_SETCC && m->op == M_MOV && m->u[0] == c->d && nuse[c->d] == 1 && m->d != c->u[0] && m->d != c->u[1]) {
-            c->d = m->d;
-            memset(m, 0, sizeof *m);
-            m->op = M_NOP;
+        MInst *c = &N->b[b].ins[i];
+        if (c->op != M_SETCC) continue;
+        for (bool again = true; again;) {   // (a chain of copies: each in turn)
+            again = false;
+            u32 j = i + 1;
+            while (j < N->b[b].n && N->b[b].ins[j].op == M_NOP) j++;   // (what value numbering dropped)
+            if (j == N->b[b].n) break;
+            MInst *m = &N->b[b].ins[j];
+            if (m->op == M_MOV && m->u[0] == c->d && nuse[c->d] == 1 && m->d != c->u[0] && m->d != c->u[1]) {
+                c->d = m->d;
+                memset(m, 0, sizeof *m);
+                m->op = M_NOP;
+                again = true;
+            }
         }
     }
+    u8 *live = arena_array(N->G->arena, u8, nb + 1);
+    u32 *lstk = arena_array(N->G->arena, u32, nb + 1);
     for (bool changed = true; changed;) {
         changed = false;
+        // what is reachable now (a block threaded around is not a way in)
+        memset(live, 0, nb + 1);
+        u32 lsp = 0;
+        live[N->entry_b] = 1;
+        lstk[lsp++] = N->entry_b;
+        while (lsp) {
+            u32 b = lstk[--lsp];
+            for (u32 k = 0; k < N->b[b].nsucc; k++) { u32 c = N->b[b].succ[k]; if (c < nb && !live[c]) { live[c] = 1; lstk[lsp++] = c; } }
+        }
+        // a block of only copies and a jump: copied into a block that jumps to it (then that one may thread)
+        for (u32 p = 0; p < nb; p++) {
+            MBlock *P = &N->b[p];
+            if (!P->n || P->ins[P->n - 1].op != M_JMP) continue;
+            u32 j = P->ins[P->n - 1].tgt[0];
+            MBlock *J = &N->b[j];
+            if (j == p || j == N->entry_b || (N->kernel && (j == N->top || j == N->latch)) || !J->n || J->ins[J->n - 1].op != M_JMP) continue;
+            u32 ncopy = 0;
+            bool only = true;
+            for (u32 i = 0; i + 1 < J->n && only; i++) { if (J->ins[i].op == M_MOV) ncopy++; else only = J->ins[i].op == M_NOP; }
+            if (!only || !ncopy || ncopy > 4 || J->ins[J->n - 1].tgt[0] == j) continue;
+            MInst *ins = arena_array(N->G->arena, MInst, P->n + ncopy);
+            memcpy(ins, P->ins, sizeof(MInst) * (P->n - 1));
+            u32 at = P->n - 1;
+            for (u32 i = 0; i + 1 < J->n; i++) if (J->ins[i].op == M_MOV) ins[at++] = J->ins[i];
+            ins[at++] = J->ins[J->n - 1];
+            P->ins = ins; P->n = at; P->cap = at;
+            P->succ[0] = J->ins[J->n - 1].tgt[0];
+            changed = true;
+        }
         for (u32 j = 0; j < nb; j++) {
             MBlock *J = &N->b[j];
             u32 k0 = 0;
@@ -4529,12 +4681,32 @@ static void n2_thread(N2 *N) {
                 MBlock *P = &N->b[p];
                 if (p == j || !P->n) continue;
                 MInst *t = &P->ins[P->n - 1];
-                if (t->op == M_JMP && t->tgt[0] == j && P->n >= 2 && P->ins[P->n - 2].op == M_SETCC && P->ins[P->n - 2].d == v) {
+                u32 pi = P->n - 1;   // the instruction before the jump (past NOPs)
+                while (pi > 0 && P->ins[pi - 1].op == M_NOP) pi--;
+                MInst *pv = pi > 0 ? &P->ins[pi - 1] : NULL;
+                if (t->op == M_JMP && t->tgt[0] == j && pv && pv->op == M_SETCC && pv->d == v) {
                     *t = jb;   // the compare's own branch
                     P->succ[0] = jb.tgt[0]; P->succ[1] = jb.tgt[1]; P->nsucc = 2;
                     changed = true;
-                } else if (t->op == M_JMP && t->tgt[0] == j && P->n >= 2 && P->ins[P->n - 2].op == M_MOVI && P->ins[P->n - 2].d == v) {
-                    t->tgt[0] = jb.tgt[P->ins[P->n - 2].imm ? 0 : 1];   // v is a constant on this way
+                } else if (t->op == M_JMP && t->tgt[0] == j && pv && pv->op == M_MOVI && pv->d == v) {
+                    t->tgt[0] = jb.tgt[pv->imm ? 0 : 1];   // v is a constant on this way
+                    P->succ[0] = t->tgt[0]; P->nsucc = 1;
+                    changed = true;
+                } else if (t->op == M_JMP && t->tgt[0] == j && pv && pv->op == M_MOV && pv->d == v) {
+                    // v = c, where P's only way in is a branch on c: c is known on it
+                    u32 from = UINT32_MAX, ways = 0;
+                    for (u32 q = 0; q < nb; q++) if (live[q]) for (u32 k = 0; k < N->b[q].nsucc; k++) if (N->b[q].succ[k] == p) { from = q; ways++; }
+                    if (ways != 1) continue;
+                    MBlock *Q = &N->b[from];
+                    MInst *qb = Q->n ? &Q->ins[Q->n - 1] : NULL;
+                    u32 src = pv->u[0];   // through copies in P (v = d37 = d36)
+                    for (u32 k = pi - 1; k-- > 0;) {
+                        MInst *m = &P->ins[k];
+                        if (m->op == M_MOV && m->d == src) src = m->u[0];
+                        else if (m->op != M_NOP) break;
+                    }
+                    if (!qb || qb->op != M_BR || qb->u[0] != src || qb->tgt[0] == qb->tgt[1]) continue;
+                    t->tgt[0] = jb.tgt[qb->tgt[0] == p ? 0 : 1];
                     P->succ[0] = t->tgt[0]; P->nsucc = 1;
                     changed = true;
                 } else if (t->op == M_BR && t->u[0] == v && (t->tgt[0] == j || t->tgt[1] == j) && t->tgt[0] != t->tgt[1]) {
@@ -4576,7 +4748,7 @@ static bool n2_foldable(MInst *op, bool scalar) {
         if (op->map != VEX_0F || (op->pp != VEX_F3 && op->pp != VEX_F2)) return false;
         switch (op->opc) { case 0x58: case 0x59: case 0x5C: case 0x5E: case 0x5D: case 0x5F: case 0xC2: return true; default: return false; }
     }
-    if (!op->w) return false;
+    // (vector instructions here are 256-bit; w is VEX.W)
     if (op->map == VEX_0F38) return op->pp == VEX_66 && (op->opc == 0x40 || op->opc == 0x39 || op->opc == 0x3D || op->opc == 0x3B || op->opc == 0x3F);
     if (op->map != VEX_0F) return false;
     if (op->pp == VEX_NP) {
@@ -4621,6 +4793,111 @@ static void n2_fold_loads(N2 *N) {
             op->nu = 1;
             memset(l, 0, sizeof *l);
             l->op = M_NOP;
+        }
+    }
+}
+
+// Straight-line blocks merged: a block that ends by jumping to a block only
+// it leads to takes that block's instructions (one jump less, and code that
+// was split across them, a load and its use, side by side).
+static void n2_merge_blocks(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb, nir = N->f->inst_count;
+    for (bool changed = true; changed;) {
+        changed = false;
+        u32 *npred = arena_array(A, u32, nb + 1);
+        for (u32 b = 0; b < nb; b++) for (u32 k = 0; k < N->b[b].nsucc; k++) if (N->b[b].succ[k] < nb) npred[N->b[b].succ[k]]++;
+        for (u32 oi = 0; oi < N->norder; oi++) {
+            u32 a = N->order[oi];
+            MBlock *Ab = &N->b[a];
+            if (!Ab->n || Ab->nsucc != 1) continue;
+            MInst *j = &Ab->ins[Ab->n - 1];
+            u32 b = Ab->succ[0];
+            if (j->op != M_JMP || j->tgt[0] != b || b == a || b >= nb || npred[b] != 1 || b == N->entry_b ||
+                (N->kernel && (b == N->top || b == N->latch)) || N->b[b].cold != Ab->cold)
+                continue;
+            MBlock *Bb = &N->b[b];
+            u32 keep = Ab->n - 1;
+            MInst *ins = arena_array(A, MInst, keep + Bb->n + 1);
+            memcpy(ins, Ab->ins, sizeof(MInst) * keep);
+            memcpy(ins + keep, Bb->ins, sizeof(MInst) * Bb->n);
+            for (u32 v = 0; v < nir; v++) if (N->ir_mb[v] == b) { N->ir_mb[v] = a; N->ir_n[v] += keep; }   // (debug info)
+            Ab->ins = ins; Ab->n = keep + Bb->n; Ab->cap = Ab->n;
+            Ab->nsucc = Bb->nsucc;
+            for (u32 k = 0; k < Bb->nsucc; k++) Ab->succ[k] = Bb->succ[k];
+            Bb->n = 0; Bb->nsucc = 0;
+            changed = true;
+        }
+    }
+    u32 *rpo;
+    n2_doms(N, &rpo);
+}
+
+// Each block's live-in values (bitsets of `words` words), from the blocks
+// reachable from the entry.
+static u64 *n2_live_in(N2 *N, u32 words) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb;
+    u64 *in = arena_array(A, u64, (size_t)nb * words + 1), *use = arena_array(A, u64, (size_t)nb * words + 1);
+    u64 *def = arena_array(A, u64, (size_t)nb * words + 1), *out = arena_array(A, u64, words + 1);
+    for (u32 b = 0; b < nb; b++) {
+        u64 *U = use + (size_t)b * words, *D = def + (size_t)b * words;
+        for (u32 i = N->b[b].n; i-- > 0;) {
+            u32 us[8], ds[8];
+            u32 nu = n2_uses(&N->b[b].ins[i], us), nd = n2_defs(&N->b[b].ins[i], ds);
+            for (u32 k = 0; k < nd; k++) { U[ds[k] / 64] &= ~(1ull << (ds[k] % 64)); D[ds[k] / 64] |= 1ull << (ds[k] % 64); }
+            for (u32 k = 0; k < nu; k++) U[us[k] / 64] |= 1ull << (us[k] % 64);
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = nb; b-- > 0;) {
+            memset(out, 0, sizeof(u64) * words);
+            for (u32 k = 0; k < N->b[b].nsucc; k++) {
+                u32 c = N->b[b].succ[k];
+                if (c < nb) for (u32 w = 0; w < words; w++) out[w] |= in[(size_t)c * words + w];
+            }
+            u64 *I = in + (size_t)b * words, *U = use + (size_t)b * words, *D = def + (size_t)b * words;
+            for (u32 w = 0; w < words; w++) {
+                u64 x = U[w] | (out[w] & ~D[w]);
+                if (x != I[w]) { I[w] = x; changed = true; }
+            }
+        }
+    }
+    return in;
+}
+
+// Dead code by liveness: a pure instruction none of whose results is read
+// later (on any way on) is dropped. (Use counts cannot see that for a value
+// defined in several places, as the bools a && b is built from.)
+static void n2_dce_live(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 words = (N->nvreg + 63) / 64;
+    for (bool changed = true; changed;) {
+        changed = false;
+        u64 *in = n2_live_in(N, words), *live = arena_array(A, u64, words + 1);
+        for (u32 b = 0; b < N->nb; b++) {
+            memset(live, 0, sizeof(u64) * words);
+            for (u32 k = 0; k < N->b[b].nsucc; k++) {
+                u32 c = N->b[b].succ[k];
+                if (c < N->nb) for (u32 w = 0; w < words; w++) live[w] |= in[(size_t)c * words + w];
+            }
+            for (u32 i = N->b[b].n; i-- > 0;) {
+                MInst *m = &N->b[b].ins[i];
+                u32 us[8], ds[8];
+                u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+                bool needed = !n2_pure(m) || !nd || m->op == M_LANEIDS;
+                for (u32 k = 0; k < nd && !needed; k++) if (live[ds[k] / 64] >> (ds[k] % 64) & 1) needed = true;
+                if (!needed && (m->op == M_MOV || m->op == M_MOVI || m->op == M_SETCC || m->op == M_VMOV || m->op == M_ALU || m->op == M_ALUI ||
+                                m->op == M_NORM || m->op == M_VOP || m->op == M_VCONST || m->op == M_VBCAST)) {
+                    memset(m, 0, sizeof *m);
+                    m->op = M_NOP;
+                    changed = true;
+                    continue;
+                }
+                for (u32 k = 0; k < nd; k++) live[ds[k] / 64] &= ~(1ull << (ds[k] % 64));
+                for (u32 k = 0; k < nu; k++) live[us[k] / 64] |= 1ull << (us[k] % 64);
+            }
         }
     }
 }
@@ -7228,6 +7505,8 @@ static bool nx_function(NGen *G, u32 fi) {
     }
     n2_lvn(N);
     n2_thread(N);
+    n2_dce_live(N);
+    n2_dump(N, "after threading");
     n2_hoist(N);
     n2_group_checks(N);
     n2_step_div(N);
@@ -7237,6 +7516,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_dce(N);
     n2_fold_lea(N);
     n2_rotate(N);
+    n2_merge_blocks(N);
     n2_fold_loads(N);
     n2_mark_remat(N);
     n2_intervals(N);
@@ -7327,7 +7607,9 @@ static bool nx_function(NGen *G, u32 fi) {
         u32 nu = n2_uses(&N->b[b].ins[i], us);
         for (u32 k = 0; k < nu; k++) E.nuse[us[k]]++;
         MInst *c = &N->b[b].ins[i];
-        if (c->op == M_SETCC && i + 1 < N->b[b].n && N->b[b].ins[i + 1].op == M_BR && N->b[b].ins[i + 1].u[0] == c->d) E.nbr[c->d]++;
+        u32 nx = i + 1;
+        while (nx < N->b[b].n && N->b[b].ins[nx].op == M_NOP) nx++;
+        if (c->op == M_SETCC && nx < N->b[b].n && N->b[b].ins[nx].op == M_BR && N->b[b].ins[nx].u[0] == c->d) E.nbr[c->d]++;
     }
     N->spill_at = spill_base;
     u32 total = 0, gi = 0;
@@ -7354,7 +7636,9 @@ static bool nx_function(NGen *G, u32 fi) {
         E.csr = 2;   // every block starts (and ends) flush-to-zero
         N->mb_first[b] = gi;
         for (u32 i = 0; i < N->b[b].n; i++) {
-            E.next = i + 1 < N->b[b].n ? &N->b[b].ins[i + 1] : NULL;
+            u32 nx = i + 1;
+            while (nx < N->b[b].n && N->b[b].ins[nx].op == M_NOP) nx++;
+            E.next = nx < N->b[b].n ? &N->b[b].ins[nx] : NULL;
             n2_emit_inst(&E, &N->b[b].ins[i], next);
             N->mi_end[gi++] = x->n;
         }
