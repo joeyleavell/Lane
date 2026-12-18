@@ -110,9 +110,12 @@ Milestones are ordered so that each one produces something that runs.
       every lane is on, scalar bounds checks for contiguous indices, three-operand AVX on allocated registers,
       ymm6-15 allocated, constants in registers, no slots kept for cold failure code, vector u32 `/` and `%`,
       vector 64-bit add/sub/bit operations: Lane / best C went from 2.3-39x to 1.8-15x (bench/README.md)
-- x86, next: values in registers by default (slots only for spills), instruction selection that folds address
-  arithmetic into loads and stores, common subexpressions (`i / w` and `i % w`), uniform floats in xmm registers
-  (`fn` code is 5-20x slower than scalar C); goal: saxpy and gather at parity, Mandelbrot within 1.2x of AVX2
+- [x] x86, second backend started (`compiler/native2.c`, spec/x86-backend.md): MIR on virtual registers, linear
+      scan with density-weighted spills, per-function fallback to the first backend; covers the benchmark kernels
+      and the ray tracer's hot path
+- x86, next: f64, narrow integers, allocas, module variables, cross-lane operations, extern calls (so `main` and
+  std move over), debug locals, then removing the first backend; move coalescing, common subexpressions, folded
+  loads; goal: saxpy and gather at parity, Mandelbrot within 1.2x of AVX2
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

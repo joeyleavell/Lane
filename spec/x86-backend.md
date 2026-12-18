@@ -71,15 +71,38 @@ register before the instruction, its definition stores after.
 - Callee-saved GPRs used are saved; functions called from C (kernels, `main`)
   also save the xmm6-15 they use. Lane-to-Lane calls preserve no ymm register.
 
+## What makes the code good (so far)
+
+- **Spill choice by use density.** When registers run out, the interval with
+  the fewest uses per position held goes to the stack, each use counting 10x
+  per loop around it (loops: a branch back to an earlier block in the
+  layout). Spilling the interval that ends last instead spilled loop-carried
+  values and made Mandelbrot slower than the first backend.
+- **Hoisting.** Constants are selected into the entry block, and their
+  broadcasts and those of a kernel's parameters are made once there.
+- **Cold code out of line.** A bounds check is its fast test in the hot path
+  and a branch to a cold block (laid out after every hot block) that finds and
+  reports the failing lane. A check the mask proves (`if (i < len(s)) s[i]`)
+  is dropped.
+- **Fused tests.** `any`/`all`/`none` feeding a branch are one `vmovmskps`
+  and a jump; `mask | false` and `mask & true` are the mask; a comparison
+  with a constant flips the constant's sign bit, not the register's.
+
 ## Order of work
 
-1. Kernels and `fn` code without calls: parameters, ids, 32/64-bit integer
-   and f32 arithmetic, comparisons, selects, conversions, views, bounds
-   checks, contiguous, scalar and gathered loads and stores, branches, phis,
-   `any`/`all`/`none`. (saxpy, sum, gather.)
-2. Calls between Lane functions; unsigned division; f32 math (min, max, sqrt,
-   floor). (Mandelbrot, blur.)
-3. f64 (MXCSR switching), scatters, the remaining math, structs by value,
-   locals in memory, cross-lane operations. (The ray tracer, the test suite.)
+1. [x] Kernels and `fn` code without calls: parameters, ids, 32/64-bit
+   integer and f32 arithmetic, comparisons, selects, conversions, views,
+   bounds checks, contiguous, scalar and gathered loads and stores, branches,
+   phis, `any`/`all`/`none`. (saxpy, sum, gather.)
+2. [x] Calls between Lane functions; unsigned division; f32 math (min, max,
+   clamp, abs, sqrt, floor, ceil, round, dot, length, normalize, cross), vector
+   and uniform; f32 -> i32; swizzles, inserts; elements of several leaves
+   (lane by lane); uniform loads under a varying mask. (Mandelbrot, blur, the
+   ray tracer.)
+3. f64 (MXCSR switching), narrow integers, structs in memory (allocas),
+   module variables, the remaining math, cross-lane operations, bit fields,
+   textures, extern calls. (The test suite, `main` and std.)
 4. Locals in the debug info; then the first backend is removed.
-5. Move coalescing, common subexpressions, constants hoisted out of loops.
+5. Move coalescing (phi copies), common subexpressions (`i / w` and `i % w`),
+   loads folded into instructions, `f32x4` elements by shuffles instead of
+   lane by lane, interval splitting.

@@ -122,4 +122,21 @@ patches. Two findings are not code generation:
 - **blur's edge path** (nine clamped gathers) costs about 100 interior gangs
   and runs in 2 of every 256 gangs.
 
+## The second backend
+
+`compiler/native2.c` (spec/x86-backend.md) replaces the first backend function
+by function: instruction selection into a register-level IR, linear scan with
+spills chosen by use density, cold code out of line. It covers every kernel
+here and the ray tracer's hot path; functions it does not cover yet (f64,
+extern calls, ...) still go through the first backend.
+
+| kernel | Lane / best C, first backend | second backend | Lane `fn`, first -> second |
+|---|---|---|---|
+| saxpy | 2.6x | 1.8x | 62 -> 20 ms |
+| sum | 6.0x | 5.0x | 52 -> 23 ms |
+| mandelbrot | 1.8x | 1.5x | 505 -> 116 ms (C scalar: 104) |
+| gather | 2.5x | about 1.6x (C was noisy in the last run) | 115 -> 36 ms |
+| blur | 15x | 16x | 93 -> 47 ms |
+| raytrace | 2.0x | 1.3x | - |
+
 See results.md for the numbers and spec/roadmap.md for what is next.

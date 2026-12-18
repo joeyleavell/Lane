@@ -26,9 +26,9 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS,
     // control
-    M_JMP, M_BR, M_EXIT, M_LATCH,
+    M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
 
 enum { A_ADD = 0, A_OR = 1, A_AND = 4, A_SUB = 5, A_XOR = 6 };   // x86's ALU numbers
@@ -54,6 +54,7 @@ typedef struct MBlock {
     u32    n, cap;
     u32    succ[2], nsucc;
     u32    label;
+    u8     cold;    // laid out after every hot block
 } MBlock;
 
 typedef struct N2 {
@@ -74,11 +75,17 @@ typedef struct N2 {
     u32      nb, bcap;
     u32      cur;
     u32     *mb_of_ir;      // IR block -> MIR block
-    u32      latch, top;
+    u32      latch, top, entry_b;
+    u32     *hoisted;       // per IR value: its eight-lane broadcast, made once in the entry block
+    u32      call_area, ret_area, call_size, ret_size;
+    u32     *lay;           // the order blocks are laid out in (hot), then the cold ones
+    u32      nlay, laycap;
+    u32     *order, norder; // the blocks in layout order: hot, then cold
     u32      argp, ctxp, maskp, retp, entry_mask;   // virtual registers
     // allocation
     u32     *lo, *hi;
     i8      *phys;          // per virtual register: register, -1 spilled
+    float   *weight;        // per virtual register: uses and definitions, 10x per loop level
     i32     *spill;         // frame offset of a spilled register
     u32      spill_size;
 } N2;
@@ -109,6 +116,24 @@ static u32 n2_block(N2 *N) {
     return N->nb++;
 }
 
+// Block layout: a block made while selecting goes right after the current one
+// (cold blocks go last).
+static void n2_lay_after(N2 *N, u32 b, u32 after) {
+    if (N->nlay == N->laycap) {
+        u32 cap = N->laycap ? N->laycap * 2 : 32;
+        u32 *l = arena_array(N->G->arena, u32, cap);
+        if (N->nlay) memcpy(l, N->lay, sizeof(u32) * N->nlay);
+        N->lay = l;
+        N->laycap = cap;
+    }
+    u32 at = N->nlay;
+    if (after != UINT32_MAX) for (u32 i = 0; i < N->nlay; i++) if (N->lay[i] == after) { at = i + 1; break; }
+    memmove(&N->lay[at + 1], &N->lay[at], sizeof(u32) * (N->nlay - at));
+    N->lay[at] = b;
+    N->nlay++;
+}
+
+static void n2_jump(N2 *N, u32 to);
 static MInst *n2_emit(N2 *N, u16 op) {
     MBlock *bl = &N->b[N->cur];
     if (bl->n == bl->cap) {
@@ -278,20 +303,30 @@ static u32 n2_y_blend(N2 *N, u32 mask, u32 yes, u32 no) {
 static u32 n2_const_bits(N2 *N, IrValue v) { return (u32)N->f->consts[N->f->insts[v].imm]; }
 
 // Part k of v as eight lanes: varying parts as they are, uniform ones broadcast.
+// Constants and a kernel's parameters are broadcast once, in the entry block.
 static u32 n2_y(N2 *N, IrValue v, u32 k) {
     u32 *p = n2_parts(N, v);
     if (vy2(N, v)) return p[k];
     IrInst *in = &N->f->insts[v];
     NLeaves *ls = leaves(N->G, in->type);
-    // the leaf of uniform part k (uniform: one part per leaf)
-    NLeaf *l = &ls->l[k];
+    NLeaf *l = &ls->l[k];   // uniform: one part per leaf
+    bool hoist = (in->op == IR_CONST || (N->kernel && in->op == IR_PARAM)) && ls->n == 1;
+    if (hoist && N->hoisted[v]) return N->hoisted[v];
+    u32 saved = N->cur;
+    if (hoist) N->cur = N->entry_b;
+    u32 r;
     if (in->op == IR_CONST && l->size == 4) {
         u32 bits = n2_const_bits(N, v);
         if (l->kind == LF_BOOL) bits = bits ? ~0u : 0;
-        return n2_y_const(N, bits, false);
+        r = n2_y_const(N, bits, false);
+    } else if (l->kind == LF_FLOAT) {
+        r = n2_y_op(N, VEX_0F38, VEX_66, 0x58, false, 0, p[k]);   // vpbroadcastd ymm, xmm
+    } else {
+        r = n2_y_bcast(N, p[k], l->size == 8);
     }
-    if (l->kind == LF_FLOAT) return n2_y_op(N, VEX_0F38, VEX_66, 0x58, false, 0, p[k]);   // vpbroadcastd ymm, xmm
-    return n2_y_bcast(N, p[k], l->size == 8);
+    N->cur = saved;
+    if (hoist) N->hoisted[v] = r;
+    return r;
 }
 
 // The two halves (lanes 0-3, 4-7) of an 8-byte leaf of v as qwords.
@@ -359,8 +394,28 @@ static u32 n2_gp_norm(N2 *N, u32 v, NLeaf *l) {
     return d;
 }
 
+// A bool constant: 0 false, 1 true, -1 not a constant.
+static int n2_bool_const(N2 *N, IrValue v) {
+    IrInst *in = &N->f->insts[v];
+    if (in->op != IR_CONST || leaves(N->G, in->type)->n != 1 || lf2(N, v, 0)->kind != LF_BOOL) return -1;
+    return N->f->consts[in->imm] ? 1 : 0;
+}
+
 static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a)) || !n2_type_ok(N, vt2(N, in->b))) return n2_no(N, "a leaf type");
+    if ((in->op == IR_AND || in->op == IR_OR) && leaves(N->G, in->type)->n == 1 && lf2(N, v, 0)->kind == LF_BOOL) {
+        // mask | false, mask & true (and the other way round): the mask itself
+        for (int side = 0; side < 2; side++) {
+            IrValue k = side ? in->a : in->b, o = side ? in->b : in->a;
+            int c = n2_bool_const(N, k);
+            if (c < 0 || vy2(N, o) != in->varying) continue;
+            if ((in->op == IR_OR && c == 0) || (in->op == IR_AND && c == 1)) {
+                u32 *d = n2_parts_new(N, v, 1);
+                d[0] = n2_parts(N, o)[0];
+                return true;
+            }
+        }
+    }
     NLeaves *ls = leaves(N->G, in->type);
     if (n2_nparts(N, vt2(N, in->b), false) != ls->n && n2_nparts(N, vt2(N, in->b), false) != 1) return n2_no(N, "mixed operand shapes");
     u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
@@ -498,9 +553,13 @@ static bool n2_compare(N2 *N, IrValue v, IrInst *in) {
             return true;
         }
         if (!l->sg && l->kind == LF_INT && in->op != IR_EQ && in->op != IR_NE) {
+            // unsigned order through signed: flip the sign bits (of a constant, now)
             u32 s = n2_y_const(N, 0x80000000u, false);
-            a = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, s);
-            b = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, b, s);
+            IrInst *ia = &N->f->insts[in->a], *ib = &N->f->insts[in->b];
+            a = ia->op == IR_CONST && !vy2(N, in->a) ? n2_y_const(N, n2_const_bits(N, in->a) ^ 0x80000000u, false)
+                                                      : n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, s);
+            b = ib->op == IR_CONST && !vy2(N, in->b) ? n2_y_const(N, n2_const_bits(N, in->b) ^ 0x80000000u, false)
+                                                      : n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, b, s);
         }
         u32 r;
         bool negate = false;
@@ -571,7 +630,20 @@ static bool n2_convert(N2 *N, IrValue v, IrInst *in) {
             d[0] = r;
             return true;
         }
-        return n2_no(N, "a uniform int to float conversion");
+        if (!s->sg && s->bits > 32) return n2_no(N, "a u64 to float conversion");
+        u32 r = n2_vreg(N, RC_Y);
+        MInst *i = n2_emit(N, M_CVTI2F);   // the integer is held normalized in 64 bits: exact input
+        i->d = r; i->u[0] = n2_parts(N, in->a)[0]; i->nu = 1;
+        d[0] = r;
+        return true;
+    }
+    if (t->kind == LF_INT && s->kind == LF_FLOAT && in->varying && t->bits == 32 && t->sg) {
+        // f32 -> i32 as the interpreter: NaN 0, saturating, else toward zero
+        u32 r = n2_vreg(N, RC_Y);
+        MInst *i = n2_emit(N, M_VF2I);
+        i->d = r; i->u[0] = n2_y(N, in->a, 0); i->nu = 1; i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
+        d[0] = r;
+        return true;
     }
     return n2_no(N, "this conversion");
 }
@@ -598,6 +670,229 @@ static bool n2_member_leaves(N2 *N, TypeId t, u32 member, u32 *first, u32 *count
     return true;
 }
 
+// Lane's min and max (a NaN operand gives the other), as the first backend.
+static u32 n2_fminmax(N2 *N, u32 a, u32 b, bool is_max) {
+    u32 r = n2_vreg(N, RC_Y);
+    MInst *i = n2_emit(N, M_VMINMAX);
+    i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = is_max;
+    i->t[0] = n2_vreg(N, RC_Y); i->nt = 1;
+    return r;
+}
+
+// Uniform integer min and max: compare and move.
+static u32 n2_iminmax(N2 *N, u32 a, u32 b, bool is_max, bool sg) {
+    u32 r = n2_vreg(N, RC_GP);
+    MInst *i = n2_emit(N, M_MINMAXI);
+    i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = is_max; i->w = sg;
+    return r;
+}
+
+static bool n2_math_uniform(N2 *N, IrValue v, IrInst *in) {
+    if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "math on this type");
+    NLeaves *la = leaves(N->G, vt2(N, in->a));
+    for (u32 i = 0; i < la->n; i++) if (la->l[i].size != 4 || la->l[i].kind == LF_BOOL) return n2_no(N, "math on these leaves");
+    bool fl = la->l[0].kind == LF_FLOAT, sg = la->l[0].sg;
+    u32 kind = in->imm, n = la->n;
+    u32 *d = n2_parts_new(N, v, leaves(N->G, in->type)->n);
+    u32 *pa = n2_parts(N, in->a), *pb = in->b ? n2_parts(N, in->b) : NULL, *pc = in->c ? n2_parts(N, in->c) : NULL;
+    u32 nb = in->b ? leaves(N->G, vt2(N, in->b))->n : 0, nc = in->c ? leaves(N->G, vt2(N, in->c))->n : 0;
+    if (fl) {
+        // the vector sequences on the scalars' registers (the low lane is the value)
+        if (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE) {
+            u32 acc = n2_y_const(N, 0, false);
+            for (u32 i = 0; i < n; i++) {
+                u32 b = kind == MATH_DOT ? pb[i] : pa[i];
+                acc = n2_y_op(N, VEX_0F, VEX_NP, VPS_ADD, false, acc, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, pa[i], b));
+            }
+            if (kind == MATH_DOT) { d[0] = acc; return true; }
+            u32 len = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, acc);
+            if (kind == MATH_LENGTH) { d[0] = len; return true; }
+            for (u32 i = 0; i < n; i++) d[i] = n2_y_op(N, VEX_0F, VEX_NP, VPS_DIV, false, pa[i], len);
+            return true;
+        }
+        if (kind == MATH_CROSS) {
+            for (u32 i = 0; i < 3; i++) {
+                u32 j = (i + 1) % 3, q = (i + 2) % 3;
+                u32 x1 = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, pa[j], pb[q]);
+                u32 x2 = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, pa[q], pb[j]);
+                d[i] = n2_y_op(N, VEX_0F, VEX_NP, VPS_SUB, false, x1, x2);
+            }
+            return true;
+        }
+        for (u32 li = 0; li < leaves(N->G, in->type)->n; li++) {
+            u32 a = pa[li], b = pb ? pb[nb == 1 ? 0 : li] : 0, c = pc ? pc[nc == 1 ? 0 : li] : 0;
+            switch (kind) {
+            case MATH_SQRT:  d[li] = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, a); break;
+            case MATH_FLOOR: d[li] = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 9); break;
+            case MATH_CEIL:  d[li] = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 10); break;
+            case MATH_ROUND: d[li] = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 8); break;
+            case MATH_ABS: {
+                u32 m = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, a, n2_y_const(N, 0x3F800000u, false));
+                d[li] = n2_y_op(N, VEX_0F, VEX_NP, VPS_AND, false, m, n2_y_const(N, 0x7FFFFFFFu, false));
+                break;
+            }
+            case MATH_MIN: d[li] = n2_fminmax(N, a, b, false); break;
+            case MATH_MAX: d[li] = n2_fminmax(N, a, b, true); break;
+            case MATH_CLAMP: d[li] = n2_fminmax(N, n2_fminmax(N, a, b, true), c, false); break;
+            default: return n2_no(N, "this uniform float math");
+            }
+        }
+        return true;
+    }
+    for (u32 li = 0; li < leaves(N->G, in->type)->n; li++) {
+        u32 a = pa[li], b = pb ? pb[nb == 1 ? 0 : li] : 0, c = pc ? pc[nc == 1 ? 0 : li] : 0;
+        NLeaf *l = lf2(N, v, li);
+        if (l->bits != 32) return n2_no(N, "math on narrow integers");
+        switch (kind) {
+        case MATH_MIN: d[li] = n2_iminmax(N, a, b, false, sg); break;
+        case MATH_MAX: d[li] = n2_iminmax(N, a, b, true, sg); break;
+        case MATH_CLAMP: d[li] = n2_iminmax(N, n2_iminmax(N, a, b, true, sg), c, false, sg); break;
+        case MATH_ABS: {
+            if (!sg) { d[li] = a; break; }
+            u32 r = n2_vreg(N, RC_GP);
+            MInst *i = n2_emit(N, M_ABSI);
+            i->d = r; i->u[0] = a; i->nu = 1;
+            d[li] = n2_gp_norm(N, r, l);
+            break;
+        }
+        default: return n2_no(N, "this uniform integer math");
+        }
+    }
+    return true;
+}
+
+static bool n2_math(N2 *N, IrValue v, IrInst *in) {
+    if (!in->varying) return n2_math_uniform(N, v, in);
+    if (!n2_type_ok(N, in->type) || !n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "math on this type");
+    NLeaves *la = leaves(N->G, vt2(N, in->a));
+    for (u32 i = 0; i < la->n; i++) if (la->l[i].size != 4 || la->l[i].kind == LF_BOOL) return n2_no(N, "math on these leaves");
+    if (in->b && n2_nparts(N, vt2(N, in->b), true) != leaves(N->G, vt2(N, in->b))->n) return n2_no(N, "math on wide operands");
+    bool fl = la->l[0].kind == LF_FLOAT, sg = la->l[0].sg;
+    u32 kind = in->imm, n = la->n;
+    u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, true));
+    if (fl && (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE)) {
+        // acc = 0; acc += a[i] * b[i]: each product and sum rounded, as the interpreter.
+        u32 acc = n2_y_const(N, 0, false);
+        for (u32 i = 0; i < n; i++) {
+            u32 a = n2_y(N, in->a, i);
+            u32 b = kind == MATH_DOT ? n2_y(N, in->b, i) : a;
+            acc = n2_y_op(N, VEX_0F, VEX_NP, VPS_ADD, false, acc, n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, a, b));
+        }
+        if (kind == MATH_DOT) { d[0] = acc; return true; }
+        u32 len = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, acc);
+        if (kind == MATH_LENGTH) { d[0] = len; return true; }
+        for (u32 i = 0; i < n; i++) d[i] = n2_y_op(N, VEX_0F, VEX_NP, VPS_DIV, false, n2_y(N, in->a, i), len);
+        return true;
+    }
+    if (fl && kind == MATH_CROSS) {
+        for (u32 i = 0; i < 3; i++) {
+            u32 j = (i + 1) % 3, q = (i + 2) % 3;
+            u32 x1 = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, n2_y(N, in->a, j), n2_y(N, in->b, q));
+            u32 x2 = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, n2_y(N, in->a, q), n2_y(N, in->b, j));
+            d[i] = n2_y_op(N, VEX_0F, VEX_NP, VPS_SUB, false, x1, x2);
+        }
+        return true;
+    }
+    u32 nout = leaves(N->G, in->type)->n;
+    for (u32 li = 0; li < nout; li++) {
+        u32 a = n2_y(N, in->a, li);
+        u32 b = in->b ? n2_y(N, in->b, leaves(N->G, vt2(N, in->b))->n == 1 ? 0 : li) : 0;
+        u32 c = in->c ? n2_y(N, in->c, leaves(N->G, vt2(N, in->c))->n == 1 ? 0 : li) : 0;
+        u32 r = 0;
+        if (fl) {
+            switch (kind) {
+            case MATH_SQRT:  r = n2_y_op(N, VEX_0F, VEX_NP, VPS_SQRT, false, 0, a); break;
+            case MATH_FLOOR: r = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 9); break;
+            case MATH_CEIL:  r = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 10); break;
+            case MATH_ROUND: r = n2_y_opi(N, VEX_0F3A, VEX_66, 0x08, 0, a, 8); break;
+            case MATH_ABS: {   // * 1.0 flushes a denormal, as the interpreter reads it
+                u32 m = n2_y_op(N, VEX_0F, VEX_NP, VPS_MUL, false, a, n2_y_const(N, 0x3F800000u, false));
+                r = n2_y_op(N, VEX_0F, VEX_NP, VPS_AND, false, m, n2_y_const(N, 0x7FFFFFFFu, false));
+                break;
+            }
+            case MATH_MIN: r = n2_fminmax(N, a, b, false); break;
+            case MATH_MAX: r = n2_fminmax(N, a, b, true); break;
+            case MATH_CLAMP: r = n2_fminmax(N, n2_fminmax(N, a, b, true), c, false); break;
+            default: return n2_no(N, "this float math");
+            }
+        } else {
+            switch (kind) {
+            case MATH_ABS: r = sg ? n2_y_op(N, VEX_0F38, VEX_66, 0x1E, false, 0, a) : a; break;
+            case MATH_MIN: r = n2_y_op(N, VEX_0F38, VEX_66, sg ? 0x39 : 0x3B, false, a, b); break;
+            case MATH_MAX: r = n2_y_op(N, VEX_0F38, VEX_66, sg ? 0x3D : 0x3F, false, a, b); break;
+            case MATH_CLAMP:
+                r = n2_y_op(N, VEX_0F38, VEX_66, sg ? 0x39 : 0x3B, false, n2_y_op(N, VEX_0F38, VEX_66, sg ? 0x3D : 0x3F, false, a, b), c);
+                break;
+            default: return n2_no(N, "this integer math");
+            }
+            if (lf2(N, v, li)->bits != 32) return n2_no(N, "math on narrow integers");
+        }
+        d[li] = r;
+    }
+    return true;
+}
+
+// A call to a Lane function: arguments and the mask in the call area (slot
+// layout), the result from the return area; the convention of both backends.
+static bool n2_call(N2 *N, IrValue v, IrInst *in) {
+    IrFunc *f = N->f, *g = N->G->m->fns[in->imm];
+    if (g->kind == FK_KERNEL) return n2_no(N, "calling a kernel");
+    u32 *items = ir_list_items(f, in->list);
+    u32 n = ir_list_count(f, in->list);
+    u32 off = N->call_area;
+    for (u32 i = 0; i < n && i < g->param_count; i++) {
+        bool pv = g->kind != FK_FN && g->param_varying[i];
+        IrValue a = items[i];
+        if (!n2_type_ok(N, g->param_types[i])) return n2_no(N, "an argument type");
+        if (pv == vy2(N, a)) {
+            n2_slot_write(N, a, VR_RSP, (i32)off);
+        } else if (pv) {   // a uniform argument for a varying parameter
+            NLeaves *ls = leaves(N->G, g->param_types[i]);
+            u32 o = off;
+            for (u32 li = 0; li < ls->n; li++) {
+                if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, a, li, q); n2_y_store(N, VR_RSP, (i32)o, q[0]); n2_y_store(N, VR_RSP, (i32)o + 32, q[1]); }
+                else n2_y_store(N, VR_RSP, (i32)o, n2_y(N, a, li));
+                o += ls->l[li].size * NL;
+            }
+        } else {
+            return n2_no(N, "a varying argument for a uniform parameter");
+        }
+        off += slot_size(N->G, g->param_types[i], pv);
+    }
+    u32 mask_off = off;
+    if (g->kind == FK_SPMD) {
+        u32 m = in->c ? (vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false)) : n2_y_const(N, ~0u, false);
+        n2_y_store(N, VR_RSP, (i32)mask_off, m);
+    }
+    MInst *c = n2_emit(N, M_CALL);
+    c->aux = in->imm;
+    c->aux2 = mask_off;
+    c->w = in->type && in->type != N->G->t->t_void;
+    if (c->w) {
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "a result type");
+        n2_slot_read(N, v, in->type, in->varying, VR_RSP, (i32)N->ret_area);
+    }
+    return true;
+}
+
+// The bounds check `if (i < len(s)) { s[i] }` leaves: the mask already says
+// i < len(s), so it cannot fail.
+static bool n2_same_len(N2 *N, IrValue a, IrValue b) {
+    if (a == b) return true;
+    IrInst *x = &N->f->insts[a], *y = &N->f->insts[b];
+    return x->op == IR_SLICE_LEN && y->op == IR_SLICE_LEN && x->a == y->a;
+}
+
+static bool n2_mask_proves(N2 *N, IrValue mask, IrValue idx, IrValue len, u32 depth) {
+    if (!mask || depth > 4) return false;
+    IrInst *m = &N->f->insts[mask];
+    if (m->op == IR_AND) return n2_mask_proves(N, m->a, idx, len, depth + 1) || n2_mask_proves(N, m->b, idx, len, depth + 1);
+    if (m->op != IR_LT || !n2_same_len(N, m->b, len)) return false;
+    if (m->a == idx) return true;
+    IrInst *cv = &N->f->insts[m->a];
+    return cv->op == IR_CONVERT && cv->a == idx && !lf2(N, idx, 0)->sg;
+}
+
 static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
     switch ((IrOp)in->op) {
@@ -607,9 +902,11 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         u64 bits = f->consts[in->imm];
         if (l->kind == LF_BOOL) bits = bits ? ~0ull : 0;
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
-        if (in->varying) { d[0] = n2_y_const(N, (u32)bits, false); return true; }
-        if (l->kind == LF_FLOAT) { d[0] = n2_y_const(N, (u32)bits, false); return true; }   // scalar: the low lane
-        d[0] = n2_gp_imm(N, (i64)bits);
+        u32 saved = N->cur;
+        N->cur = N->entry_b;   // made once, before everything
+        if (in->varying || l->kind == LF_FLOAT) d[0] = n2_y_const(N, (u32)bits, false);   // scalar: the low lane
+        else d[0] = n2_gp_imm(N, (i64)bits);
+        N->cur = saved;
         return true;
     }
     case IR_UNDEF: {
@@ -754,16 +1051,64 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         (void)count;
         return true;
     }
+    case IR_INSERT: {   // a with member imm replaced by b
+        u32 first, count;
+        if (!n2_member_leaves(N, in->type, in->imm, &first, &count)) return n2_no(N, "inserting into this type");
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "an insert of this type");
+        if ((vy2(N, in->a) || vy2(N, in->b)) && !in->varying) return n2_no(N, "a uniform insert of varying values");
+        u32 n = n2_nparts(N, in->type, in->varying);
+        u32 *d = n2_parts_new(N, v, n);
+        if (vy2(N, in->a) == in->varying) {
+            u32 *pa = n2_parts(N, in->a);
+            for (u32 k = 0; k < n; k++) d[k] = pa[k];
+        } else {   // a uniform aggregate becoming varying: broadcast it
+            NLeaves *la = leaves(N->G, in->type);
+            u32 k = 0;
+            for (u32 li = 0; li < la->n; li++) {
+                if (la->l[li].size == 8) { u32 q[2]; n2_yq(N, in->a, li, q); d[k++] = q[0]; d[k++] = q[1]; }
+                else d[k++] = n2_y(N, in->a, li);
+            }
+        }
+        u32 at = n2_leaf_part(N, in->type, in->varying, first);
+        NLeaves *ls = leaves(N->G, vt2(N, in->b));
+        u32 k = at;
+        for (u32 li = 0; li < ls->n; li++) {
+            if (vy2(N, in->b) == in->varying) {
+                u32 *pb = n2_parts(N, in->b);
+                u32 bp = n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), li);
+                d[k++] = pb[bp];
+                if (in->varying && ls->l[li].size == 8) d[k++] = pb[bp + 1];
+            } else if (ls->l[li].size == 8) {
+                u32 q[2];
+                n2_yq(N, in->b, li, q);
+                d[k++] = q[0];
+                d[k++] = q[1];
+            } else {
+                d[k++] = n2_y(N, in->b, li);
+            }
+        }
+        return true;
+    }
     case IR_MAKE: {
         u32 *items = ir_list_items(f, in->list);
         u32 n = ir_list_count(f, in->list);
-        for (u32 i = 0; i < n; i++) if (vy2(N, items[i]) != in->varying) return n2_no(N, "a make mixing uniform and varying");
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "a make of this type");
+        for (u32 i = 0; i < n; i++) if (vy2(N, items[i]) && !in->varying) return n2_no(N, "a uniform make of varying members");
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
         u32 k = 0;
         for (u32 i = 0; i < n; i++) {
             u32 *p = n2_parts(N, items[i]);
-            u32 c = n2_nparts(N, vt2(N, items[i]), vy2(N, items[i]));
-            for (u32 j = 0; j < c; j++) d[k++] = p[j];
+            if (vy2(N, items[i]) == in->varying) {
+                u32 c = n2_nparts(N, vt2(N, items[i]), vy2(N, items[i]));
+                for (u32 j = 0; j < c; j++) d[k++] = p[j];
+                continue;
+            }
+            // a uniform member of a varying aggregate: broadcast, leaf by leaf
+            NLeaves *ls = leaves(N->G, vt2(N, items[i]));
+            for (u32 li = 0; li < ls->n; li++) {
+                if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, items[i], li, q); d[k++] = q[0]; d[k++] = q[1]; }
+                else d[k++] = n2_y(N, items[i], li);
+            }
         }
         return true;
     }
@@ -859,6 +1204,35 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         u32 mask = in->c ? (vy2(N, in->c) ? n2_parts(N, in->c)[0] : 0) : 0;
         if (in->c && !vy2(N, in->c) && (in->flags != ACC_SCALAR || vy2(N, in->a))) return n2_no(N, "a uniform mask on a vector access");
         NLeaves *ls = leaves(N->G, vt);
+        if ((in->flags == ACC_CONTIGUOUS || in->flags == ACC_GATHER) && N->folded[in->a] && ls->n > 1) {
+            // Elements of several leaves (f32x4, structs): lane by lane, through the scratch area.
+            if (ls->n > 8) return n2_no(N, "an element of more than 8 leaves");
+            for (u32 li = 0; li < ls->n; li++) {
+                if (ls->l[li].size != 4 || ls->l[li].mem_size != 4 || ls->l[li].kind == LF_BOOL) return n2_no(N, "an element with these leaves");
+            }
+            NLeaf *il = lf2(N, ea->b, 0);
+            if (!vy2(N, ea->b) || il->kind != LF_INT) return n2_no(N, "this element index");
+            u32 *offs = arena_array(N->G->arena, u32, ls->n + 1);   // where each leaf is in the element
+            for (u32 li = 0; li < ls->n; li++) offs[li] = ls->l[li].mem_off;
+            if (!load) for (u32 li = 0; li < ls->n; li++) n2_y_store(N, VR_RSP, F_SCRATCH + 96 + (i32)(32 * li), n2_y(N, in->b, li));
+            MInst *i = n2_emit(N, M_AOS);
+            i->u[0] = n2_parts(N, ea->a)[0];
+            i->u[1] = n2_parts(N, ea->b)[0];
+            i->nu = 2;
+            if (il->size == 8) { i->u[2] = n2_parts(N, ea->b)[1]; i->nu = 3; i->w = 1; }
+            i->sub = il->sg;
+            if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
+            i->aux = (u32)type_size(N->G->c, type_get(N->G->t, ea->type)->elem);
+            i->opc = load;
+            i->imm8 = (u8)ls->n;
+            i->imm = (i64)(uintptr_t)offs;
+            i->node = in->node;
+            if (load) {
+                u32 *d = n2_parts_new(N, v, ls->n);
+                for (u32 li = 0; li < ls->n; li++) d[li] = n2_y_load(N, VR_RSP, F_SCRATCH + 96 + (i32)(32 * li));
+            }
+            return true;
+        }
         if (in->flags == ACC_CONTIGUOUS && N->folded[in->a]) {
             if (ls->n != 1 || ls->l[0].size != 4 || ls->l[0].mem_size != 4) return n2_no(N, "a contiguous access of this type");
             MInst *i = n2_emit(N, load ? M_CLOAD : M_CSTORE);
@@ -897,7 +1271,25 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             return true;
         }
         if (in->flags == ACC_SCALAR && !vy2(N, in->a)) {
-            if (in->c && vy2(N, in->c)) return n2_no(N, "a masked scalar access");
+            u32 guard_cont = 0;
+            if (in->c && vy2(N, in->c)) {
+                // Under a varying mask: only when a lane is on (else nothing is read).
+                if (!load) return n2_no(N, "a masked scalar store");
+                u32 body = n2_block(N), cont = n2_block(N);
+                n2_lay_after(N, body, N->cur);
+                n2_lay_after(N, cont, body);
+                MInst *br = n2_emit(N, M_BRMASK);
+                br->u[0] = n2_parts(N, in->c)[0];
+                br->nu = 1;
+                br->sub = 0;
+                br->tgt[0] = body;
+                br->tgt[1] = cont;
+                N->b[N->cur].succ[0] = body;
+                N->b[N->cur].succ[1] = cont;
+                N->b[N->cur].nsucc = 2;
+                N->cur = body;
+                guard_cont = cont;
+            }
             u32 addr = n2_parts(N, in->a)[0];
             if (load) {
                 u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
@@ -920,6 +1312,7 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                         d[k++] = r;
                     }
                 }
+                if (guard_cont) { n2_jump(N, guard_cont); N->cur = guard_cont; }
                 return true;
             }
             if (vy2(N, in->b)) return n2_no(N, "storing a varying value to a uniform address");
@@ -953,8 +1346,18 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         return n2_no(N, "this memory access");
     }
     case IR_BOUNDS: {
-        MInst *i = n2_emit(N, M_BOUNDS);
+        if (in->c && n2_mask_proves(N, in->c, in->a, in->b, 0)) return true;
+        // The fast checks here; the per-lane report in a cold block.
+        u32 cold = n2_block(N), cont = n2_block(N);
+        N->b[cold].cold = 1;
+        n2_lay_after(N, cont, N->cur);
+        MInst *i = n2_emit(N, M_BOUNDS_FAST);
         i->node = in->node;
+        i->tgt[0] = cold;
+        i->tgt[1] = cont;
+        N->b[N->cur].succ[0] = cont;
+        N->b[N->cur].succ[1] = cold;
+        N->b[N->cur].nsucc = 2;
         i->t[0] = n2_vreg(N, RC_Y);
         i->t[1] = n2_vreg(N, RC_Y);
         i->nt = 2;
@@ -973,6 +1376,14 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (vy2(N, in->c)) { i->u[i->nu++] = n2_parts(N, in->c)[0]; i->aux2 = 1; }
             else { i->u[i->nu++] = n2_parts(N, in->c)[0]; i->aux2 = 2; }   // a uniform mask
         }
+        MInst fast = *i;
+        N->cur = cold;
+        MInst *s2 = n2_emit(N, M_BOUNDS);
+        *s2 = fast;
+        s2->op = M_BOUNDS;
+        s2->nt = 0;
+        n2_jump(N, cont);
+        N->cur = cont;
         return true;
     }
     case IR_ANY: case IR_ALL: case IR_NONE: {
@@ -996,6 +1407,17 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         i->w = f->kind != FK_FN;
         return true;
     }
+    case IR_SWIZZLE: {   // parts by index: imm is count | index << (4 + 2i)
+        u32 count = in->imm & 15;
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "a swizzle of this type");
+        if (n2_nparts(N, in->type, in->varying) != count) return n2_no(N, "a swizzle of wide elements");
+        u32 *d = n2_parts_new(N, v, count);
+        u32 *src = n2_parts(N, in->a);
+        for (u32 k = 0; k < count; k++) d[k] = src[(in->imm >> (4 + 2 * k)) & 3];
+        return true;
+    }
+    case IR_MATH: return n2_math(N, v, in);
+    case IR_CALL: return n2_call(N, v, in);
     case IR_DATA_ADDR: {
         u32 *d = n2_parts_new(N, v, 1);
         u32 r = n2_vreg(N, RC_GP);
@@ -1068,6 +1490,22 @@ static bool n2_select_function(N2 *N) {
     NGen *G = N->G;
     u32 nv = f->inst_count + 1;
     N->pv = arena_array(G->arena, u32 *, nv);
+    N->hoisted = arena_array(G->arena, u32, nv);
+    // The call and return areas: the largest argument block and result.
+    for (IrValue w = 1; w < f->inst_count; w++) {
+        IrInst *in = &f->insts[w];
+        if (in->op != IR_CALL) continue;
+        IrFunc *g = G->m->fns[in->imm];
+        u32 sz = NL * 4;
+        for (u32 i = 0; i < g->param_count; i++) sz += slot_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
+        if (sz > N->call_size) N->call_size = sz;
+        if (in->type && in->type != G->t->t_void && leaves(G, in->type)->ok) {
+            u32 rs = slot_size(G, in->type, in->varying);
+            if (rs > N->ret_size) N->ret_size = rs;
+        }
+    }
+    N->call_area = F_SCRATCH + SCRATCH_SIZE;
+    N->ret_area = (N->call_area + N->call_size + 31) & ~31u;
     N->uses = arena_array(G->arena, u32, nv);
     N->folded = arena_array(G->arena, u8, nv);
     N->vcap = 256;
@@ -1105,9 +1543,12 @@ static bool n2_select_function(N2 *N) {
     // and for kernels the latch that starts the workgroup's next gang.
     N->mb_of_ir = arena_array(G->arena, u32, f->block_count + 1);
     u32 entry = n2_block(N);
-    for (u32 b = 0; b < f->block_count; b++) N->mb_of_ir[b] = n2_block(N);
+    N->entry_b = entry;
+    n2_lay_after(N, entry, UINT32_MAX);
+    for (u32 b = 0; b < f->block_count; b++) { N->mb_of_ir[b] = n2_block(N); n2_lay_after(N, N->mb_of_ir[b], UINT32_MAX); }
     N->top = N->mb_of_ir[0];
     N->latch = N->kernel ? n2_block(N) : 0;
+    if (N->kernel) n2_lay_after(N, N->latch, UINT32_MAX);
     N->cur = entry;
     N->argp = n2_gp_load(N, VR_RSP, F_ARGS, 8, false);
     N->retp = n2_gp_load(N, VR_RSP, F_RET, 8, false);
@@ -1164,9 +1605,7 @@ static bool n2_select_function(N2 *N) {
         for (u32 i = bl->phi_count; i < bl->count && !N->why; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
-            if (b == 0 && i == (N->kernel ? prefix : bl->phi_count)) {
-                if (N->cur == entry) { n2_jump(N, N->top); N->cur = N->top; }
-            }
+            if (b == 0 && i == (N->kernel ? prefix : bl->phi_count) && N->cur == entry) N->cur = N->top;
             if (in->removed) continue;
             if (!n2_side_effect(in->op) && !N->uses[v] && in->op != IR_ENTRY_MASK) continue;   // dead
             u32 before = N->b[N->cur].n;
@@ -1183,6 +1622,7 @@ static bool n2_select_function(N2 *N) {
                 for (u32 s = 0; s < 2; s++) {
                     if (!f->blocks[irt[s]].phi_count) continue;
                     u32 e = n2_block(N);
+                    n2_lay_after(N, e, here);
                     N->cur = e;
                     if (!n2_phi_copies(N, b, irt[s])) return false;
                     n2_jump(N, t[s]);
@@ -1190,9 +1630,22 @@ static bool n2_select_function(N2 *N) {
                 }
                 N->cur = here;
                 if (vy2(N, in->a)) return n2_no(N, "a varying branch");
-                MInst *br = n2_emit(N, M_BR);
-                br->u[0] = n2_parts(N, in->a)[0];
-                br->nu = 1;
+                IrInst *cond = &f->insts[in->a];
+                MInst *br;
+                if ((cond->op == IR_ANY || cond->op == IR_ALL || cond->op == IR_NONE) && N->uses[in->a] == 1) {
+                    // any/all/none straight into the jump (the bool is not made)
+                    u32 m = n2_y(N, cond->a, 0);
+                    u32 c = cond->c ? (vy2(N, cond->c) ? n2_parts(N, cond->c)[0] : n2_y_bcast(N, n2_parts(N, cond->c)[0], false)) : 0;
+                    br = n2_emit(N, M_BRMASK);
+                    br->u[0] = m;
+                    br->nu = 1;
+                    if (c) br->u[br->nu++] = c;
+                    br->sub = (u8)(cond->op == IR_ANY ? 0 : cond->op == IR_ALL ? 1 : 2);
+                } else {
+                    br = n2_emit(N, M_BR);
+                    br->u[0] = n2_parts(N, in->a)[0];
+                    br->nu = 1;
+                }
                 br->tgt[0] = t[0];
                 br->tgt[1] = t[1];
                 N->b[here].succ[0] = t[0];
@@ -1221,9 +1674,12 @@ static bool n2_select_function(N2 *N) {
             }
             for (u32 k = before; k < N->b[N->cur].n; k++) if (!N->b[N->cur].ins[k].node) N->b[N->cur].ins[k].node = in->node;
         }
-        if (b == 0 && N->cur == entry) { n2_jump(N, N->top); }
+        if (b == 0 && N->cur == entry) N->cur = N->top;
     }
     if (N->why) return false;
+    // The entry block ends last: constants and broadcasts were added to it along the way.
+    N->cur = entry;
+    n2_jump(N, N->top);
 
     if (N->kernel) {
         // The latch: the workgroup's next gang (the first backend's, in registers).
@@ -1237,6 +1693,13 @@ static bool n2_select_function(N2 *N) {
         N->b[N->latch].succ[0] = N->top;
         N->b[N->latch].nsucc = 1;
     }
+    // Layout: the hot blocks in order, then the cold ones.
+    N->order = arena_array(G->arena, u32, N->nb + 1);
+    N->norder = 0;
+    u8 *placed = arena_array(G->arena, u8, N->nb + 1);
+    for (u32 i = 0; i < N->nlay; i++) if (!N->b[N->lay[i]].cold && !placed[N->lay[i]]) { placed[N->lay[i]] = 1; N->order[N->norder++] = N->lay[i]; }
+    for (u32 b = 0; b < N->nb; b++) if (!placed[b] && !N->b[b].cold) { placed[b] = 1; N->order[N->norder++] = b; }
+    for (u32 b = 0; b < N->nb; b++) if (!placed[b]) { placed[b] = 1; N->order[N->norder++] = b; }
     return true;
 }
 
@@ -1266,7 +1729,8 @@ static bool n2_pure(MInst *i) {
     case M_MOV: case M_MOVI: case M_ALU: case M_ALUI: case M_IMUL: case M_SHIFTI: case M_NORM: case M_SETCC: case M_SETCCI:
     case M_CMOV: case M_LEA: case M_LOAD: case M_DIVU: case M_SYM: case M_VOP: case M_VBLEND: case M_VCONST: case M_VBCAST:
     case M_VMOV: case M_VLOAD: case M_VMOVMSK: case M_VTOGP: case M_SLOAD: case M_VUDIV: case M_VCMPWIDE: case M_LANEIDS:
-    case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER:
+    case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
+    case M_MINMAXI: case M_ABSI:
         return true;
     default:
         return false;
@@ -1305,19 +1769,31 @@ static void n2_dce(N2 *N) {
 static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
-    case M_MASKANY: case M_LATCH: case M_ALU: case M_IMUL:
+    case M_MASKANY: case M_LATCH: case M_ALU: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI:
         return true;
     default:
         return false;
     }
 }
 
+static u32 *n2_calls, n2_ncalls;   // positions of calls (this function's)
+
 static void n2_intervals(N2 *N) {
     Arena *A = N->G->arena;
     u32 nv = N->nvreg, words = (nv + 63) / 64;
     u32 *bstart = arena_array(A, u32, N->nb + 1), *bend = arena_array(A, u32, N->nb + 1);
     u32 pos = 0;
-    for (u32 b = 0; b < N->nb; b++) { bstart[b] = pos; pos += 2 * N->b[b].n; bend[b] = pos ? pos - 1 : 0; if (N->b[b].n == 0) bend[b] = bstart[b]; }
+    n2_ncalls = 0;
+    u32 ninst = 0;
+    for (u32 b = 0; b < N->nb; b++) ninst += N->b[b].n;
+    n2_calls = arena_array(A, u32, ninst + 1);
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        u32 b = N->order[oi];
+        bstart[b] = pos;
+        for (u32 i = 0; i < N->b[b].n; i++) if (N->b[b].ins[i].op == M_CALL) n2_calls[n2_ncalls++] = pos + 2 * i;
+        pos += 2 * N->b[b].n;
+        bend[b] = N->b[b].n ? pos - 1 : bstart[b];
+    }
     u64 *use = arena_array(A, u64, (u64)N->nb * words + 1), *def = arena_array(A, u64, (u64)N->nb * words + 1);
     u64 *in = arena_array(A, u64, (u64)N->nb * words + 1), *out = arena_array(A, u64, (u64)N->nb * words + 1);
     #define BS(arr, b, v) ((arr)[(u64)(b) * words + (v) / 64] |= 1ull << ((v) % 64))
@@ -1346,8 +1822,9 @@ static void n2_intervals(N2 *N) {
     N->lo = arena_array(A, u32, nv + 1);
     N->hi = arena_array(A, u32, nv + 1);
     for (u32 v = 0; v < nv; v++) { N->lo[v] = UINT32_MAX; N->hi[v] = 0; }
-    pos = 0;
-    for (u32 b = 0; b < N->nb; b++) {
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        u32 b = N->order[oi];
+        pos = bstart[b];
         for (u32 i = 0; i < N->b[b].n; i++, pos += 2) {
             MInst *mi = &N->b[b].ins[i];
             u32 us[8], ds[8];
@@ -1366,9 +1843,34 @@ static void n2_intervals(N2 *N) {
             if (BG(out, b, v)) { if (bend[b] > N->hi[v]) N->hi[v] = bend[b]; if (bend[b] < N->lo[v]) N->lo[v] = bend[b]; }
         }
     }
+    // Spill weights: each use and definition, 10x for each loop around it
+    // (loops: a branch back to an earlier block in the layout covers the blocks between).
+    u32 *depth = arena_array(A, u32, N->nb + 1), *at = arena_array(A, u32, N->nb + 1);
+    for (u32 oi = 0; oi < N->norder; oi++) at[N->order[oi]] = oi;
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        u32 b = N->order[oi];
+        for (u32 k = 0; k < N->b[b].nsucc; k++) {
+            u32 j = at[N->b[b].succ[k]];
+            if (j <= oi) for (u32 q = j; q <= oi; q++) depth[N->order[q]]++;
+        }
+    }
+    N->weight = arena_array(A, float, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) {
+        float w = 1.0f;
+        for (u32 d = 0; d < depth[b] && d < 6; d++) w *= 10.0f;
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            u32 us[8], ds[8];
+            u32 nu = n2_uses(&N->b[b].ins[i], us), nd = n2_defs(&N->b[b].ins[i], ds);
+            for (u32 k = 0; k < nu; k++) N->weight[us[k]] += w;
+            for (u32 k = 0; k < nd; k++) N->weight[ds[k]] += w;
+        }
+    }
     #undef BS
     #undef BG
 }
+
+// How much keeping v in a register is worth per position it occupies.
+static float n2_density(N2 *N, u32 v) { return N->weight[v] / (float)(N->hi[v] - N->lo[v] + 2); }
 
 static const int n2_gp_pool[] = { RBX, RSI, RDI, R8, R9, R12, R13, R14, R15 };
 enum { N2_Y_POOL = 13 };   // ymm0-12; ymm13-15 hold spilled operands
@@ -1417,21 +1919,31 @@ static void n2_allocate(N2 *N) {
                     a++;
                 }
             }
+            // Across a call: callee-saved GP registers only; ymm registers are not kept.
+            bool across = false;
+            for (u32 c = 0; c < n2_ncalls && !across; c++) across = it->lo < n2_calls[c] && n2_calls[c] < it->hi;
+            if (across && cls == RC_Y) { N->phys[it->v] = -1; continue; }
             int pick = -1;
-            for (u32 r = 0; r < nregs; r++) if (!used[r]) { pick = (int)r; break; }
+            for (u32 r = 0; r < nregs; r++) {
+                if (used[r]) continue;
+                if (across && (n2_gp_pool[r] == R8 || n2_gp_pool[r] == R9)) continue;
+                pick = (int)r;
+                break;
+            }
             if (pick < 0) {
-                // Spill whichever ends last, never a temporary.
+                // Spill whichever is worth least per position held (never a temporary).
                 u32 victim = UINT32_MAX;
                 for (u32 a = 0; a < nact; a++) {
                     if (active[a]->temp) continue;
-                    if (victim == UINT32_MAX || active[a]->hi > active[victim]->hi) victim = a;
+                    if (victim == UINT32_MAX || n2_density(N, active[a]->v) < n2_density(N, active[victim]->v)) victim = a;
                 }
-                if (!it->temp && (victim == UINT32_MAX || active[victim]->hi <= it->hi)) {
+                if (!it->temp && (victim == UINT32_MAX || n2_density(N, active[victim]->v) >= n2_density(N, it->v))) {
                     N->phys[it->v] = -1;
                     continue;
                 }
                 if (victim == UINT32_MAX) { N->why = "too many temporaries"; return; }
                 int r = N->phys[active[victim]->v];
+                if (across && (r == R8 || r == R9)) { N->phys[it->v] = -1; continue; }
                 N->phys[active[victim]->v] = -1;
                 N->phys[it->v] = (i8)r;
                 active[victim] = it;
@@ -1853,51 +2365,46 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         break;
     }
-    case M_BOUNDS: {
+    case M_BOUNDS_FAST: {
+        // The checks that pass without leaving the hot path; else the cold block.
         int len = P(i->u[1]);
-        u32 node = i->node;
+        u32 cold = N->b[i->tgt[0]].label, cont = N->b[i->tgt[1]].label;
         if (i->w == 0) {   // a uniform index
             int idx = P(i->u[0]);
-            u32 ok = x_label(x);
             if (i->aux2 == 1) {   // checked when lane 0 is on, as the first backend
                 x_vmovmskps(x, RAX, P(i->u[2]));
-                x_test_rr(x, RAX, RAX);
-                x_jcc(x, CC_E, ok);
+                x_alu_imm(x, ALU_AND, RAX, 1);
+                x_jcc(x, CC_E, cont);
             } else if (i->aux2 == 2) {
                 x_test_rr(x, P(i->u[2]), P(i->u[2]));
-                x_jcc(x, CC_E, ok);
+                x_jcc(x, CC_E, cont);
             }
             x_alu_rr(x, ALU_CMP, idx, len);
-            x_jcc(x, CC_B, ok);
-            x_mov_rr(x, RAX, idx);
-            x_mov_rr(x, RCX, len);
-            n2_fail_bounds_lane(G, RAX, RCX, node, 0);
-            x_place(x, ok);
+            x_jcc(x, CC_AE, cold);
+            if (i->tgt[1] != next_block) x_jmp(x, cont);
             break;
         }
         int idx = P(i->u[0]);
-        int idx_hi = i->w == 2 ? P(i->u[2]) : -1;
         int mask = i->aux2 ? P(i->u[i->w == 2 ? 3 : 2]) : -1;
-        u32 done = x_label(x), slow = x_label(x);
         if (i->aux) {   // contiguous: lane 0's index + NL - 1 below the length
             if (i->w == 2) x_movq_r_x(x, RAX, idx);
             else { x_vmovd_rx(x, RAX, idx); if (i->sub) { x_shift_imm(x, SH_SHL, RAX, 32); x_shift_imm(x, SH_SAR, RAX, 32); } }
             x_alu_imm(x, ALU_ADD, RAX, NL - 1);
-            if (i->w == 2) x_jcc(x, CC_B, slow);
+            if (i->w == 2) x_jcc(x, CC_B, cold);
             x_alu_rr(x, ALU_CMP, RAX, len);
-            x_jcc(x, CC_B, done);
+            x_jcc(x, CC_B, cont);
         }
         if (i->w == 1) {
             // Every active lane at once: unsigned idx > len - 1 (lengths below 2^31).
+            int t0 = P(i->t[0]), t1 = P(i->t[1]);
             x_mov_imm64(x, RAX, 0x7FFFFFFF);
             x_alu_rr(x, ALU_CMP, len, RAX);
-            x_jcc(x, CC_A, slow);
+            x_jcc(x, CC_A, cold);
             x_test_rr(x, len, len);
-            x_jcc(x, CC_E, slow);
+            x_jcc(x, CC_E, cold);
             x_mov_rr(x, RAX, len);
             x_alu_imm(x, ALU_SUB, RAX, 1);
             x_alu_imm(x, ALU_XOR, RAX, (i32)0x80000000);
-            int t0 = P(i->t[0]), t1 = P(i->t[1]);
             x_vmovd_xr(x, t1, RAX);
             x_vpbroadcastd_rr(x, t1, t1);
             x_mov_imm64(x, RAX, 0x80000000u);
@@ -1908,10 +2415,27 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             if (mask >= 0) x_vop_rrr(x, VEX_0F, VEX_66, 0xDB, t0, t0, mask);
             x_vmovmskps(x, RAX, t0);
             x_test_rr(x, RAX, RAX);
-            x_jcc(x, CC_E, done);
+            x_jcc(x, CC_NE, cold);
+            if (i->tgt[1] != next_block) x_jmp(x, cont);
+            break;
         }
-        x_place(x, slow);
-        // Lane by lane, reporting the first lane out of range.
+        x_jmp(x, cold);
+        break;
+    }
+    case M_BOUNDS: {
+        // Cold: find the first lane out of range and report it (or go back, when
+        // the fast check was only conservative).
+        int len = P(i->u[1]);
+        u32 node = i->node;
+        if (i->w == 0) {
+            x_mov_rr(x, RAX, P(i->u[0]));
+            x_mov_rr(x, RCX, len);
+            n2_fail_bounds_lane(G, RAX, RCX, node, 0);
+            break;
+        }
+        int idx = P(i->u[0]);
+        int idx_hi = i->w == 2 ? P(i->u[2]) : -1;
+        int mask = i->aux2 ? P(i->u[i->w == 2 ? 3 : 2]) : -1;
         x_vmovdqu_store(x, xm(RSP, F_SCRATCH), idx);
         if (idx_hi >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), idx_hi);
         if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
@@ -1927,7 +2451,91 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             n2_fail_bounds_lane(G, RAX, RCX, node, k);
             x_place(x, ok);
         }
-        x_place(x, done);
+        break;
+    }
+    case M_VMINMAX: {   // t = (b < a ? b : a) with a NaN a giving... a's NaN check picks b
+        int d = P(i->d), a = P(i->u[0]), b = P(i->u[1]), t = P(i->t[0]);
+        x_vps(x, i->sub ? VPS_MAX : VPS_MIN, t, b, a);
+        x_vcmpps(x, d, a, a, 0x03);   // a is NaN
+        x_vblendvps(x, d, t, b, d);
+        break;
+    }
+    case M_AOS: {
+        // Each active lane's element at base + index * stride: leaves between it
+        // and the scratch area (F_SCRATCH + 96 + 32 * leaf), which the code around fills or reads.
+        int base = P(i->u[0]), idx = P(i->u[1]);
+        int idx_hi = i->w ? P(i->u[2]) : -1;
+        int mask = i->aux2 ? P(i->u[i->w ? 3 : 2]) : -1;
+        bool load = i->opc != 0;
+        const u32 *offs = (const u32 *)(uintptr_t)i->imm;
+        x_vmovdqu_store(x, xm(RSP, F_SCRATCH), idx);
+        if (idx_hi >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), idx_hi);
+        if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
+        for (u32 k = 0; k < NL; k++) {
+            u32 skip = x_label(x);
+            if (mask >= 0) { x_cmp_mem32_imm(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
+            if (i->w) x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + (i32)(8 * k)));
+            else if (i->sub) x_movsxd_load(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
+            else x_mov_load32(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
+            x_mov_imm64(x, RCX, i->aux);
+            x_imul_rr(x, RAX, RCX);
+            x_alu_rr(x, ALU_ADD, RAX, base);
+            for (u32 j = 0; j < i->imm8; j++) {
+                XMem lane = xm(RSP, F_SCRATCH + 96 + (i32)(32 * j + 4 * k));
+                if (load) { x_mov_load32(x, RCX, xm(RAX, (i32)offs[j])); x_mov_store32(x, lane, RCX); }
+                else { x_mov_load32(x, RCX, lane); x_mov_store32(x, xm(RAX, (i32)offs[j]), RCX); }
+            }
+            x_place(x, skip);
+        }
+        break;
+    }
+    case M_MINMAXI: {   // rax = a; if (b is the answer) rax = b
+        int d = P(i->d), a = P(i->u[0]), b = P(i->u[1]);
+        x_mov_rr(x, RAX, a);
+        x_alu_rr(x, ALU_CMP, a, b);
+        int cc = i->sub ? (i->w ? 0xC : CC_B) : (i->w ? 0xF : CC_A);   // max: a < b; min: a > b
+        x_cmov(x, cc, RAX, b);
+        x_mov_rr(x, d, RAX);
+        break;
+    }
+    case M_ABSI: {
+        int d = P(i->d), a = P(i->u[0]);
+        x_mov_rr(x, RAX, a);
+        x_neg(x, RAX);
+        x_cmov(x, CC_S, RAX, a);   // negative after neg: a was positive
+        x_mov_rr(x, d, RAX);
+        break;
+    }
+    case M_VF2I: {
+        int d = P(i->d), a = P(i->u[0]), t = P(i->t[0]);
+        x_vcvttps2dq(x, d, a);                           // out of range or NaN: 0x80000000
+        x_mov_imm64(x, RAX, 0x4F000000);                 // 2^31 as f32
+        x_vmovd_xr(x, t, RAX);
+        x_vpbroadcastd_rr(x, t, t);
+        x_vcmpps(x, t, a, t, 0x1D);                      // a >= 2^31: the largest i32
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xEF, d, d, t);     // 0x80000000 ^ all ones = 0x7FFFFFFF there
+        x_vcmpps(x, t, a, a, 0x03);                      // NaN: 0
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, d, t, d);
+        break;
+    }
+    case M_CVTI2F: {
+        int d = P(i->d);
+        x_vop_rrr(x, VEX_0F, VEX_NP, VPS_XOR, d, d, d);
+        x_cvtsi2s(x, false, d, P(i->u[0]));
+        break;
+    }
+    case M_CALL: {
+        IrFunc *g = G->m->fns[i->aux];
+        (void)g;
+        x_lea(x, RCX, xm(RSP, (i32)N->call_area));
+        if (i->w) x_lea(x, RDX, xm(RSP, (i32)N->ret_area)); else x_alu_rr(x, ALU_XOR, RDX, RDX);
+        x_mov_load64(x, R8, xm(RSP, F_CTX));
+        x_lea(x, R9, xm(RSP, (i32)i->aux2));
+        x_call_label(x, native_fn_label(G, i->aux));
+        // A failure inside the call ends this function too.
+        ctx_reg(G, R10);
+        x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
+        x_jcc(x, CC_NE, G->exit_label);
         break;
     }
     case M_EXPECT: {
@@ -1957,6 +2565,24 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         if (i->tgt[1] == next_block) x_jcc(x, CC_NE, N->b[i->tgt[0]].label);
         else if (i->tgt[0] == next_block) x_jcc(x, CC_E, N->b[i->tgt[1]].label);
         else { x_jcc(x, CC_NE, N->b[i->tgt[0]].label); x_jmp(x, N->b[i->tgt[1]].label); }
+        break;
+    }
+    case M_BRMASK: {
+        // eax = the lanes for which the condition holds; jump on any / all / none.
+        x_vmovmskps(x, RAX, P(i->u[0]));
+        if (i->nu > 1) { x_vmovmskps(x, RCX, P(i->u[1])); x_alu_rr(x, ALU_AND, RAX, RCX); }
+        int cc;   // the condition for tgt[0]
+        if (i->sub == 1) {   // all: no active lane false
+            if (i->nu > 1) x_alu_rr(x, ALU_XOR, RAX, RCX); else x_alu_imm(x, ALU_XOR, RAX, 0xFF);
+            x_test_rr(x, RAX, RAX);
+            cc = CC_E;
+        } else {
+            x_test_rr(x, RAX, RAX);
+            cc = i->sub == 0 ? CC_NE : CC_E;
+        }
+        if (i->tgt[1] == next_block) x_jcc(x, cc, N->b[i->tgt[0]].label);
+        else if (i->tgt[0] == next_block) x_jcc(x, cc ^ 1, N->b[i->tgt[1]].label);
+        else { x_jcc(x, cc, N->b[i->tgt[0]].label); x_jmp(x, N->b[i->tgt[1]].label); }
         break;
     }
     case M_EXIT: x_jmp(x, G->exit_label); break;
@@ -2042,7 +2668,7 @@ static bool nx_function(NGen *G, u32 fi) {
     if (N->why) return false;
 
     // The frame: the first backend's fixed slots and scratch, spills, saved registers.
-    u32 off = F_SCRATCH + SCRATCH_SIZE;
+    u32 off = N->ret_area + N->ret_size;
     u32 spill_base = (off + 31) & ~31u;
     off = spill_base + N->spill_size;
     off = (off + 15) & ~15u;
@@ -2102,9 +2728,11 @@ static bool nx_function(NGen *G, u32 fi) {
     G->exit_label = x_label(x);
     for (u32 b = 0; b < N->nb; b++) N->b[b].label = x_label(x);
     N2Emit E = { .N = N, .spill_base = spill_base };
-    for (u32 b = 0; b < N->nb; b++) {
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        u32 b = N->order[oi];
         x_place(x, N->b[b].label);
-        for (u32 i = 0; i < N->b[b].n; i++) n2_emit_inst(&E, &N->b[b].ins[i], b + 1 < N->nb ? b + 1 : UINT32_MAX);
+        u32 next = oi + 1 < N->norder ? N->order[oi + 1] : UINT32_MAX;
+        for (u32 i = 0; i < N->b[b].n; i++) n2_emit_inst(&E, &N->b[b].ins[i], next);
     }
     x_place(x, G->exit_label);
     for (u32 k = 0; k < ARRAY_COUNT(ng_gprs); k++) {
