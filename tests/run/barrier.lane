@@ -1,0 +1,56 @@
+// Barriers and group_shared memory: each gang of a workgroup runs as a fiber
+// and catches up with the others at group_barrier (lane test --native
+// compares native code with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+// Every lane writes its value; after the barrier it reads the value of the
+// lane 13 places on, in another gang, twice around two barriers.
+kernel neighbours(xs: []const u32, out: []u32) grid(1) group(64) {
+    group_shared var vals: [64]u32;
+    let i = global_id.x;
+    let l = local_id.x;
+    var x: u32 = 0;
+    if (i < len(xs)) { x = xs[i]; }
+    vals[l] = x * 3 + 1;
+    group_barrier();
+    let a = gather(vals, (l + 13) % 64);
+    group_barrier();
+    vals[l] = a ^ x;
+    group_barrier();
+    if (i < len(out)) { out[i] = gather(vals, (l + 40) % 64) + a; }
+}
+
+// The stats example's pattern: per-gang reductions, then gang 0 adds them.
+kernel block_sums(xs: []const f32, sums: []f64) grid(1) group(128) {
+    group_shared var partial: [128]f64;   // a gang per lane at most
+    let i = global_id.x;
+    var v: f32 = 0.0;
+    if (i < len(xs)) { v = xs[i]; }
+    let s = reduce_add(f64(v));
+    if (lane_id == 0) { partial[subgroup_id] = s; }
+    group_barrier();
+    if (subgroup_id == 0) {
+        var acc: f64 = 0.0;
+        for (j in 0..128 / lane_count) { acc += partial[j]; }
+        if (lane_id == 0) { sums[group_id.x] = acc; }
+    }
+}
+
+test "gangs meet at barriers" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 2 });
+    let n: u32 = 200;   // the last workgroup partly full
+    let xs = mem.alloc(&arena, u32, 200);
+    for (i in 0..n) { xs[i] = i * 7 + 3; }
+    let out = mem.alloc(&arena, u32, 200);
+    cpu.dispatch(&pool, neighbours, n, xs, out);
+    expect(out[0] == (((53 * 7 + 3) * 3 + 1) ^ (40 * 7 + 3)) + ((13 * 7 + 3) * 3 + 1));
+    let fs = mem.alloc(&arena, f32, 300);
+    for (i in 0..300) { fs[i] = f32(i) * 0.25; }
+    let sums = mem.alloc(&arena, f64, 3);
+    cpu.dispatch(&pool, block_sums, 300, fs, sums);
+    expect(sums[2] == 0.25 * f64((256 + 299) * 44 / 2));
+}

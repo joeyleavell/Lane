@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -83,6 +83,8 @@ typedef struct N2 {
     IrValue  sel_v, why_v;  // the IR instruction being selected; the one refused (for the trace)
     u32      ext_area, ext_size, alloca_area, alloca_size;
     u32      aos_area, aos_size;   // elements accessed lane by lane: each leaf's lanes, one after another
+    u32      dyn_area, dyn_size;   // extract_dyn / insert_dyn: the aggregate, then one element
+    u32      tex_area, tex_size;   // texture access: each operand's lanes, and the helper's block
     u32     *alloca_off;    // per IR value (alloca): frame offset
     bool     uses_f64;
     u32     *lay;           // the order blocks are laid out in (hot), then the cold ones
@@ -2043,6 +2045,240 @@ static bool n2_matmul(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// The active lanes as bits (a mask bool, or every lane).
+static u32 n2_lane_bits(N2 *N, IrValue a, IrValue mask) {
+    u32 y = 0;
+    if (a) y = n2_y(N, a, 0);
+    if (mask) {
+        u32 m = vy2(N, mask) ? n2_parts(N, mask)[0] : n2_y_bcast(N, n2_parts(N, mask)[0], false);
+        y = y ? n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, y, m) : m;
+    }
+    if (!y) return n2_gp_imm(N, (1 << NL) - 1);
+    u32 r = n2_vreg(N, RC_GP);
+    MInst *i = n2_emit(N, M_VMOVMSK);
+    i->d = r; i->u[0] = y; i->nu = 1;
+    return r;
+}
+
+static u32 n2_bitcnt(N2 *N, u32 a, u8 sub, u8 bits) {
+    u32 r = n2_vreg(N, RC_GP);
+    MInst *i = n2_emit(N, M_BITCNT);
+    i->d = r; i->u[0] = a; i->nu = 1; i->sub = sub; i->imm8 = bits;
+    return r;
+}
+
+// Lane `idx` (a GP register, 0..7) of value a, leaf by leaf, as a uniform value.
+static bool n2_pick_lane(N2 *N, IrValue v, IrValue a, u32 idx) {
+    if (!n2_type_ok(N, vt2(N, a))) return n2_no(N, "picking a lane of this type");
+    NLeaves *ls = leaves(N->G, vt2(N, a));
+    u32 *d = n2_parts_new(N, v, ls->n);
+    if (!vy2(N, a)) { u32 *p = n2_parts(N, a); for (u32 li = 0; li < ls->n; li++) d[li] = p[li]; return true; }
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *l = &ls->l[li];
+        u32 h[2];
+        n2_leaf_regs(N, a, li, true, h);
+        n2_y_store(N, VR_RSP, F_SCRATCH, h[0]);
+        if (l->size == 8) n2_y_store(N, VR_RSP, F_SCRATCH + 32, h[1]);
+        MMem m = { VR_RSP, idx, (u8)l->size, F_SCRATCH };
+        u32 r;
+        if (l->kind == LF_FLOAT) {
+            r = n2_vreg(N, RC_Y);
+            MInst *x = n2_emit(N, M_SLOAD);
+            x->d = r; x->has_m = 1; x->m = m; x->w = l->size == 8;
+        } else {
+            r = n2_vreg(N, RC_GP);
+            MInst *x = n2_emit(N, M_LOAD);
+            x->d = r; x->has_m = 1; x->m = m; x->aux = l->size; x->sub = l->kind == LF_BOOL || l->sg;
+        }
+        d[li] = r;
+    }
+    return true;
+}
+
+// cpu.dispatch from native code: the kernel's arguments in its slot layout
+// in the call area, the LaneDispatch descriptor at F_SCRATCH, then lane_dispatch.
+static bool n2_dispatch(N2 *N, IrValue v, IrInst *in) {
+    (void)v;
+    if (!N->G->obj) return n2_no(N, "cpu.dispatch in the JIT");
+    if (in->varying) return n2_no(N, "cpu.dispatch from SPMD code");
+    IrFunc *f = N->f, *k = N->G->m->fns[in->imm];
+    u32 *items = ir_list_items(f, in->list);
+    u32 n = ir_list_count(f, in->list);
+    u32 off = N->call_area;
+    for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
+        bool pv = k->param_varying[i];
+        IrValue a = items[i + 1];
+        if (!n2_type_ok(N, k->param_types[i])) return n2_no(N, "a dispatch argument type");
+        if (pv != vy2(N, a)) {
+            if (vy2(N, a)) return n2_no(N, "a varying dispatch argument");
+            NLeaves *ls = leaves(N->G, k->param_types[i]);
+            u32 o = off;
+            for (u32 li = 0; li < ls->n; li++) {
+                if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, a, li, q); n2_y_store(N, VR_RSP, (i32)o, q[0]); n2_y_store(N, VR_RSP, (i32)o + 32, q[1]); }
+                else n2_y_store(N, VR_RSP, (i32)o, n2_y(N, a, li));
+                o += ls->l[li].size * NL;
+            }
+        } else {
+            n2_slot_write(N, a, VR_RSP, (i32)off);
+        }
+        off += slot_size(N->G, k->param_types[i], pv);
+    }
+    u32 dims = leaves(N->G, vt2(N, items[0]))->n;
+    for (u32 d = 0; d < 3; d++) {
+        u32 c = d < dims ? n2_parts(N, items[0])[d] : n2_gp_imm(N, 1);
+        n2_gp_store(N, VR_RSP, F_SCRATCH + (i32)offsetof(LaneDispatch, count) + (i32)(4 * d), c, 4);
+    }
+    u32 pool = in->a ? n2_parts(N, in->a)[0] : 0;
+    MInst *i = n2_emit(N, M_DISPATCH);
+    i->aux = in->imm;
+    if (pool) { i->u[0] = pool; i->nu = 1; }
+    return true;
+}
+
+// gpu.spirv(k): the kernel's words, once in the object's constant data.
+static bool n2_gpu_spirv(N2 *N, IrValue v, IrInst *in) {
+    NGen *G = N->G;
+    if (!G->obj) return n2_no(N, "gpu.spirv in the JIT");
+    IrFunc *k = G->m->fns[in->imm];
+    if (!k->spv_data_at) {
+        u32 errors = G->c->diags->error_count;
+        if (!kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, N->f->module))) {
+            if (G->c->diags->error_count == errors) ng_fail(G, in->node, "this kernel as SPIR-V");
+            G->failed = true;   // reported once, here; the output is not written
+        } else {
+            u64 at = data_reserve(G->m, (u64)k->spv_count * 4, 4);
+            memcpy(G->m->data + at, k->spv_words, (size_t)k->spv_count * 4);
+            k->spv_data_at = (u32)at + 1;
+        }
+    }
+    u32 *d = n2_parts_new(N, v, 2);
+    u32 r = n2_vreg(N, RC_GP);
+    MInst *i = n2_emit(N, M_SYM);
+    i->d = r; i->imm = k->spv_data_at ? (i64)(k->spv_data_at - 1) : 0;
+    d[0] = r;
+    d[1] = n2_gp_imm(N, k->spv_data_at ? k->spv_count : 0);
+    return true;
+}
+
+// A uniform aggregate's element at a run-time index, read or replaced, as
+// the interpreter: an index out of range reads zeros and writes nothing.
+static bool n2_dyn(N2 *N, IrValue v, IrInst *in) {
+    if (in->varying || vy2(N, in->a) || vy2(N, in->b)) return n2_no(N, "a varying run-time index");
+    TypeId agg = vt2(N, in->a);
+    if (!n2_type_ok(N, agg)) return n2_no(N, "indexing this type");
+    const Type *ty = type_get(N->G->t, agg);
+    if (ty->kind != TY_ARRAY && ty->kind != TY_VECTOR) return n2_no(N, "indexing this type at run time");
+    NLeaves *el = leaves(N->G, ty->elem);
+    for (u32 j = 0; j < el->n; j++) if (el->l[j].size != el->l[0].size) return n2_no(N, "elements of mixed leaf sizes");
+    u32 esz = slot_size(N->G, ty->elem, false);
+    u32 area = N->dyn_area, spot = area + (slot_size(N->G, agg, false) + 7) / 8 * 8;
+    n2_slot_write(N, in->a, VR_RSP, (i32)area);
+    if (in->op == IR_INSERT_DYN) n2_slot_write(N, in->c, VR_RSP, (i32)spot);
+    MInst *i = n2_emit(N, M_DYN);
+    i->u[0] = n2_parts(N, in->b)[0]; i->nu = 1;
+    i->sub = in->op == IR_INSERT_DYN;
+    i->aux = (u32)ty->count;
+    i->aux2 = esz;
+    i->imm = (i64)area | (i64)spot << 32;
+    if (in->op == IR_EXTRACT_DYN) n2_slot_read(N, v, in->type, false, VR_RSP, (i32)spot);
+    else n2_slot_read(N, v, in->type, false, VR_RSP, (i32)area);
+    return true;
+}
+
+// Texture load, store and sample (the JIT's textures): the interpreter's C
+// helpers, lane by lane. The area at tex_area: handles (+0), samplers (+32),
+// coordinate d (+64 + 32 d as f32, or + 64 d as i64 qwords), texel leaf j
+// (+256 + 32 j), the mask (+384), the helper's block (+448: coordinates, then
+// the texel at +32).
+typedef struct N2Tex { u8 kind, ncoord, nleaf, lanes, masked; u8 off[4], size[4], sg[4], fl[4]; } N2Tex;
+
+static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
+    u16 b = (u16)in->imm;
+    NGen *G = N->G;
+    if (G->obj) {
+        // As the first backend: the GPU host API is reported once (a warning;
+        // the executable is not built); other builtins are errors.
+        if (strncmp(builtin_info[b].name, "gpu.", 4) == 0 && b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) {
+            if (!G->gpu_host) {
+                IrFunc *f = N->f;
+                Unit *u = &G->c->modules[f->module]->units[f->unit];
+                u32 tok = u->ast.token[in->node];
+                diag_emit(G->c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
+                          "not built: %s is part of the std.gpu host API, which executables get with roadmap M3",
+                          builtin_info[b].name);
+            }
+            G->gpu_host = true;
+        } else {
+            ng_fail(G, in->node, "%s in executables", builtin_info[b].name);
+        }
+        G->failed = true;
+        if (in->type && in->type != G->t->t_void && n2_type_ok(N, in->type)) {   // a placeholder: nothing is written
+            NLeaves *ls = leaves(G, in->type);
+            u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
+            for (u32 k = 0; k < n2_nparts(N, in->type, in->varying); k++) d[k] = n2_leaf_class(&ls->l[0], in->varying) == RC_Y ? n2_y_const(N, 0, false) : n2_gp_imm(N, 0);
+        }
+        return true;
+    }
+    if (b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) return n2_no(N, "this builtin");
+    u32 *args = ir_list_items(N->f, in->list);
+    IrValue coord = b == B_SAMPLE_LOD ? args[2] : args[1];
+    TypeId tt = b == B_STORE ? vt2(N, args[2]) : in->type;
+    if (!n2_type_ok(N, tt) || !n2_type_ok(N, vt2(N, coord))) return n2_no(N, "a texel or coordinate of this type");
+    NLeaves *tl = leaves(N->G, tt), *cl = leaves(N->G, vt2(N, coord));
+    if (tl->n > 4 || cl->n > 3) return n2_no(N, "a texel this large");
+    N2Tex *t = arena_item(N->G->arena, N2Tex);
+    t->kind = b == B_LOAD ? 0 : b == B_STORE ? 1 : 2;
+    t->ncoord = (u8)cl->n;
+    t->nleaf = (u8)tl->n;
+    for (u32 j = 0; j < tl->n; j++) {
+        NLeaf *l = &tl->l[j];
+        if (l->size != 4 || l->mem_size > 4 || l->kind == LF_BOOL) return n2_no(N, "a texel with these leaves");
+        t->off[j] = (u8)l->mem_off; t->size[j] = (u8)l->mem_size; t->sg[j] = l->sg; t->fl[j] = l->kind == LF_FLOAT;
+    }
+    bool any_vary = false;
+    for (u32 j = 0; j < ir_list_count(N->f, in->list); j++) any_vary |= vy2(N, args[j]);
+    if (in->c && vy2(N, in->c)) any_vary = true;
+    t->lanes = (u8)(b == B_STORE ? (any_vary ? NL : 1) : (in->varying ? NL : 1));
+    u32 T = N->tex_area;
+    n2_y_store(N, VR_RSP, (i32)T, n2_y(N, args[0], 0));
+    if (b == B_SAMPLE_LOD) n2_y_store(N, VR_RSP, (i32)T + 32, n2_y(N, args[1], 0));
+    for (u32 dd = 0; dd < cl->n; dd++) {
+        if (b == B_SAMPLE_LOD) {
+            if (cl->l[dd].kind != LF_FLOAT || cl->l[dd].size != 4) return n2_no(N, "these coordinates");
+            n2_y_store(N, VR_RSP, (i32)(T + 64 + 32 * dd), n2_y(N, coord, n2_leaf_part(N, vt2(N, coord), vy2(N, coord), dd)));
+        } else {
+            if (cl->l[dd].kind != LF_INT) return n2_no(N, "these coordinates");
+            u32 q[2];
+            n2_qhalves(N, coord, dd, q);
+            n2_y_store(N, VR_RSP, (i32)(T + 64 + 64 * dd), q[0]);
+            n2_y_store(N, VR_RSP, (i32)(T + 64 + 64 * dd + 32), q[1]);
+        }
+    }
+    if (b == B_STORE) for (u32 j = 0; j < tl->n; j++) n2_y_store(N, VR_RSP, (i32)(T + 256 + 32 * j), n2_y(N, args[2], j));
+    if (b == B_STORE && in->c) {
+        t->masked = 1;
+        n2_y_store(N, VR_RSP, (i32)T + 384, vy2(N, in->c) ? n2_parts(N, in->c)[0] : n2_y_bcast(N, n2_parts(N, in->c)[0], false));
+    }
+    MInst *i = n2_emit(N, M_TEX);
+    i->imm = (i64)(uintptr_t)t;
+    i->node = in->node;
+    if (b == B_STORE) return true;
+    u32 *d = n2_parts_new(N, v, tl->n);
+    for (u32 j = 0; j < tl->n; j++) {
+        i32 at = (i32)(T + 256 + 32 * j);
+        if (in->varying) { d[j] = n2_y_load(N, VR_RSP, at); continue; }
+        if (tl->l[j].kind == LF_FLOAT) {
+            u32 r = n2_vreg(N, RC_Y);
+            MInst *x = n2_emit(N, M_SLOAD);
+            x->d = r; x->has_m = 1; x->m = (MMem){ VR_RSP, 0, 1, at };
+            d[j] = r;
+        } else {
+            d[j] = n2_gp_load(N, VR_RSP, at, 4, tl->l[j].sg);
+        }
+    }
+    return true;
+}
+
 static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
     switch ((IrOp)in->op) {
@@ -2772,6 +3008,62 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL: return n2_sat(N, v, in);
     case IR_CONCAT: return n2_concat(N, v, in);
     case IR_PREFIX_ADD: return n2_prefix(N, v, in);
+    case IR_INTRINSIC: return n2_texture(N, v, in);
+    case IR_BARRIER: n2_emit(N, M_BARRIER); return true;   // the workgroup's other gangs (fibers) catch up
+    case IR_SHARED_ADDR: {   // the workgroup's shared memory (ctx->shared) + the variable's offset
+        u32 *d = n2_parts_new(N, v, 1);
+        u32 base = n2_gp_load(N, N->ctxp, CTX_OFF(shared), 8, false);
+        u32 r = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_LEA);
+        i->d = r; i->has_m = 1; i->m = (MMem){ base, 0, 1, (i32)in->imm };
+        d[0] = r;
+        return true;
+    }
+    case IR_EXTRACT_DYN: case IR_INSERT_DYN: return n2_dyn(N, v, in);
+    case IR_DISPATCH: return n2_dispatch(N, v, in);
+    case IR_GPU_SPIRV: return n2_gpu_spirv(N, v, in);
+    case IR_BALLOT: {
+        u32 *d = n2_parts_new(N, v, 1);
+        d[0] = n2_lane_bits(N, in->a, in->c);
+        return true;
+    }
+    case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {   // first_active: the lane count when none
+        u32 *d = n2_parts_new(N, v, 1);
+        d[0] = n2_bitcnt(N, n2_lane_bits(N, 0, in->c), in->op == IR_ACTIVE_COUNT ? 0 : 2, NL);
+        return true;
+    }
+    case IR_BROADCAST_FIRST: case IR_EXTRACT_LANE: {
+        u32 idx = 0;
+        if (in->op == IR_BROADCAST_FIRST) {   // the first active lane, or lane 0
+            u32 t = n2_bitcnt(N, n2_lane_bits(N, 0, in->c), 2, NL);
+            idx = n2_vreg(N, RC_GP);
+            MInst *i = n2_emit(N, M_ALUI);
+            i->d = idx; i->u[0] = t; i->nu = 1; i->sub = A_AND; i->imm = NL - 1;
+        } else {
+            if (vy2(N, in->b)) return n2_no(N, "a varying lane index");
+            idx = n2_vreg(N, RC_GP);
+            MInst *i = n2_emit(N, M_ALUI);
+            i->d = idx; i->u[0] = n2_parts(N, in->b)[0]; i->nu = 1; i->sub = A_AND; i->imm = NL - 1;
+        }
+        return n2_pick_lane(N, v, in->a, idx);
+    }
+    case IR_SHUFFLE: case IR_ROTATE: {   // lane k gets lane b_k (or k + b) mod the lane count: vpermd
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "a shuffle of this type");
+        NLeaves *ls = leaves(N->G, in->type);
+        for (u32 li = 0; li < ls->n; li++) if (ls->l[li].size != 4) return n2_no(N, "a shuffle of these leaves");
+        if (lf2(N, in->b, 0)->size != 4) return n2_no(N, "a shuffle by a 64-bit lane");
+        u32 b = n2_y(N, in->b, 0);
+        if (in->op == IR_ROTATE) {
+            u32 ids = n2_vreg(N, RC_Y);
+            MInst *i = n2_emit(N, M_LANEIDS);
+            i->d = ids;
+            b = n2_y_op(N, VEX_0F, VEX_66, 0xFE, false, b, ids);
+        }
+        b = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, b, n2_y_const(N, NL - 1, false));
+        u32 *d = n2_parts_new(N, v, ls->n);
+        for (u32 li = 0; li < ls->n; li++) d[li] = n2_y_op(N, VEX_0F38, VEX_66, 0x36, false, b, n2_y(N, in->a, li));   // vpermd
+        return true;
+    }
     case IR_MATMUL: return n2_matmul(N, v, in);
     case IR_REDUCE: if (in->varying) return n2_no(N, "a varying reduction"); return n2_reduce(N, v, in);
     case IR_CALL: return n2_call(N, v, in);
@@ -2898,9 +3190,14 @@ static bool n2_select_function(N2 *N) {
     // The call and return areas: the largest argument block and result.
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
-        if (in->op != IR_CALL) continue;
+        if (in->op != IR_CALL && in->op != IR_DISPATCH) continue;
         IrFunc *g = G->m->fns[in->imm];
         u32 sz = NL * 4;
+        if (in->op == IR_DISPATCH) {
+            for (u32 i = 0; i < g->param_count; i++) sz += slot_size(G, g->param_types[i], g->param_varying[i]);
+            if (sz > N->call_size) N->call_size = sz;
+            continue;
+        }
         for (u32 i = 0; i < g->param_count; i++) sz += slot_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
         if (sz > N->call_size) N->call_size = sz;
         if (in->type && in->type != G->t->t_void && leaves(G, in->type)->ok) {
@@ -2935,8 +3232,21 @@ static bool n2_select_function(N2 *N) {
         for (u32 li = 0; li < ls->n; li++) sz += ls->l[li].size * NL;
         if (sz > N->aos_size) N->aos_size = sz;
     }
+    for (IrValue w = 1; w < f->inst_count; w++) {
+        IrInst *in = &f->insts[w];
+        if (in->op != IR_EXTRACT_DYN && in->op != IR_INSERT_DYN) continue;
+        TypeId agg = f->insts[in->a].type;
+        if (!leaves(G, agg)->ok) continue;
+        const Type *ty = type_get(G->t, agg);
+        if (ty->kind != TY_ARRAY && ty->kind != TY_VECTOR) continue;
+        u32 sz = (slot_size(G, agg, false) + 7) / 8 * 8 + slot_size(G, ty->elem, false) + 8;
+        if (sz > N->dyn_size) N->dyn_size = sz;
+    }
+    for (IrValue w = 1; w < f->inst_count; w++) if (f->insts[w].op == IR_INTRINSIC) N->tex_size = 512;
     N->aos_area = (N->ext_area + N->ext_size + 31) & ~31u;
-    N->alloca_area = (N->aos_area + N->aos_size + 31) & ~31u;
+    N->dyn_area = (N->aos_area + N->aos_size + 31) & ~31u;
+    N->tex_area = (N->dyn_area + N->dyn_size + 31) & ~31u;
+    N->alloca_area = (N->tex_area + N->tex_size + 31) & ~31u;
     N->alloca_off = arena_array(G->arena, u32, nv);
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
@@ -3235,7 +3545,7 @@ static void n2_intervals(N2 *N) {
         bstart[b] = pos;
         for (u32 i = 0; i < N->b[b].n; i++) {
             u16 op = N->b[b].ins[i].op;
-            if (op == M_CALL || op == M_CALLX || op == M_MATHCALL || (op == M_ILANES && N->b[b].ins[i].sub == IL_BITOP))
+            if (op == M_CALL || op == M_CALLX || op == M_MATHCALL || op == M_DISPATCH || op == M_TEX || op == M_BARRIER || (op == M_ILANES && N->b[b].ins[i].sub == IL_BITOP))
                 n2_calls[n2_ncalls++] = pos + 2 * i;
         }
         pos += 2 * N->b[b].n;
@@ -3527,7 +3837,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     {
         bool arith = i->op == M_VOP || i->op == M_CVTT2SI || i->op == M_U64F || i->op == M_F2I64 || i->op == M_F2I64V || i->op == M_PREFIX || i->op == M_VMINMAX || i->op == M_CVTI2F || i->op == M_VF2I || i->op == M_U2F;
         bool leaves_block = i->op == M_JMP || i->op == M_BR || i->op == M_BRMASK || i->op == M_EXIT || i->op == M_LATCH ||
-                            i->op == M_BOUNDS_FAST || i->op == M_CALL || i->op == M_CALLX || i->op == M_MATHCALL || i->op == M_ILANES || i->op == M_FAIL || i->op == M_BOUNDS ||
+                            i->op == M_BOUNDS_FAST || i->op == M_CALL || i->op == M_CALLX || i->op == M_MATHCALL || i->op == M_ILANES || i->op == M_DISPATCH || i->op == M_TEX || i->op == M_BARRIER || i->op == M_FAIL || i->op == M_BOUNDS ||
                             i->op == M_EXPECT || i->op == M_CLOAD || i->op == M_CSTORE;
         int want = arith && i->csr ? i->csr : (leaves_block ? 2 : 0);
         if (want && want != E->csr) {
@@ -4274,6 +4584,103 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         break;
     }
+    case M_BARRIER: call_c(G, (const void *)gang_yield); break;
+    case M_TEX: {
+        const N2Tex *t = (const N2Tex *)(uintptr_t)i->imm;
+        i32 T = (i32)N->tex_area, S = T + 448;
+        for (u32 k = 0; k < t->lanes; k++) {
+            u32 skip = x_label(x);
+            if (t->masked) { x_cmp_mem32_imm(x, xm(RSP, T + 384 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
+            x_alu_rr(x, ALU_XOR, RAX, RAX);
+            for (i32 o = 0; o < 64; o += 8) x_mov_store64(x, xm(RSP, S + o), RAX);
+            for (u32 dd = 0; dd < t->ncoord; dd++) {
+                if (t->kind == 2) { x_mov_load32(x, RAX, xm(RSP, T + 64 + (i32)(32 * dd + 4 * k))); x_mov_store32(x, xm(RSP, S + (i32)(4 * dd)), RAX); }
+                else { x_mov_load64(x, RAX, xm(RSP, T + 64 + (i32)(64 * dd + 8 * k))); x_mov_store64(x, xm(RSP, S + (i32)(8 * dd)), RAX); }
+            }
+            if (t->kind == 1) {   // the texel, in its memory layout
+                for (u32 j = 0; j < t->nleaf; j++) {
+                    XMem dst = xm(RSP, S + 32 + t->off[j]);
+                    x_mov_load32(x, RAX, xm(RSP, T + 256 + (i32)(32 * j + 4 * k)));
+                    if (t->size[j] == 1) x_mov_store8(x, dst, RAX); else if (t->size[j] == 2) x_mov_store16(x, dst, RAX); else x_mov_store32(x, dst, RAX);
+                }
+            }
+            x_mov_load32(x, RCX, xm(RSP, T + (i32)(4 * k)));
+            if (t->kind == 2) {
+                x_mov_load32(x, RDX, xm(RSP, T + 32 + (i32)(4 * k)));
+                x_lea(x, R8, xm(RSP, S));
+                x_lea(x, R9, xm(RSP, S + 32));
+                call_c(G, (const void *)nh_tex_sample);
+            } else {
+                x_lea(x, RDX, xm(RSP, S));
+                x_lea(x, R8, xm(RSP, S + 32));
+                call_c(G, t->kind == 0 ? (const void *)nh_tex_load : (const void *)nh_tex_store);
+            }
+            if (t->kind != 1) {   // the texel back, leaf by leaf
+                for (u32 j = 0; j < t->nleaf; j++) {
+                    XMem src = xm(RSP, S + 32 + t->off[j]);
+                    if (t->fl[j] || t->size[j] == 4) x_mov_load32(x, RAX, src);
+                    else if (t->size[j] == 2) { if (t->sg[j]) x_movsx16_load(x, RAX, src); else x_movzx16_load(x, RAX, src); }
+                    else { if (t->sg[j]) x_movsx8_load(x, RAX, src); else x_movzx8_load(x, RAX, src); }
+                    x_mov_store32(x, xm(RSP, T + 256 + (i32)(32 * j + 4 * k)), RAX);
+                }
+            }
+            x_place(x, skip);
+        }
+        break;
+    }
+    case M_DYN: {
+        u32 area = (u32)i->imm, spot = (u32)((u64)i->imm >> 32), esz = i->aux2;
+        u32 skip = x_label(x), done = x_label(x);
+        x_mov_rr(x, RAX, P(i->u[0]));
+        x_mov_imm64(x, RCX, i->aux);
+        x_alu_rr(x, ALU_CMP, RAX, RCX);
+        x_jcc(x, CC_AE, skip);   // negative indices too (unsigned)
+        x_mov_imm64(x, RCX, esz);
+        x_imul_rr(x, RAX, RCX);
+        for (u32 o = 0; o < esz; o += 4) {
+            XMem e = xmis(RSP, RAX, 1, (i32)(area + o)), t = xm(RSP, (i32)(spot + o));
+            if (i->sub) { x_mov_load32(x, RCX, t); x_mov_store32(x, e, RCX); }
+            else { x_mov_load32(x, RCX, e); x_mov_store32(x, t, RCX); }
+        }
+        x_jmp(x, done);
+        x_place(x, skip);
+        if (!i->sub) {
+            x_alu_rr(x, ALU_XOR, RCX, RCX);
+            for (u32 o = 0; o < esz; o += 4) x_mov_store32(x, xm(RSP, (i32)(spot + o)), RCX);
+        }
+        x_place(x, done);
+        break;
+    }
+    case M_DISPATCH: {
+        IrFunc *k = G->m->fns[i->aux];
+        enum { D = F_SCRATCH };
+        x_lea_label(x, RAX, native_fn_label(G, i->aux));
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, fn)), RAX);
+        x_lea(x, RAX, xm(RSP, (i32)N->call_area));
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, args)), RAX);
+        for (u32 d = 0; d < 3; d++) {
+            x_mov_imm64(x, RAX, k->group[d] ? k->group[d] : 1);
+            x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, group) + (i32)(4 * d)), RAX);
+        }
+        x_mov_imm64(x, RAX, k->shared_size);
+        x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, shared_size)), RAX);
+        x_mov_imm64(x, RAX, kernel_uses_barrier(k));
+        x_mov_store32(x, xm(RSP, D + (i32)offsetof(LaneDispatch, barrier)), RAX);
+        // The pool: cpu.dispatch's first argument points to a cpu.Pool, whose handle comes first.
+        if (i->nu) { x_mov_rr(x, RAX, P(i->u[0])); x_mov_load64(x, RAX, xm(RAX, 0)); }
+        else x_alu_rr(x, ALU_XOR, RAX, RAX);
+        x_mov_store64(x, xm(RSP, D + (i32)offsetof(LaneDispatch, pool)), RAX);
+        x_mov_load64(x, RCX, xm(RSP, F_CTX));
+        x_lea(x, RDX, xm(RSP, D));
+        ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);
+        x_vzeroupper(x);
+        x_call_reg(x, RAX);
+        G->called = true;
+        ctx_reg(G, R10);   // a failed kernel fails the caller
+        x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
+        x_jcc(x, CC_NE, G->exit_label);
+        break;
+    }
     case M_DIVS: {
         // Signed, as the interpreter: a / 0 is 0, a % 0 is a, a / -1 is -a (MIN stays MIN), a % -1 is 0.
         u32 zero = x_label(x), neg1 = x_label(x), done = x_label(x);
@@ -4566,7 +4973,6 @@ static bool nx_function(NGen *G, u32 fi) {
     N->fi = fi;
     N->kernel = f->kind == FK_KERNEL;
     N->entry = N->kernel || fi == G->entry_fi;
-    if (f->kind == FK_KERNEL && kernel_uses_barrier(f)) return false;   // fibers: the first backend
     for (u32 i = 0; i < f->param_count; i++) if (!n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     if (!N->why) n2_select_function(N);
     if (N->why) {

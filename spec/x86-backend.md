@@ -15,8 +15,10 @@ IR function -> instruction selection -> MIR (virtual registers)
 ```
 
 `compiler/native2.c` is the new pipeline. `ng_function` tries it first; if a
-function uses an operation it does not cover yet, it reports that and the
-function goes through the first backend instead. Both follow the same
+function used an operation it did not cover, it would report that
+(`LANE_NATIVE2_TRACE=1` names the IR instruction) and the function would go
+through the first backend instead. Every function of the tests, examples and
+bench compiles here now. Both follow the same
 convention (below), so they call each other freely, and coverage grows one
 operation at a time with `lane test --native` comparing every dispatch with
 the interpreter bit for bit. `LANE_NATIVE2=0` turns the new pipeline off;
@@ -99,19 +101,24 @@ register before the instruction, its definition stores after.
    and uniform; f32 -> i32; swizzles, inserts; elements of several leaves
    (lane by lane); uniform loads under a varying mask. (Mandelbrot, blur, the
    ray tracer.)
-3. Most of it done: f64 (each instruction carries the MXCSR mode its floating
-   point needs; emission switches lazily and is back to flush-to-zero before
-   anything leaves a block), narrow integers (normalized after arithmetic that
-   can leave their width, and on bitcasts), 8-byte elements, allocas (varying
-   ones as a copy per lane and a vector of addresses), module variables,
-   extern calls, reductions (in registers, in the interpreter's order), bit
-   fields, sin/cos/exp/log/pow/fma (the C helpers, lane by lane), conversions
-   of vectors and saturating float -> integer. 110 of the 140 functions in the
-   tests, examples and bench compile; the rest fall back to the first backend.
-   Still to do: textures (`intrinsic`), `concat`, `prefix_add`, matrix
-   products, integer saturating arithmetic and conversions, 64-bit vector
-   shifts and gathers, scatters with 64-bit indices, elements of more than
-   8 leaves, `dispatch`, `gpu.spirv`.
+3. [x] Everything else: f64 (each instruction carries the MXCSR mode its
+   floating point needs; emission switches lazily and is back to
+   flush-to-zero before anything leaves a block), narrow integers (re-normalized
+   after arithmetic that can leave their width, on bitcasts and in qwords for
+   33-63 bits), 8-byte elements and gathers (`vpgatherqq`), allocas (varying
+   ones as a copy per lane and a vector of addresses), module variables, extern
+   calls, `dispatch`, `gpu.spirv`, barriers (each gang a fiber; a barrier is a
+   call that yields) and `group_shared` memory, textures, reductions and
+   `prefix_add` in the interpreter's order, the other cross-lane operations
+   (`vpermd` for shuffles), bit fields, `concat`, saturating arithmetic and
+   conversions, signed division (vectors through f64, exact for 32-bit
+   operands), matrix products, and run-time indexing of uniform aggregates.
+   What AVX2 has no instruction for runs lane by lane inside one expansion:
+   sin/cos/exp/log/pow/fma/fmod (the C helpers), bit counts, bit reverse, byte
+   swap, rotates, 64-bit division, min, max and clamp, 64-bit integers to
+   floats and floats to 64-bit integers. All 159 functions of the tests,
+   examples and bench compile here (none fall back); the first backend remains
+   only for `lane build --debug`.
 4. Locals in the debug info; then the first backend is removed.
 5. Move coalescing (phi copies), common subexpressions (`i / w` and `i % w`),
    loads folded into instructions, `f32x4` elements by shuffles instead of

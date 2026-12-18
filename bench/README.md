@@ -126,9 +126,9 @@ patches. Two findings are not code generation:
 
 `compiler/native2.c` (spec/x86-backend.md) replaces the first backend function
 by function: instruction selection into a register-level IR, linear scan with
-spills chosen by use density, cold code out of line. It covers every kernel
-here and the ray tracer's hot path; functions it does not cover yet (f64,
-extern calls, ...) still go through the first backend.
+spills chosen by use density, cold code out of line. It compiles every
+function here, the harness's `main` included (the first backend is left only
+for `lane build --debug`).
 
 | kernel | Lane / best C, first backend | second backend | Lane `fn`, first -> second |
 |---|---|---|---|
