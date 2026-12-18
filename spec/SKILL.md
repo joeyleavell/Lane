@@ -139,6 +139,34 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 - Workgroup memory is `group_shared var tile: [256]f32;` together with `group_barrier();`.
 - Raw SPIR-V: `extern spirv fn name(...) -> T = OpXxx [cap: …, ext: …];`
 
+## GPU library (std.gpu)
+
+Vulkan's model with Lane's types (spec �9.3). The device has what Lane needs; every pipeline shares one layout (bindless set 0 + 128 bytes of push constants), so there are no descriptor sets.
+
+```lane
+let (dev, e) = gpu.create_device(&arena, gpu.DeviceDesc{ .. });            // e != gpu.Error.ok: gpu.message(dev) says why
+let (buf, _) = gpu.create_buffer(dev, gpu.BufferDesc{ size = n * 4, usage = gpu.BufferUsage{ storage = 1, copy_src = 1, .. }, .. });
+let (k, _) = gpu.create_compute_pipeline(dev, gpu.ComputeDesc{ code = gpu.spirv(fill), info = gpu.kernel_info(fill), .. });
+let (cmd, _) = gpu.create_command_buffer(dev);
+let (timeline, _) = gpu.create_timeline(dev, 0);
+gpu.begin(dev, cmd, gpu.Record.once);
+gpu.bind_pipeline(dev, cmd, k);
+var pc = gpu.push_constants(fill, gpu.range(buf, 0, n * 4), u32(3));     // a gpu.Buffer per slice/pointer parameter
+gpu.push(dev, cmd, pc[..]);
+gpu.dispatch(dev, cmd, (n + 63) / 64, 1, 1);
+gpu.barrier(dev, cmd, [gpu.MemoryBarrier{ src_stages = gpu.Stages{ compute_shader = 1, .. }, src_access = gpu.Access{ storage_write = 1, .. },
+                                          dst_stages = gpu.Stages{ copy = 1, .. }, dst_access = gpu.Access{ copy_read = 1, .. } }], []);
+gpu.end(dev, cmd);
+let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = timeline, value = 1 }];
+gpu.submit(dev, cmd, [], signal[..]);
+gpu.wait(dev, timeline, 1, 1000000000);
+```
+
+- Creation returns `(handle, gpu.Error)`. Handles are checked: a destroyed one is refused.
+- A `gpu.Buffer` is a range; `gpu.range(b, offset, size)` is part of one, usable anywhere a buffer is. `gpu.values(dev, b, T)` reads or writes `upload`/`readback` memory.
+- Images: `bitcast(tex2d<f32x4>, gpu.texture(img))`; samplers: `bitcast(sampler, gpu.sampler_index(s))`. Layout changes go in `gpu.ImageBarrier`s (`gpu.Layout.discard`, `general`, `read`, `target`, `copy_src`, `copy_dst`, `present`).
+- Descriptions end with `..`: names, attachments and clears left out are zero.
+
 ## C and Vulkan
 
 ```lane
@@ -183,7 +211,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0011 | expected a declaration | statements go inside a function |
 | L0020 | unknown name | check the spelling, or import the module and qualify the name (`mem.alloc`) |
 | L0023 | name already declared in this function | pick a new name; there is no shadowing |
-| L0027 | kernel cannot be called directly | dispatch it with `cpu.dispatch` or `gpu.run` |
+| L0027 | kernel cannot be called directly | dispatch it with `cpu.dispatch`, or record it with std.gpu |
 | L0029 | not public | the declaration needs `pub` in its module |
 | L0014 | comparisons cannot be chained | `a < b && b < c` |
 | L0018 | expected a name, found a keyword | rename it (`kernel`, `type`, `test`, `fast` are reserved) |

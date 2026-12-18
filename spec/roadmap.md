@@ -52,7 +52,10 @@ Milestones are ordered so that each one produces something that runs.
 - [x] Explicit Vulkan from Lane: `gpu.spirv` (SPIR-V built into the program), `gpu.kernel_info`,
       `gpu.push_constants` (checked against the kernel), `gpu.Buffer`; the ray tracer renders through it (`--gpu`)
 - Element-typed device buffers; extension functions through function-pointer values
-- A frame-graph library over `std.vk` (barriers computed once), replacing the built-in frame-graph API
+- [x] `std.gpu`, the GPU library, in Lane over `std.vk`: a device with what Lane code needs, handle-checked buffers, images,
+      samplers, compute and graphics pipelines (one bindless layout), commands, barriers, timelines, timestamps, Win32
+      swapchains; replaces the built-in frame-graph stubs; `tests/exe/gpu_api`, `examples/particles` (GPU and CPU agree bit for bit)
+- A frame-graph library over `std.gpu` (barriers computed once); a compute-only queue; debug labels (needs function-pointer values)
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU
 
 ## M4: x86-64 backend

@@ -23,12 +23,6 @@ pub struct SimParams {
     seed:    u32,
 }
 
-// Buffers only, so the CPU path can run the same kernel on host memory.
-pub resources Sim {
-    particles: []Particle,            // rw: device address + length
-    params:    *const SimParams,      // ro
-}
-
 // Cheap per-particle jitter: integer hash, with no table and no texture.
 spmd fn hash3(x: varying u32) -> varying f32x3 {
     var h = x * 0x9E3779B1;
@@ -39,24 +33,27 @@ spmd fn hash3(x: varying u32) -> varying f32x3 {
     return b / 1023.0 - 0.5;          // each component in [-0.5, 0.5]
 }
 
-pub kernel update(res: Sim, dt: f32) grid(1) group(64) {
+// The kernel takes its buffers as plain parameters: on the CPU they are host
+// slices, on the GPU gpu.Buffer ranges (gpu.push_constants does not take a
+// `resources` block yet).
+pub kernel update(particles: []Particle, params: *const SimParams, dt: f32) grid(1) group(64) {
     let i = global_id.x;
-    if (i >= res.params.count) { return; }     // varying return turns lanes off
+    if (i >= params.count) { return; }     // varying return turns lanes off
 
-    var p = res.particles[i];                  // contiguous load
+    var p = particles[i];                  // contiguous load
     let alive = p.flags.alive == 1;
 
     // Branch-free update: compute for every lane and keep the result only where alive.
-    let jitter = hash3(i ^ res.params.seed);
-    let vel = (p.vel + (res.params.gravity + jitter) * dt) * (1.0 - res.params.drag * dt);
+    let jitter = hash3(i ^ params.seed);
+    let vel = (p.vel + (params.gravity + jitter) * dt) * (1.0 - params.drag * dt);
     let pos = p.pos + vel * dt;
 
     // Bounce off the bounds box (element-wise boolx3 mask).
-    let out = abs(pos) > res.params.bounds;
+    let out = abs(pos) > params.bounds;
     p.vel  = select(alive, select(out, -vel * 0.5, vel), p.vel);
-    p.pos  = select(alive, clamp(pos, -res.params.bounds, res.params.bounds), p.pos);
+    p.pos  = select(alive, clamp(pos, -params.bounds, params.bounds), p.pos);
     p.life = select(alive, p.life - dt, p.life);
 
     p.flags.alive = u1(p.life > 0.0);
-    res.particles[i] = p;                      // contiguous store
+    particles[i] = p;                      // contiguous store
 }

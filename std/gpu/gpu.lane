@@ -1,107 +1,44 @@
-// std.gpu: the built-in graphics API, on Vulkan 1.3.
+// std.gpu: Lane's GPU library.
 //
-// Everything is created during setup: the device, one heap per memory kind,
-// and a frame graph whose barriers are computed once by bake(). The frame loop
-// only runs baked graphs and submits them.
+// Two parts, one module:
+//
+//   - what the compiler knows about GPU code (this file): textures and
+//     samplers as bindless indices, gpu.spirv / gpu.kernel_info /
+//     gpu.push_constants, and gpu.Buffer, a range of GPU memory by address;
+//   - an explicit graphics API (types.lane, device.lane, resources.lane,
+//     commands.lane, swapchain.lane): Vulkan's model -- devices, buffers,
+//     images, pipelines, command buffers, barriers, semaphores, swapchains --
+//     behind Lane's own types, so that programs do not depend on Vulkan and
+//     the device is created with exactly what Lane code needs.
+//
+// The API is as explicit as Vulkan: nothing is created, cached, synchronized
+// or freed behind the program's back. What it decides for the program:
+//
+//   - device features: everything the SPIR-V backend relies on (8-, 16- and
+//     64-bit integers, buffer device addresses, scalar block layout, required
+//     subgroup sizes, bindless descriptors), plus dynamic rendering,
+//     synchronization2, timeline semaphores and indirect draw counts;
+//   - one pipeline layout for every pipeline: the bindless set 0 (sampled
+//     images, storage images, samplers) and 128 bytes of push constants for
+//     every stage. There are no descriptor sets or layouts to manage: a
+//     buffer is an address, a texture or sampler an index.
+//
+// Vulkan is the only backend today. Its code is in device.lane and the files
+// after it; another backend would provide the same functions.
 
-import std.mem;
-
-pub struct Device {
-    handle: *u8,
-}
-
-pub struct DeviceDesc {
-    validation: bool,
-}
-
-pub struct Heap {
-    handle: *u8,
-}
-
-pub struct HeapDesc {
-    device_local: u64,   // bytes of GPU-only memory
-    upload:       u64,   // bytes of host-visible memory the GPU can read
-}
-
-pub struct FrameGraph {
-    handle: *u8,
-}
-
-// A resource a pass reads or writes; made by gpu.reads and gpu.writes.
-pub struct Access {
-    resource: u64,
-    write:    bool,
-}
-
-extern "C" fn lane_gpu_create_device(validation: bool) -> Device;
-extern "C" fn lane_gpu_create_heap(dev: Device, device_local: u64, upload: u64) -> Heap;
-extern "C" fn lane_gpu_alloc(heap: Heap, upload: bool, size: u64, align: u64) -> *u8;
-extern "C" fn lane_gpu_frame_graph(dev: Device, a: *mem.Arena) -> FrameGraph;
-extern "C" fn lane_gpu_present_pass(fg: *FrameGraph, name: []const u8);
-extern "C" fn lane_gpu_bake(fg: FrameGraph) -> FrameGraph;
-extern "C" fn lane_gpu_submit(fg: *FrameGraph);
-extern "C" fn lane_gpu_poll_events(dev: *Device) -> bool;
-extern "C" fn lane_gpu_frame_dt(dev: *Device) -> f32;
-
-pub fn create_device(desc: DeviceDesc) -> Device {
-    return lane_gpu_create_device(desc.validation);
-}
-
-pub fn create_heap(dev: Device, desc: HeapDesc) -> Heap {
-    return lane_gpu_create_heap(dev, desc.device_local, desc.upload);
-}
-
-// A buffer of `n` values of T in device-local memory.
-pub fn alloc_buffer(heap: Heap, comptime T: type, n: u64) -> []T {
-    let p = lane_gpu_alloc(heap, false, size_of(T) * n, align_of(T));
-    return slice(ptr_cast(T, p), n);
-}
-
-// `n` values of T in upload memory: the CPU writes them, the GPU reads them.
-pub fn alloc_upload(heap: Heap, comptime T: type, n: u64) -> *T {
-    return ptr_cast(T, lane_gpu_alloc(heap, true, size_of(T) * n, align_of(T)));
-}
-
-pub fn frame_graph(dev: Device, a: *mem.Arena) -> FrameGraph {
-    return lane_gpu_frame_graph(dev, a);
-}
-
-// gpu.compute_pass(&graph, "name", kernel, accesses...) adds a pass that runs
-// `kernel`; the accesses (gpu.reads, gpu.writes) decide the barriers.
-@builtin("gpu.compute_pass") pub fn compute_pass();
-@builtin("gpu.reads") pub fn reads();
-@builtin("gpu.writes") pub fn writes();
-
-pub fn present_pass(fg: *FrameGraph, name: []const u8) {
-    lane_gpu_present_pass(fg, name);
-}
-
-// Computes every barrier and layout transition once.
-pub fn bake(fg: FrameGraph) -> FrameGraph {
-    return lane_gpu_bake(fg);
+// A range of GPU memory: where kernels and stages see a slice or a pointer.
+// gpu.push_constants takes one for every slice and pointer parameter.
+// Buffers made by create_buffer also carry their handle, so copies, index
+// buffers and indirect arguments can name a range of them directly.
+pub struct Buffer {
+    address: u64,
+    size:    u64,
+    handle:  u32 = 0,   // 0: a raw address range, not made by create_buffer
 }
 
 // The workgroup count that covers `count` items in groups of `group_size`.
 pub fn groups(count: u32, group_size: u32) -> u32x3 {
     return u32x3((count + group_size - 1) / group_size, 1, 1);
-}
-
-// gpu.run(&graph, kernel, groups, args...) records a dispatch of `kernel` for
-// this frame. The arguments are checked against the kernel's parameters.
-@builtin("gpu.run") pub fn run();
-
-pub fn submit(fg: *FrameGraph) {
-    lane_gpu_submit(fg);
-}
-
-// Handles window events; false once the window is closed.
-pub fn poll_events(dev: *Device) -> bool {
-    return lane_gpu_poll_events(dev);
-}
-
-// Seconds since the previous frame.
-pub fn frame_dt(dev: *Device) -> f32 {
-    return lane_gpu_frame_dt(dev);
 }
 
 // Textures and samplers are indices into one global descriptor heap
@@ -122,9 +59,8 @@ pub enum Wrap : u8 { repeat, clamp, mirror }
 @builtin("gpu.sampler") pub fn sampler();
 
 // ---------------------------------------------------------------------------
-// Explicit Vulkan (std.vk): what the compiler knows about a kernel, for code
-// that creates its own pipelines, records its own command buffers and places
-// its own barriers. Nothing here allocates, caches or waits.
+// What the compiler knows about a kernel, for the GPU library (create_compute_pipeline)
+// or for code that drives std.vk itself. Nothing here allocates, caches or waits.
 
 // A kernel's entry point and shape, all known at compile time.
 pub struct KernelInfo {
@@ -132,13 +68,6 @@ pub struct KernelInfo {
     group:     [3]u32,       // the workgroup size, group(...)
     push_size: u32,          // bytes of push constants (a multiple of 4): the VkPushConstantRange size
     lanes:     u32,          // the project's gpu_lane_count: the requiredSubgroupSize
-}
-
-// GPU memory: a device address (vkGetBufferDeviceAddress) and a size in
-// bytes. A kernel's slice and pointer parameters take one in push_constants.
-pub struct Buffer {
-    address: u64,
-    size:    u64,
 }
 
 // gpu.spirv(kernel) -> []const u32: the kernel compiled for the project's
