@@ -11,6 +11,8 @@ results are the same bits):
     c-scalar      plain C with auto-vectorization off
     c-autovec     the same C, auto-vectorized
     c-avx2        AVX2 intrinsics written by hand
+    ispc          ISPC (bench/ispc/kernels.ispc, avx2-i32x8: 8 lanes), when ISPC is
+                  found (ISPC=<ispc.exe>, or unpacked under bench/out/ispc)
     lane-scalar   Lane `fn` code (no lanes)
     lane-simd-1t  the Lane kernel through cpu.dispatch on one thread
     lane-simd-mt  the same on a thread per core (for reference)
@@ -39,6 +41,19 @@ LANE = os.path.join(ROOT, "bin", "lane.exe")
 SDK = os.environ.get("VULKAN_SDK", "")
 CC = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "LLVM", "bin", "clang-cl.exe")
 
+
+def find_ispc():
+    """ISPC (Intel's SPMD compiler), if there is one: ISPC=<ispc.exe>, else unpacked under bench/out/ispc."""
+    if os.environ.get("ISPC"):
+        return os.environ["ISPC"]
+    for root, _, files in os.walk(os.path.join(OUT, "ispc")):
+        if "ispc.exe" in files:
+            return os.path.join(root, "ispc.exe")
+    return None
+
+
+ISPC = find_ispc()
+
 KERNELS = [  # (name in the table, CPU name, GPU name, what it stresses)
     ("saxpy", "saxpy", "saxpy", "16M floats: out = a*x + y (memory bound)"),
     ("sum", "sum", "sum_strided", "16M floats into 64K partial sums (memory bound, a reduction)"),
@@ -53,7 +68,7 @@ KERNELS = [  # (name in the table, CPU name, GPU name, what it stresses)
     ("particles", "particles", "particles", "2M particles of two f32x3, a step under gravity (array of structs)"),
     ("horner", "horner", "horner", "16M values through a degree-10 polynomial (a chain of multiply-adds)"),
 ]
-CPU_IMPLS = ["c-scalar", "c-autovec", "c-avx2", "lane-scalar", "lane-simd-1t", "lane-simd-mt"]
+CPU_IMPLS = ["c-scalar", "c-autovec", "c-avx2", "ispc", "lane-scalar", "lane-simd-1t", "lane-simd-mt"]
 CORPUS_COPIES = 20
 LANEC = os.path.join(OUT, "lanec", "bin", "lane.exe")   # the optimized compiler: compile times
 GPU_IMPLS = ["glsl-gpu", "lane-gpu"]
@@ -74,9 +89,15 @@ def build(gpu):
                         os.path.join(c, "plain.c"), "/Fo" + os.path.join(OUT, "scalar.obj")])
     sh([CC] + common + ["/DPREFIX=autovec_", os.path.join(c, "plain.c"), "/Fo" + os.path.join(OUT, "autovec.obj")])
     sh([CC] + common + [os.path.join(c, "avx2.c"), "/Fo" + os.path.join(OUT, "avx2.obj")])
-    sh([CC] + common + [os.path.join(c, "main.c"), "/Fo" + os.path.join(OUT, "main.obj")])
-    sh([CC, "/nologo"] + [os.path.join(OUT, o) for o in ("main.obj", "scalar.obj", "autovec.obj", "avx2.obj")]
-       + ["/Fe" + os.path.join(OUT, "bench_c.exe")])
+    objs = ["main.obj", "scalar.obj", "autovec.obj", "avx2.obj"]
+    have = []
+    if ISPC:   # 8 lanes of AVX2, like Lane's CPU target; ISPC's own float rules (it may fuse multiply-adds)
+        sh([ISPC, os.path.join(BENCH, "ispc", "kernels.ispc"), "-O2", "--target=avx2-i32x8", "--opt=disable-assertions",
+            "-o", os.path.join(OUT, "ispc.obj")])
+        objs.append("ispc.obj")
+        have = ["/DHAVE_ISPC"]
+    sh([CC] + common + have + [os.path.join(c, "main.c"), "/Fo" + os.path.join(OUT, "main.obj")])
+    sh([CC, "/nologo"] + [os.path.join(OUT, o) for o in objs] + ["/Fe" + os.path.join(OUT, "bench_c.exe")])
     sh([LANE, "build", os.path.join(BENCH, "lane")])
     # an optimized compiler (bin/lane.exe is build.bat's debug build) and the corpus, for compile times
     os.makedirs(os.path.join(OUT, "lanec", "obj"), exist_ok=True)
@@ -150,19 +171,23 @@ def check_cell(results, impl, kernel, ref):
 
 def table(results, gpu):
     lines = []
-    head = "| kernel | C scalar | C auto-vec | C AVX2 | Lane `fn` | Lane kernel 1T | Lane / best C | Lane kernel all cores |"
-    lines += [head, "|---" * 8 + "|"]
+    head = ("| kernel | C scalar | C auto-vec | C AVX2 | ISPC | Lane `fn` | Lane kernel 1T | Lane / best C | Lane / ISPC "
+            "| Lane kernel all cores |")
+    lines += [head, "|---" * 10 + "|"]
     for name, cpu, _, _ in KERNELS:
         cells = {i: cell(results, i, cpu) for i in CPU_IMPLS}
         best_c = min((cells[i][1] for i in ("c-scalar", "c-autovec", "c-avx2") if cells[i][1]), default=None)
         lane = cells["lane-simd-1t"][1]
         ratio = "%.2fx" % (lane / best_c) if lane and best_c else "-"
-        lines.append("| %s | %s | %s | %s | %s | %s | **%s** | %s |" % (
-            name, cells["c-scalar"][0], cells["c-autovec"][0], cells["c-avx2"][0], cells["lane-scalar"][0],
-            cells["lane-simd-1t"][0], ratio, cells["lane-simd-mt"][0]))
+        ispc = cells["ispc"][1]
+        ratio_i = "%.2fx" % (lane / ispc) if lane and ispc else "-"
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | **%s** | **%s** | %s |" % (
+            name, cells["c-scalar"][0], cells["c-autovec"][0], cells["c-avx2"][0], cells["ispc"][0] or "-",
+            cells["lane-scalar"][0], cells["lane-simd-1t"][0], ratio, ratio_i, cells["lane-simd-mt"][0]))
     lines.append("")
     lines.append("Milliseconds, median ± half the 10-90% spread. **Lane / best C** is the Lane kernel on one thread "
-                 "over the fastest C column: below 1 is faster than C.")
+                 "over the fastest C column, **Lane / ISPC** over ISPC (bench/ispc/kernels.ispc, avx2-i32x8, one "
+                 "thread): below 1 is faster.")
     if gpu:
         lines += ["", "| kernel | GLSL | Lane | Lane / GLSL |", "|---|---|---|---|"]
         for name, _, g, _ in KERNELS:
@@ -185,7 +210,8 @@ def checks(results, gpu):
         for impl in CPU_IMPLS[1:]:
             c = check_cell(results, impl, cpu, ref)
             row.append(c)
-            if c not in ("", "="):
+            # (ISPC fuses multiply-adds by its own rules: within 1e-4, as a comparison, not a reference)
+            if c not in ("", "=") and (impl != "ispc" or float(c) > 1e-4):
                 bad.append("%s %s" % (impl, name))
         if gpu:
             for impl in GPU_IMPLS:
@@ -196,7 +222,8 @@ def checks(results, gpu):
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     lines.append("Each implementation's checksum (the f64 sum of its output) against C scalar's: `=` is the same "
-                 "value, else the relative difference. The CPU must match exactly; the GPU within 1e-3 (its sqrt, "
+                 "value, else the relative difference. The CPU must match exactly (ISPC, which fuses multiply-adds by its "
+                 "own rules, within 1e-4); the GPU within 1e-3 (its sqrt, "
                  "division and, for GLSL, fused multiply-adds round differently).")
     return lines, bad
 
@@ -260,6 +287,12 @@ def compile_times(gpu):
         o2, _ = wall([CC] + common + ["/O2"] + pre + files)
         o0, _ = wall([CC] + common + ["/Od"] + pre + files)
         lines.append("| %s | %d | **%.1f** | %.1f | %.0f |" % (name, n, o2, o0, n / (o2 / 1000.0)))
+    if ISPC:   # ISPC on the same 12 kernels (Lane's are kernels.lane's kernels and spmd fns)
+        src = os.path.join(BENCH, "ispc", "kernels.ispc")
+        n = lines_of([src])
+        best, _ = wall([ISPC, src, "-O2", "--target=avx2-i32x8", "-o", os.path.join(OUT, "ct", "k.obj")])
+        lines += ["", "| program | lines | ISPC -O2 (avx2-i32x8) | lines/s |", "|---|---|---|---|",
+                  "| bench kernels (kernels.ispc) | %d | **%.1f** | %.0f |" % (n, best, n / (best / 1000.0))]
     if gpu:
         glsl = os.path.join(SDK, "Bin", "glslangValidator.exe")
         lines += ["", "| program | lines | glslangValidator (a process a shader) | lines/s |", "|---|---|---|---|"]

@@ -25,6 +25,16 @@ DECLARE(autovec_)
 DECLARE(avx2_)
 void scalar_raytrace(float *restrict, const Sphere *, uint32_t, const Scene *, const View *);
 void autovec_raytrace(float *restrict, const Sphere *, uint32_t, const Scene *, const View *);
+#ifdef HAVE_ISPC   // bench/ispc/kernels.ispc: a fourth implementation, ispc (8 lanes, one thread)
+DECLARE(ispc_)
+void ispc_raytrace(float *restrict, const Sphere *, uint32_t, const Scene *, const View *);
+#define NIMPL 4
+#define ISPC_OR(f, other) ispc_##f
+#else
+#define NIMPL 3
+#define ISPC_OR(f, other) other##f
+#endif
+#define PICK(f) (w == 0 ? scalar_##f : w == 1 ? autovec_##f : w == 2 ? avx2_##f : ISPC_OR(f, avx2_))
 
 static double freq;
 static double now_ms(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * 1000.0 / freq; }
@@ -99,74 +109,78 @@ int main(void) {
     Particle *parts = alloc(sizeof(Particle) * BENCH_NP), *pout = alloc(sizeof(Particle) * BENCH_NP);
     for (uint32_t i = 0; i < BENCH_NP; i++) parts[i] = bench_particle(i);
 
-    struct { const char *name; int which; } impls[] = { { "c-scalar", 0 }, { "c-autovec", 1 }, { "c-avx2", 2 } };
-    for (int k = 0; k < 3; k++) {
+    struct { const char *name; int which; } impls[] = { { "c-scalar", 0 }, { "c-autovec", 1 }, { "c-avx2", 2 }, { "ispc", 3 } };
+    for (int k = 0; k < NIMPL; k++) {
         const char *nm = impls[k].name;
         int w = impls[k].which;
         memset(out, 0, sizeof(float) * BENCH_N);   // each implementation's own output is checked
-        TIME(nm, "saxpy", (w == 0 ? scalar_saxpy : w == 1 ? autovec_saxpy : avx2_saxpy)(out, xs, ys, BENCH_SAXPY_A, BENCH_N),
+        TIME(nm, "saxpy", PICK(saxpy)(out, xs, ys, BENCH_SAXPY_A, BENCH_N),
              sum_f32(out, BENCH_N));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(partials, 0, sizeof(float) * BENCH_PARTIALS);
-        TIME(impls[k].name, "sum", (w == 0 ? scalar_sum : w == 1 ? autovec_sum : avx2_sum)(partials, xs, BENCH_N, BENCH_PARTIALS),
+        TIME(impls[k].name, "sum", PICK(sum)(partials, xs, BENCH_N, BENCH_PARTIALS),
              sum_f32(partials, BENCH_PARTIALS));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(counts, 0, sizeof(uint32_t) * BENCH_MW * BENCH_MW);
-        TIME(impls[k].name, "mandelbrot", (w == 0 ? scalar_mandelbrot : w == 1 ? autovec_mandelbrot : avx2_mandelbrot)(counts, BENCH_MW, BENCH_MW),
+        TIME(impls[k].name, "mandelbrot", PICK(mandelbrot)(counts, BENCH_MW, BENCH_MW),
              sum_u32(counts, (size_t)BENCH_MW * BENCH_MW));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(out, 0, sizeof(float) * BENCH_N);
-        TIME(impls[k].name, "gather", (w == 0 ? scalar_gather : w == 1 ? autovec_gather : avx2_gather)(out, idx, table, BENCH_N),
+        TIME(impls[k].name, "gather", PICK(gather)(out, idx, table, BENCH_N),
              sum_f32(out, BENCH_N));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(blurred, 0, sizeof(float) * pixels);
-        TIME(impls[k].name, "blur", (w == 0 ? scalar_blur : w == 1 ? autovec_blur : avx2_blur)(blurred, image, BENCH_BW, BENCH_BW),
+        TIME(impls[k].name, "blur", PICK(blur)(blurred, image, BENCH_BW, BENCH_BW),
              sum_f32(blurred, pixels));
     }
     memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
     TIME("c-scalar", "raytrace", scalar_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
     memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
     TIME("c-autovec", "raytrace", autovec_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
-    for (int k = 0; k < 3; k++) {
+#ifdef HAVE_ISPC
+    memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
+    TIME("ispc", "raytrace", ispc_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
+#endif
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(mc, 0, sizeof(float) * mm);
-        TIME(impls[k].name, "matmul", (w == 0 ? scalar_matmul : w == 1 ? autovec_matmul : avx2_matmul)(mc, ma, mb, BENCH_MN), sum_f32(mc, mm));
+        TIME(impls[k].name, "matmul", PICK(matmul)(mc, ma, mb, BENCH_MN), sum_f32(mc, mm));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(bacc, 0, sizeof(float) * BENCH_NB);
-        TIME(impls[k].name, "nbody", (w == 0 ? scalar_nbody : w == 1 ? autovec_nbody : avx2_nbody)(bacc, bx, by, bz, bm, BENCH_NB),
+        TIME(impls[k].name, "nbody", PICK(nbody)(bacc, bx, by, bz, bm, BENCH_NB),
              sum_f32(bacc, BENCH_NB));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(steps, 0, sizeof(uint32_t) * BENCH_NC);
-        TIME(impls[k].name, "collatz", (w == 0 ? scalar_collatz : w == 1 ? autovec_collatz : avx2_collatz)(steps, BENCH_NC), sum_u32(steps, BENCH_NC));
+        TIME(impls[k].name, "collatz", PICK(collatz)(steps, BENCH_NC), sum_u32(steps, BENCH_NC));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(out, 0, sizeof(float) * BENCH_N);
-        TIME(impls[k].name, "grayscale", (w == 0 ? scalar_grayscale : w == 1 ? autovec_grayscale : avx2_grayscale)(out, rgba, BENCH_N),
+        TIME(impls[k].name, "grayscale", PICK(grayscale)(out, rgba, BENCH_N),
              sum_f32(out, BENCH_N));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(pout, 0, sizeof(Particle) * BENCH_NP);
-        TIME(impls[k].name, "particles", (w == 0 ? scalar_particles : w == 1 ? autovec_particles : avx2_particles)(pout, parts, BENCH_DT, BENCH_NP),
+        TIME(impls[k].name, "particles", PICK(particles)(pout, parts, BENCH_DT, BENCH_NP),
              sum_particles(pout, BENCH_NP));
     }
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < NIMPL; k++) {
         int w = impls[k].which;
         memset(out, 0, sizeof(float) * BENCH_N);
-        TIME(impls[k].name, "horner", (w == 0 ? scalar_horner : w == 1 ? autovec_horner : avx2_horner)(out, xs, BENCH_N), sum_f32(out, BENCH_N));
+        TIME(impls[k].name, "horner", PICK(horner)(out, xs, BENCH_N), sum_f32(out, BENCH_N));
     }
     return 0;
 }
