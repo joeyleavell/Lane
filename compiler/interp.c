@@ -59,6 +59,77 @@ struct Frame {
     u8       *base;
 };
 
+// ---------------------------------------------------------------------------
+// Threads under the interpreter (cpu.spawn, and C callbacks from other
+// threads). One thread interprets at a time: a lock handed over around C
+// calls, while joining, and every few thousand instructions, so a thread
+// spinning on an atomic lets the others run. Each thread has its own stack
+// and failure; the program, its memory and its module variables are shared.
+
+typedef struct InterpThread {
+    u8        *stack;
+    u64        stack_size, stack_top;
+    u32        depth;
+    bool       failed;
+    char       message[1024];
+    KernelCtx *kernel;
+    Interp    *I;              // a spawned thread: what it runs
+    u32        fi;
+    u64        block;
+    HANDLE     handle;
+} InterpThread;
+
+static struct { CRITICAL_SECTION cs; bool on; u32 tick; volatile LONG waiting, handoffs; } g_gil;
+static __declspec(thread) InterpThread *t_interp;
+
+static void gil_save(Interp *I, InterpThread *ts) {
+    ts->stack = I->stack; ts->stack_size = I->stack_size; ts->stack_top = I->stack_top; ts->depth = I->depth;
+    ts->failed = I->failed; ts->kernel = I->kernel;
+    memcpy(ts->message, I->message, sizeof ts->message);
+}
+
+static void gil_load(Interp *I, InterpThread *ts) {
+    I->stack = ts->stack; I->stack_size = ts->stack_size; I->stack_top = ts->stack_top; I->depth = ts->depth;
+    I->failed = ts->failed; I->kernel = ts->kernel;
+    memcpy(I->message, ts->message, sizeof I->message);
+}
+
+// From the first spawn or callback on: the running thread holds the lock.
+static void gil_enable(Interp *I) {
+    if (g_gil.on) return;
+    InitializeCriticalSection(&g_gil.cs);
+    EnterCriticalSection(&g_gil.cs);
+    t_interp = calloc(1, sizeof *t_interp);
+    gil_save(I, t_interp);
+    g_gil.on = true;
+}
+
+static void gil_release(Interp *I) {
+    if (!g_gil.on) return;
+    gil_save(I, t_interp);
+    LeaveCriticalSection(&g_gil.cs);
+}
+
+static void gil_acquire(Interp *I) {
+    if (!g_gil.on) return;
+    InterlockedIncrement(&g_gil.waiting);
+    EnterCriticalSection(&g_gil.cs);
+    InterlockedDecrement(&g_gil.waiting);
+    InterlockedIncrement(&g_gil.handoffs);
+    gil_load(I, t_interp);
+}
+
+// Lets a waiting thread run: the lock is not fair, so this waits until
+// another thread has taken it before asking for it again.
+static void gil_yield(Interp *I) {
+    g_gil.tick = 0;
+    if (!g_gil.waiting) return;
+    LONG h = g_gil.handoffs;
+    gil_release(I);
+    while (g_gil.handoffs == h && g_gil.waiting) SwitchToThread();
+    gil_acquire(I);
+}
+
 static void interp_fail_at(Interp *I, IrFunc *f, u32 node, const char *fmt, ...) {
     if (I->failed) return;
     I->failed = true;
@@ -101,7 +172,7 @@ static Sc scalar_of(Interp *I, TypeId id) {
     case TY_FLOAT: return (Sc){ SC_FLOAT, 1, (ty->flags & TF_BF16) != 0, (u8)(ty->bits / 8), ty->bits };
     case TY_BOOL:  return (Sc){ SC_BOOL, 0, 0, 1, 1 };
     case TY_ENUM: case TY_PACKED: return scalar_of(I, I->c->syms[ty->decl]->backing);
-    case TY_PTR:   return (Sc){ SC_INT, 0, 0, 8, 64 };
+    case TY_PTR: case TY_FNPTR: return (Sc){ SC_INT, 0, 0, 8, 64 };
     default:       return (Sc){ SC_OTHER, 0, 0, 0, 0 };
     }
 }
@@ -700,19 +771,35 @@ static double ffi_d(u64 bits) { double d; memcpy(&d, &bits, 8); return d; }
     ffi_d(a[8]), ffi_d(a[9]), ffi_d(a[10]), ffi_d(a[11]), ffi_d(a[12]), ffi_d(a[13]), ffi_d(a[14]), ffi_d(a[15]), \
     ffi_d(a[16]), ffi_d(a[17]), ffi_d(a[18]), ffi_d(a[19])
 
-static void exec_ffi(Interp *I, Frame *fr, IrInst *in, Symbol *s, u8 *out) {
+// An extern "C" function's address, loaded from its DLL the first time.
+static void *ffi_load(Interp *I, Frame *fr, IrInst *in, Symbol *s) {
     if (I->comptime) {
         interp_fail_at(I, fr->f, in->node, "C functions (@link) are not called at compile time");
-        return;
+        return NULL;
     }
     if (!s->ffi) {
         char lib[80], name[256];
         snprintf(lib, sizeof lib, "%.*s.dll", (int)s->link.len, s->link.ptr);
         snprintf(name, sizeof name, "%.*s", (int)s->name.len, s->name.ptr);
         HMODULE h = LoadLibraryA(lib);
-        if (!h) { interp_fail_at(I, fr->f, in->node, "cannot load %s (for '%s')", lib, name); return; }
+        if (!h) { interp_fail_at(I, fr->f, in->node, "cannot load %s (for '%s')", lib, name); return NULL; }
         s->ffi = (void *)GetProcAddress(h, name);
-        if (!s->ffi) { interp_fail_at(I, fr->f, in->node, "%s has no function '%s'", lib, name); return; }
+        if (!s->ffi) { interp_fail_at(I, fr->f, in->node, "%s has no function '%s'", lib, name); return NULL; }
+    }
+    return s->ffi;
+}
+
+static void exec_ffi_call(Interp *I, Frame *fr, IrInst *in, void *fp, u8 *out);
+
+static void exec_ffi(Interp *I, Frame *fr, IrInst *in, Symbol *s, u8 *out) {
+    void *fp = ffi_load(I, fr, in, s);
+    if (fp) exec_ffi_call(I, fr, in, fp, out);
+}
+
+static void exec_ffi_call(Interp *I, Frame *fr, IrInst *in, void *fp, u8 *out) {
+    if (I->comptime) {
+        interp_fail_at(I, fr->f, in->node, "C functions are not called at compile time");
+        return;
     }
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
@@ -747,12 +834,14 @@ static void exec_ffi(Interp *I, Frame *fr, IrInst *in, Symbol *s, u8 *out) {
         at++;
     }
     u64 r = 0;
+    gil_release(I);   // a C call may block, or call back into Lane from another thread
     if (float_ret) {
-        double d = first_float ? ((FfiFltF)s->ffi)(ffi_d(a[0]), FFI_REST(a)) : ((FfiFlt)s->ffi)(a[0], FFI_REST(a));
+        double d = first_float ? ((FfiFltF)fp)(ffi_d(a[0]), FFI_REST(a)) : ((FfiFlt)fp)(a[0], FFI_REST(a));
         memcpy(&r, &d, 8);
     } else {
-        r = first_float ? ((FfiIntF)s->ffi)(ffi_d(a[0]), FFI_REST(a)) : ((FfiInt)s->ffi)(a[0], FFI_REST(a));
+        r = first_float ? ((FfiIntF)fp)(ffi_d(a[0]), FFI_REST(a)) : ((FfiInt)fp)(a[0], FFI_REST(a));
     }
+    gil_acquire(I);
     if (!has_ret) return;
     if (big_ret) memcpy(out, big, (size_t)rsize);
     else memcpy(out, &r, (size_t)rsize);
@@ -772,6 +861,97 @@ static void exec_gpu_spirv(Interp *I, Frame *fr, IrInst *in, u8 *out) {
     }
     u64 s[2] = { (u64)(uintptr_t)k->spv_words, k->spv_count };
     memcpy(out, s, 16);
+}
+
+static void interp_call(Interp *I, u32 fi, const VRef *args, VRef mask, u8 *ret_out);
+
+static DWORD WINAPI interp_thread_main(void *p) {
+    InterpThread *ts = p;
+    t_interp = ts;
+    Interp *I = ts->I;
+    gil_acquire(I);
+    VRef arg = { (u8 *)&ts->block, 0 }, none = { 0 };
+    __try {
+        interp_call(I, ts->fi, &arg, none, NULL);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        interp_fail_at(I, I->m->fns[ts->fi], 0, "invalid memory access");
+    }
+    gil_release(I);
+    return 0;
+}
+
+static InterpThread *interp_thread_new(Interp *I) {
+    InterpThread *ts = calloc(1, sizeof *ts);
+    ts->I = I;
+    ts->stack_size = 16ull << 20;
+    ts->stack = VirtualAlloc(NULL, ts->stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return ts;
+}
+
+// C callbacks (an extern "C" fn with a body, used as a C function pointer):
+// a fixed set of C functions, each standing for one Lane function. A call
+// runs it in the interpreter, on whatever thread C calls it from. Integer and
+// pointer arguments only; desc: [count, result, each argument] (bits, | 0x80 signed).
+typedef struct InterpCb { Interp *I; u32 fi; u8 desc[24]; } InterpCb;
+enum { INTERP_CB_MAX = 64 };
+static InterpCb g_interp_cbs[INTERP_CB_MAX];
+static volatile LONG g_interp_cb_count;
+
+static u64 interp_cb_run(u32 k, const u64 *a) {
+    InterpCb *cb = &g_interp_cbs[k];
+    Interp *I = cb->I;
+    if (!t_interp) t_interp = interp_thread_new(I);   // a thread the interpreter has not seen
+    gil_acquire(I);
+    u8 vals[16][8];
+    VRef refs[16];
+    for (u32 i = 0; i < cb->desc[0] && i < 16; i++) {
+        memcpy(vals[i], &a[i], 8);
+        refs[i] = (VRef){ vals[i], 0 };
+    }
+    u64 r = 0;
+    VRef none = { 0 };
+    if (!I->failed) interp_call(I, cb->fi, refs, none, (u8 *)&r);
+    gil_release(I);
+    u32 bits = cb->desc[1] & 0x7F;
+    if (bits && bits < 64) {
+        u64 m = (1ull << bits) - 1;
+        r &= m;
+        if ((cb->desc[1] & 0x80) && (r >> (bits - 1)) & 1) r |= ~m;
+    }
+    return r;
+}
+
+#define INTERP_CB(k) static u64 interp_cb_##k(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, \
+    u64 a8, u64 a9) { u64 a[10] = { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9 }; return interp_cb_run(k, a); }
+#define INTERP_CB8(k) INTERP_CB(k##0) INTERP_CB(k##1) INTERP_CB(k##2) INTERP_CB(k##3) INTERP_CB(k##4) \
+    INTERP_CB(k##5) INTERP_CB(k##6) INTERP_CB(k##7)
+INTERP_CB8(0) INTERP_CB8(1) INTERP_CB8(2) INTERP_CB8(3) INTERP_CB8(4) INTERP_CB8(5) INTERP_CB8(6) INTERP_CB8(7)
+#define INTERP_CBP8(k) interp_cb_##k##0, interp_cb_##k##1, interp_cb_##k##2, interp_cb_##k##3, interp_cb_##k##4, \
+    interp_cb_##k##5, interp_cb_##k##6, interp_cb_##k##7
+static void *const g_interp_cb_fns[INTERP_CB_MAX] = {
+    INTERP_CBP8(0), INTERP_CBP8(1), INTERP_CBP8(2), INTERP_CBP8(3), INTERP_CBP8(4), INTERP_CBP8(5), INTERP_CBP8(6),
+    INTERP_CBP8(7),
+};
+
+// IR_EXTERN_ADDR, IR_CALL_PTR, IR_CALL_C: functions as values.
+static void exec_fn_value(Interp *I, Frame *fr, IrInst *in, u8 *out, u32 size) {
+    if (in->op == IR_EXTERN_ADDR) {
+        void *fp = ffi_load(I, fr, in, I->c->syms[in->imm]);
+        u64 v = (u64)(uintptr_t)fp;
+        memcpy(out, &v, 8);
+        return;
+    }
+    u64 target = 0;
+    memcpy(&target, lane_ptr(vref(fr, in->a), 0), 8);
+    if (!target) { interp_fail_at(I, fr->f, in->node, "a call through a null function value"); return; }
+    if (in->op == IR_CALL_C) { exec_ffi_call(I, fr, in, (void *)(uintptr_t)target, out); return; }
+    if (target > I->m->fn_count) { interp_fail_at(I, fr->f, in->node, "a call through a bad function value"); return; }
+    u32 *items = ir_list_items(fr->f, in->list);
+    u32 n = ir_list_count(fr->f, in->list);
+    VRef vals[64];
+    for (u32 j = 0; j < n && j < 64; j++) vals[j] = vref(fr, items[j]);
+    VRef none = { 0 };
+    interp_call(I, (u32)target - 1, vals, none, size ? out : NULL);
 }
 
 static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
@@ -798,6 +978,82 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         u64 addr = (u64)(uintptr_t)p;
         memcpy(out, &addr, 8);
         return;
+    }
+    // std.cpu's threads, and C callbacks.
+    if (str_eq(s->name, STR("lane_thread_spawn")) || str_eq(s->name, STR("lane_thread_join")) ||
+        str_eq(s->name, STR("lane_c_callback"))) {
+        if (I->comptime) { interp_fail_at(I, fr->f, in->node, "threads and C callbacks are not available at compile time"); return; }
+        u64 x = 0, y = 0;
+        memcpy(&x, lane_ptr(vref(fr, args[0]), 0), 8);
+        if (n > 1) memcpy(&y, lane_ptr(vref(fr, args[1]), 0), 8);
+        if (str_eq(s->name, STR("lane_thread_spawn"))) {
+            gil_enable(I);
+            InterpThread *ts = interp_thread_new(I);
+            ts->fi = (u32)x - 1;
+            ts->block = y;
+            ts->handle = CreateThread(NULL, 16u << 20, interp_thread_main, ts, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            if (!ts->handle) { interp_fail_at(I, fr->f, in->node, "cannot start a thread"); return; }
+            u64 h = (u64)(uintptr_t)ts;
+            memcpy(out, &h, 8);
+            return;
+        }
+        if (str_eq(s->name, STR("lane_thread_join"))) {
+            InterpThread *ts = (InterpThread *)(uintptr_t)x;
+            if (!ts || !ts->handle) { interp_fail_at(I, fr->f, in->node, "cpu.join of a thread that was not started"); return; }
+            gil_release(I);
+            WaitForSingleObject(ts->handle, INFINITE);
+            gil_acquire(I);
+            CloseHandle(ts->handle);
+            ts->handle = NULL;
+            VirtualFree(ts->stack, 0, MEM_RELEASE);
+            u32 failed = ts->failed;
+            if (failed) {   // the thread's failure, as the joiner's own
+                I->failed = true;
+                memcpy(I->message, ts->message, sizeof I->message);
+            }
+            memcpy(out, &failed, 4);
+            return;
+        }
+        // lane_c_callback(fn value, desc): a C function that runs the Lane function.
+        gil_enable(I);
+        for (LONG k = 0; k < g_interp_cb_count; k++) {
+            if (g_interp_cbs[k].fi == (u32)x - 1 && g_interp_cbs[k].I == I) {
+                u64 p = (u64)(uintptr_t)g_interp_cb_fns[k];
+                memcpy(out, &p, 8);
+                return;
+            }
+        }
+        LONG k = InterlockedIncrement(&g_interp_cb_count) - 1;
+        if (k >= INTERP_CB_MAX) { interp_fail_at(I, fr->f, in->node, "more than %d C callbacks", INTERP_CB_MAX); return; }
+        g_interp_cbs[k].I = I;
+        g_interp_cbs[k].fi = (u32)x - 1;
+        memcpy(g_interp_cbs[k].desc, (const void *)(uintptr_t)y, sizeof g_interp_cbs[k].desc);
+        u64 p = (u64)(uintptr_t)g_interp_cb_fns[k];
+        memcpy(out, &p, 8);
+        return;
+    }
+    // std.cpu's atomics: runtime/cpu/lane_os.h, as executables run them.
+    if (s->name.len > 12 && memcmp(s->name.ptr, "lane_atomic_", 12) == 0) {
+        static const char *ops[] = { "load", "store", "add", "exchange", "cas" };
+        Str rest = { s->name.ptr + 12, s->name.len - 12 };
+        u32 op = 0;
+        for (u32 k = 0; k < 5; k++) {
+            i64 l = (i64)strlen(ops[k]);
+            if (rest.len == l + 3 && memcmp(rest.ptr, ops[k], (size_t)l) == 0) op = k + 1;
+        }
+        if (op) {
+            u32 bytes = rest.ptr[rest.len - 2] == '6' ? 8 : 4;
+            u64 p = 0, a = 0, b = 0;
+            u32 order = 0;
+            memcpy(&p, lane_ptr(vref(fr, args[0]), 0), 8);
+            if (n >= 3) memcpy(&a, lane_ptr(vref(fr, args[1]), 0), bytes);
+            if (n >= 4) memcpy(&b, lane_ptr(vref(fr, args[2]), 0), bytes);
+            memcpy(&order, lane_ptr(vref(fr, args[n - 1]), 0), 4);
+            if (!p || (p & (bytes - 1))) { interp_fail_at(I, fr->f, in->node, "an atomic on a misaligned or null address"); return; }
+            u64 r = lane_os_atomic(op - 1, bytes, (void *)(uintptr_t)p, a, b, order);
+            if (op - 1 != LANE_ATOMIC_STORE) memcpy(out, &r, bytes);
+            return;
+        }
     }
     // std.fs and std.os: runtime/cpu/lane_os.h, as executables run them.
     bool is_fs = str_eq(s->name, STR("lane_fs_read")) || str_eq(s->name, STR("lane_fs_write"));
@@ -1353,6 +1609,7 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
         u32 next = UINT32_MAX;
         for (u32 i = b->phi_count; i < b->count && next == UINT32_MAX; i++) {
             if (I->failed) return;
+            if (g_gil.on && ++g_gil.tick >= 4096) gil_yield(I);
             if (I->comptime && !I->fuel--) {
                 I->out_of_fuel = true;
                 interp_fail_at(I, f, f->insts[b->insts[i]].node,
@@ -1746,6 +2003,15 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
             } break;
             case IR_CALL_EXTERN:
                 exec_extern(I, fr, in, out);
+                break;
+            case IR_FN_ADDR: {   // a Lane function as a value: its index + 1 (0 is null)
+                u64 id = (u64)in->imm + 1;
+                memcpy(out, &id, 8);
+            } break;
+            case IR_EXTERN_ADDR:
+            case IR_CALL_PTR:
+            case IR_CALL_C:
+                exec_fn_value(I, fr, in, out, size);
                 break;
             case IR_GPU_SPIRV:
                 exec_gpu_spirv(I, fr, in, out);

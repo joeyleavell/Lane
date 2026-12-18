@@ -6,6 +6,7 @@ import std.fmt;
 import std.str;
 import std.mem;
 import std.meta;
+import std.cpu;
 
 var failures: i32 = 0;
 
@@ -289,11 +290,98 @@ fn phase4()
     check("variant_count", meta.variant_count(Mode) == 3 && meta.variant_count(Action) == 4);
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: function values, C callbacks, threads, atomics
+
+fn twice(x: u32) -> u32 { return x * 2; }
+fn cube(x: u32) -> u32 { return x * x * x; }
+
+extern "C" fn by_value(a: *const u32, b: *const u32) -> i32
+{
+    let x = slice(a, 1)[0];
+    let y = slice(b, 1)[0];
+    if (x < y) { return -1; }
+    if (x > y) { return 1; }
+    return 0;
+}
+
+extern "C" fn worker(param: *u64) -> u32
+{
+    for (i in 0..u32(1000)) { cpu.atomic_add(param, u64(i), .relaxed); }
+    return 7;
+}
+
+@link("msvcrt") extern "C" fn qsort(
+    base: *void,
+    count: u64,
+    size: u64,
+    cmp: extern "C" fn (*const u32, *const u32) -> i32,
+);
+@link("kernel32") extern "C" fn CreateThread(
+    attrs: *void,
+    stack: u64,
+    start: extern "C" fn (*u64) -> u32,
+    param: *u64,
+    flags: u32,
+    id: *u32,
+) -> u64;
+@link("kernel32") extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+@link("kernel32") extern "C" fn CloseHandle(h: u64) -> i32;
+
+struct Ring { head: u32, tail: u32, items: [16]u64 }
+
+fn produce(r: *Ring, count: u32)
+{
+    for (i in 0..count)
+    {
+        while (cpu.atomic_load(&r.tail, .acquire) + 16 == r.head) {}
+        r.items[r.head % 16] = u64(i) * 3;
+        cpu.atomic_store(&r.head, r.head + 1, .release);
+    }
+}
+
+fn phase5()
+{
+    var f: fn (u32) -> u32 = twice;
+    let table: [2]fn (u32) -> u32 = [twice, cube];
+    check("function values", f(21) == 42 && table[1](3) == 27);
+    var xs: [6]u32 = [5, 3, 9, 1, 7, 2];
+    qsort(&xs, 6, 4, by_value);
+    check("a C callback (qsort)", xs[0] == 1 && xs[3] == 5 && xs[5] == 9);
+    var total: u64 = 0;
+    let h = CreateThread(null, 0, worker, &total, 0, null);
+    WaitForSingleObject(h, 0xFFFFFFFF);
+    CloseHandle(h);
+    check("a C callback on its own thread", total == 499500);
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    let r = mem.alloc(&arena, Ring, 1);
+    let t = cpu.spawn(&arena, produce, &r[0], u32(500));
+    var sum: u64 = 0;
+    var got: u32 = 0;
+    while (got < 500)
+    {
+        let head = cpu.atomic_load(&r[0].head, .acquire);
+        while (r[0].tail != head)
+        {
+            sum += r[0].items[r[0].tail % 16];
+            cpu.atomic_store(&r[0].tail, r[0].tail + 1, .release);
+            got += 1;
+        }
+    }
+    cpu.join(t);
+    check("cpu.spawn and a ring with atomics", sum == 3 * 499 * 500 / 2);
+    var x: u32 = 5;
+    let (old, ok) = cpu.atomic_cas(&x, 5, 9, .acq_rel);
+    check("atomic_cas", old == 5 && ok && x == 9 && cpu.atomic_exchange(&x, 1, .seq_cst) == 9);
+}
+
 pub fn main() -> i32
 {
     phase1();
     phase2();
     phase3();
     phase4();
+    phase5();
     return failures;
 }

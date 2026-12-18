@@ -28,3 +28,52 @@ pub fn create_pool(a: *mem.Arena, desc: PoolDesc) -> Pool
 // items and returns when every item is done. The arguments after `count` are
 // checked against the kernel's parameters.
 @builtin("cpu.dispatch") pub fn dispatch();
+
+// ---------------------------------------------------------------------------
+// Threads (spec 10.1)
+
+// A thread started with cpu.spawn.
+pub struct Thread
+{
+    handle: u64,
+}
+
+// cpu.spawn(&arena, f, args...) runs the fn f(args...) on a new thread, with
+// Lane's context (denormals flushed, as on every Lane thread); the arguments
+// are checked against f's parameters and copied into `arena`. Wait for it
+// with cpu.join: a failure in the thread (an expect, a bounds check) fails
+// the caller there.
+@builtin("cpu.spawn") pub fn spawn();
+
+extern "C" fn lane_thread_join(handle: u64) -> u32;
+
+pub fn join(t: Thread) { lane_thread_join(t.handle); }
+
+// ---------------------------------------------------------------------------
+// Atomics on u32, i32, u64 and i64 in memory (spec 10.1)
+//
+//     let head = cpu.atomic_load(&ring.head, .acquire);
+//     cpu.atomic_store(&ring.tail, tail + 1, .release);
+//     let before = cpu.atomic_add(&counter, 1, .relaxed);
+//     let (old, swapped) = cpu.atomic_cas(&state, IDLE, BUSY, .acq_rel);
+
+pub enum Order : u8 { relaxed, acquire, release, acq_rel, seq_cst }
+
+@builtin("cpu.atomic_load") pub fn atomic_load();           // (p, order) -> T
+@builtin("cpu.atomic_store") pub fn atomic_store();         // (p, v, order)
+@builtin("cpu.atomic_add") pub fn atomic_add();             // (p, v, order) -> the old value
+@builtin("cpu.atomic_exchange") pub fn atomic_exchange();   // (p, v, order) -> the old value
+@builtin("cpu.atomic_cas") pub fn atomic_cas();   // (p, expected, desired, order) -> (old, swapped)
+
+extern "C" fn lane_atomic_load_32(p: *const u32, order: u32) -> u32;
+extern "C" fn lane_atomic_load_64(p: *const u64, order: u32) -> u64;
+extern "C" fn lane_atomic_store_32(p: *u32, v: u32, order: u32);
+extern "C" fn lane_atomic_store_64(p: *u64, v: u64, order: u32);
+extern "C" fn lane_atomic_add_32(p: *u32, v: u32, order: u32) -> u32;
+extern "C" fn lane_atomic_add_64(p: *u64, v: u64, order: u32) -> u64;
+extern "C" fn lane_atomic_exchange_32(p: *u32, v: u32, order: u32) -> u32;
+extern "C" fn lane_atomic_exchange_64(p: *u64, v: u64, order: u32) -> u64;
+extern "C" fn lane_atomic_cas_32(p: *u32, expected: u32, desired: u32, order: u32) -> u32;
+extern "C" fn lane_atomic_cas_64(p: *u64, expected: u64, desired: u64, order: u32) -> u64;
+
+extern "C" fn lane_thread_spawn(f: *const void, args: *u8) -> u64;

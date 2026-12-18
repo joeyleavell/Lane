@@ -1,0 +1,43 @@
+// expect: L0200 L0200 L0200 L0028 L0104 L0200 L0032 L0200 L0200 L0303 L0102 L0200
+import std.cpu;
+import std.mem;
+
+fn fe_double(x: u32) -> u32 { return x * 2; }
+fn fe_two(x: u32, y: u32) -> u32 { return x + y; }
+@link("kernel32") extern "C" fn GetTickCount() -> u32;
+extern "C" fn fe_cb(x: u32) -> u32 { return x; }
+
+// L0200: C callbacks take integers and pointers
+extern "C" fn fe_float_cb(x: f32) -> u32 { return 0; }
+@link("user32") extern "C" fn fe_linked_cb(x: u32) -> u32 { return x; }   // L0032: a body and @link
+
+kernel fe_k(out: []u32) grid(1) group(64) {}
+
+spmd fn fe_spmd(f: uniform fn (u32) -> u32, x: uniform u32) -> uniform u32
+{
+    return f(x);   // L0104: calls through values are fn code
+}
+
+fn fe_errors(p: *const u32, q: *u16)
+{
+    let a: fn (u32) -> u32 = fe_two;                 // L0200: signatures differ
+    let b: extern "C" fn (u32) -> u32 = fe_double;   // L0200: Lane's convention
+    let c: fn () -> u32 = GetTickCount;              // L0200: a C function
+    let d: fn (u32) -> u32 = fe_double;
+    let e = d(1, 2);                                 // L0028
+    var arena = mem.arena_reserve(1024);
+    let t = cpu.spawn(&arena, fe_k);                 // L0200: a kernel
+    cpu.atomic_add(q, 1, .relaxed);                  // L0200: u16
+    cpu.atomic_store(p, 1, .release);                // L0303: *const
+    let ok: extern "C" fn (u32) -> u32 = fe_cb;
+}
+
+spmd fn fe_varying(p: uniform *u32, v: varying u32)
+{
+    cpu.atomic_add(p, v, .relaxed);   // L0102
+}
+
+fn fe_spawn_args(arena: *mem.Arena)
+{
+    let t = cpu.spawn(arena, fe_double, "text");   // L0200: the argument's type
+}

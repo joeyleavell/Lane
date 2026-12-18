@@ -15,6 +15,9 @@ static const char *const native_runtime_externs[] = {
     "lane_arena_reserve", "lane_arena_release", "lane_arena_push", "lane_pool_create",
     "lane_print", "lane_print_i64", "lane_print_u64", "lane_print_f64", "lane_time_ns",
     "lane_fs_read", "lane_fs_write", "lane_os_args", "lane_os_env", "lane_fmt_f64", "lane_parse_f64",
+    "lane_atomic_load_32", "lane_atomic_load_64", "lane_atomic_store_32", "lane_atomic_store_64",
+    "lane_atomic_add_32", "lane_atomic_add_64", "lane_atomic_exchange_32", "lane_atomic_exchange_64",
+    "lane_atomic_cas_32", "lane_atomic_cas_64", "lane_thread_spawn", "lane_thread_join", "lane_c_callback",
 };
 
 // The libraries extern "C" functions name with @link, for the linker.

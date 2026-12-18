@@ -31,10 +31,11 @@ typedef enum TypeKind {
     TY_ACCEL,
     TY_TYPE,            // the type of `comptime T: type`
     TY_FN,              // a function used as a value; decl = symbol
+    TY_FNPTR,           // fn(A, B) -> R: elem = result (0: none), count = parameter list in extra, TF_CABI
     TY_MODULE,
 } TypeKind;
 
-enum { TF_SIGNED = 1, TF_CONST = 2, TF_RW = 4, TF_BF16 = 8 };
+enum { TF_SIGNED = 1, TF_CONST = 2, TF_RW = 4, TF_BF16 = 8, TF_CABI = 16 };
 enum { TEX_1D = 1, TEX_2D, TEX_3D, TEX_CUBE };
 
 typedef struct Type {
@@ -73,7 +74,7 @@ static u64 type_hash(const Types *t, const Type *ty) {
     h = hash_mix(h, ty->bits);
     h = hash_mix(h, ty->elem);
     h = hash_mix(h, ty->decl);
-    if (ty->kind == TY_TUPLE) {
+    if (ty->kind == TY_TUPLE || ty->kind == TY_FNPTR) {
         u32 n = t->extra[ty->count];
         for (u32 i = 0; i <= n; i++) h = hash_mix(h, t->extra[ty->count + i]);
     } else {
@@ -87,7 +88,7 @@ static bool type_equal(const Types *t, const Type *a, const Type *b) {
         a->decl != b->decl) {
         return false;
     }
-    if (a->kind != TY_TUPLE) return a->count == b->count;
+    if (a->kind != TY_TUPLE && a->kind != TY_FNPTR) return a->count == b->count;
     u32 n = t->extra[a->count];
     if (n != t->extra[b->count]) return false;
     return memcmp(&t->extra[a->count + 1], &t->extra[b->count + 1], sizeof(u32) * n) == 0;
@@ -172,6 +173,24 @@ static TypeId type_tuple(Types *t, const TypeId *elems, u32 n) {
     t->extra_count += n + 1;
     TypeId id = types_add(t, (Type){ .kind = TY_TUPLE, .count = at });
     if (t->items[id].count != at) t->extra_count = at;   // already existed: reclaim the list
+    return id;
+}
+
+// fn(params...) -> ret (ret 0: none); c_abi: extern "C" fn(...).
+static TypeId type_fnptr(Types *t, const TypeId *params, u32 n, TypeId ret, bool c_abi) {
+    if (t->extra_count + n + 1 > t->extra_cap) {
+        u32 cap = (t->extra_cap + n + 1) * 2;
+        u32 *e = arena_array(t->arena, u32, cap);
+        memcpy(e, t->extra, sizeof(u32) * t->extra_count);
+        t->extra = e;
+        t->extra_cap = cap;
+    }
+    u32 at = t->extra_count;
+    t->extra[at] = n;
+    memcpy(&t->extra[at + 1], params, sizeof(u32) * n);
+    t->extra_count += n + 1;
+    TypeId id = types_add(t, (Type){ .kind = TY_FNPTR, .count = at, .elem = ret, .flags = c_abi ? TF_CABI : 0 });
+    if (t->items[id].count != at) t->extra_count = at;
     return id;
 }
 
@@ -311,6 +330,17 @@ static void type_name_into(const Types *t, TypeId id, StrBuf *b) {
     case TY_ACCEL:   sb_puts(b, "accel"); break;
     case TY_TYPE:    sb_puts(b, "type"); break;
     case TY_FN:      sb_puts(b, "function"); break;
+    case TY_FNPTR: {
+        if (ty->flags & TF_CABI) sb_puts(b, "extern \"C\" ");
+        sb_puts(b, "fn(");
+        u32 n = t->extra[ty->count];
+        for (u32 i = 0; i < n; i++) {
+            if (i) sb_puts(b, ", ");
+            type_name_into(t, t->extra[ty->count + 1 + i], b);
+        }
+        sb_puts(b, ")");
+        if (ty->elem) { sb_puts(b, " -> "); type_name_into(t, ty->elem, b); }
+    } break;
     case TY_MODULE:  sb_puts(b, "module"); break;
     }
 }

@@ -7,7 +7,7 @@ The standard library, written in Lane. Planned modules:
 | `std.mem` | `Arena`, `alloc`, fixed-capacity containers |
 | `std.math` | scalar and vector math with defined precision on every target |
 | `std.reduce` | deterministic reductions in canonical 64-element blocks |
-| `std.cpu` | `Pool`, `dispatch` |
+| `std.cpu` | `Pool`, `dispatch`; threads (`spawn`, `join`); atomics (`atomic_load`, `atomic_store`, `atomic_add`, `atomic_exchange`, `atomic_cas`, `Order`) |
 | `std.time` | `now_ns`: a monotonic clock |
 | `std.str` | `Builder` (arena-backed), `append_int`/`append_float`/`append_fixed`, `parse_int`/`parse_uint`/`parse_float`, `equal`, `find`, `trim`, `split`, `lines`, `words` |
 | `std.fs` | `read_file`, `write_file`: whole files, UTF-8 paths, `fs.Error` codes |

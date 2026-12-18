@@ -452,6 +452,8 @@ static u32 parse_primary(Parser *p) {
     }
     case TOK_STAR:   // *T: there is no prefix * in expressions, so this is a pointer type
         return parse_type(p);
+    case TOK_KW_FN: case TOK_KW_EXTERN:   // a function type, as a type argument
+        return parse_type(p);
     case TOK_LBRACE:
         // `{ name = value, .. }`: a struct literal whose type comes from where it
         // goes (an argument, a field, `let x: T =`, a return). A statement that
@@ -631,6 +633,32 @@ static u32 parse_type_inner(Parser *p) {
     case TOK_KW_TYPE:
         advance(p);
         return node(p, N_TYPE_TYPE, t, 0, 0, 0);
+    case TOK_KW_EXTERN:   // extern "C" fn(A) -> R: a C function pointer
+    case TOK_KW_FN: {     // fn(A, B) -> R: a Lane function as a value
+        bool c_abi = accept(p, TOK_KW_EXTERN);
+        if (c_abi) {
+            u32 abi = p->pos;
+            expect(p, TOK_STRING, "after 'extern' (a C function pointer type is extern \"C\" fn(...))");
+            if (!(p->toks->length[abi] == 3 && p->text.ptr[p->toks->offset[abi] + 1] == 'C')) {
+                parse_error_at(p, p->toks->offset[abi], p->toks->length[abi], DIAG_PARSE_BAD_EXTERN,
+                               "unknown ABI; only extern \"C\" is supported");
+            }
+        }
+        expect(p, TOK_KW_FN, "in the function type");
+        expect(p, TOK_LPAREN, "to start the function type's parameters");
+        u32 mark = list_begin(p);
+        while (peek(p) != TOK_RPAREN && peek(p) != TOK_EOF) {
+            u32 before = p->pos;
+            list_push(p, parse_type(p));
+            if (p->pos == before || !accept(p, TOK_COMMA)) break;
+        }
+        expect(p, TOK_RPAREN, "to close the function type's parameters");
+        u32 params = list_end(p, mark);
+        u32 ret = accept(p, TOK_ARROW) ? parse_type(p) : 0;
+        u32 n = node(p, N_TYPE_FN, t, params, ret, 0);
+        if (c_abi) p->ast->flags[n] |= NF_EXTERN_C;
+        return n;
+    }
     case TOK_IDENT: {
         u32 name = parse_name_path(p, "for the type");
         if (peek(p) != TOK_LT) return name;
@@ -1010,7 +1038,9 @@ static u32 parse_fn(Parser *p, u16 flags, u32 abi) {
 
     if (flags & NF_EXTERN_C) {
         fn.binding = abi;
-        expect_semi(p, "after the extern declaration (extern functions have no body)");
+        // A body: a Lane function C can call (a callback); none: a C function Lane calls.
+        if (peek(p) == TOK_LBRACE) fn.body = parse_block(p, "for the function body");
+        else expect_semi(p, "after the extern declaration (or a body: a Lane function C calls)");
     } else if (flags & NF_EXTERN_SPIRV) {
         expect(p, TOK_EQ, "before the SPIR-V instruction ('= OpName')");
         fn.binding = parse_spirv_binding(p);

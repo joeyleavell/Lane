@@ -951,6 +951,9 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
             spv_const_u32(G, 0x8 | 0x100));   // AcquireRelease | WorkgroupMemory
         return 0;
     case IR_CALL_EXTERN: spv_fail(G, node, "extern functions in GPU code"); return 0;
+    case IR_FN_ADDR: case IR_EXTERN_ADDR: case IR_CALL_PTR: case IR_CALL_C:
+        spv_fail(G, node, "function values in GPU code");
+        return 0;
     case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
     case IR_GPU_SPIRV:   spv_fail(G, node, "gpu.spirv in GPU code"); return 0;
     case IR_INTRINSIC: return gen_texture(G, v, in);

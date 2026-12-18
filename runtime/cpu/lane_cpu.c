@@ -150,6 +150,141 @@ void lane_print_f64(double v) {   // under the default MXCSR: DAZ would print a 
     fwrite(buf, 1, (size_t)n, stdout);
 }
 
+// std.cpu: atomics
+u32 lane_atomic_load_32(u32 *p, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_LOAD, 4, p, 0, 0, o); }
+u64 lane_atomic_load_64(u64 *p, u32 o) { return lane_os_atomic(LANE_ATOMIC_LOAD, 8, p, 0, 0, o); }
+void lane_atomic_store_32(u32 *p, u32 v, u32 o) { lane_os_atomic(LANE_ATOMIC_STORE, 4, p, v, 0, o); }
+void lane_atomic_store_64(u64 *p, u64 v, u32 o) { lane_os_atomic(LANE_ATOMIC_STORE, 8, p, v, 0, o); }
+u32 lane_atomic_add_32(u32 *p, u32 v, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_ADD, 4, p, v, 0, o); }
+u64 lane_atomic_add_64(u64 *p, u64 v, u32 o) { return lane_os_atomic(LANE_ATOMIC_ADD, 8, p, v, 0, o); }
+u32 lane_atomic_exchange_32(u32 *p, u32 v, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_EXCHANGE, 4, p, v, 0, o); }
+u64 lane_atomic_exchange_64(u64 *p, u64 v, u32 o) { return lane_os_atomic(LANE_ATOMIC_EXCHANGE, 8, p, v, 0, o); }
+u32 lane_atomic_cas_32(u32 *p, u32 e, u32 d, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_CAS, 4, p, e, d, o); }
+u64 lane_atomic_cas_64(u64 *p, u64 e, u64 d, u32 o) { return lane_os_atomic(LANE_ATOMIC_CAS, 8, p, e, d, o); }
+
+// ---------------------------------------------------------------------------
+// std.cpu: threads (cpu.spawn, cpu.join) and C callbacks
+
+static void report_failure(LaneCtx *ctx);
+
+typedef struct LaneThread {
+    LaneFn  fn;      // the compiler's spawn wrapper: one parameter, the block of arguments
+    u8     *block;
+    HANDLE  handle;
+    LaneCtx ctx;
+} LaneThread;
+
+static DWORD WINAPI lane_thread_main(void *p) {
+    LaneThread *t = p;
+    guarantee_stack();
+    _mm_setcsr(g_csr_ftz);   // Lane's context on every thread: f32 denormals flushed
+    ctx_init(&t->ctx);
+    u32 mask[LANE_CPU_LANES];
+    for (u32 i = 0; i < LANE_CPU_LANES; i++) mask[i] = 0xFFFFFFFFu;
+    u8 args[8];
+    memcpy(args, &t->block, 8);
+    t->fn(args, NULL, &t->ctx, (u8 *)mask);
+    return 0;
+}
+
+u64 lane_thread_spawn(LaneFn fn, u8 *block) {
+    LaneThread *t = calloc(1, sizeof *t);
+    if (!t) return 0;
+    t->fn = fn;
+    t->block = block;
+    t->handle = CreateThread(NULL, 64u << 20, lane_thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t->handle) {
+        fprintf(stderr, "error: cpu.spawn could not start a thread\n");
+        exit(101);
+    }
+    return (u64)(uintptr_t)t;
+}
+
+// A failure in the thread fails the program there, as a failing kernel does.
+u32 lane_thread_join(u64 handle) {
+    LaneThread *t = (LaneThread *)(uintptr_t)handle;
+    if (!t || !t->handle) return 0;
+    WaitForSingleObject(t->handle, INFINITE);
+    CloseHandle(t->handle);
+    t->handle = NULL;
+    u32 failed = t->ctx.failed;
+    if (failed) {
+        fflush(stdout);
+        report_failure(&t->ctx);
+        exit(101);
+    }
+    free(t);
+    return 0;
+}
+
+// C callbacks: a fixed set of C functions, each standing for one Lane
+// function (an extern "C" fn with a body). Integer and pointer arguments only,
+// in the Windows x64 convention; desc: [count, result, each argument], each
+// a width in bits, | 0x80 when signed (result 0: none).
+typedef struct LaneCb { LaneFn fn; u8 desc[24]; } LaneCb;
+enum { LANE_CB_MAX = 64 };
+static LaneCb g_cbs[LANE_CB_MAX];
+static volatile LONG g_cb_count;
+
+static u64 lane_cb_norm(u64 v, u8 code) {
+    u32 bits = code & 0x7F;
+    if (!bits || bits >= 64) return v;
+    u64 m = (1ull << bits) - 1;
+    v &= m;
+    if ((code & 0x80) && (v >> (bits - 1)) & 1) v |= ~m;
+    return v;
+}
+
+static u64 lane_cb_run(u32 k, const u64 *a) {
+    LaneCb *cb = &g_cbs[k];
+    u8 args[16 * 8];
+    u32 off = 0;
+    for (u32 i = 0; i < cb->desc[0] && i < 16; i++) {   // the slot layout: 4 or 8 bytes a value
+        u64 v = lane_cb_norm(a[i], cb->desc[2 + i]);
+        u32 size = (cb->desc[2 + i] & 0x7F) > 32 ? 8 : 4;
+        memcpy(args + off, &v, size);
+        off += size;
+    }
+    u32 csr = _mm_getcsr();
+    _mm_setcsr(g_csr_ftz);
+    LaneCtx ctx;
+    ctx_init(&ctx);
+    u32 mask[LANE_CPU_LANES];
+    for (u32 i = 0; i < LANE_CPU_LANES; i++) mask[i] = 0xFFFFFFFFu;
+    u64 r = 0;
+    cb->fn(args, (u8 *)&r, &ctx, (u8 *)mask);
+    _mm_setcsr(csr);
+    if (ctx.failed) {
+        fflush(stdout);
+        report_failure(&ctx);
+        exit(101);
+    }
+    return lane_cb_norm(r, cb->desc[1]);
+}
+
+#define LANE_CB(k) static u64 lane_cb_##k(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, \
+    u64 a8, u64 a9) { u64 a[10] = { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9 }; return lane_cb_run(k, a); }
+#define LANE_CB8(k) LANE_CB(k##0) LANE_CB(k##1) LANE_CB(k##2) LANE_CB(k##3) LANE_CB(k##4) LANE_CB(k##5) \
+    LANE_CB(k##6) LANE_CB(k##7)
+LANE_CB8(0) LANE_CB8(1) LANE_CB8(2) LANE_CB8(3) LANE_CB8(4) LANE_CB8(5) LANE_CB8(6) LANE_CB8(7)
+#define LANE_CBP8(k) lane_cb_##k##0, lane_cb_##k##1, lane_cb_##k##2, lane_cb_##k##3, lane_cb_##k##4, lane_cb_##k##5, \
+    lane_cb_##k##6, lane_cb_##k##7
+static void *const g_cb_fns[LANE_CB_MAX] = {
+    LANE_CBP8(0), LANE_CBP8(1), LANE_CBP8(2), LANE_CBP8(3), LANE_CBP8(4), LANE_CBP8(5), LANE_CBP8(6), LANE_CBP8(7),
+};
+
+void *lane_c_callback(LaneFn fn, const u8 *desc) {
+    for (LONG k = 0; k < g_cb_count; k++) if (g_cbs[k].fn == fn) return g_cb_fns[k];
+    LONG k = InterlockedIncrement(&g_cb_count) - 1;
+    if (k >= LANE_CB_MAX) {
+        fprintf(stderr, "error: more than %d C callbacks\n", LANE_CB_MAX);
+        exit(101);
+    }
+    g_cbs[k].fn = fn;
+    memcpy(g_cbs[k].desc, desc, sizeof g_cbs[k].desc);
+    return g_cb_fns[k];
+}
+
 // std.str
 u64 lane_fmt_f64(LaneSlice *buf, double v, u32 mode, u32 precision) {
     u64 n;
@@ -613,15 +748,18 @@ int main(void) {
     lane_main(NULL, (u8 *)&ret, &ctx, (u8 *)mask);
     fflush(stdout);
     if (ctx.failed) {
-        // fail_where is the interpreter's message as a printf format (with
-        // the source location): bounds take index, length and lane; an
-        // expect in SPMD code takes the lane.
-        fputs("error: ", stderr);
-        const char *fmt = ctx.fail_where ? ctx.fail_where : "the program failed";
-        if (ctx.failed == LANE_FAIL_BOUNDS) fprintf(stderr, fmt, (unsigned long long)ctx.fail_a, (unsigned long long)ctx.fail_b, ctx.fail_lane);
-        else fprintf(stderr, fmt, ctx.fail_lane);
-        fputs("\n", stderr);
+        report_failure(&ctx);
         return 101;
     }
     return ret;
+}
+
+// fail_where is the interpreter's message as a printf format (with the source
+// location): bounds take index, length and lane; an expect in SPMD code takes the lane.
+static void report_failure(LaneCtx *ctx) {
+    fputs("error: ", stderr);
+    const char *fmt = ctx->fail_where ? ctx->fail_where : "the program failed";
+    if (ctx->failed == LANE_FAIL_BOUNDS) fprintf(stderr, fmt, (unsigned long long)ctx->fail_a, (unsigned long long)ctx->fail_b, ctx->fail_lane);
+    else fprintf(stderr, fmt, ctx->fail_lane);
+    fputs("\n", stderr);
 }

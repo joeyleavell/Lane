@@ -89,6 +89,21 @@ static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig 
         out->ret_varying = q == 2;
     }
     check_fmt_params(c, s, out);
+    if (s->c_abi) {   // C calls it: integers, pointers and enums (Windows x64 integer registers)
+        for (u32 i = 0; i <= count; i++) {
+            TypeId pt = i < count ? out->params[i].type : out->ret;
+            u32 at = i < count ? out->params[i].node : fe.ret;
+            if (!pt || pt == c->types.t_void || ty_is_error(&c->types, pt)) continue;
+            TypeKind k = type_kind(&c->types, pt);
+            bool ok = (k == TY_INT && ty_bits(&c->types, pt) <= 64) || k == TY_PTR || k == TY_FNPTR || k == TY_ENUM;
+            if (!ok) {
+                char x[96];
+                error_at(c, at, DIAG_TYPE_MISMATCH, "a function C calls takes and returns integers, enums and "
+                         "pointers, found %s", TN(c, pt, x));
+            }
+        }
+        if (count > 10) error_at(c, s->node, DIAG_TYPE_MISMATCH, "a function C calls takes at most 10 parameters");
+    }
     if (s->fn_kind == FK_VERTEX) {
         if (!out->ret) error_at(c, s->node, DIAG_STAGE_INTERFACE, "a vertex stage returns its outputs: a struct with a @position field");
         else check_varyings(c, out->ret, fe.ret, "a vertex stage's output", true);

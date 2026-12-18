@@ -1793,6 +1793,37 @@ static bool n2_call(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+static bool n2_mem_write(N2 *N, IrValue v, u32 base, i32 off);
+
+// A call through a Lane function value: as n2_call, the arguments by their
+// own types (fn code: uniform), the target from the extern area's slot 23.
+static bool n2_call_ptr(N2 *N, IrValue v, IrInst *in) {
+    IrFunc *f = N->f;
+    u32 *items = ir_list_items(f, in->list);
+    u32 n = ir_list_count(f, in->list);
+    if (vy2(N, in->a)) return n2_no(N, "a varying function value");
+    u32 off = N->call_area;
+    for (u32 i = 0; i < n; i++) {
+        IrValue a = items[i];
+        if (vy2(N, a)) return n2_no(N, "a varying argument through a function value");
+        if (!n2_type_ok(N, vt2(N, a))) return n2_no(N, "an argument type");
+        n2_slot_write(N, a, VR_RSP, (i32)off);
+        off += slot_size(N->G, vt2(N, a), false);
+    }
+    u32 target = N->ext_area + 8 * 23;
+    n2_mem_write(N, in->a, VR_RSP, (i32)target);
+    MInst *c = n2_emit(N, M_CALL);
+    c->sub = 1;
+    c->imm = target;
+    c->aux2 = off;   // no mask: a fn
+    c->w = in->type && in->type != N->G->t->t_void;
+    if (c->w) {
+        if (!n2_type_ok(N, in->type)) return n2_no(N, "a result type");
+        n2_slot_read(N, v, in->type, false, VR_RSP, (i32)N->ret_area);
+    }
+    return true;
+}
+
 // The bounds check `if (i < len(s)) { s[i] }` leaves: the mask already says
 // i < len(s), so it cannot fail.
 static bool n2_same_len(N2 *N, IrValue a, IrValue b) {
@@ -1859,6 +1890,7 @@ static void n2_mem_read(N2 *N, IrValue v, TypeId t, u32 base, i32 off) {
 typedef struct N2ExtArg { u32 img; u8 kind; } N2ExtArg;   // kind: 0 in a GP register, 1 f32, 2 f64, 3 by address
 typedef struct N2Ext {
     u32       sym, nargs, ret_img;
+    u32       target_img;        // a call through a pointer: where the target is (0: the symbol sym)
     u8        ret_kind;          // 0 none, 1 GP, 2 f32, 3 f64, 4 through a hidden pointer
     N2ExtArg  args[24];
 } N2Ext;
@@ -1867,7 +1899,8 @@ typedef struct N2Ext {
 // extern area; the call loads registers and stack slots from them.
 static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
-    if (!N->G->obj) return n2_no(N, "an extern call in the JIT");
+    if (!N->G->obj) return n2_no(N, in->op == IR_CALL_C ? "a call through a C function pointer in the JIT"
+                                                         : "an extern call in the JIT");
     u32 *items = ir_list_items(f, in->list);
     u32 n = ir_list_count(f, in->list);
     bool has_ret = in->type && in->type != N->G->t->t_void;
@@ -1900,6 +1933,10 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     }
     x->ret_img = big;
     x->ret_kind = !has_ret ? 0 : big_ret ? 4 : fret ? (lf2(N, v, 0)->bits == 64 ? 3 : 2) : 1;
+    if (in->op == IR_CALL_C) {
+        x->target_img = N->ext_area + 8 * 23;
+        n2_mem_write(N, in->a, VR_RSP, (i32)x->target_img);
+    }
     MInst *c = n2_emit(N, M_CALLX);
     c->imm = (i64)(uintptr_t)x;
     if (has_ret) n2_mem_read(N, v, in->type, VR_RSP, (i32)x->ret_img);
@@ -3316,7 +3353,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_MATMUL: return n2_matmul(N, v, in);
     case IR_REDUCE: if (in->varying) return n2_no(N, "a varying reduction"); return n2_reduce(N, v, in);
     case IR_CALL: return n2_call(N, v, in);
-    case IR_CALL_EXTERN: return n2_call_extern(N, v, in);
+    case IR_CALL_EXTERN: case IR_CALL_C: return n2_call_extern(N, v, in);
+    case IR_CALL_PTR: return n2_call_ptr(N, v, in);
     case IR_ALLOCA: {
         if (in->varying) {   // one copy per lane: lane k's at off + k * size
             u32 *d = n2_parts_new(N, v, 2);
@@ -3350,6 +3388,17 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         MInst *i = n2_emit(N, M_SYM);
         i->d = r;
         i->imm = in->imm;
+        d[0] = r;
+        return true;
+    }
+    case IR_FN_ADDR: case IR_EXTERN_ADDR: {   // a function's code: M_SYM with sub 1 (Lane) or 2 (extern "C")
+        if (in->op == IR_EXTERN_ADDR && !N->G->obj) return n2_no(N, "an extern function's address in the JIT");
+        u32 *d = n2_parts_new(N, v, 1);
+        u32 r = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_SYM);
+        i->d = r;
+        i->imm = in->imm;
+        i->sub = in->op == IR_FN_ADDR ? 1 : 2;
         d[0] = r;
         return true;
     }
@@ -3433,6 +3482,7 @@ static u8 n2_csr_of(N2 *N, IrInst *in) {
 static bool n2_side_effect(u8 op) {
     switch (op) {
     case IR_STORE: case IR_BOUNDS: case IR_EXPECT: case IR_CALL: case IR_CALL_EXTERN: case IR_DISPATCH: case IR_BARRIER:
+    case IR_CALL_PTR: case IR_CALL_C:
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_INTRINSIC: case IR_PHI:
         return true;
     default:
@@ -3464,14 +3514,26 @@ static bool n2_select_function(N2 *N) {
             if (rs > N->ret_size) N->ret_size = rs;
         }
     }
+    for (IrValue w = 1; w < f->inst_count; w++) {   // calls through function values: by their argument types
+        IrInst *in = &f->insts[w];
+        if (in->op != IR_CALL_PTR) continue;
+        u32 sz = NL * 4;
+        u32 *items = ir_list_items(f, in->list);
+        for (u32 i = 0; i < ir_list_count(f, in->list); i++) sz += slot_size(G, f->insts[items[i]].type, false);
+        if (sz > N->call_size) N->call_size = sz;
+        if (in->type && in->type != G->t->t_void && leaves(G, in->type)->ok) {
+            u32 rs = slot_size(G, in->type, false);
+            if (rs > N->ret_size) N->ret_size = rs;
+        }
+    }
     N->call_area = F_SCRATCH + SCRATCH_SIZE;
     N->ret_area = (N->call_area + N->call_size + 31) & ~31u;
     // Extern calls: a memory image per argument (8 bytes each, larger ones
     // after), then the result's. Allocas: frame memory, one copy per lane when varying.
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
-        if (in->op != IR_CALL_EXTERN) continue;
-        u32 sz = 8 * 24;
+        if (in->op != IR_CALL_EXTERN && in->op != IR_CALL_C && in->op != IR_CALL_PTR) continue;
+        u32 sz = 8 * 24;   // (slot 23 holds the target of a call through a value)
         u32 *items = ir_list_items(f, in->list);
         for (u32 i = 0; i < ir_list_count(f, in->list); i++) {
             u64 as = type_size(G->c, f->insts[items[i]].type);
@@ -6914,7 +6976,22 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_place(x, done);
         break;
     }
-    case M_SYM: ng_addr(G, P(i->d), ng_sym(G, NSYM_DATA, G->m->data), i->imm); break;
+    case M_SYM:
+        if (i->sub == 1) { x_lea_label(x, P(i->d), native_fn_label(G, (u32)i->imm)); break; }
+        if (i->sub == 2) {
+            Symbol *sym = G->c->syms[i->imm];
+            char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
+            memcpy(name, sym->name.ptr, (size_t)sym->name.len);
+            ng_addr(G, P(i->d), ng_sym(G, name, NULL), 0);
+            if (G->extern_count < ARRAY_COUNT(G->externs)) {
+                bool seen = false;
+                for (u32 k = 0; k < G->extern_count; k++) seen |= G->externs[k] == (u32)i->imm;
+                if (!seen) G->externs[G->extern_count++] = (u32)i->imm;
+            }
+            break;
+        }
+        ng_addr(G, P(i->d), ng_sym(G, NSYM_DATA, G->m->data), i->imm);
+        break;
     case M_VOP: {
         int d = P(i->d);
         if (i->has_m) {   // the second source from memory (a load folded in)
@@ -7817,13 +7894,19 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             }
         }
         if (shift) x_lea(x, RCX, xm(RSP, (i32)e->ret_img));
-        Symbol *sym = G->c->syms[e->sym];
-        char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
-        memcpy(name, sym->name.ptr, (size_t)sym->name.len);
-        ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
-        x_vzeroupper(x);
-        x_call_reg(x, RAX);
-        if (G->extern_count < ARRAY_COUNT(G->externs)) {
+        if (e->target_img) {   // through a C function pointer
+            x_mov_load64(x, RAX, xm(RSP, (i32)e->target_img));
+            x_vzeroupper(x);
+            x_call_reg(x, RAX);
+        } else {
+            Symbol *sym = G->c->syms[e->sym];
+            char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
+            memcpy(name, sym->name.ptr, (size_t)sym->name.len);
+            ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
+            x_vzeroupper(x);
+            x_call_reg(x, RAX);
+        }
+        if (!e->target_img && G->extern_count < ARRAY_COUNT(G->externs)) {
             bool seen = false;
             for (u32 k = 0; k < G->extern_count; k++) seen |= G->externs[k] == e->sym;
             if (!seen) G->externs[G->extern_count++] = e->sym;
@@ -7870,13 +7953,16 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         break;
     }
     case M_CALL: {
-        IrFunc *g = G->m->fns[i->aux];
-        (void)g;
         x_lea(x, RCX, xm(RSP, (i32)N->call_area));
         if (i->w) x_lea(x, RDX, xm(RSP, (i32)N->ret_area)); else x_alu_rr(x, ALU_XOR, RDX, RDX);
         x_mov_load64(x, R8, xm(RSP, F_CTX));
         x_lea(x, R9, xm(RSP, (i32)i->aux2));
-        x_call_label(x, native_fn_label(G, i->aux));
+        if (i->sub) {   // through a function value: its code at [rsp + imm]
+            x_mov_load64(x, RAX, xm(RSP, (i32)i->imm));
+            x_call_reg(x, RAX);
+        } else {
+            x_call_label(x, native_fn_label(G, i->aux));
+        }
         // A failure inside the call ends this function too.
         ctx_reg(G, R10);
         x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);

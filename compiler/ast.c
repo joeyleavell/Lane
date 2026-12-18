@@ -50,6 +50,7 @@ typedef enum SlotKind {
     X(TYPE_TUPLE,    "type_tuple",    LIST, NONE, NONE) /* a: elements */ \
     X(TYPE_QUAL,     "type_qual",     NODE, NONE, NONE) /* a: inner; flag uniform/varying */ \
     X(TYPE_TYPE,     "type_type",     NONE, NONE, NONE) /* the `type` keyword */ \
+    X(TYPE_FN,       "type_fn",       LIST, NODE, NONE) /* fn(A, B) -> R: a: parameter types, b: result; flag extern_c */ \
     /* statements */ \
     X(BLOCK,         "block",         LIST, NONE, NONE) /* a: statements; flag fast */ \
     X(IF,            "if",            NODE, NODE, NODE) /* a: cond, b: then, c: else; flag comptime: one side */ \

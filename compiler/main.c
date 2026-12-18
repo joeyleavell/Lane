@@ -17,6 +17,7 @@
 #include "check_expr.c"
 #include "fstring.c"
 #include "meta.c"
+#include "threads.c"
 #include "check_stmt.c"
 #include "ir.c"
 #include "lower.c"

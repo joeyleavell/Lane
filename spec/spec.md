@@ -68,6 +68,8 @@ Integers whose width is not a power of two are value types. In memory they occup
 []const T       read-only slice
 *T              pointer, read-write
 *const T        read-only pointer
+fn(A, B) -> R   a Lane function as a value (fn code)
+extern "C" fn(A) -> R   a C function pointer
 struct S { … }  structure, C layout (natural alignment, fields in order)
 ```
 
@@ -78,6 +80,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
+- A function type `fn(A, B) -> R` (no `-> R`: nothing) holds a `fn` as a value, and `extern "C" fn(A) -> R` a C function pointer (§12). A function's name converts to a function type of the same signature where one is expected (`let f: fn(u32) -> u32 = double;`, an argument, a field); `null` is the null value of either; `==` and `!=` compare them. `f(x)` calls through one, from `fn` code only (L0104): SPMD code calls functions by name. A function value is 8 bytes. Lane's own values are its code in executables, and only mean something inside one program (and one `lane run`).
 - For C: `*void` and `*const void` are C's `void *` and `const void *`. Any pointer converts to `*const void`, and a writable one to `*void`; `ptr_cast(T, p)` converts back. `null` is the null pointer of any pointer type (`let p: *u8 = null;`, `p == null`). `s.ptr` is a slice's pointer.
 
 ### 3.4 Uniformity
@@ -583,7 +586,7 @@ A program can drive the GPU itself: `std.vk` is Vulkan 1.3, called directly, and
   - A slice or pointer parameter takes a `gpu.Buffer { address, size }`: a device address (`vkGetBufferDeviceAddress`) and a size in bytes. A slice's length is `size / size_of(T)`.
   - Other parameters take their own type, and must hold no slices or pointers (L0200): CPU addresses mean nothing on the GPU, so GPU memory is always a parameter of its own.
 - The device needs what kernels use: `shaderInt64`, `bufferDeviceAddress`, `scalarBlockLayout`, `subgroupSizeControl` and `computeFullSubgroups` (plus 8- and 16-bit storage for those types).
-- **Open:** element-typed device buffers (`gpu.Buffer` holds bytes), extension functions (needs function-pointer values).
+- **Open:** element-typed device buffers (`gpu.Buffer` holds bytes); extension functions (`vkGetDeviceProcAddr` and an `extern "C" fn(...)` value can call them now, §12).
 
 ### 9.3 The GPU library (`std.gpu`)
 
@@ -644,7 +647,28 @@ pub fragment gbuffer_fs(objects: []const Object, positions: []const f32x3, view:
 
 ## 10. SPIR-V and atomics
 
-### 10.1 Atomics and memory model
+### 10.1 Atomics, threads and memory model
+
+On the CPU, in `fn` code (and with uniform values in SPMD code), `std.cpu` has atomics on `u32`, `i32`, `u64` and `i64` in memory, and threads:
+
+```
+let head = cpu.atomic_load(&ring.head, .acquire);
+cpu.atomic_store(&ring.tail, tail + 1, .release);
+let before = cpu.atomic_add(&counter, 1, .relaxed);         // the old value
+let old = cpu.atomic_exchange(&state, IDLE, .acq_rel);
+let (seen, swapped) = cpu.atomic_cas(&state, IDLE, BUSY, .seq_cst);
+
+let t = cpu.spawn(&arena, mix_loop, &audio, device);         // mix_loop(&audio, device) on a new thread
+...
+cpu.join(t);
+```
+
+- `cpu.Order` is `relaxed`, `acquire`, `release`, `acq_rel` or `seq_cst`. On x86 a load is plain (acquire) and a store too (release) unless `seq_cst` (a locked exchange); `add`, `exchange` and `cas` are locked instructions, full fences. The pointer must be aligned to the value (L0200 for another type, L0303 for a store through `*const`, L0102 for a varying value).
+- `cpu.spawn(&arena, f, args...)` checks `args` against the `fn` `f` (not an `spmd fn`, kernel, extern or generic function), copies them into the arena, and runs `f(args...)` on a new thread with Lane's context: f32 denormals flushed, as on every Lane thread. It returns a `cpu.Thread`. `cpu.join(t)` waits for it; a failure in the thread (an `expect`, a bounds check) fails the program there, with the thread's message.
+- `lane run` runs threads for real, one at a time: the interpreter hands over between them at C calls, joins and every few thousand instructions, so a thread spinning on an atomic lets the others go on. Executables run them in parallel.
+- Not yet: atomics in SPMD code with varying addresses, and on the GPU.
+
+The GPU forms (SPIR-V's, not implemented yet):
 
 ```
 atomic_add(p: *u32, v: u32, scope: Scope, order: Order) -> u32
@@ -751,6 +775,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - A call passes up to 20 arguments: the first four in registers, the rest on the stack (each frame has room for 16).
 - For C's shapes: `*void`, `null`, `s.ptr`, NUL-terminated string literals (§2, §3.3), `type` aliases (§4), and field defaults and `..` in struct literals (§4.3).
 - The standard library declares operations that need special checking (for example `cpu.dispatch`, which checks its arguments against a kernel) as body-less functions marked `@builtin("cpu.dispatch")`. Only names the compiler knows are accepted (L0030). Any other function without a body must be `extern` (L0031).
+- **Callbacks.** `extern "C" fn name(...) -> R { body }` is a Lane function C can call: its value has the type `extern "C" fn(...) -> R`, for `RegisterClassExW`'s window procedure, a COM object's methods, `CreateThread`'s start routine or `qsort`'s comparison. Its parameters and result are integers (at most 64 bits), enums and pointers (L0200 for others), at most 10, in the Windows x64 convention; Lane code calls it as any `fn`. Each such function becomes one of 64 C entry points in the runtime, which runs it with Lane's context, on whatever thread C calls it from; a failure in it ends the program with its message. `lane run` does the same in the interpreter.
+- **C function pointers.** An extern `fn` (`@link`) is a value of its `extern "C" fn(...)` type too (its address), and a value of such a type (from C: a COM vtable slot, `GetProcAddress`) is called like a function: `fp(x)`.
 - C headers are never parsed by the compiler. Bindings are generated offline (`tools/vkgen` reads `vk.xml`; a libclang-based tool covers other headers) and checked into the repository.
 
 ---
@@ -932,7 +958,6 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
 - **Open:** error-handling convention, beyond enum codes and tuple returns.
 - **Open:** methods or uniform call syntax (`p.step(dt)` for `step(p, dt)`). Currently there are free functions only.
 - **Open:** whether `lane_count` can be doubled per target (x16 on AVX2) to hide latency, and how code selects that.
-- **Open:** pointer-to-function values in `fn` code (needed for callbacks into C). They are banned in SPMD code.
 - **Open:** whether `f16` arithmetic on CPUs without AVX-512 FP16 is emulated or a compile error.
 
 ---
@@ -955,7 +980,7 @@ var_decl      = "var" IDENT [ ":" type ] [ "=" expr ] ";" ;
 
 fn_decl       = [ "spmd" ] "fn" IDENT params [ "->" type ] block
               | "kernel" IDENT params [ "->" type ] { IDENT "(" [ expr_list ] ")" } block ;
-extern_decl   = "extern" STRING [ "spmd" ] "fn" IDENT params [ "->" type ] ";"
+extern_decl   = "extern" STRING [ "spmd" ] "fn" IDENT params [ "->" type ] ( ";" | block )   (* a body: a callback *)
               | "extern" "spirv" [ "spmd" ] "fn" IDENT params [ "->" type ]
                 "=" IDENT [ "(" named_list ")" ] [ "[" named_list "]" ] ";" ;
 params        = "(" [ param { "," param } [ "," ] ] ")" ;
@@ -978,6 +1003,7 @@ type          = ( "uniform" | "varying" ) type
               | "[" "]" [ "const" ] type
               | "[" expr "]" type
               | "*" [ "const" ] type
+              | [ "extern" STRING ] "fn" "(" [ type { "," type } ] ")" [ "->" type ]
               | "(" type { "," type } ")"
               | "type"
               | name_path [ "<" type { "," type } ">" ] ;

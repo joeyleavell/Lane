@@ -141,6 +141,7 @@ enum { RES_NONE, RES_ACTIVE, RES_DONE };
 typedef struct Symbol {
     u8       kind, state, is_pub, fn_kind;
     u8       is_extern, is_generic, layout_state;
+    u8       c_abi;            // extern "C" fn with a body: a Lane function C can call
     u16      builtin;          // @builtin("...") id
     Str      link;             // extern "C" fn: @link("library"), the DLL (and import library) it comes from
     void    *ffi;              // the interpreter: the function, once loaded from `link`
@@ -204,6 +205,7 @@ enum {
     NK_FIELD_INIT,     // struct literal field: ref = field index
     NK_SLICE_PTR,      // s.ptr
     NK_UNION_MAKE,     // a tagged union's value: U{ v = x }, U.v, .v (ref = variant index)
+    NK_CALL_PTR,       // a call through a function value
 };
 
 enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID,
@@ -327,6 +329,7 @@ typedef struct Checker {
     u32       unrolled_count, unrolled_cap;
     u64      *attr_values;     // meta.attr values that are not numbers: a float's bits, or where a string literal is
     u32       attr_value_count, attr_value_cap;
+    u32       sym_c_callback;  // the runtime's lane_c_callback (symbol + 1), made when a callback is taken
 
     // Current context.
     u32       mod, unit;
@@ -846,6 +849,10 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & NF_VERTEX) ? FK_VERTEX : (f & NF_FRAGMENT) ? FK_FRAGMENT
                      : (f & (NF_SPMD | NF_EXTERN_SPIRV)) ? FK_SPMD : FK_FN;
         sym->is_extern = (f & (NF_EXTERN_C | NF_EXTERN_SPIRV)) != 0;
+        if ((f & NF_EXTERN_C) && ast_fn(ast, decl).body) {   // a callback: Lane code with C's convention
+            sym->is_extern = 0;
+            sym->c_abi = 1;
+        }
         u32 b = attr_list_find(c, attrs, "builtin");
         if (b) {
             u32 args = ast->a[b];
@@ -865,8 +872,8 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         u32 lk = attr_list_find(c, attrs, "link");
         if (lk) {
             u32 args = ast->a[lk];
-            if (!(f & NF_EXTERN_C)) {
-                error_at(c, lk, DIAG_BAD_LINK, "@link is for extern \"C\" functions");
+            if (!(f & NF_EXTERN_C) || sym->c_abi) {
+                error_at(c, lk, DIAG_BAD_LINK, "@link is for extern \"C\" functions without a body");
             } else if (ast_list_count(ast, args) == 1 && ast->kind[ast_list_items(ast, args)[0]] == N_STRING) {
                 Str lit = node_str(c, ast_list_items(ast, args)[0]);
                 sym->link = (Str){ lit.ptr + 1, lit.len - 2 };
@@ -976,7 +983,7 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
         *size = es * ty.count; *align = ea; return;
     }
     case TY_SLICE: *size = 16; *align = 8; return;
-    case TY_PTR: *size = 8; *align = 8; return;
+    case TY_PTR: case TY_FNPTR: *size = 8; *align = 8; return;
     case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: *size = 4; *align = 4; return;   // heap indices
     case TY_TUPLE: {
         u64 off = 0, al = 1;

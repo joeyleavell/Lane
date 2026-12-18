@@ -177,4 +177,40 @@ LANE_HELPER int lane_os_parse_f64(const char *s, uint64_t n, double *out) {
     return 1;
 }
 
+// std.cpu's atomics (cpu.atomic_*): op LANE_ATOMIC_*, on 4 or 8 bytes at p.
+// x86 keeps loads acquire and stores release; a seq_cst store and every
+// read-modify-write are locked instructions (full fences).
+enum { LANE_ATOMIC_LOAD, LANE_ATOMIC_STORE, LANE_ATOMIC_ADD, LANE_ATOMIC_EXCHANGE, LANE_ATOMIC_CAS };
+enum { LANE_ORDER_RELAXED, LANE_ORDER_ACQUIRE, LANE_ORDER_RELEASE, LANE_ORDER_ACQ_REL, LANE_ORDER_SEQ_CST };
+
+LANE_HELPER uint64_t lane_os_atomic(uint32_t op, uint32_t bytes, void *p, uint64_t a, uint64_t b, uint32_t order) {
+    if (bytes == 4) {
+        volatile LONG *q = (volatile LONG *)p;
+        switch (op) {
+        case LANE_ATOMIC_LOAD: { uint32_t v = (uint32_t)*q; _ReadWriteBarrier(); return v; }
+        case LANE_ATOMIC_STORE:
+            if (order == LANE_ORDER_SEQ_CST) InterlockedExchange(q, (LONG)a);
+            else { _ReadWriteBarrier(); *q = (LONG)a; }
+            return 0;
+        case LANE_ATOMIC_ADD: return (uint32_t)InterlockedExchangeAdd(q, (LONG)a);
+        case LANE_ATOMIC_EXCHANGE: return (uint32_t)InterlockedExchange(q, (LONG)a);
+        case LANE_ATOMIC_CAS: return (uint32_t)InterlockedCompareExchange(q, (LONG)b, (LONG)a);
+        }
+    } else {
+        volatile LONG64 *q = (volatile LONG64 *)p;
+        switch (op) {
+        case LANE_ATOMIC_LOAD: { uint64_t v = (uint64_t)*q; _ReadWriteBarrier(); return v; }
+        case LANE_ATOMIC_STORE:
+            if (order == LANE_ORDER_SEQ_CST) InterlockedExchange64(q, (LONG64)a);
+            else { _ReadWriteBarrier(); *q = (LONG64)a; }
+            return 0;
+        case LANE_ATOMIC_ADD: return (uint64_t)InterlockedExchangeAdd64(q, (LONG64)a);
+        case LANE_ATOMIC_EXCHANGE: return (uint64_t)InterlockedExchange64(q, (LONG64)a);
+        case LANE_ATOMIC_CAS: return (uint64_t)InterlockedCompareExchange64(q, (LONG64)b, (LONG64)a);
+        }
+    }
+    (void)order;
+    return 0;
+}
+
 #endif

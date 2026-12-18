@@ -1,0 +1,124 @@
+// Function values, C callbacks, threads (cpu.spawn / cpu.join) and CPU
+// atomics, in fn code. tests/exe/lang checks the same as native code.
+
+import std.cpu;
+import std.mem;
+
+fn th_double(x: u32) -> u32 { return x * 2; }
+fn th_square(x: u32) -> u32 { return x * x; }
+
+struct ThHandlers
+{
+    on_key: fn (u32) -> u32,
+    name: []const u8,
+}
+
+fn th_apply(f: fn (u32) -> u32, x: u32) -> u32 { return f(x); }
+
+test "function values"
+{
+    var f: fn (u32) -> u32 = th_double;
+    expect(f(21) == 42 && th_apply(th_square, 9) == 81);
+    f = th_square;
+    expect(f(5) == 25);
+    let h = ThHandlers{ on_key = th_double, name = "keys" };
+    expect(h.on_key(4) == 8);
+    let table: [2]fn (u32) -> u32 = [th_double, th_square];
+    var total: u32 = 0;
+    for (i in 0..len(table)) { total += table[i](10); }
+    expect(total == 120);
+    let none: fn (u32) -> u32 = null;
+    let d: fn (u32) -> u32 = th_double;
+    expect(none == null && f != null && f != d && table[0] == d);
+}
+
+// A C library calling back into Lane.
+extern "C" fn th_by_value(a: *const u32, b: *const u32) -> i32
+{
+    let x = slice(a, 1)[0];
+    let y = slice(b, 1)[0];
+    if (x < y) { return -1; }
+    if (x > y) { return 1; }
+    return 0;
+}
+
+@link("msvcrt") extern "C" fn qsort(
+    base: *void,
+    count: u64,
+    size: u64,
+    cmp: extern "C" fn (*const u32, *const u32) -> i32,
+);
+@link("msvcrt") extern "C" fn labs(x: i32) -> i32;
+
+test "C callbacks and C function pointers"
+{
+    var xs: [6]u32 = [5, 3, 9, 1, 7, 2];
+    qsort(&xs, 6, 4, th_by_value);
+    expect(xs[0] == 1 && xs[1] == 2 && xs[2] == 3 && xs[5] == 9);
+    let c_abs: extern "C" fn (i32) -> i32 = labs;
+    expect(c_abs(-42) == 42);
+}
+
+struct ThRing
+{
+    head: u32,
+    tail: u32,
+    items: [16]u64,
+}
+
+fn th_producer(r: *ThRing, count: u32)
+{
+    for (i in 0..count)
+    {
+        // full: wait for the consumer
+        while (cpu.atomic_load(&r.tail, .acquire) + 16 == r.head) {}
+        r.items[r.head % 16] = u64(i) * 3;
+        cpu.atomic_store(&r.head, r.head + 1, .release);
+    }
+}
+
+fn th_count(c: *u64, n: u32)
+{
+    for (i in 0..n) { cpu.atomic_add(c, 1, .relaxed); }
+}
+
+test "threads: a ring between two threads, and a shared counter"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    let r = mem.alloc(&arena, ThRing, 1);
+    let t = cpu.spawn(&arena, th_producer, &r[0], u32(300));
+    var sum: u64 = 0;
+    var got: u32 = 0;
+    while (got < 300)
+    {
+        let h = cpu.atomic_load(&r[0].head, .acquire);
+        while (r[0].tail != h)
+        {
+            sum += r[0].items[r[0].tail % 16];
+            cpu.atomic_store(&r[0].tail, r[0].tail + 1, .release);
+            got += 1;
+        }
+    }
+    cpu.join(t);
+    expect(sum == 3 * 299 * 300 / 2);
+    let c = mem.alloc(&arena, u64, 1);
+    let a = cpu.spawn(&arena, th_count, &c[0], u32(2000));
+    let b = cpu.spawn(&arena, th_count, &c[0], u32(2000));
+    cpu.join(a);
+    cpu.join(b);
+    expect(c[0] == 4000);
+}
+
+test "atomics"
+{
+    var x: u32 = 5;
+    let (old, ok) = cpu.atomic_cas(&x, 5, 9, .acq_rel);
+    let (old2, ok2) = cpu.atomic_cas(&x, 5, 11, .seq_cst);
+    expect(old == 5 && ok && old2 == 9 && !ok2 && x == 9);
+    expect(cpu.atomic_exchange(&x, 1, .seq_cst) == 9 && x == 1);
+    var big: i64 = -3;
+    expect(cpu.atomic_add(&big, 10, .relaxed) == -3 && cpu.atomic_load(&big, .seq_cst) == 7);
+    cpu.atomic_store(&big, -1, .seq_cst);
+    expect(big == -1);
+}

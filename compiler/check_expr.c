@@ -34,6 +34,7 @@ static void record_call(Checker *c, u32 callee);
 static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args);
 static void check_fstring(Checker *c, u32 n);   // fstring.c
 static Val check_meta(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym);   // meta.c
+static Val check_cpu(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym);    // threads.c
 
 static Val v_error(Checker *c) { return (Val){ .type = c->types.t_error }; }
 static bool v_err(Checker *c, Val v) { return ty_is_error(&c->types, v.type); }
@@ -86,7 +87,10 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(META_FIELD, "meta.field", BF_ATTR) X(META_HAS_ATTR, "meta.has_attr", BF_ATTR) X(META_ATTR, "meta.attr", BF_ATTR) \
     X(META_VARIANT_COUNT, "meta.variant_count", BF_ATTR) X(META_VARIANT_NAME, "meta.variant_name", BF_ATTR) \
     X(META_VARIANT, "meta.variant", BF_ATTR) X(META_NAME_OF, "meta.name_of", BF_ATTR) \
-    X(META_FROM_NAME, "meta.from_name", BF_ATTR)
+    X(META_FROM_NAME, "meta.from_name", BF_ATTR) \
+    X(CPU_ATOMIC_LOAD, "cpu.atomic_load", BF_ATTR) X(CPU_ATOMIC_STORE, "cpu.atomic_store", BF_ATTR) \
+    X(CPU_ATOMIC_ADD, "cpu.atomic_add", BF_ATTR) X(CPU_ATOMIC_EXCHANGE, "cpu.atomic_exchange", BF_ATTR) \
+    X(CPU_ATOMIC_CAS, "cpu.atomic_cas", BF_ATTR) X(CPU_SPAWN, "cpu.spawn", BF_ATTR)
 
 enum {
     B_INVALID,
@@ -165,7 +169,8 @@ static bool v_is_value(Checker *c, Val v, u32 n) {
     if (v.flags & VF_MODULE) { error_at(c, n, DIAG_TYPE_MISMATCH, "a module is not a value"); return false; }
     if (v.flags & VF_BUILTIN) { error_at(c, n, DIAG_TYPE_MISMATCH, "builtin '%s' must be called", builtin_info[v.ref].name); return false; }
     if (v.flags & VF_FN) {
-        error_at(c, n, DIAG_TYPE_MISMATCH, "a function can only be passed to cpu.dispatch, gpu.run or gpu.compute_pass");
+        error_at(c, n, DIAG_TYPE_MISMATCH, "a function is a value only where a function type is expected "
+                 "(let f: fn(u32) -> u32 = name;), or passed to cpu.dispatch, cpu.spawn, gpu.run or gpu.compute_pass");
         return false;
     }
     if (v.type == c->types.t_void) { error_at(c, n, DIAG_TYPE_MISMATCH, "this call returns no value"); return false; }
@@ -258,10 +263,13 @@ static Val default_type(Checker *c, Val v, u32 n) {
     return v;
 }
 
+static Val fn_value(Checker *c, Val v, TypeId want, u32 n);
+
 static Val check_value(Checker *c, u32 n, TypeId want) {
     Val v = check_expr(c, n, want);
     if (v_err(c, v)) return v;
     if (v.flags & VF_UNDEF) return v;
+    if ((v.flags & VF_FN) && want && type_kind(&c->types, want) == TY_FNPTR) return fn_value(c, v, want, n);
     if (!v_is_value(c, v, n)) return v_error(c);
     return v;
 }
@@ -470,7 +478,7 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
         if (ty_is_error(t, ty)) return v_error(c);
         TypeKind k = type_kind(t, ty_scalar(t, ty));
         bool ok = ty_is_numeric(t, ty) ||
-                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR));
+                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR || k == TY_FNPTR));
         if (!ok) {
             error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s", op_text, TN(c, ty, x));
             return v_error(c);
@@ -1434,6 +1442,80 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
 
 static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 decl_sym);
 
+// A function named where a function type is expected: its value. A Lane fn
+// becomes a fn(...) value; an extern "C" fn (imported, or a Lane callback with
+// a body) an extern "C" fn(...) one. The signatures must be the same.
+static Val fn_value(Checker *c, Val v, TypeId want, u32 n) {
+    Types *t = &c->types;
+    char x[96], y[96];
+    Symbol *s = c->syms[v.ref];
+    resolve_symbol(c, v.ref);
+    const Type wt = *type_get(t, want);
+    bool want_c = (wt.flags & TF_CABI) != 0;
+    if (s->kind != SYM_FN || s->fn_kind != FK_FN || s->is_generic || s->builtin) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "only a fn (not an spmd fn, kernel, stage, generic or builtin function) "
+                 "can be a function value");
+        return v_error(c);
+    }
+    bool is_c = s->is_extern || s->c_abi;
+    if (want_c && !is_c) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'%.*s' uses Lane's convention; a C function pointer needs a function "
+                 "declared extern \"C\" fn %.*s(...) { ... }", (int)s->name.len, s->name.ptr, (int)s->name.len, s->name.ptr);
+        return v_error(c);
+    }
+    if (!want_c && s->is_extern) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'%.*s' is a C function: its value is an extern \"C\" fn(...)",
+                 (int)s->name.len, s->name.ptr);
+        return v_error(c);
+    }
+    TypeId ps[32];
+    for (u32 i = 0; i < s->sig.param_count && i < 32; i++) ps[i] = s->sig.params[i].type;
+    TypeId ret = s->sig.ret && s->sig.ret != t->t_void ? s->sig.ret : 0;
+    TypeId have = type_fnptr(t, ps, s->sig.param_count < 32 ? s->sig.param_count : 32, ret, want_c);
+    if (have != want) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'%.*s' is %s, but %s is expected", (int)s->name.len, s->name.ptr,
+                 TN(c, have, x), TN(c, want, y));
+        return v_error(c);
+    }
+    if (want_c && s->c_abi && !c->sym_c_callback) {   // the runtime makes the C entry (lane_c_callback)
+        u32 cb = new_symbol(c, s->module, s->unit, SYM_FN, STR("lane_c_callback"), 0, 0);
+        c->syms[cb]->is_extern = 1;
+        c->syms[cb]->state = RES_DONE;
+        c->sym_c_callback = cb + 1;
+    }
+    if (!s->is_extern) record_call(c, v.ref);
+    Val r = v_rvalue(want, false);
+    r.node = n;
+    return r;
+}
+
+// A call through a function value (fn code only: SPMD code calls only what it can see).
+static Val check_ptr_call(Checker *c, u32 n, Val f, u32 args) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    u32 count = ast_list_count(ast, args);
+    const u32 *items = ast_list_items(ast, args);
+    const Type ft = *type_get(t, f.type);
+    u32 np = t->extra[ft.count];
+    if (in_spmd(c)) {
+        error_at(c, n, DIAG_VARYING_OUTSIDE, "function values are called from fn code; SPMD code calls functions by name");
+        for (u32 i = 0; i < count; i++) check_recover(c, items[i]);
+        return v_error(c);
+    }
+    if (count != np) {
+        error_at(c, n, DIAG_ARG_COUNT, "this function value takes %u argument%s, found %u", np, np == 1 ? "" : "s", count);
+        for (u32 i = 0; i < count; i++) check_recover(c, items[i]);
+        return v_error(c);
+    }
+    for (u32 i = 0; i < count; i++) {
+        TypeId pt = t->extra[ft.count + 1 + i];
+        Val v = check_value(c, items[i], pt);
+        coerce(c, v, pt, items[i]);
+    }
+    ninfo(c, n)->kind = NK_CALL_PTR;
+    return v_rvalue(ft.elem ? ft.elem : t->t_void, false);
+}
+
 static Val check_call(Checker *c, u32 n, TypeId want) {
     Ast *ast = cur_ast(c);
     u32 callee = ast->a[n];
@@ -1481,6 +1563,13 @@ static Val check_call(Checker *c, u32 n, TypeId want) {
             return check_builtin(c, s->builtin, n, args, want, f.ref);
         }
         return check_user_call(c, f.ref, n, args);
+    }
+    if (type_kind(&c->types, f.type) == TY_FNPTR && !(f.flags & (VF_TYPE | VF_MODULE))) {
+        NodeInfo *ci = ninfo(c, callee);   // (check_ident does not record what check_expr would)
+        ci->type = ci->final = f.type;
+        ci->flags = f.flags;
+        ci->varying = f.varying;
+        return check_ptr_call(c, n, f, args);
     }
     error_at(c, callee, DIAG_NOT_CALLABLE, "this is not a function, so it cannot be called");
     return v_error(c);
@@ -1567,6 +1656,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
     (void)want;
 
     if (b >= B_META_KIND && b <= B_META_FROM_NAME) return check_meta(c, b, n, args, decl_sym);
+    if (b >= B_CPU_ATOMIC_LOAD && b <= B_CPU_SPAWN) return check_cpu(c, b, n, args, decl_sym);
     switch (b) {
     case B_LEN: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
@@ -2209,7 +2299,7 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
         return v;
     }
     case N_NULL_LIT: {
-        if (!want || type_kind(t, want) != TY_PTR) {
+        if (!want || (type_kind(t, want) != TY_PTR && type_kind(t, want) != TY_FNPTR)) {
             if (want && !ty_is_error(t, want)) {
                 error_at(c, n, DIAG_TYPE_MISMATCH, "'null' is a pointer; expected %s", TN(c, want, x));
             } else if (!want) {
@@ -2419,6 +2509,15 @@ static TypeId resolve_type_q(Checker *c, u32 n, u8 *qual) {
     }
     case N_TYPE_TYPE:
         return t->t_type;
+    case N_TYPE_FN: {   // fn(A, B) -> R, extern "C" fn(A) -> R
+        u32 list = ast->a[n];
+        u32 count = ast_list_count(ast, list);
+        TypeId ps[32];
+        if (count > 20) error_at(c, n, DIAG_TYPE_MISMATCH, "a function type takes at most 20 parameters");
+        for (u32 i = 0; i < count && i < 20; i++) ps[i] = resolve_type(c, ast_list_items(ast, list)[i]);
+        TypeId ret = ast->b[n] ? resolve_type(c, ast->b[n]) : 0;
+        return type_fnptr(t, ps, count < 20 ? count : 20, ret, (ast->flags[n] & NF_EXTERN_C) != 0);
+    }
     case N_ERROR:
         return t->t_error;
     default:

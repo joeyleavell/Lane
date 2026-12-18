@@ -83,6 +83,7 @@ static void lower_block(Lower *L, u32 n);
 static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance);
 static u32 ir_global_for(Checker *c, IrModule *m, u32 sym);
 static void kernel_group(Checker *c, Symbol *ks, u32 group[3]);
+static void lower_init(Lower *L, IrFunc *f);
 
 static void lower_fail(Lower *L, const char *what) {
     if (!L->failed && !L->simt) {   // (a GPU copy that fails is dropped: the masked kernel is used)
@@ -941,6 +942,34 @@ static IrValue lower_union_make(Lower *L, u32 n) {
     return e_op(L, IR_LOAD, T, a, 0, 0);
 }
 
+// A function as a value (fn_value in check_expr.c): a Lane fn's code; an
+// imported C function's address; or, for a Lane callback, a C entry the
+// runtime makes for it (lane_c_callback), told how its arguments convert:
+// [count, result, each argument] as bits | 0x80 when signed.
+static IrValue lower_fn_value(Lower *L, u32 sym, TypeId T) {
+    Types *t = L->t;
+    Symbol *s = L->c->syms[sym];
+    if (s->is_extern) return emit(L, (IrInst){ .op = IR_EXTERN_ADDR, .type = T, .imm = sym });
+    IrValue fa = emit(L, (IrInst){ .op = IR_FN_ADDR, .type = T, .imm = ir_fn_for(L->c, L->m, sym, 0) });
+    if (!(type_get(t, T)->flags & TF_CABI)) return fa;
+    u8 desc[24] = { (u8)s->sig.param_count };
+    for (u32 i = 0; i <= s->sig.param_count && i < 22; i++) {
+        TypeId pt = i < s->sig.param_count ? s->sig.params[i].type : s->sig.ret;
+        u8 code = 0;
+        if (pt && pt != t->t_void) {
+            if (tk(L, pt) == TY_ENUM) pt = L->c->syms[type_get(t, pt)->decl]->backing;
+            code = tk(L, pt) == TY_INT ? (u8)(ty_bits(t, pt) | (ty_is_signed(t, pt) ? 0x80 : 0)) : 64;
+        }
+        desc[i < s->sig.param_count ? 2 + i : 1] = code;
+    }
+    u64 at = data_reserve(L->m, sizeof desc, 1);
+    memcpy(L->m->data + at, desc, sizeof desc);
+    IrValue d = emit(L, (IrInst){ .op = IR_DATA_ADDR, .type = type_ptr(t, t->t_u8, true), .imm = (u32)at });
+    IrValue args[2] = { fa, d };
+    return emit(L, (IrInst){ .op = IR_CALL_EXTERN, .type = T, .imm = L->c->sym_c_callback - 1,
+                             .list = ir_list(L->m, L->f, args, 2) });
+}
+
 // A field the literal does not give: its default, or zero.
 static IrValue field_fill(Lower *L, Field *fd) {
     if (!fd->has_def) return e_zero(L, fd->type);
@@ -1346,6 +1375,78 @@ static IrValue element_address(Lower *L, u32 base_node, u32 index_node, TypeId *
     return 0;
 }
 
+// A thread's entry for cpu.spawn: fn spawn.f(args: *(params...)) { f(args...) }.
+// The runtime calls it with the block of arguments cpu.spawn copied.
+static u32 spawn_wrapper(Lower *L, u32 fsym, TypeId tuple) {
+    Checker *c = L->c;
+    IrModule *m = L->m;
+    Symbol *fs = c->syms[fsym];
+    u32 target = ir_fn_for(c, m, fsym, 0);
+    char name[160];
+    snprintf(name, sizeof name, "spawn.%.*s", (int)fs->name.len, fs->name.ptr);
+    IrFunc *g = ir_new_func(m, (Str){ arena_strdup(c->arena, name), (i64)strlen(name) });
+    u32 id = m->fn_count - 1;
+    g->sym = UINT32_MAX;   // no symbol: ir_fn_for never finds it
+    g->module = L->f->module;
+    g->unit = L->f->unit;
+    g->kind = FK_FN;
+    g->ret = c->types.t_void;
+    g->param_types = arena_array(c->arena, TypeId, 2);
+    g->param_varying = arena_array(c->arena, u8, 2);
+    g->param_types[0] = type_ptr(&c->types, tuple, true);
+    g->param_count = 1;
+    g->built = true;
+    Lower W = { .c = c, .m = m, .node = 0 };
+    lower_init(&W, g);
+    IrValue p = ir_add(m, g, W.block, (IrInst){ .op = IR_PARAM, .type = g->param_types[0], .imm = 0 });
+    IrValue v = e_op(&W, IR_LOAD, tuple, p, 0, 0);
+    u32 n = type_tuple_count(&c->types, tuple);
+    IrValue vals[64];
+    u32 nv = 0;
+    for (u32 i = 0; i < fs->sig.param_count && i < n && nv < 64; i++) {
+        vals[nv++] = e_imm(&W, IR_EXTRACT, type_tuple_elem(&c->types, tuple, i), v, 0, i);
+    }
+    TypeId ret = fs->sig.ret ? fs->sig.ret : c->types.t_void;
+    emit(&W, (IrInst){ .op = IR_CALL, .type = ret, .imm = target, .list = ir_list(m, g, vals, nv) });
+    emit(&W, (IrInst){ .op = IR_RETURN });
+    ir_finish(m, g);
+    return id;
+}
+
+// cpu.spawn(&arena, f, args...): the arguments as a tuple in the arena, and
+// the runtime starts spawn.f on a new thread with it.
+static IrValue lower_spawn(Lower *L, u32 n, const u32 *a, u32 count) {
+    Types *t = L->t;
+    NodeInfo *ni = &L->info[n];
+    u32 fsym = L->info[a[1]].ref;
+    Symbol *fs = L->c->syms[fsym];
+    TypeId elems[64];
+    u32 ne = 0;
+    for (u32 i = 0; i < fs->sig.param_count && ne < 63; i++) elems[ne++] = fs->sig.params[i].type;
+    if (!ne) elems[ne++] = t->t_u64;   // a block of its own all the same
+    TypeId tuple = type_tuple(t, elems, ne);
+    u64 size, align;
+    type_layout(L->c, tuple, &size, &align);
+    // The block, from the arena: std.mem's lane_arena_push.
+    TypeId arena_ptr = L->info[a[0]].type;
+    Symbol *as = L->c->syms[type_get(t, type_get(t, arena_ptr)->elem)->decl];
+    u32 push = module_lookup(L->c, L->c->modules[as->module], STR("lane_arena_push")) - 1;
+    IrValue pargs[3] = { lv(L, a[0]), e_int(L, t->t_u64, (i64)size), e_int(L, t->t_u64, (i64)align) };
+    IrValue blk = emit(L, (IrInst){ .op = IR_CALL_EXTERN, .type = type_ptr(t, t->t_u8, false), .imm = push,
+                                    .list = ir_list(L->m, L->f, pargs, 3) });
+    IrValue vals[64];
+    for (u32 i = 0; i < ne; i++) vals[i] = i + 2 < count ? lv_to(L, a[i + 2], elems[i]) : e_int(L, t->t_u64, 0);
+    IrValue tv = e_list(L, IR_MAKE, tuple, vals, ne, 0);
+    e_op(L, IR_STORE, 0, e_op(L, IR_BITCAST, type_ptr(t, tuple, false), blk, 0, 0), tv, 0);
+    u32 w = spawn_wrapper(L, fsym, tuple);
+    IrValue fa = emit(L, (IrInst){ .op = IR_FN_ADDR, .type = type_ptr(t, t->t_void, true), .imm = w });
+    Symbol *decl = L->c->syms[ni->ref2];
+    u32 sp = module_lookup(L->c, L->c->modules[decl->module], STR("lane_thread_spawn")) - 1;
+    IrValue sargs[2] = { fa, blk };
+    IrValue h = emit(L, (IrInst){ .op = IR_CALL_EXTERN, .type = t->t_u64, .imm = sp, .list = ir_list(L->m, L->f, sargs, 2) });
+    return e_list(L, IR_MAKE, ni->type, &h, 1, 0);
+}
+
 static IrValue lower_builtin(Lower *L, u32 n) {
     Ast *ast = L->ast;
     NodeInfo *ni = &L->info[n];
@@ -1506,6 +1607,41 @@ static IrValue lower_builtin(Lower *L, u32 n) {
         IrValue parts[2] = { e, found };
         return e_list(L, IR_MAKE, T, parts, 2, 0);
     }
+    case B_CPU_ATOMIC_LOAD: case B_CPU_ATOMIC_STORE: case B_CPU_ATOMIC_ADD: case B_CPU_ATOMIC_EXCHANGE:
+    case B_CPU_ATOMIC_CAS: {
+        // A call into the runtime on the value's bits: lane_atomic_<op>_<32|64>(p, values..., order).
+        TypeId pt = L->info[a[0]].type;
+        TypeId T = type_get(t, pt)->elem;
+        u32 bits = ty_bits(t, T);
+        TypeId U = type_int(t, bits, false);
+        static const char *ops[] = { "load", "store", "add", "exchange", "cas" };
+        char ext[48];
+        snprintf(ext, sizeof ext, "lane_atomic_%s_%u", ops[b - B_CPU_ATOMIC_LOAD], bits);
+        Symbol *decl = L->c->syms[ni->ref2];
+        u32 es = module_lookup(L->c, L->c->modules[decl->module], (Str){ ext, (i64)strlen(ext) }) - 1;
+        u32 nvals = b == B_CPU_ATOMIC_LOAD ? 0 : b == B_CPU_ATOMIC_CAS ? 2 : 1;
+        IrValue args[4];
+        args[0] = e_op(L, IR_BITCAST, type_ptr(t, U, false), lv(L, a[0]), 0, 0);
+        for (u32 k = 0; k < nvals; k++) {
+            IrValue x = lv_to(L, a[1 + k], T);
+            args[1 + k] = T == U ? x : e_op(L, IR_BITCAST, U, x, 0, 0);
+        }
+        TypeId OT = L->info[a[nvals + 1]].final;
+        IrValue o = lv_to(L, a[nvals + 1], OT);
+        Symbol *os = L->c->syms[type_get(t, OT)->decl];
+        o = convert_implicit(L, e_op(L, IR_BITCAST, os->backing, o, 0, 0), t->t_u32);
+        args[nvals + 1] = o;
+        TypeId rt = b == B_CPU_ATOMIC_STORE ? t->t_void : U;
+        IrValue r = emit(L, (IrInst){ .op = IR_CALL_EXTERN, .type = rt, .imm = es,
+                                      .list = ir_list(L->m, L->f, args, nvals + 2) });
+        if (b == B_CPU_ATOMIC_STORE) return 0;
+        IrValue old = T == U ? r : e_op(L, IR_BITCAST, T, r, 0, 0);
+        if (b != B_CPU_ATOMIC_CAS) return old;
+        IrValue parts[2] = { old, e_op(L, IR_EQ, t->t_bool, r, args[1], 0) };
+        return e_list(L, IR_MAKE, T == U ? ni->type : ni->type, parts, 2, 0);
+    }
+    case B_CPU_SPAWN:
+        return lower_spawn(L, n, a, count);
     case B_TAG_OF: {
         TypeId at = L->info[a[0]].type;
         bool by_ptr = tk(L, at) == TY_PTR;
@@ -1657,6 +1793,11 @@ static IrValue lv_natural(Lower *L, u32 n) {
         L->node = saved;
         return v;
     }
+    if (ni->kind == NK_SYMBOL && L->c->syms[ni->ref]->kind == SYM_FN && tk(L, ni->final) == TY_FNPTR) {
+        v = lower_fn_value(L, ni->ref, ni->final);
+        L->node = saved;
+        return v;
+    }
     switch ((NodeKind)ast->kind[n]) {
     case N_IDENT:
         if (ni->kind == NK_BUILTIN_VALUE) { v = lower_builtin_value(L, n); break; }
@@ -1719,6 +1860,16 @@ static IrValue lv_natural(Lower *L, u32 n) {
     case N_CALL:
         switch (ni->kind) {
         case NK_CALL_FN:      v = lower_user_call(L, n); break;
+        case NK_CALL_PTR: {   // through a function value: Lane's convention, or C's
+            TypeId ft = L->info[ast->a[n]].type;
+            const Type fty = *type_get(L->t, ft);
+            u32 np = L->t->extra[fty.count];
+            IrValue target = lv(L, ast->a[n]);
+            IrValue vals[64];
+            for (u32 i = 0; i < np && i < 64; i++) vals[i] = lv_to(L, ast_list_items(ast, ast->b[n])[i], L->t->extra[fty.count + 1 + i]);
+            v = emit(L, (IrInst){ .op = (fty.flags & TF_CABI) ? IR_CALL_C : IR_CALL_PTR, .type = fty.elem ? fty.elem : L->t->t_void,
+                                  .a = target, .list = ir_list(L->m, L->f, vals, np < 64 ? np : 64) });
+        } break;
         case NK_CALL_CONVERT: v = lower_conversion(L, n); break;
         case NK_CALL_BUILTIN: v = lower_builtin(L, n); break;
         default: lower_fail(L, "this call"); break;

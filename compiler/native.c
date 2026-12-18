@@ -261,7 +261,7 @@ static bool leaves_into(NGen *G, TypeId id, NLeaf *out, u32 *n, u32 cap, u32 bas
         if (*n == cap) return false;
         out[(*n)++] = (NLeaf){ LF_BOOL, 0, 4, 1, 1, base };
         return true;
-    case TY_INT: case TY_ENUM: case TY_PACKED: case TY_PTR: case TY_TEXTURE: case TY_SAMPLER: {
+    case TY_INT: case TY_ENUM: case TY_PACKED: case TY_PTR: case TY_FNPTR: case TY_TEXTURE: case TY_SAMPLER: {
         u32 bits = 64;
         bool sg = false;
         if (ty.kind == TY_INT) { bits = ty.bits; sg = (ty.flags & TF_SIGNED) != 0; }

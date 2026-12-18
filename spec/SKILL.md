@@ -213,6 +213,8 @@ let r = vk.vkCreateBuffer(device, &info, null, &buffer);     // null: any pointe
 - `@link("lib")` on every C function: executables link `lib.lib`, `lane run` loads `lib.dll`. Up to 20 arguments.
 - `*void` / `*const void` take any pointer; `ptr_cast(T, p)` converts back. A writable `*void` needs a `var`'s address.
 - From a kernel: `gpu.spirv(k)` (pCode), `gpu.kernel_info(k)` (`name`, `group`, `push_size`, `lanes` for `requiredSubgroupSize`), `gpu.push_constants(k, args...)` (bytes for `vkCmdPushConstants`). GPU memory goes in as `gpu.Buffer{ address, size }`; struct parameters must not hold slices or pointers, so pass GPU arrays as their own `[]T` parameters.
+- Function values: `let f: fn(u32) -> u32 = double; f(3)`; fields and arrays of them; `null`. Callbacks C calls: `extern "C" fn wnd_proc(h: u64, msg: u32, w: u64, l: i64) -> i64 { ... }` passed where an `extern "C" fn(...)` is expected (integers, enums and pointers only). A C function pointer value (a COM vtable slot) is called like a function.
+- Threads: `let t = cpu.spawn(&arena, f, args...); ... cpu.join(t);`. Atomics: `cpu.atomic_load(&x, .acquire)`, `atomic_store(&x, v, .release)`, `atomic_add`, `atomic_exchange`, `atomic_cas(&x, expected, desired, .acq_rel) -> (old, swapped)` on u32/i32/u64/i64.
 - Full example: `examples/raytracer/vulkan.lane`.
 
 ## Textures
