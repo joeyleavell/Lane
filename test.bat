@@ -154,7 +154,6 @@ set "D=%ROOT%tests\exe\features\lane-out"
 "%PDBUTIL%" dump -symbols "%D%\features\features.pdb" > "%D%\pdb.txt"
 if errorlevel 1 (echo debug info: llvm-pdbutil could not read features.pdb & exit /b 1)
 findstr /c:"`features.fib`" "%D%\pdb.txt" >nul || (echo debug info: no symbol for features.fib & exit /b 1)
-findstr /c:"S_LOCAL [size = 12] `n`" "%D%\pdb.txt" >nul || (echo debug info: no local n & exit /b 1)
-findstr /c:"S_DEFRANGE_REGISTER" "%D%\pdb.txt" >nul || (echo debug info: no variable locations & exit /b 1)
+powershell -NoProfile -Command "if ((Get-Content '%D%\pdb.txt' -Raw) -notmatch '(?s)`features\.fib`.{0,800}?S_LOCAL \[size = \d+\] `n`.{0,200}?S_DEFRANGE_REGISTER') { exit 1 }" || (echo debug info: features.fib has no local n with a location & exit /b 1)
 echo debug info: features.pdb has functions, lines and locals
 exit /b 0

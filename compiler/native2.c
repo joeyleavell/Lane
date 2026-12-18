@@ -85,6 +85,11 @@ typedef struct N2 {
     u32      aos_area, aos_size;   // elements accessed lane by lane: each leaf's lanes, one after another
     u32      dyn_area, dyn_size;   // extract_dyn / insert_dyn: the aggregate, then one element
     u32      tex_area, tex_size;   // texture access: each operand's lanes, and the helper's block
+    u32      home_area, home_size; // --debug: every value a named local takes, kept (slot layout)
+    u32     *home;                 // per IR value: its frame offset there, or 0
+    u32     *ir_mb, *ir_n;         // per IR value: the MIR block its code ended in, and that block's length then
+    u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
+    u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
     bool     uses_f64;
     u32     *lay;           // the order blocks are laid out in (hot), then the cold ones
@@ -3246,7 +3251,29 @@ static bool n2_select_function(N2 *N) {
     N->aos_area = (N->ext_area + N->ext_size + 31) & ~31u;
     N->dyn_area = (N->aos_area + N->aos_size + 31) & ~31u;
     N->tex_area = (N->dyn_area + N->dyn_size + 31) & ~31u;
-    N->alloca_area = (N->tex_area + N->tex_size + 31) & ~31u;
+    N->home_area = (N->tex_area + N->tex_size + 31) & ~31u;
+    N->home = arena_array(G->arena, u32, nv);
+    N->ir_mb = arena_array(G->arena, u32, nv);
+    N->ir_n = arena_array(G->arena, u32, nv);
+    for (u32 w = 0; w < nv; w++) N->ir_mb[w] = UINT32_MAX;
+    if (G->debug_locals && G->obj) {
+        // --debug: each value a named local takes is also written to its own
+        // slot (never reused), so the debugger sees every local everywhere.
+        for (u32 i = 0; i < f->var_write_count; i++) {
+            IrValue w = f->var_writes[i].value;
+            if (!w || N->home[w] || f->insts[w].op == IR_UNDEF || !leaves(G, f->insts[w].type)->ok) continue;
+            N->home[w] = N->home_area + N->home_size;
+            N->home_size += (slot_size(G, f->insts[w].type, f->insts[w].varying) + 31) & ~31u;
+        }
+        for (IrValue w = 1; w < f->inst_count; w++) {
+            IrInst *in = &f->insts[w];
+            if (in->op != IR_PHI || in->removed || N->home[w] || in->imm >= f->var_count || !f->vars[in->imm].decl) continue;
+            if (!leaves(G, in->type)->ok) continue;
+            N->home[w] = N->home_area + N->home_size;
+            N->home_size += (slot_size(G, in->type, in->varying) + 31) & ~31u;
+        }
+    }
+    N->alloca_area = (N->home_area + N->home_size + 31) & ~31u;
     N->alloca_off = arena_array(G->arena, u32, nv);
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
@@ -3283,6 +3310,7 @@ static bool n2_select_function(N2 *N) {
             }
         }
     }
+    for (IrValue w = 1; w < f->inst_count; w++) if (N->home[w]) { N->uses[w]++; other[w] = 1; }   // read by its home write
     for (IrValue w = 1; w < f->inst_count; w++) {
         IrInst *in = &f->insts[w];
         N->folded[w] = in->op == IR_ELEM_ADDR && in->varying && !other[w] && !vy2(N, in->a) && N->uses[w];
@@ -3351,6 +3379,12 @@ static bool n2_select_function(N2 *N) {
         u32 b = order[oi];
         IrBlock *bl = &f->blocks[b];
         N->cur = b == 0 ? entry : N->mb_of_ir[b];
+        for (u32 i = 0; i < bl->phi_count; i++) {   // --debug: the phis' homes, as the block starts
+            IrValue p = bl->insts[i];
+            if (N->home[p] && n2_parts(N, p)) n2_slot_write(N, p, VR_RSP, (i32)N->home[p]);
+            N->ir_mb[p] = N->cur;
+            N->ir_n[p] = N->b[N->cur].n;
+        }
         for (u32 i = bl->phi_count; i < bl->count && !N->why; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
@@ -3425,6 +3459,9 @@ static bool n2_select_function(N2 *N) {
             }
             for (u32 k = before; k < N->b[N->cur].n; k++) if (!N->b[N->cur].ins[k].node) N->b[N->cur].ins[k].node = in->node;
             N->csr_mode = 0;
+            if (N->home[v] && n2_parts(N, v) && !N->why) n2_slot_write(N, v, VR_RSP, (i32)N->home[v]);
+            N->ir_mb[v] = N->cur;   // where its code ends (the debug info's ranges)
+            N->ir_n[v] = N->b[N->cur].n;
         }
         if (b == 0 && N->cur == entry) N->cur = N->top;
     }
@@ -4965,6 +5002,146 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
 }
 
 // The whole function, or false (nothing emitted) when an operation is not covered.
+// ---------------------------------------------------------------------------
+// Variables for the debug info: which value each named local holds over which
+// code (the first backend's dataflow over the blocks), and where that value
+// lives: its home (--debug), or its registers (a register holds a value for
+// its whole interval) and spill slots (never reused).
+
+// The code offset just after IR instruction v's machine code, or 0.
+static u32 n2_ir_end(N2 *N, IrValue v) {
+    if (!v || N->ir_mb[v] == UINT32_MAX) return 0;
+    u32 mb = N->ir_mb[v];
+    if (N->mb_first[mb] == UINT32_MAX) return 0;
+    if (!N->ir_n[v]) return N->G->x.labels[N->b[mb].label];
+    return N->mi_end[N->mb_first[mb] + N->ir_n[v] - 1];
+}
+
+// The code offset at the end of the instruction at interval position pos.
+static u32 n2_pos_end(N2 *N, u32 pos) { return N->mi_end[pos / 2]; }
+
+static void n2_value_loc(N2 *N, NVar *nv, IrValue v, u32 a, u32 b) {
+    NGen *G = N->G;
+    IrFunc *f = N->f;
+    if (!v || a >= b || f->insts[v].op == IR_UNDEF) return;
+    if (vy2(N, v) != nv->varying) return;   // a uniform value in a varying local: not 8 lanes anywhere
+    if (N->home[v]) { ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP, 0, (i32)N->home[v], 0 }); return; }
+    u32 *p = N->pv[v];
+    if (!p) return;
+    TypeId t = vt2(N, v);
+    NLeaves *ls = leaves(G, t);
+    if (!ls->ok || !ls->n) return;
+    u32 np = n2_nparts(N, t, nv->varying);
+    // Parts never used (d.x of a d only d.y of is read) have no place: the
+    // others are described. The range ends where the first live part's register is let go.
+    u32 nlive = 0;
+    for (u32 k = 0; k < np; k++) {
+        u32 r = p[k];
+        if (r < VR_FIRST || r >= N->nvreg || N->lo[r] == UINT32_MAX) continue;
+        nlive++;
+        if (N->phys[r] >= 0) { u32 e = n2_pos_end(N, N->hi[r]); if (e < b) b = e; }
+    }
+    if (!nlive || a >= b) return;
+    // Registers: GPRs; 16 + n for a ymm (eight lanes); 32 + n for an xmm (a uniform float's low bytes).
+    #define N2_REG(r) (u8)(N->vclass[r] != RC_Y ? N->phys[r] : nv->varying ? 16 + N->phys[r] : 32 + N->phys[r])
+    if (np == 1) {
+        u32 r = p[0];
+        if (N->phys[r] >= 0) ng_loc(G, nv, (NLoc){ a, b, NLOC_REG, N2_REG(r), 0, 0 });
+        else ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP, 0, (i32)(N->spill_at + (u32)N->spill[r]), 0 });
+        return;
+    }
+    u32 k = 0;
+    for (u32 li = 0; li < ls->n; li++) {
+        u32 halves = nv->varying && ls->l[li].size == 8 ? 2 : 1;
+        for (u32 h = 0; h < halves; h++, k++) {
+            u32 r = p[k];
+            if (r < VR_FIRST || r >= N->nvreg || N->lo[r] == UINT32_MAX) continue;
+            u16 at = (u16)(leaf_offset(G, t, li, nv->varying) + 32 * h);
+            if (N->phys[r] >= 0) ng_loc(G, nv, (NLoc){ a, b, NLOC_PIECE, N2_REG(r), at, 0 });
+            else ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP_PIECE, 0, (i32)(N->spill_at + (u32)N->spill[r]), at });
+        }
+    }
+    #undef N2_REG
+}
+
+static void n2_debug_vars(N2 *N) {
+    NGen *G = N->G;
+    IrFunc *f = N->f;
+    u32 nb = f->block_count;
+    u32 *bstart = arena_array(G->arena, u32, nb + 1), *bend = arena_array(G->arena, u32, nb + 1);
+    bool *live = arena_array(G->arena, bool, nb + 1);
+    for (u32 b = 0; b < nb; b++) {
+        u32 mb = N->mb_of_ir[b];
+        IrBlock *bl = &f->blocks[b];
+        live[b] = (!b || bl->pred_count) && mb != UINT32_MAX && N->mb_first[mb] != UINT32_MAX && bl->count;
+        if (!live[b]) continue;
+        bstart[b] = b == 0 ? G->funcs[G->func_count - 1].prolog_end : G->x.labels[N->b[mb].label];
+        bend[b] = n2_ir_end(N, bl->insts[bl->count - 1]);
+        if (bend[b] < bstart[b]) live[b] = false;
+    }
+    IrValue *in = arena_array(G->arena, IrValue, nb + 1), *out = arena_array(G->arena, IrValue, nb + 1);
+    IrValue *phi_of = arena_array(G->arena, IrValue, nb + 1), *last = arena_array(G->arena, IrValue, nb + 1);
+    const IrValue TOP = UINT32_MAX;   // not known yet (optimistic, for loops)
+    for (u32 var = 0; var < f->var_count; var++) {
+        IrVar *iv = &f->vars[var];
+        if (!iv->decl) continue;
+        for (u32 b = 0; b < nb; b++) {
+            phi_of[b] = 0;
+            last[b] = TOP;
+            out[b] = TOP;
+            IrBlock *bl = &f->blocks[b];
+            for (u32 i = 0; i < bl->phi_count; i++) if (f->insts[bl->insts[i]].imm == var) phi_of[b] = bl->insts[i];
+        }
+        for (u32 i = 0; i < f->var_write_count; i++) if (f->var_writes[i].var == var) last[f->var_writes[i].block] = f->var_writes[i].value;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (u32 b = 0; b < nb; b++) {
+                if (!live[b]) continue;
+                IrValue v = phi_of[b];
+                if (!v && b) {
+                    v = TOP;
+                    IrBlock *bl = &f->blocks[b];
+                    for (u32 k = 0; k < bl->pred_count; k++) {
+                        IrValue o = live[bl->preds[k]] ? out[bl->preds[k]] : TOP;
+                        if (o == TOP) continue;
+                        if (v == TOP) v = o;
+                        else if (v != o) v = 0;   // the predecessors disagree (and no phi): not known here
+                    }
+                }
+                in[b] = v;
+                IrValue o = last[b] != TOP ? last[b] : v;
+                if (o != out[b]) { out[b] = o; changed = true; }
+            }
+        }
+        NVar *nv = ng_new_var(G, iv->decl, iv->type, iv->varying, iv->is_param, false);
+        for (u32 b = 0; b < nb; b++) {
+            if (!live[b]) continue;
+            IrValue cur = in[b] == TOP ? 0 : in[b];
+            u32 at0 = bstart[b];
+            for (u32 i = 0; i < f->var_write_count; i++) {
+                IrVarWrite *w = &f->var_writes[i];
+                if (w->var != var || w->block != b) continue;
+                u32 e = w->after && f->insts[w->after].op != IR_PHI ? n2_ir_end(N, w->after) : 0;
+                u32 at = e && e >= at0 && e <= bend[b] ? e : at0;
+                n2_value_loc(N, nv, cur, at0, at);
+                cur = w->value;
+                at0 = at;
+            }
+            n2_value_loc(N, nv, cur, at0, bend[b]);
+        }
+    }
+    // Locals in memory: their alloca's memory, from the alloca to the end.
+    for (u32 i = 0; i < f->resident_count; i++) {
+        IrResident *r = &f->residents[i];
+        IrInst *a = &f->insts[r->addr];
+        if (!N->alloca_off[r->addr]) continue;
+        NVar *nv = ng_new_var(G, r->decl, type_get(G->t, a->type)->elem, a->varying, r->is_param, true);
+        u32 from = n2_ir_end(N, r->addr);
+        if (!from) from = G->funcs[G->func_count - 1].prolog_end;
+        ng_loc(G, nv, (NLoc){ from, G->x.labels[G->exit_label], NLOC_RSP, 0, (i32)N->alloca_off[r->addr], 0 });
+    }
+}
+
 static bool nx_function(NGen *G, u32 fi) {
     IrFunc *f = G->m->fns[fi];
     N2 *N = arena_item(G->arena, N2);
@@ -5057,12 +5234,19 @@ static bool nx_function(NGen *G, u32 fi) {
     G->exit_label = x_label(x);
     for (u32 b = 0; b < N->nb; b++) N->b[b].label = x_label(x);
     N2Emit E = { .N = N, .spill_base = spill_base };
+    N->spill_at = spill_base;
+    u32 total = 0, gi = 0;
+    for (u32 oi = 0; oi < N->norder; oi++) total += N->b[N->order[oi]].n;
+    N->mb_first = arena_array(G->arena, u32, N->nb + 1);
+    N->mi_end = arena_array(G->arena, u32, total + 1);
+    for (u32 b = 0; b < N->nb; b++) N->mb_first[b] = UINT32_MAX;
     for (u32 oi = 0; oi < N->norder; oi++) {
         u32 b = N->order[oi];
         x_place(x, N->b[b].label);
         u32 next = oi + 1 < N->norder ? N->order[oi + 1] : UINT32_MAX;
         E.csr = 2;   // every block starts (and ends) flush-to-zero
-        for (u32 i = 0; i < N->b[b].n; i++) n2_emit_inst(&E, &N->b[b].ins[i], next);
+        N->mb_first[b] = gi;
+        for (u32 i = 0; i < N->b[b].n; i++) { n2_emit_inst(&E, &N->b[b].ins[i], next); N->mi_end[gi++] = x->n; }
     }
     x_place(x, G->exit_label);
     if (N->uses_f64) {   // a failure may leave between an f64 instruction and the switch back
@@ -5090,6 +5274,7 @@ static bool nx_function(NGen *G, u32 fi) {
     if (N->entry) for (int r = 6; r < 16; r++) if (xmm_saved >> r & 1) xmms |= 1u << r;
     G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms,
                                           fi, line_first, G->line_count - line_first };
+    if (G->obj) n2_debug_vars(N);
     G->regs_on = false;
     if (getenv("LANE_NATIVE2_TRACE")) fprintf(stderr, "native2: %.*s: %u bytes\n", (int)f->name.len, f->name.ptr, x->n - fn_start);
     return true;

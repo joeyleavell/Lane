@@ -126,12 +126,14 @@ typedef struct NVar {
     u32    loc_first, loc_count;
 } NVar;
 
-enum { NLOC_RSP, NLOC_REG, NLOC_PIECE };
+enum { NLOC_RSP, NLOC_REG, NLOC_PIECE, NLOC_RSP_PIECE };
 typedef struct NLoc {
     u32 start, end;          // code offsets
-    u8  kind;                // NLOC_RSP: at [rsp + off]; NLOC_REG: in reg; NLOC_PIECE: bytes at off of the value in reg
-    u8  reg;                 // GPR number, or 16 + ymm number
+    u8  kind;                // NLOC_RSP: at [rsp + off]; NLOC_REG: in reg; NLOC_PIECE: bytes at off of the value in reg;
+                             // NLOC_RSP_PIECE: bytes at parent of the value at [rsp + off]
+    u8  reg;                 // GPR number, 16 + ymm number, or 32 + xmm number
     i32 off;
+    u16 parent;
 } NLoc;
 
 typedef struct NLine {

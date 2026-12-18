@@ -1744,7 +1744,7 @@ static void ng_loc(NGen *G, NVar *nv, NLoc loc) {
     if (loc.start >= loc.end) return;
     if (nv->loc_count) {   // extend the previous range when nothing changed
         NLoc *last = &G->locs[G->loc_count - 1];
-        if (last->kind == loc.kind && last->reg == loc.reg && last->off == loc.off && last->end == loc.start) { last->end = loc.end; return; }
+        if (last->kind == loc.kind && last->reg == loc.reg && last->off == loc.off && last->parent == loc.parent && last->end == loc.start) { last->end = loc.end; return; }
     }
     if (G->loc_count == G->loc_cap) {
         u32 cap = G->loc_cap ? G->loc_cap * 2 : 1024;
@@ -1767,7 +1767,7 @@ static void ng_value_loc(NGen *G, NVar *nv, IrValue v, u32 a, u32 b) {
     u32 in_regs = 0;
     for (u32 li = 0; li < ls->n; li++) in_regs += G->unit_base[v] && G->ureg[G->unit_base[v] - 1 + li] >= 0;
     if (!in_regs || slot_kept(G, v)) {   // the slot: never reused, so good to the end
-        ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP, 0, (i32)G->voff[v] });
+        ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP, 0, (i32)G->voff[v], 0 });
         return;
     }
     if (in_regs != ls->n) return;   // some leaves only in registers, some only in the slot: not described
@@ -1776,8 +1776,8 @@ static void ng_value_loc(NGen *G, NVar *nv, IrValue v, u32 a, u32 b) {
     if (a >= b) return;
     for (u32 li = 0; li < ls->n; li++) {
         int r = G->ureg[G->unit_base[v] - 1 + li];
-        if (ls->n == 1) ng_loc(G, nv, (NLoc){ a, b, NLOC_REG, (u8)r, 0 });
-        else ng_loc(G, nv, (NLoc){ a, b, NLOC_PIECE, (u8)r, (i32)leaf_offset(G, vt_(G, v), li, vy(G, v)) });
+        if (ls->n == 1) ng_loc(G, nv, (NLoc){ a, b, NLOC_REG, (u8)r, 0, 0 });
+        else ng_loc(G, nv, (NLoc){ a, b, NLOC_PIECE, (u8)r, (i32)leaf_offset(G, vt_(G, v), li, vy(G, v)), 0 });
     }
 }
 
@@ -1856,7 +1856,7 @@ static void ng_debug_vars(NGen *G) {
         IrInst *a = &f->insts[r->addr];
         NVar *nv = ng_new_var(G, r->decl, type_get(G->t, a->type)->elem, a->varying, r->is_param, true);
         ng_loc(G, nv, (NLoc){ G->inst_end[r->addr] ? G->inst_end[r->addr] : bstart[0], G->x.labels[G->exit_label], NLOC_RSP, 0,
-                              (i32)G->alloca_mem[r->addr] });
+                              (i32)G->alloca_mem[r->addr] , 0 });
     }
 }
 
@@ -1869,7 +1869,7 @@ static void ng_function(NGen *G, u32 fi) {
     // The second backend first (native2.c); the first one for what it does not cover yet.
     static int use2 = -1;
     if (use2 < 0) { const char *e = getenv("LANE_NATIVE2"); use2 = !(e && e[0] == '0'); }
-    if (use2 && !G->debug_locals && nx_function(G, fi)) return;
+    if (use2 && nx_function(G, fi)) return;
     for (u32 i = 0; i < f->param_count; i++) {
         if (!leaves(G, f->param_types[i])->ok) { char tn[96]; ng_fail(G, 0, "parameters of type %s", TN(G->c, f->param_types[i], tn)); return; }
     }

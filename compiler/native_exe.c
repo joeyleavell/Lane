@@ -477,6 +477,7 @@ static void cv_name(NGen *G, IrFunc *f, char *out, u32 cap) {
 // CodeView register numbers (CV_AMD64_*) of the backend's registers.
 static u16 cv_reg(u8 r) {
     static const u16 gpr[16] = { 328, 330, 331, 329, 335, 334, 332, 333, 336, 337, 338, 339, 340, 341, 342, 343 };
+    if (r >= 32) return (u16)(154 + (r - 32));             // xmm0 is 154
     return r >= 16 ? (u16)(252 + (r - 16)) : gpr[r];   // ymm0 is 252
 }
 
@@ -531,10 +532,11 @@ static void cv_locals(NGen *G, CvTypes *T, u32 i, CoffBuf *b, CvRelocs *R, u32 t
             NLoc *l = &G->locs[nv->loc_first + k];
             for (u32 at = l->start; at < l->end; at += 0xFFFF) {   // a range is at most 64 KB
                 u16 len = (u16)(l->end - at < 0xFFFF ? l->end - at : 0xFFFF);
-                if (l->kind == NLOC_RSP) {
+                if (l->kind == NLOC_RSP || l->kind == NLOC_RSP_PIECE) {
                     r = cv_record_begin(b, 0x1145);   // S_DEFRANGE_REGISTER_REL
                     cb_u16(b, 335);                   // rsp
-                    cb_u16(b, 0);
+                    // spilledUdtMember (bit 0) and the offset in the variable (bits 4-15)
+                    cb_u16(b, l->kind == NLOC_RSP_PIECE ? (u16)(1 | (l->parent & 0xFFF) << 4) : 0);
                     cb_u32(b, (u32)l->off);
                 } else if (l->kind == NLOC_REG) {
                     r = cv_record_begin(b, 0x1141);   // S_DEFRANGE_REGISTER
