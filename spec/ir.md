@@ -70,6 +70,25 @@ Lowering records the structure that SPIR-V needs, instead of the backend recover
 
 The printer shows these as `; selection, merge bN` and `; loop, merge bN, continue bM`. The SPIR-V backend (`compiler/spirv.c`, `spirv_gen.c`) emits blocks in reverse postorder.
 
+## A kernel's GPU copy
+
+A compute kernel is lowered twice, back to back: the masked IR above, which the interpreter and
+x86 run, and a GPU copy (`IrFunc.simt`, not one of the module's functions) in which varying
+conditions branch like uniform ones: `if`, `switch` and loops on a varying condition are
+selections and loops, `break`, `continue` and `return` jump, and assignments take no `select`
+(values merge in phis). The GPU masks the invocations a branch leaves out, so this is GLSL's
+shape: collatz's loop is its own work, not a mask, a select per assignment and a subgroup
+`any` per iteration. With buffer elements addressed as GLSL addresses them (a slice's base as a
+pointer to a runtime array, then `OpAccessChain` with the index, not `base + i * size` in 64
+bits; spirv_gen.c, `elem_ptr`), collatz went from 1.9x of GLSL to 1.0x, nbody 1.57x to 1.28x,
+Mandelbrot 1.24x to 1.12x on an RX 7900 XTX; neither change alone moved collatz.
+
+SPIR-V uses the copy only when nothing in the kernel, or in an `spmd fn` it calls, needs every
+lane of the gang running, since the invocations a branch leaves out do not run: no shuffles,
+reductions, `prefix_add`, `extract`, votes or ballots of the program's own (the `any` a masked
+loop makes to decide itself is fine), no barriers and no `foreach`. Otherwise the masked IR is
+used, as before. `LANE_GPU_MASKED=1` uses it always (for comparisons).
+
 ## What explain reads
 
 - Each instruction records its source node.

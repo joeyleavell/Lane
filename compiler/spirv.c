@@ -83,6 +83,9 @@ typedef struct SpvIo {
 } SpvIo;
 
 typedef struct SpvGen {
+    IrFunc   *simt;      // the kernel's GPU copy, when it is used (spirv_gen.c, simt_ok)
+    u32       pa_key[32], pa_ptr[32], pa_n;   // pointers to runtime arrays of a memory type and stride (elem_ptr)
+    u32       kernel_fi;
     Checker  *c;
     IrModule *m;
     Types    *t;

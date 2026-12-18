@@ -317,6 +317,44 @@ static void note_narrow_access(SpvGen *G, TypeId type, bool push) {
     if (bits == 16) spv_cap(G, push ? SpvCapStoragePushConstant16 : SpvCapStorageBuffer16BitAccess);
 }
 
+// An element of a slice of numbers, as GLSL indexes a buffer reference: the base as a pointer to
+// a runtime array (stride = the element's size), then OpAccessChain with the index. Computing
+// base + index * size in 64 bits and converting that was 1.6x slower on AMD (collatz's one
+// store): the driver addresses an array from a scalar base and a 32-bit offset.
+static u32 elem_ptr(SpvGen *G, IrValue addr, TypeId vty, u32 node) {
+    IrFunc *f = G->f;
+    IrInst *a = &f->insts[addr];
+    if (a->op != IR_ELEM_ADDR || G->logical[a->a] || G->logical[addr]) return 0;
+    if (type_get(G->t, a->type)->elem != vty) return 0;
+    TypeKind k = type_kind(G->t, vty);
+    if (k != TY_INT && k != TY_FLOAT) return 0;
+    u64 es = type_size(G->c, vty);
+    if (es != 1 && es != 2 && es != 4 && es != 8) return 0;
+    u32 mty = mt(G, vty, node);
+    u32 key = mty << 4 | (u32)es, at = 0;
+    while (at < G->pa_n && G->pa_key[at] != key) at++;
+    if (at == G->pa_n) {
+        if (at == ARRAY_COUNT(G->pa_key)) return 0;
+        u32 rt = spv_id(G), st = spv_id(G);
+        SPV(G, &G->globals, SpvOpTypeRuntimeArray, rt, mty);
+        SPV(G, &G->annot, SpvOpDecorate, rt, SpvDecArrayStride, (u32)es);
+        SPV(G, &G->globals, SpvOpTypeStruct, st, rt);
+        SPV(G, &G->annot, SpvOpDecorate, st, SpvDecBlock);
+        SPV(G, &G->annot, SpvOpMemberDecorate, st, 0, SpvDecOffset, 0);
+        G->pa_key[at] = key;
+        G->pa_ptr[at] = spv_ptr(G, SpvStoragePhysical, st);
+        G->pa_n++;
+    }
+    // The index: 32 bits as GLSL's (drivers may read it as signed: 4- and 8-byte elements past
+    // 2^31 would be 8 GB in), else 64.
+    IntT ii = int_t(G, f->insts[a->b].type);
+    u32 idx = val(G, a->b);
+    if (ii.sg || ii.cbits > 32 || es < 4) { if (ii.cbits != 64) idx = op1(G, ii.sg ? SpvOpSConvert : SpvOpUConvert, spv_int(G, 64), idx); }
+    else if (ii.cbits < 32) idx = op1(G, SpvOpUConvert, spv_int(G, 32), idx);
+    u32 base = op1(G, SpvOpConvertUToPtr, G->pa_ptr[at], val(G, a->a));
+    return op3(G, SpvOpAccessChain, spv_ptr(G, SpvStoragePhysical, mty), base, spv_const_u32(G, 0), idx);
+}
+
 static void gen_store(SpvGen *G, IrInst *in) {
     TypeId vty = G->f->insts[in->b].type;
     u32 v = val(G, in->b);
@@ -326,7 +364,8 @@ static void gen_store(SpvGen *G, IrInst *in) {
         SPV(G, &G->code, SpvOpStore, val(G, in->a), v);
     } else {
         u32 mty = mt(G, vty, in->node);
-        u32 p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
+        u32 p = elem_ptr(G, in->a, vty, in->node);
+        if (!p) p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
         u64 size, align;
         type_layout(G->c, vty, &size, &align);
         SPV(G, &G->code, SpvOpStore, p, to_mem(G, vty, v), 2, (u32)(align ? align : 1));
@@ -344,7 +383,8 @@ static u32 gen_load(SpvGen *G, IrInst *in) {
         r = op1(G, SpvOpLoad, ty, val(G, in->a));
     } else {
         u32 mty = mt(G, in->type, in->node);
-        u32 p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
+        u32 p = elem_ptr(G, in->a, in->type, in->node);
+        if (!p) p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
         u64 size, align;
         type_layout(G->c, in->type, &size, &align);
         r = spv_id(G);
@@ -571,7 +611,8 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return from_mem(G, in->type, op1(G, SpvOpLoad, mty, p));
     }
     case IR_ENTRY_MASK:
-        if (fk_entry(f->kind)) { G->known_true[v] = 1; return spv_const_bool(G, true); }
+        // (in a GPU copy, the lanes that run are the lanes on: a call's mask is the invocation running)
+        if (fk_entry(f->kind) || f->is_simt) { G->known_true[v] = 1; return spv_const_bool(G, true); }
         return G->mask_param;
     case IR_LANE_ID:      if (stage_refuses(G, node, "lane_id")) return 0; return load_builtin(G, BV_SPV_LANE_ID);
     case IR_LANE_COUNT:   if (stage_refuses(G, node, "lane_count")) return 0; return spv_const_u32(G, G->lanes);
@@ -962,6 +1003,7 @@ static u32 spv_block_order(IrFunc *f, u8 *seen, u32 *order) {
 
 static void gen_function(SpvGen *G, u32 fi) {
     IrFunc *f = G->m->fns[fi];
+    if (G->simt && f->simt) f = f->simt;   // the kernel's GPU copy, and those of the functions it calls
     G->f = f;
     G->fi = fi;
     G->vid = arena_array(G->arena, u32, f->inst_count + 1);
@@ -1112,6 +1154,32 @@ typedef struct SpvResult {
 } SpvResult;
 
 // Generates a module holding one kernel or stage and the spmd fns it calls.
+// Whether a kernel can run its varying control flow as branches (its GPU copy, f->simt):
+// the invocations a branch leaves out do not run, so nothing in it, or in an spmd function
+// it calls, may read other lanes or need them running: no shuffles, reductions, votes,
+// ballots or barriers (a vote a varying loop makes for itself only decides that loop), and
+// no foreach (its gangs keep a mask of their own).
+static bool simt_ok(IrModule *m, u32 fi, u8 *seen) {
+    if (seen[fi]) return true;
+    seen[fi] = 1;
+    IrFunc *f = m->fns[fi];
+    for (u32 i = 0; i < f->note_count; i++) if (f->notes[i].kind == NOTE_FOREACH) return false;
+    for (u32 v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        switch (in->op) {
+        case IR_ANY: case IR_ALL: case IR_NONE: if (in->c) return false; break;   // (the user's: under a mask)
+        case IR_BALLOT: case IR_REDUCE: case IR_PREFIX_ADD: case IR_BROADCAST_FIRST: case IR_EXTRACT_LANE:
+        case IR_SHUFFLE: case IR_ROTATE: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: case IR_BARRIER: case IR_DEMOTE:
+            return false;
+        case IR_CALL:
+            if (m->fns[in->imm]->kind == FK_SPMD && !simt_ok(m, in->imm, seen)) return false;
+            break;
+        default: break;
+        }
+    }
+    return true;
+}
+
 static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvResult *out) {
     SpvGen *G = arena_item(c->arena, SpvGen);
     G->c = c;
@@ -1124,6 +1192,11 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     IrFunc *k = m->fns[kernel_fi];
     Symbol *ks = c->syms[k->sym];
     memset(out, 0, sizeof *out);
+    G->kernel_fi = kernel_fi;
+    if (k->kind == FK_KERNEL && k->simt && !getenv("LANE_GPU_MASKED")) {
+        u8 *seen = arena_array(c->arena, u8, m->fn_count + 1);
+        if (simt_ok(m, kernel_fi, seen)) G->simt = k->simt;
+    }
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
     G->stage = k->kind;

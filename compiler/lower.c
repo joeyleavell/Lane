@@ -48,6 +48,7 @@ typedef struct Place {
 } Place;
 
 typedef struct Lower {
+    bool      simt;      // a kernel's GPU copy: varying conditions branch (the hardware masks), no selects
     Checker  *c;
     IrModule *m;
     IrFunc   *f;
@@ -84,7 +85,7 @@ static u32 ir_global_for(Checker *c, IrModule *m, u32 sym);
 static void kernel_group(Checker *c, Symbol *ks, u32 group[3]);
 
 static void lower_fail(Lower *L, const char *what) {
-    if (!L->failed) {
+    if (!L->failed && !L->simt) {   // (a GPU copy that fails is dropped: the masked kernel is used)
         u32 tok = L->ast->token[L->node];
         Unit *u = cur_unit(L->c);
         diag_emit(L->c->diags, DIAG_ERROR, 900, u->file, u->toks.offset[tok], u->toks.length[tok],
@@ -98,6 +99,8 @@ static void lower_fail(Lower *L, const char *what) {
 
 static TypeKind tk(Lower *L, TypeId t) { return type_kind(L->t, t); }
 static bool vary(Lower *L, IrValue v) { return v && L->f->insts[v].varying; }
+// Whether control flow on v runs both ways under masks (not in a GPU copy, where it branches).
+static bool cvary(Lower *L, IrValue v) { return L->spmd && !L->simt && vary(L, v); }
 static TypeId vtype(Lower *L, IrValue v) { return L->f->insts[v].type; }
 
 static IrValue emit(Lower *L, IrInst in) {
@@ -107,7 +110,7 @@ static IrValue emit(Lower *L, IrInst in) {
 }
 
 static void note(Lower *L, u8 kind) {
-    if (!L->spmd) return;
+    if (!L->spmd || L->simt) return;
     IR_GROW(L->m->arena, L->f->notes, L->f->note_count, L->f->note_cap, 1);
     L->f->notes[L->f->note_count++] = (IrNote){ L->node, kind };
 }
@@ -204,7 +207,8 @@ static void assign_var(Lower *L, u32 var, IrValue v) {
     if (L->spmd && L->f->vars[var].varying) {
         IrValue m = mask_now(L);
         bool own = var < L->decl_mask_cap && L->decl_mask[var] && L->decl_mask[var] == m;
-        if (m != L->entry_mask && !own) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
+    // (a GPU copy is used only where the lanes on are the entry mask: no foreach, no varying return)
+    if (m != L->entry_mask && !own && !L->simt) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
     }
     write_var(L, var, v);
 }
@@ -1485,7 +1489,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     IrValue cond;
     if (cond_node) cond = lv_to(L, cond_node, L->t->t_bool);
     else cond = e_op(L, IR_LT, L->t->t_bool, read_var(L, range_var), hi, 0);
-    bool varying = L->spmd && vary(L, cond);
+    bool varying = cvary(L, cond);
     IrValue inside = 0;
     if (varying) note(L, NOTE_VARYING_LOOP);
     if (varying) {
@@ -1606,7 +1610,7 @@ static void lower_foreach(Lower *L, u32 n) {
 static void lower_if(Lower *L, u32 n) {
     Ast *ast = L->ast;
     IrValue cond = lv_to(L, ast->a[n], L->t->t_bool);
-    if (!L->spmd || !vary(L, cond)) {
+    if (!cvary(L, cond)) {
         u8 op = L->f->insts[cond].op;
         note(L, (op == IR_ANY || op == IR_ALL || op == IR_NONE) ? NOTE_BRANCH_ANY : NOTE_BRANCH);
         u32 then_b = new_block(L), else_b = ast->c[n] ? new_block(L) : 0, merge = new_block(L);
@@ -1654,7 +1658,7 @@ static void lower_switch(Lower *L, u32 n) {
     TypeId vt = vtype(L, v);
     u32 cases = ast->b[n];
     u32 count = ast_list_count(ast, cases);
-    bool varying = L->spmd && vary(L, v);
+    bool varying = cvary(L, v);
     u32 default_case = 0;
     if (!varying) {
         // Nested selections: if (case 0) {...} else { if (case 1) {...} else {...} },
@@ -1920,13 +1924,9 @@ static void kernel_group(Checker *c, Symbol *ks, u32 group[3]) {
 }
 
 // Lowers one checked function body (or test). Called in the body's unit.
-static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body) {
-    u32 id = ir_fn_for(c, m, sym, instance);
-    IrFunc *f = m->fns[id];
-    if (f->built) return;
-    f->built = true;
+static void lower_body(Checker *c, IrModule *m, IrFunc *f, u32 sym, FnSig *sig, u32 body, bool simt) {
     Symbol *s = c->syms[sym];
-    Lower L = { .c = c, .m = m, .spmd = f->kind != FK_FN, .node = s->node };
+    Lower L = { .c = c, .m = m, .spmd = f->kind != FK_FN, .node = s->node, .simt = simt };
     lower_init(&L, f);
     if (f->kind == FK_KERNEL) kernel_group(c, s, f->group);
     scan_resident(&L, body);
@@ -1954,6 +1954,29 @@ static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig
     }
     ir_finish(m, f);
     f->broken = L.failed;
+}
+
+static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body) {
+    u32 id = ir_fn_for(c, m, sym, instance);
+    IrFunc *f = m->fns[id];
+    if (f->built) return;
+    f->built = true;
+    lower_body(c, m, f, sym, sig, body, false);
+    // A compute kernel's GPU copy, and an spmd function's (a kernel's GPU copy calls them),
+    // lowered now while the node info describes this body: its varying control flow
+    // branches. Not one of the module's functions (only SPIR-V reads it, through f->simt,
+    // when nothing in the kernel needs every lane running; spirv_gen.c).
+    if ((f->kind == FK_KERNEL || f->kind == FK_SPMD) && !f->broken) {
+        IrFunc *g = ir_new_func(m, f->name);
+        m->fn_count--;
+        g->sym = f->sym; g->instance = f->instance; g->module = f->module; g->unit = f->unit; g->kind = f->kind;
+        g->ret = f->ret; g->ret_varying = f->ret_varying; g->param_types = f->param_types;
+        g->param_varying = f->param_varying; g->param_count = f->param_count; g->grid_dims = f->grid_dims;
+        g->built = true;
+        g->is_simt = true;
+        lower_body(c, m, g, sym, sig, body, true);
+        if (!g->broken) f->simt = g;
+    }
 }
 
 // A module-level variable, or a constant that is not a number, gets an

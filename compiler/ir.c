@@ -230,6 +230,7 @@ typedef struct IrFunc {
     u32      instance;       // generic instance id + 1, or 0
     u8       kind;           // FK_*
     bool     is_test, is_init, is_comptime, built, broken;
+    bool     is_simt;        // a GPU copy (f->simt of the masked function)
     u32      module, unit;
     TypeId   ret;
     u8       ret_varying;
@@ -238,6 +239,7 @@ typedef struct IrFunc {
     u32      param_count;
     u32      grid_dims, group[3];
     u64      shared_size;    // workgroup memory, bytes
+    struct IrFunc *simt;     // a kernel's GPU copy: varying control flow as branches (lower.c)
     const u32 *spv_words;    // kernels: SPIR-V for gpu.spirv, at spv_lanes lanes (made once)
     u32      spv_count, spv_lanes;
     u32      spv_data_at;    // native builds: where those words are in the module's data, + 1

@@ -188,15 +188,18 @@ static double check_rgb(Buf *b) {
 
 static const char *lane_dir, *glsl_dir;
 
-// Times `name` from Lane and from GLSL, alternating, then checks each one's output.
+// Times `name` from Lane and from GLSL, alternating (and which goes first), then checks each one's output.
 static void bench(const char *name, Push *push, uint32_t items, uint32_t group, Buf *out, Checksum check) {
+    const char *only = getenv("HARNESS_ONLY");   // one kernel (comparing builds)
+    if (only && strcmp(only, name)) return;
     uint32_t size = (push->n + 3) & ~3u;
     Pipe pipes[2] = { pipe_new(lane_dir, name, name, size), pipe_new(glsl_dir, name, "main", size) };
     const char *impls[2] = { "lane-gpu", "glsl-gpu" };
     uint32_t groups = (items + group - 1) / group;
     double ms[2][REPS];
     for (int r = 0; r < WARM + REPS; r++) {
-        for (int k = 0; k < 2; k++) {
+        for (int j = 0; j < 2; j++) {   // each first every other time: the second of a pair ran ~20% faster
+            int k = r & 1 ? 1 - j : j;
             double t = run(&pipes[k], push->b, size, groups);
             if (r >= WARM) ms[k][r - WARM] = t;
         }
