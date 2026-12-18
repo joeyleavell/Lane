@@ -1,0 +1,39 @@
+// Contiguous loads at constant offsets from one index (src[a - 1], src[a],
+// src[a + 1]) share one guard: where it holds they are unmasked loads with no
+// check of their own; at the edges (a - 1 below 0, a + 1 + 7 past the end,
+// partial gangs) each load takes its own check (lane test --native compares
+// with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel stencil(out: []f32, src: []const f32, w: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        var s: f32 = 0.0;
+        if (i > 0 && i + 1 < len(src)) {
+            s = src[i - 1] + src[i] * 2.0 + src[i + 1];
+        }
+        if (i >= w + 1 && i + w + 1 < len(src)) {
+            let a = i - w;
+            let c = i + w;
+            s += src[a - 1] + src[a] + src[a + 1] + src[c - 1] + src[c] + src[c + 1];
+        }
+        out[i] = s;
+    }
+}
+
+test "loads sharing a guard" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let src = mem.alloc(&arena, f32, 200);
+    let n: u32 = 200;
+    for (i in 0..n) { src[i] = f32(i % 17) - 3.0; }
+    let out = mem.alloc(&arena, f32, 200);
+    cpu.dispatch(&pool, stencil, n, out, src, 5);
+    expect(out[0] == 0.0 && out[1] == src[0] + src[1] * 2.0 + src[2]);
+    cpu.dispatch(&pool, stencil, 9, out, src[0..9], 2);
+    cpu.dispatch(&pool, stencil, 70, out, src[0..70], 13);
+    cpu.dispatch(&pool, stencil, 3, out, src[0..3], 0);
+}

@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_GUARD,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -3692,7 +3692,7 @@ static bool n2_pure(MInst *i) {
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
     case M_GLOBAL: case M_BITS: case M_CVTT2SI: case M_SHIFTV: case M_U64F: case M_BITCNT: case M_F2I64: case M_DIVS:
-    case M_LDIV:
+    case M_LDIV: case M_GUARD:
         return true;
     default:
         return false;
@@ -3921,6 +3921,146 @@ static void n2_loops(N2 *N) {
     }
     N->loops = arena_array(A, u32, nb + 1);
     for (u32 li = 0; li < nl; li++) for (u32 b = 0; b < nb; b++) if (body[li][b]) N->loops[b]++;
+}
+
+// Contiguous loads from one slice at constant offsets from one linear index
+// (blur's src[a - 1], src[a], src[a + 1]): one guard, a + min >= 0 and
+// a + max + 7 below the load's bound, made where the first is checked. Where
+// it holds, each is an unmasked load at base + (a + offset) * 4, with no index
+// to make and no check of its own but the guard's test; else (cold) the load's
+// own index, bounds check and load, as before.
+typedef struct N2Unit { u32 p, c, ci, root, base, lenc, len; i32 off; u32 node; } N2Unit;   // ci: the load's index in c
+
+static void n2_group_checks(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg, nb0 = N->nb;
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    u32 *ndef = arena_array(A, u32, nv + 1), *defb = arena_array(A, u32, nv + 1);
+    for (u32 b = 0; b < nb0; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = &N->b[b].ins[i]; defb[ds[k]] = b; }
+    }
+    N2Unit *u = arena_array(A, N2Unit, nb0 + 1);
+    u32 nu = 0;
+    for (u32 b = 0; b < nb0; b++) {
+        MBlock *P = &N->b[b];
+        if (!P->n || N->idom[b] == UINT32_MAX) continue;
+        MInst *bf = &P->ins[P->n - 1];
+        if (bf->op != M_BOUNDS_FAST || bf->w != 3 || bf->imm8 != 32 || bf->sub) continue;
+        u32 c = bf->tgt[1];
+        MBlock *C = &N->b[c];
+        u32 c0 = 0;
+        while (c0 < C->n && C->ins[c0].op == M_NOP) c0++;
+        if (c0 == C->n) continue;
+        MInst *cl = &C->ins[c0];
+        if (cl->op != M_CLOAD || cl->pp != 1 || cl->u[1] != bf->u[0] || (u32)cl->imm != bf->u[1] || cl->w || cl->sub || cl->aux != 32 || cl->imm8 == 8) continue;
+        u32 idx = bf->u[0], root = idx;
+        i32 off = 0;
+        MInst *nm = ndef[idx] == 1 ? def[idx] : NULL;
+        if (nm && nm->op == M_NORM && nm->imm8 == 32 && !nm->sub && ndef[nm->u[0]] == 1) {
+            MInst *ai = def[nm->u[0]];
+            if (ai->op == M_ALUI && (ai->sub == A_ADD || ai->sub == A_SUB) && ai->imm >= -(1 << 20) && ai->imm <= (1 << 20)) {
+                root = ai->u[0];
+                off = (i32)(ai->sub == A_ADD ? ai->imm : -ai->imm);
+            }
+        }
+        u[nu++] = (N2Unit){ b, c, c0, root, cl->u[0], cl->u[cl->nu - 1], bf->u[1], off, bf->node };
+    }
+    u8 *used = arena_array(A, u8, nu + 1);
+    u32 *grp = arena_array(A, u32, nu + 1);
+    for (u32 a = 0; a < nu; a++) {
+        if (used[a]) continue;
+        // the group's first: its check dominates the others'
+        u32 ng = 0, lead = UINT32_MAX;
+        for (u32 x = a; x < nu; x++) {
+            if (used[x] || u[x].root != u[a].root || u[x].base != u[a].base || u[x].lenc != u[a].lenc || u[x].len != u[a].len) continue;
+            grp[ng++] = x;
+        }
+        if (ng < 2) continue;
+        for (u32 g = 0; g < ng && lead == UINT32_MAX; g++) {
+            bool all = true;
+            for (u32 h = 0; h < ng && all; h++) all = n2_dominates(N, u[grp[g]].p, u[grp[h]].p);
+            if (all) lead = grp[g];
+        }
+        if (lead == UINT32_MAX) continue;
+        i32 omin = 0, omax = 0;
+        for (u32 g = 0; g < ng; g++) {
+            if (!g || u[grp[g]].off < omin) omin = u[grp[g]].off;
+            if (!g || u[grp[g]].off > omax) omax = u[grp[g]].off;
+            used[grp[g]] = 1;
+        }
+        // the guard, before the first check
+        u32 gv = n2_vreg(N, RC_GP);
+        {
+            MBlock *P = &N->b[u[lead].p];
+            MInst *ins = arena_array(A, MInst, P->n + 1);
+            memcpy(ins, P->ins, sizeof(MInst) * (P->n - 1));
+            MInst *gi = &ins[P->n - 1];
+            memset(gi, 0, sizeof *gi);
+            gi->op = M_GUARD; gi->d = gv; gi->u[0] = u[lead].root; gi->u[1] = u[lead].lenc; gi->nu = 2;
+            gi->imm = omin; gi->aux = (u32)(omax + (i32)NL - 1); gi->node = u[lead].node;
+            ins[P->n] = P->ins[P->n - 1];
+            P->ins = ins; P->n++; P->cap = P->n;
+        }
+        for (u32 g = 0; g < ng; g++) {
+            N2Unit *t = &u[grp[g]];
+            MInst bf = N->b[t->p].ins[N->b[t->p].n - 1], cl = N->b[t->c].ins[t->ci];   // (arrays may have moved)
+            u32 cold = bf.tgt[0];
+            u32 f = n2_block(N), q = n2_block(N), q2 = n2_block(N);
+            // hot: the guard's test, the load at base + (root + off) * 4
+            MInst *br = &N->b[t->p].ins[N->b[t->p].n - 1];
+            memset(br, 0, sizeof *br);
+            br->op = M_BR; br->u[0] = gv; br->nu = 1; br->tgt[0] = f; br->tgt[1] = q; br->node = bf.node;
+            N->b[t->p].succ[0] = f; N->b[t->p].succ[1] = q; N->b[t->p].nsucc = 2;
+            MInst *fi = arena_array(A, MInst, 2);
+            memset(fi, 0, sizeof(MInst) * 2);
+            fi[0].op = M_VLOAD; fi[0].d = cl.d; fi[0].has_m = 1; fi[0].m = (MMem){ t->base, t->root, 4, t->off * 4 }; fi[0].node = cl.node;
+            fi[1].op = M_JMP; fi[1].tgt[0] = t->c;
+            N->b[f].ins = fi; N->b[f].n = N->b[f].cap = 2; N->b[f].succ[0] = t->c; N->b[f].nsucc = 1;
+            MInst *ci = &N->b[t->c].ins[t->ci];   // (in C: the load moves out)
+            memset(ci, 0, sizeof *ci);
+            ci->op = M_NOP;
+            // cold: the index, the check and the load as they were
+            u32 idx = bf.u[0], idx2 = t->root;
+            MInst *qi = arena_array(A, MInst, 3);
+            memset(qi, 0, sizeof(MInst) * 3);
+            u32 nq = 0;
+            if (t->off) {
+                u32 sum = n2_vreg(N, RC_GP);
+                idx2 = n2_vreg(N, RC_GP);
+                qi[nq].op = M_ALUI; qi[nq].d = sum; qi[nq].u[0] = t->root; qi[nq].nu = 1; qi[nq].sub = A_ADD; qi[nq].imm = t->off; nq++;
+                qi[nq].op = M_NORM; qi[nq].d = idx2; qi[nq].u[0] = sum; qi[nq].nu = 1; qi[nq].imm8 = 32; nq++;
+            }
+            qi[nq] = bf; qi[nq].u[0] = idx2; qi[nq].tgt[1] = q2; nq++;
+            N->b[q].ins = qi; N->b[q].n = N->b[q].cap = nq; N->b[q].cold = 1;
+            N->b[q].succ[0] = q2; N->b[q].succ[1] = cold; N->b[q].nsucc = 2;
+            MInst *q2i = arena_array(A, MInst, 2);
+            memset(q2i, 0, sizeof(MInst) * 2);
+            q2i[0] = cl; q2i[0].u[1] = idx2;
+            q2i[1].op = M_JMP; q2i[1].tgt[0] = t->c;
+            N->b[q2].ins = q2i; N->b[q2].n = N->b[q2].cap = 2; N->b[q2].cold = 1; N->b[q2].succ[0] = t->c; N->b[q2].nsucc = 1;
+            // the exact check returns to the cold load
+            MBlock *B0 = &N->b[cold];
+            for (u32 i = 0; i < B0->n; i++) {
+                MInst *mi = &B0->ins[i];
+                for (u32 k = 0; k < mi->nu; k++) if (mi->u[k] == idx) mi->u[k] = idx2;
+                if (mi->op == M_JMP && mi->tgt[0] == t->c) mi->tgt[0] = q2;
+            }
+            for (u32 k = 0; k < B0->nsucc; k++) if (B0->succ[k] == t->c) B0->succ[k] = q2;
+            // layout: f right after its check, the cold blocks last
+            u32 *order = arena_array(A, u32, N->norder + 4), at = 0;
+            for (u32 oi = 0; oi < N->norder; oi++) {
+                order[at++] = N->order[oi];
+                if (N->order[oi] == t->p) order[at++] = f;
+            }
+            order[at++] = q;
+            order[at++] = q2;
+            N->order = order;
+            N->norder = at;
+        }
+    }
+    if (N->nb != nb0) { u32 *rpo; n2_doms(N, &rpo); }   // new blocks: dominators again (rotation reads them)
 }
 
 // Kernels: what the gang loop computes, in a block every gang runs (one that
@@ -4212,6 +4352,7 @@ static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
     case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
+    case M_GUARD:
         return true;
     default:
         return false;
@@ -4229,6 +4370,7 @@ static void n2_intervals(N2 *N) {
     u32 ninst = 0;
     for (u32 b = 0; b < N->nb; b++) ninst += N->b[b].n;
     n2_calls = arena_array(A, u32, ninst + 1);
+    n2_loops(N);
     for (u32 oi = 0; oi < N->norder; oi++) {
         u32 b = N->order[oi];
         bstart[b] = pos;
@@ -4365,7 +4507,6 @@ static void n2_intervals(N2 *N) {
     // Spill weights: each use and definition, 10x for each natural loop around it
     // (not each branch back in the layout: cold blocks, laid out last, return to
     // the middle, and made everything between look a loop deeper).
-    n2_loops(N);
     u32 *depth = N->loops;
     N->weight = arena_array(A, float, nv + 1);
     N->bw = arena_array(A, float, N->nb + 1);
@@ -5001,6 +5142,21 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         else if (i->aux == 2) x_mov_store16(x, m, P(i->u[0]));
         else if (i->aux == 1) x_mov_store8(x, m, P(i->u[0]));
         else x_mov_store32(x, m, P(i->u[0]));
+        break;
+    }
+    case M_GUARD: {
+        // -1 when root + imm >= 0 and root + aux below the bound (root: a u32, zero-extended), else 0
+        int d = P(i->d), r = P(i->u[0]), lc = P(i->u[1]);
+        x_mov_rr(x, RCX, r);
+        x_alu_imm(x, ALU_ADD, RCX, (i32)i->aux);
+        x_alu_rr(x, ALU_CMP, RCX, lc);
+        x_op_reg(x, true, 0x1B, RCX, RCX, 0);   // sbb rcx, rcx: -1 if below
+        if (i->imm < 0) {
+            x_lea(x, d, xm(r, (i32)i->imm));
+            x_shift_imm(x, SH_SAR, d, 63);
+            x_not(x, d);
+            x_alu_rr(x, ALU_AND, d, RCX);
+        } else x_mov_rr(x, d, RCX);
         break;
     }
     case M_LDIV: {
@@ -6359,6 +6515,7 @@ static bool nx_function(NGen *G, u32 fi) {
     }
     n2_lvn(N);
     n2_hoist(N);
+    n2_group_checks(N);
     n2_reassoc(N);
     n2_dce(N);
     n2_rotate(N);

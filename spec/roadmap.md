@@ -130,8 +130,11 @@ Milestones are ordered so that each one produces something that runs.
       fused with the bounds check before it), `i / w` and `i % w` from one instruction: blur 8.9 -> 7.6 ms
 - [x] x86: spill weights from natural loops (cold blocks returning to the middle counted as loops) and from the
       positions a value is live, not its hull: blur 7.6 -> 6.3 ms, the ray tracer 0.83x -> 0.67x, Mandelbrot 1.18x
-- x86, next: one check for loads at constant offsets (blur's i - 1, i, i + 1), registers for hot code over rarely
-  run paths (blur's `any()` edge path), saxpy and gather toward parity (memory-bound)
+- [x] x86: one guard for contiguous loads at constant offsets from one index (blur's nine loads: three guards, no
+      index arithmetic); blur's time did not move: it is now mostly per-workgroup cost
+- x86, next: per-workgroup cost (blur: entry and exit 26%, gang_setup 14%; a 64-bit div for the division's
+  multiplier each workgroup), registers for hot code over rarely run paths (blur's `any()` edge path), saxpy and
+  gather toward parity (memory-bound)
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

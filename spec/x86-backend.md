@@ -115,6 +115,12 @@ are written before every operand is read.
   check the two are one compare, and the exact check returns to the load's
   general path (mask, wrap, partial gangs), out of line. `i / w` and `i % w`
   come from one instruction.
+- **One guard for loads at constant offsets.** Contiguous loads from one
+  slice at small constant offsets from one linear index (blur's `src[a - 1]`,
+  `src[a]`, `src[a + 1]`) share a guard made at the first: a + min >= 0 and
+  a + max + 7 below the bound. Where it holds each is `test`, `je`, an
+  unmasked `vmovdqu` at base + a * 4 + offset * 4: no index to make, no
+  compare. Else each takes, in cold blocks, its own index, check and load.
 - **Slow paths out of line.** The lane-by-lane, partial-gang and wrapping
   paths of contiguous accesses, divisions and transposes are moved after the
   function's code (`x_cold_begin`/`x_cold_end`, `x_relayout`); the fast path
@@ -193,5 +199,8 @@ are written before every operand is read.
    speed; the memory-bound kernels swing 20-30% between runs on this
    machine, the compute-bound ones about 1%) checks each of its nine loads
    (one compare each; the indices differ by constants, so one check could
-   cover three), and its rarely run edge path's values, weighted as loops,
-   take registers from the hot path (a spilled bound, read from its slot).
+   cover three: now one guard), and its rarely run edge path's values,
+   weighted as loops, take registers from the hot path. Its time is now
+   mostly per workgroup (8 gangs): the kernel's entry and exit (26%: saved
+   registers, the division's multiplier by a 64-bit div) and the runtime's
+   gang_setup (14%).
