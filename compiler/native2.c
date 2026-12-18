@@ -3671,7 +3671,7 @@ static void n2_intervals(N2 *N) {
 static float n2_density(N2 *N, u32 v) { return N->weight[v] / (float)(N->hi[v] - N->lo[v] + 2); }
 
 static const int n2_gp_pool[] = { RBX, RSI, RDI, R8, R9, R12, R13, R14, R15 };
-enum { N2_Y_POOL = 13 };   // ymm0-12; ymm13-15 hold spilled operands
+enum { N2_Y_POOL = 11 };   // ymm0-10; ymm11-15 hold spilled values
 
 typedef struct N2Iv { u32 v, lo, hi; bool temp; } N2Iv;
 
@@ -3687,6 +3687,31 @@ static void n2_allocate(N2 *N) {
     N->spill = arena_array(A, i32, nv + 1);
     u8 *is_temp = arena_array(A, u8, nv + 1);
     for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) for (u32 k = 0; k < N->b[b].ins[i].nt; k++) is_temp[N->b[b].ins[i].t[k]] = 1;
+    // An instruction has 5 ymm and 4 GPRs for its spilled values (results
+    // share them with operands, except in expansions): enough for every kind;
+    // should one need more, its values get registers as temporaries do.
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *mi = &N->b[b].ins[i];
+            u32 us[8], ds[8];
+            u32 nu = n2_uses(mi, us), nd = (mi->d ? 1 : 0) + (mi->d2 ? 1 : 0);
+            if (mi->d) ds[0] = mi->d;
+            if (mi->d2) ds[nd - 1] = mi->d2;
+            for (int cls = 0; cls < 2; cls++) {
+                u32 cu = 0, cd = 0;
+                for (u32 k = 0; k < nu; k++) {
+                    bool dup = false;
+                    for (u32 j = 0; j < k; j++) dup |= us[j] == us[k];
+                    if (!dup && us[k] != VR_RSP && N->vclass[us[k]] == cls) cu++;
+                }
+                for (u32 k = 0; k < nd; k++) if (N->vclass[ds[k]] == cls) cd++;
+                u32 need = n2_early(mi) ? cu + cd : (cu > cd ? cu : cd);
+                if (need <= (cls == RC_Y ? 5u : 4u)) continue;
+                for (u32 k = 0; k < nu; k++) if (us[k] != VR_RSP && N->vclass[us[k]] == cls) is_temp[us[k]] = 1;
+                for (u32 k = 0; k < nd; k++) if (N->vclass[ds[k]] == cls) is_temp[ds[k]] = 1;
+            }
+        }
+    }
     N2Iv *iv = arena_array(A, N2Iv, nv + 1);
     u32 n = 0;
     for (u32 v = VR_FIRST; v < nv; v++) {
@@ -3702,9 +3727,12 @@ static void n2_allocate(N2 *N) {
         N2Iv *active[32];
         u32 nact = 0;
         bool used[32] = { false };
+        static int spill_all = -1;   // LANE_NO_REGALLOC=1: every value in its spill slot (the spill paths, tested)
+        if (spill_all < 0) spill_all = getenv("LANE_NO_REGALLOC") != NULL;
         for (u32 i = 0; i < n; i++) {
             N2Iv *it = &iv[i];
             if (N->vclass[it->v] != cls) continue;
+            if (spill_all && !it->temp) continue;
             for (u32 a = 0; a < nact;) {
                 if (active[a]->hi < it->lo) {
                     int r = N->phys[active[a]->v];
@@ -3772,10 +3800,11 @@ typedef struct N2Emit {
     int  pr[16];                // ... and where they are for it
     u32  nmap;
     int  next_gp, next_y;
+    u16  op;                    // the instruction being emitted
 } N2Emit;
 
 static const int n2_gp_tmp[] = { R10, R11, RDX, RAX };
-static const int n2_y_tmp[] = { 13, 14, 15 };
+static const int n2_y_tmp[] = { 11, 12, 13, 14, 15 };   // enough for any one instruction's spilled values
 
 static XMem n2_slot(N2Emit *E, u32 v) { return xm(RSP, (i32)(E->spill_base + (u32)E->N->spill[v])); }
 
@@ -3791,7 +3820,13 @@ static int n2_spilled(N2Emit *E, u32 v, bool load) {
     for (u32 i = 0; i < E->nmap; i++) if (E->vr[i] == v) return E->pr[i];
     X86 *x = &E->N->G->x;
     int r;
-    if (E->N->vclass[v] == RC_GP) {
+    bool gp = E->N->vclass[v] == RC_GP;
+    if ((u32)(gp ? E->next_gp : E->next_y) >= (u32)(gp ? ARRAY_COUNT(n2_gp_tmp) : ARRAY_COUNT(n2_y_tmp))) {
+        // n2_allocate keeps the values of such instructions in registers
+        ng_fail(E->N->G, 0, "internal: an instruction (kind %u) with more spilled values than spill registers", (unsigned)E->op);
+        if (gp) E->next_gp = 0; else E->next_y = 0;
+    }
+    if (gp) {
         r = n2_gp_tmp[E->next_gp++];
         if (load) x_mov_load64(x, r, n2_slot(E, v));
     } else {
@@ -3884,12 +3919,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
     }
     // Spilled operands into the reserved registers; spilled results after.
+    E->op = i->op;
     E->nmap = 0;
     E->next_gp = 0;
     E->next_y = 0;
     u32 us[8], ds[8];
     u32 nu = n2_uses(i, us), nd = n2_defs(i, ds);
     for (u32 k = 0; k < nu; k++) if (N->phys[us[k]] < 0 && us[k] != VR_RSP) n2_spilled(E, us[k], true);
+    if (!n2_early(i)) { E->next_gp = 0; E->next_y = 0; }   // operands are read before results are written
     for (u32 k = 0; k < nd; k++) if (N->phys[ds[k]] < 0) n2_spilled(E, ds[k], false);
     #define P(v) n2_r(E, (v))
     switch ((MKind)i->op) {
@@ -4712,7 +4749,6 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         ng_addr(G, RAX, ng_sym(G, "lane_dispatch", NULL), 0);
         x_vzeroupper(x);
         x_call_reg(x, RAX);
-        G->called = true;
         ctx_reg(G, R10);   // a failed kernel fails the caller
         x_cmp_mem32_imm(x, xm(R10, CTX_OFF(failed)), 0);
         x_jcc(x, CC_NE, G->exit_label);
@@ -5153,25 +5189,22 @@ static bool nx_function(NGen *G, u32 fi) {
     for (u32 i = 0; i < f->param_count; i++) if (!n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     if (!N->why) n2_select_function(N);
     if (N->why) {
-        if (getenv("LANE_NATIVE2_TRACE")) {
-            char tb[128] = "";
-            const char *detail = "";
-            if (N->why_v) {
-                IrInst *wi = &f->insts[N->why_v];
-                type_name(G->t, wi->type, tb, sizeof tb);
-                if (wi->op == IR_INTRINSIC) detail = builtin_info[wi->imm].name;
-                fprintf(stderr, "native2: %.*s: %s [%s %s%s %s]\n", (int)f->name.len, f->name.ptr, N->why, ir_op_names[wi->op],
-                        wi->varying ? "varying " : "", tb, detail);
-            } else {
-                fprintf(stderr, "native2: %.*s: %s\n", (int)f->name.len, f->name.ptr, N->why);
-            }
+        // What it cannot compile: the IR instruction, its type (and builtin).
+        char tb[128] = "";
+        if (N->why_v) {
+            IrInst *wi = &f->insts[N->why_v];
+            type_name(G->t, wi->type, tb, sizeof tb);
+            ng_fail(G, wi->node, "%s (%s%s %s%s)", N->why, ir_op_names[wi->op], wi->varying ? " varying" : "", tb,
+                    wi->op == IR_INTRINSIC ? builtin_info[wi->imm].name : "");
+        } else {
+            ng_fail(G, 0, "%s in '%.*s'", N->why, (int)f->name.len, f->name.ptr);
         }
         return false;
     }
     n2_dce(N);
     n2_intervals(N);
     n2_allocate(N);
-    if (N->why) return false;
+    if (N->why) { ng_fail(G, 0, "%s in '%.*s'", N->why, (int)f->name.len, f->name.ptr); return false; }
 
     // The frame: the first backend's fixed slots and scratch, spills, saved registers.
     u32 off = N->alloca_area + N->alloca_size;
@@ -5196,7 +5229,6 @@ static bool nx_function(NGen *G, u32 fi) {
     X86 *x = &G->x;
     G->f = f;
     G->fi = fi;
-    G->regs_on = true;   // ng_mark_line and fail_exit record what the first backend would
     x_place(x, native_fn_label(G, fi));
     u32 fn_start = x->n;
     u32 line_first = G->line_count;
@@ -5205,8 +5237,8 @@ static bool nx_function(NGen *G, u32 fi) {
         Symbol *fs = G->c->syms[f->sym];
         if (fs->module == f->module && fs->unit == f->unit) ng_mark_line(G, fs->node);
     }
-    // ymm13-15 are written by spill code and expansions: entries save them too.
-    u32 xmm_saved = G->used_ymm | (N->entry ? (1u << 13 | 1u << 14 | 1u << 15) : 0);
+    // ymm11-15 are written by spill code and expansions: entries save them too.
+    u32 xmm_saved = G->used_ymm | (N->entry ? 0xF800u : 0);
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
     if (G->frame >= 4096) {
@@ -5275,7 +5307,5 @@ static bool nx_function(NGen *G, u32 fi) {
     G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms,
                                           fi, line_first, G->line_count - line_first };
     if (G->obj) n2_debug_vars(N);
-    G->regs_on = false;
-    if (getenv("LANE_NATIVE2_TRACE")) fprintf(stderr, "native2: %.*s: %u bytes\n", (int)f->name.len, f->name.ptr, x->n - fn_start);
     return true;
 }

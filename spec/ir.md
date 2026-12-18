@@ -1,7 +1,7 @@
 # Lane IR
 
 The compiler lowers checked code to one IR. Every backend starts from it: the
-interpreter, SPIR-V (`spirv_gen.c`) and x86-64 AVX2 (`native_gen.c`). `lane ir <dir>` prints
+interpreter, SPIR-V (`spirv_gen.c`) and x86-64 AVX2 (`native2.c`). `lane ir <dir>` prints
 it. The code is in `compiler/ir.c`, `compiler/lower.c` and `compiler/interp.c`.
 
 ## Shape
@@ -110,56 +110,38 @@ For tests:
 
 ## The x86 backend
 
-`compiler/native.c` and `native_gen.c` turn IR into x86-64 code (encoder:
-`compiler/x86.c`); `native_run.c` runs it under `lane test --native`.
+`compiler/native2.c` turns IR into x86-64 code (encoder: `compiler/x86.c`;
+design and state: spec/x86-backend.md); `native_run.c` runs it under `lane
+test --native`.
 
-- Lane count 8 (AVX2). Every value has a slot in the function's frame. A
-  value of aggregate type is split into leaves (one per scalar), each stored
-  as 8 lanes of 4 bytes (8 bytes for 64-bit types). Bools are 0 or -1 in
-  every lane.
-- 32-bit element-wise operations use AVX2 when every operand is 32-bit:
-  arithmetic, comparisons, selects, f32 math (`dot`, `cross`, `normalize`,
-  `sqrt`, rounding, `min`/`max`/`clamp` with the NaN rule), int/f32
-  conversions, copies between leaves, and mask queries (`any`, `all`,
-  `ballot`, `active_count` through `vmovmskps`), `not`/`neg`, and 64-bit
-  integer comparisons and 32/64-bit integer conversions. The rest runs lane
-  by lane in scalar code. Masks guard memory accesses and `expect` per lane.
+- Lane count 8 (AVX2). A value of aggregate type is split into leaves (one per
+  scalar); a varying 4-byte leaf is one ymm register (8 lanes), a varying
+  8-byte leaf two (lanes 0-3, 4-7), a uniform integer, bool or pointer one GPR
+  and a uniform float the low lane of a ymm register. Bools are 0 or -1 in
+  every lane. Values live in registers where linear scan finds room, else in
+  spill slots.
 - Contiguous loads and stores (a `.contiguous` access through
-  `elem_addr(uniform base, linear index)`, of a value with one 4- or 8-byte
-  leaf) are one masked vector move (`vpmaskmovd`/`vpmaskmovq`) at lane 0's
-  address: lowering marks an index linear only when every active lane's
+  `elem_addr(uniform base, linear index)`) are plain vector moves at lane 0's
+  address when every lane is on, masked moves (`vpmaskmovd`/`vpmaskmovq`)
+  otherwise: lowering marks an index linear only when every active lane's
   address is lane 0's plus `k` elements, and lanes that are off are not
-  touched. An `elem_addr` only such accesses use is not generated.
-- Other varying loads of one 4- or 8-byte leaf are two AVX2 gathers
-  (`vpgatherqd`/`vpgatherqq` on the eight 64-bit lane addresses); lanes that
-  are off are not read. Stores through varying addresses go lane by lane
-  (AVX2 has no scatter) in lane order, so the highest lane's write wins, as
-  in the interpreter, with the values from one vector spill. Varying
-  `elem_addr` and `field_addr` are 64-bit vector arithmetic (a shift for a
-  power-of-two element size, `vpmuludq` for an unsigned 32-bit index).
+  touched. Gathers of 4- and 8-byte elements are AVX2 gathers on 64-bit
+  indices; stores through varying addresses and elements of several leaves go
+  lane by lane, in lane order, so the highest lane's write wins, as in the
+  interpreter.
 - Every generated function has Windows x64 unwind data (`UNWIND_INFO`: the
   pushed rbp, the frame, the saved GPRs and xmm registers). The JIT registers
   it with `RtlAddFunctionTable`; executables carry it in `.xdata`/`.pdata`.
   So a fault in native code unwinds to the dispatch's handler (`lane test
   --native` reports "native code crashed") or reaches the runtime's report.
-- A bounds check of a varying 32-bit index against a uniform length is one
-  vector compare; only a failure (or a length of 2^31 or more) runs the
-  per-lane code, which reports the lane.
+- A bounds check is its fast test in the hot path; only a failure runs the
+  cold code that finds and reports the lane. A check the mask proves is
+  dropped.
 - Every SSE instruction is VEX-encoded (legacy SSE next to 256-bit code costs
   more than the work in small kernels), and calls into C are preceded by
-  `vzeroupper`.
-- Registers: each function is generated twice. The first pass records which
-  values some code reads straight from their slots, and which instructions
-  call. Liveness gives each value one interval (the hull of where it is
-  live), and linear scan assigns varying 4-byte leaves to ymm8-15 (never
-  across a call, which clobbers ymm) and uniform integer, bool and pointer
-  leaves to the callee-saved GPRs (rbx, rsi, rdi, r12-r15), spilling the
-  interval that ends last. The second pass generates the kept code: a value
-  with a register is written to its slot too only when some code reads the
-  slot. Phi copies go register to register, through the staging area when a
-  phi's source is another phi of the same block. Functions C calls (kernels,
-  main) save xmm6-15. `LANE_NO_REGALLOC=1` turns allocation off; test.bat
-  runs `lane test --native` both ways.
+  `vzeroupper`. Functions C calls (kernels, main) save xmm6-15.
+  `LANE_NO_REGALLOC=1` spills every value; test.bat runs `lane test --native`
+  both ways.
 - Functions take `(args, ret, ctx, mask)` in the Windows x64 registers:
   argument block, result slot, the dispatch context (ids, shared memory,
   failure record) and the entry mask. A failure records its kind, function,

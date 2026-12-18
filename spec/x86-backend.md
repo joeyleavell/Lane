@@ -1,11 +1,15 @@
-# The x86 backend, second generation
+# The x86 backend
 
-The first x86 backend (`compiler/native.c`, `native_gen.c`) gives every IR
-value a frame slot and generates each IR instruction on its own, reading
-operands from slots or, where linear scan found room, from registers. The
-benchmark matrix (`bench/`) showed where that leaves Lane: on one thread 1.8x
-to 15x behind C, with most hot instructions moving values between registers
-and slots. This is the design that replaces it, function by function.
+`compiler/native2.c` turns each IR function into x86-64 AVX2 code (lane
+count 8); `native_gen.c` drives it per function and module (unwind data,
+debug variables, the JIT) and `native.c` holds the shared state, the slot
+layout and the C helpers native code calls. It replaced a first backend that
+gave every IR value a frame slot and generated each IR instruction on its own,
+reading operands from slots or registers: the benchmark matrix (`bench/`)
+showed that left Lane 1.8x to 15x behind C on one thread, with most hot
+instructions moving values between registers and slots. The first backend
+was removed once every function of the tests, examples and bench compiled
+here, bit-exact with the interpreter.
 
 ## Pipeline
 
@@ -14,16 +18,11 @@ IR function -> instruction selection -> MIR (virtual registers)
             -> liveness, linear scan, spill rewriting -> emission (x86.c)
 ```
 
-`compiler/native2.c` is the new pipeline. `ng_function` tries it first; if a
-function used an operation it did not cover, it would report that
-(`LANE_NATIVE2_TRACE=1` names the IR instruction) and the function would go
-through the first backend instead. Every function of the tests, examples and
-bench compiles here now. Both follow the same
-convention (below), so they call each other freely, and coverage grows one
-operation at a time with `lane test --native` comparing every dispatch with
-the interpreter bit for bit. `LANE_NATIVE2=0` turns the new pipeline off;
-`lane build --debug` uses the first backend (its locals in the debug info are
-not described by the new one yet).
+A function using an operation this pipeline does not cover is an error that
+names the IR instruction and its type. `lane test --native` compares every
+dispatch with the interpreter bit for bit; `LANE_NO_REGALLOC=1` spills every
+value (test.bat runs the native tests both ways, so the spill paths are
+tested too).
 
 ## MIR
 
@@ -49,20 +48,23 @@ the code good:
   is `elem_addr(uniform base, linear index)` is one vector move at
   `[base + lane0(index) * size]`; a gather is `vpgatherqd` from the base with
   the indices widened to 64 bits (exact for every u32 index).
-- **Kernels loop over their gangs** in the same call (as the first backend's
-  gang loop): parameters and constants are selected once, before the loop.
+- **Kernels loop over their gangs** in the same call: parameters and
+  constants are selected once, before the loop. Kernels with barriers run
+  each gang as a fiber instead; a barrier is a call that yields.
 
 ## Registers
 
-Linear scan over intervals from a liveness dataflow on MIR blocks. `GP` gets
-rbx, rsi, rdi, rcx, rdx, r8, r9, r12-r15; `Y` gets ymm0-12. rax, r10, r11 and
-ymm13-15 are kept for spill code and fixed expansions. An interval that
-crosses a call keeps only callee-saved `GP` registers (rbx, rsi, rdi,
-r12-r15) and is spilled if it is `Y`. When there is no free register, the
-interval that ends last is spilled whole: its uses load into a reserved
-register before the instruction, its definition stores after.
+Linear scan over intervals from a liveness dataflow on MIR blocks (positions
+in layout order; no interval splitting). `GP` gets rbx, rsi, rdi, r8, r9,
+r12-r15; `Y` gets ymm0-10. r10, r11, rdx, rax and ymm11-15 hold one
+instruction's spilled values (enough for every kind; results share them with
+operands, except in expansions), and expansions use rax, rcx and rdx as
+scratch. An interval that crosses a call keeps only callee-saved `GP`
+registers and is spilled if it is `Y`. Temporaries (an expansion's own
+registers) are never spilled and start at the instruction's uses, since they
+are written before every operand is read.
 
-## Convention (shared with the first backend)
+## Convention
 
 - `fn(args, ret, ctx, mask)` in rcx, rdx, r8, r9; the frame is
   `push rbp; mov rbp, rsp; sub rsp, frame`, with the four pointers stored at
@@ -79,7 +81,7 @@ register before the instruction, its definition stores after.
   the fewest uses per position held goes to the stack, each use counting 10x
   per loop around it (loops: a branch back to an earlier block in the
   layout). Spilling the interval that ends last instead spilled loop-carried
-  values and made Mandelbrot slower than the first backend.
+  values and made Mandelbrot 2x slower.
 - **Hoisting.** Constants are selected into the entry block, and their
   broadcasts and those of a kernel's parameters are made once there.
 - **Cold code out of line.** A bounds check is its fast test in the hot path
@@ -117,9 +119,11 @@ register before the instruction, its definition stores after.
    sin/cos/exp/log/pow/fma/fmod (the C helpers), bit counts, bit reverse, byte
    swap, rotates, 64-bit division, min, max and clamp, 64-bit integers to
    floats and floats to 64-bit integers. All 159 functions of the tests,
-   examples and bench compile here (none fall back); the first backend remains
-   only for `lane build --debug`.
-4. Locals in the debug info; then the first backend is removed.
+   examples and bench compile here.
+4. [x] Locals in the debug info (each named local over its code, from the
+   first backend's dataflow: in its registers for their intervals, in spill
+   slots, or in pieces; `--debug` keeps every value a local takes in its own
+   slot), and the first backend removed.
 5. Move coalescing (phi copies), common subexpressions (`i / w` and `i % w`),
    loads folded into instructions, `f32x4` elements by shuffles instead of
    lane by lane, interval splitting.

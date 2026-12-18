@@ -114,9 +114,11 @@ Milestones are ordered so that each one produces something that runs.
       scan with density-weighted spills, per-function fallback to the first backend; covers the benchmark kernels
       and the ray tracer's hot path
 - [x] x86, second backend complete: every function of the tests, examples and bench (159, `main` and std included)
-      compiles through it, bit-exact with the interpreter; the first backend remains only for `lane build --debug`
-- x86, next: debug locals, then removing the first backend; move coalescing, common subexpressions, folded
-  loads; goal: saxpy and gather at parity, Mandelbrot within 1.2x of AVX2
+      compiles through it, bit-exact with the interpreter
+- [x] x86: locals in the debug info from the second backend (registers, spill slots, pieces; `--debug` keeps every
+      local in its own slot), checked in lldb; the first backend removed (about 3,000 lines)
+- x86, next: move coalescing, common subexpressions, folded loads; goal: saxpy and gather at parity, Mandelbrot
+  within 1.2x of AVX2
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

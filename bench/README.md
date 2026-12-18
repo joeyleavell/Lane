@@ -124,11 +124,10 @@ patches. Two findings are not code generation:
 
 ## The second backend
 
-`compiler/native2.c` (spec/x86-backend.md) replaces the first backend function
-by function: instruction selection into a register-level IR, linear scan with
-spills chosen by use density, cold code out of line. It compiles every
-function here, the harness's `main` included (the first backend is left only
-for `lane build --debug`).
+`compiler/native2.c` (spec/x86-backend.md) replaced the first backend:
+instruction selection into a register-level IR, linear scan with spills
+chosen by use density, cold code out of line. It compiles every function
+here, the harness's `main` included; the first backend is gone.
 
 | kernel | Lane / best C, first backend | second backend | Lane `fn`, first -> second |
 |---|---|---|---|
