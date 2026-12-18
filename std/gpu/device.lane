@@ -594,6 +594,9 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         storageBuffer8BitAccess = vk.VK_TRUE,
         storagePushConstant8 = vk.VK_TRUE,
         shaderFloat16 = have.f12.shaderFloat16,
+        // 64-bit atomics, where the GPU has them
+        shaderBufferInt64Atomics = have.f12.shaderBufferInt64Atomics,
+        shaderSharedInt64Atomics = have.f12.shaderSharedInt64Atomics,
         bufferDeviceAddress = vk.VK_TRUE,
         scalarBlockLayout = vk.VK_TRUE,
         timelineSemaphore = vk.VK_TRUE,

@@ -24,6 +24,7 @@
 
 LANE_HELPER float nh_sinf(float x) { float r; NH_DEFAULT_CSR(r = sinf(x)); return r; }
 LANE_HELPER float nh_cosf(float x) { float r; NH_DEFAULT_CSR(r = cosf(x)); return r; }
+LANE_HELPER float nh_tanf(float x) { float r; NH_DEFAULT_CSR(r = tanf(x)); return r; }
 LANE_HELPER float nh_expf(float x) { float r; NH_DEFAULT_CSR(r = expf(x)); return r; }
 LANE_HELPER float nh_logf(float x) { float r; NH_DEFAULT_CSR(r = logf(x)); return r; }
 LANE_HELPER float nh_powf(float x, float y) { float r; NH_DEFAULT_CSR(r = powf(x, y)); return r; }
@@ -34,6 +35,7 @@ LANE_HELPER float nh_i64_to_f32(int64_t v) { float r; NH_DEFAULT_CSR(r = (float)
 
 LANE_HELPER double nh_sin(double x) { return sin(x); }
 LANE_HELPER double nh_cos(double x) { return cos(x); }
+LANE_HELPER double nh_tan(double x) { return tan(x); }
 LANE_HELPER double nh_exp(double x) { return exp(x); }
 LANE_HELPER double nh_log(double x) { return log(x); }
 LANE_HELPER double nh_pow(double x, double y) { return pow(x, y); }

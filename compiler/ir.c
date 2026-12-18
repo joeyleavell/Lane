@@ -107,6 +107,7 @@ typedef u32 IrValue;   // instruction index; 0 = none
     X(INTRINSIC,       "intrinsic",       "Pl")  /* a builtin the interpreter cannot run yet */ \
     X(EXPECT,          "expect",          "ac")  \
     X(BARRIER,         "barrier",         "")    \
+    X(ATOMIC,          "atomic",          "Aalc")/* address, values (1, or 2 for cas), mask; imm: ATOM_*; imm2: scope << 4 | order */ \
     X(PHI,             "phi",             "l")   /* one value per predecessor */ \
     X(JUMP,            "jump",            "B")   \
     X(BRANCH,          "branch",          "aBC") \
@@ -135,11 +136,14 @@ static const char *ir_op_formats[IR_COUNT] = {
 enum { CONV_EXACT, CONV_TRUNC, CONV_SAT };
 enum { ACC_SCALAR, ACC_CONTIGUOUS, ACC_GATHER };   // LOAD/STORE flags: the access pattern
 enum { RED_ADD, RED_MIN, RED_MAX, RED_AND, RED_OR };
+
+// IR_ATOMIC (ATOM_*, ASCOPE_*, AORDER_*: threads.c): one read-modify-write
+// per lane that is on, in lane order on the CPU; each lane gets its old value.
 static const char *ir_reduce_names[] = { "add", "min", "max", "and", "or" };
 
 #define LANE_MATH(X) \
     X(ABS, "abs") X(SQRT, "sqrt") X(FLOOR, "floor") X(CEIL, "ceil") X(ROUND, "round") X(SIN, "sin") \
-    X(COS, "cos") X(EXP, "exp") X(LOG, "log") X(POW, "pow") X(MIN, "min") X(MAX, "max") X(CLAMP, "clamp") \
+    X(COS, "cos") X(TAN, "tan") X(EXP, "exp") X(LOG, "log") X(POW, "pow") X(MIN, "min") X(MAX, "max") X(CLAMP, "clamp") \
     X(FMA, "fma") X(DOT, "dot") X(CROSS, "cross") X(LENGTH, "length") X(NORMALIZE, "normalize") \
     X(POPCOUNT, "popcount") X(CLZ, "clz") X(CTZ, "ctz") X(BIT_REVERSE, "bit_reverse") \
     X(BYTE_SWAP, "byte_swap") X(ROTL, "rotl") X(ROTR, "rotr")
@@ -709,6 +713,7 @@ static void ir_print_func(FILE *out, Checker *c, IrModule *m, IrFunc *f) {
                 case 'C': fprintf(out, "b%u", in->imm2); break;
                 case 'M': fputs(ir_math_names[in->imm], out); break;
                 case 'R': fputs(ir_reduce_names[in->imm], out); break;
+                case 'A': fputs(atomic_op_names[in->imm], out); break;
                 case 'P': fputs(builtin_info[in->imm].name, out); break;
                 case 'G': {
                     Symbol *s = c->syms[m->globals[in->imm].sym];

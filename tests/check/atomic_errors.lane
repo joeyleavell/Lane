@@ -1,0 +1,32 @@
+// expect: L0104 L0200 L0303 L0200 L0201 L0028 L0028 L0235 L0235 L0218 L0301 L0301
+// Atomics in SPMD code (spec 10.1): misuse.
+
+fn at_scalar(p: *u32)
+{
+    atomic_add(p, 1);   // L0104: SPMD code only (fn code: cpu.atomic_add)
+}
+
+spmd fn at_errors(
+    c: uniform *const u32,
+    h: uniform *u16,
+    f: uniform *f32,
+    p: uniform *u32,
+    a: uniform []u32,
+    b: uniform []const u32,
+    v: varying u32,
+)
+{
+    atomic_add(h, 1);                      // L0200: u16
+    atomic_or(c, v);                       // L0303: *const
+    atomic_max(f, 1.0);                    // L0200: floats
+    atomic_min(p, bitcast(i32, v));        // L0201: the value's sign differs
+    atomic_add(p, 1, .device);             // L0028: a scope without an order
+    atomic_cas(p, 1);                      // L0028: cas takes expected and desired
+    atomic_add(p, 1, .system, .relaxed);   // L0235: no system scope
+    atomic_xor(p, v, .device, .seq_cst);   // L0235: no sequentially consistent order
+    let order = 0;
+    atomic_and(p, v, .group, order);       // L0218: the order is written .relaxed ...
+    let q = &a[v];                         // L0301: outside an atomic, still a gather
+    atomic_add(&a[b[v]], 1);               // L0301: b[v] reads memory: a gather
+    atomic_add(&a[v], 1);                  // fine: an address per lane
+}

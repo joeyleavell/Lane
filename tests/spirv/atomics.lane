@@ -1,0 +1,284 @@
+// Atomics in kernels and spmd fns (spec 10.1): one read-modify-write per lane
+// that is on, with varying addresses. The interpreter and x86 run the lanes in
+// lane order, so `lane test --native` is bit for bit. On the GPU the order is
+// the GPU's: a kernel that uses the old values (compaction) or exchanges is
+// compared as multisets of elements under `lane test --gpu`; sums, minimums,
+// maximums and bits (histograms) come out the same in any order.
+
+import std.mem;
+import std.cpu;
+
+fn at_mix(i: u32) -> u32
+{
+    var h = i * 0x9E3779B1 + 0x7F4A7C15;
+    h = (h ^ (h >> 15)) * 0x85EBCA77;
+    h = (h ^ (h >> 13)) * 0xC2B2AE3D;
+    return h ^ (h >> 16);
+}
+
+const AT_N: u32 = 300;
+
+// Stream compaction: every lane whose value passes takes a slot from the
+// counter and writes its index there.
+kernel compact(xs: []const u32, count: []u32, list: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    if (xs[i] % 3 == 0)
+    {
+        let slot = atomic_add(&count[0], 1);
+        scatter(list, slot, i);
+    }
+}
+
+// A histogram with varying addresses, and the same in group_shared memory,
+// added to the buffer once per workgroup.
+kernel histogram(xs: []const u32, bins: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(xs)) { atomic_add(&bins[xs[i] % 16], 1); }
+}
+
+kernel shared_histogram(xs: []const u32, bins: []u32) grid(1) group(64)
+{
+    group_shared var local: [16]u32;
+    if (local_id.x < 16) { local[local_id.x] = 0; }
+    group_barrier();
+    let i = global_id.x;
+    if (i < len(xs)) { atomic_add(&local[xs[i] % 16], 1, .group, .relaxed); }
+    group_barrier();
+    if (local_id.x < 16) { atomic_add(&bins[local_id.x], local[local_id.x], .device, .relaxed); }
+}
+
+struct Extremes
+{
+    lo: i32,
+    hi: i32,
+    ulo: u32,
+    uhi: u32,
+    bits_and: u32,
+    bits_or: u32,
+    bits_xor: u32,
+    sum64: u64,
+    lo64: i64,
+}
+
+// Every operation, in an spmd fn, on fields of one of two structs (varying
+// addresses: a field of e[x % 2]).
+spmd fn fold(e: uniform []Extremes, x: varying u32)
+{
+    let s = bitcast(i32, x);
+    let k = x % 2;
+    atomic_min(&e[k].lo, s);
+    atomic_max(&e[k].hi, s);
+    atomic_min(&e[k].ulo, x);
+    atomic_max(&e[k].uhi, x, .device, .acq_rel);
+    atomic_and(&e[k].bits_and, x | 0x00F00000);
+    atomic_or(&e[k].bits_or, x & 0x0F0F0F0F);
+    atomic_xor(&e[k].bits_xor, x);
+    atomic_add(&e[k].sum64, u64(x) << 8);
+    atomic_min(&e[k].lo64, i64(s) * 3);
+}
+
+kernel extremes(xs: []const u32, e: []Extremes) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(xs)) { fold(e, xs[i]); }
+}
+
+// Old values used: each lane's own increment of a per-bucket counter, under
+// varying control flow; an exchange and a compare-exchange that write the same
+// value per target, so the elements (not their order) are the same on the GPU.
+kernel tickets(
+    xs: []const u32,
+    counters: []u32,
+    tickets: []u32,
+    owner: []i32,
+    swaps: []u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let x = xs[i];
+    if (x & 1 == 1)
+    {
+        tickets[i] = atomic_add(&counters[x % 8], 2) | 0x80000000;
+    }
+    else
+    {
+        tickets[i] = atomic_exchange(&counters[8 + x % 4], 100 + x % 4);
+    }
+    let (seen, swapped) = atomic_cas(&owner[x % 32], -1, bitcast(i32, x % 32), .device, .acq_rel);
+    if (swapped) { atomic_add(&swaps[0], 1); }
+    if (!swapped && seen != bitcast(i32, x % 32)) { atomic_or(&swaps[1], 99); }   // never
+}
+
+test "compaction"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, u32, AT_N);
+    var want: u32 = 0;
+    for (i in 0..AT_N)
+    {
+        xs[i] = at_mix(i);
+        if (xs[i] % 3 == 0) { want += 1; }
+    }
+    let count = mem.alloc(&arena, u32, 1);
+    let list = mem.alloc(&arena, u32, AT_N);
+    count[0] = 0;
+    for (i in 0..AT_N) { list[i] = 0xFFFFFFFF; }
+    cpu.dispatch(&pool, compact, AT_N, xs, count, list);
+    expect(count[0] == want);
+    // every passing index exactly once, in some order
+    let seen = mem.alloc(&arena, u32, AT_N);
+    for (i in 0..AT_N) { seen[i] = 0; }
+    for (k in 0..count[0])
+    {
+        let j = list[k];
+        expect(j < AT_N && xs[j] % 3 == 0);
+        seen[j] += 1;
+    }
+    for (i in 0..AT_N) { expect(seen[i] == select(xs[i] % 3 == 0, u32(1), u32(0))); }
+    expect(list[count[0]] == 0xFFFFFFFF);
+}
+
+test "histograms"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, u32, AT_N);
+    let want = mem.alloc(&arena, u32, 16);
+    for (b in 0..u32(16)) { want[b] = 0; }
+    for (i in 0..AT_N)
+    {
+        xs[i] = at_mix(i + 7);
+        want[xs[i] % 16] += 1;
+    }
+    let bins = mem.alloc(&arena, u32, 16);
+    let shared_bins = mem.alloc(&arena, u32, 16);
+    for (b in 0..u32(16)) { bins[b] = 0; shared_bins[b] = 0; }
+    cpu.dispatch(&pool, histogram, AT_N, xs, bins);
+    cpu.dispatch(&pool, shared_histogram, AT_N, xs, shared_bins);
+    for (b in 0..u32(16))
+    {
+        expect(bins[b] == want[b]);
+        expect(shared_bins[b] == want[b]);
+    }
+}
+
+test "min, max, and, or, xor, 64 bits"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, u32, AT_N);
+    for (i in 0..AT_N) { xs[i] = at_mix(i * 5 + 1); }
+    let e = mem.alloc(&arena, Extremes, 2);
+    for (k in 0..u32(2))
+    {
+        e[k] = {
+            lo = 0x7FFFFFFF,
+            hi = -0x80000000,
+            ulo = 0xFFFFFFFF,
+            uhi = 0,
+            bits_and = 0xFFFFFFFF,
+            bits_or = 0,
+            bits_xor = 0x5A5A5A5A,
+            sum64 = 1,
+            lo64 = 0x7FFFFFFFFFFFFFFF,
+        };
+    }
+    cpu.dispatch(&pool, extremes, AT_N, xs, e);
+    for (k in 0..u32(2))
+    {
+        var lo: i32 = 0x7FFFFFFF;
+        var hi: i32 = -0x80000000;
+        var ulo: u32 = 0xFFFFFFFF;
+        var uhi: u32 = 0;
+        var band: u32 = 0xFFFFFFFF;
+        var bor: u32 = 0;
+        var bxor: u32 = 0x5A5A5A5A;
+        var sum: u64 = 1;
+        var lo64: i64 = 0x7FFFFFFFFFFFFFFF;
+        for (i in 0..AT_N)
+        {
+            let x = xs[i];
+            if (x % 2 != k) { continue; }
+            let s = bitcast(i32, x);
+            lo = min(lo, s);
+            hi = max(hi, s);
+            ulo = min(ulo, x);
+            uhi = max(uhi, x);
+            band &= x | 0x00F00000;
+            bor |= x & 0x0F0F0F0F;
+            bxor ^= x;
+            sum += u64(x) << 8;
+            lo64 = min(lo64, i64(s) * 3);
+        }
+        expect(e[k].lo == lo && e[k].hi == hi && e[k].ulo == ulo && e[k].uhi == uhi);
+        expect(e[k].bits_and == band && e[k].bits_or == bor && e[k].bits_xor == bxor);
+        expect(e[k].sum64 == sum && e[k].lo64 == lo64);
+    }
+}
+
+test "old values: tickets, exchange, cas"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, u32, AT_N);
+    for (i in 0..AT_N) { xs[i] = at_mix(i * 3 + 2); }
+    let counters = mem.alloc(&arena, u32, 12);
+    for (k in 0..u32(12)) { counters[k] = 0; }
+    let tix = mem.alloc(&arena, u32, AT_N);
+    let owner = mem.alloc(&arena, i32, 32);
+    for (k in 0..u32(32)) { owner[k] = -1; }
+    let swaps = mem.alloc(&arena, u32, 2);
+    swaps[0] = 0;
+    swaps[1] = 0;
+    cpu.dispatch(&pool, tickets, AT_N, xs, counters, tix, owner, swaps);
+    // each odd bucket's tickets are 0, 2, 4 ... once each
+    for (b in 0..u32(8))
+    {
+        var n: u32 = 0;
+        for (i in 0..AT_N) { if (xs[i] & 1 == 1 && xs[i] % 8 == b) { n += 1; } }
+        expect(counters[b] == 2 * n);
+        for (t in 0..n)
+        {
+            var found: u32 = 0;
+            for (i in 0..AT_N)
+            {
+                if (xs[i] & 1 == 1 && xs[i] % 8 == b && tix[i] == (2 * t | 0x80000000))
+                {
+                    found += 1;
+                }
+            }
+            expect(found == 1);
+        }
+    }
+    // the first exchange of each slot saw 0, every later one the value written
+    for (s in 0..u32(4))
+    {
+        var n: u32 = 0;
+        var zeros: u32 = 0;
+        for (i in 0..AT_N)
+        {
+            if (xs[i] & 1 == 0 && xs[i] % 4 == s)
+            {
+                n += 1;
+                if (tix[i] == 0) { zeros += 1; } else { expect(tix[i] == 100 + s); }
+            }
+        }
+        expect(zeros == select(n > 0, u32(1), u32(0)));
+        expect(counters[8 + s] == select(n > 0, 100 + s, u32(0)));
+    }
+    // each cas target some lane aimed at was swapped exactly once
+    var owned: u32 = 0;
+    for (k in 0..u32(32))
+    {
+        var aimed = false;
+        for (i in 0..AT_N) { aimed = aimed || xs[i] % 32 == k; }
+        expect(owner[k] == select(aimed, bitcast(i32, k), -1));
+        if (aimed) { owned += 1; }
+    }
+    expect(swaps[0] == owned && swaps[1] == 0);
+}

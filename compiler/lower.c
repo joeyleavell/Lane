@@ -633,12 +633,48 @@ static bool const_member(Lower *L, IrValue agg, IrValue idx, u32 *out) {
     return true;
 }
 
+// An element of an array value at a run-time index, when the result is varying
+// (a varying index, or a varying array): every element, picked with selects.
+// x86 and SPIR-V index a value in registers only per gang; small arrays (a
+// mesh's LODs, a frustum's planes) are cheap this way on every target.
+enum { DYN_SELECT_MAX = 16 };
+
+static bool dyn_by_select(Lower *L, IrValue agg, IrValue idx) {
+    const Type *ty = type_get(L->t, vtype(L, agg));
+    return ty->kind == TY_ARRAY && ty->count <= DYN_SELECT_MAX && (vary(L, agg) || vary(L, idx));
+}
+
+static IrValue dyn_select_get(Lower *L, TypeId elem, IrValue agg, IrValue idx) {
+    u32 n = (u32)type_get(L->t, vtype(L, agg))->count;
+    TypeId it = vtype(L, idx);
+    IrValue r = e_imm(L, IR_EXTRACT, elem, agg, 0, 0);
+    for (u32 k = 1; k < n; k++) {
+        IrValue is_k = e_op(L, IR_EQ, L->t->t_bool, idx, e_int(L, it, (i64)k), 0);
+        r = e_op(L, IR_SELECT, elem, is_k, e_imm(L, IR_EXTRACT, elem, agg, 0, k), r);
+    }
+    return r;
+}
+
+static IrValue dyn_select_set(Lower *L, IrValue agg, IrValue idx, IrValue x) {
+    TypeId at = vtype(L, agg);
+    const Type *ty = type_get(L->t, at);
+    u32 n = (u32)ty->count;
+    TypeId it = vtype(L, idx);
+    IrValue parts[DYN_SELECT_MAX];
+    for (u32 k = 0; k < n; k++) {
+        IrValue is_k = e_op(L, IR_EQ, L->t->t_bool, idx, e_int(L, it, (i64)k), 0);
+        parts[k] = e_op(L, IR_SELECT, ty->elem, is_k, x, e_imm(L, IR_EXTRACT, ty->elem, agg, 0, k));
+    }
+    return e_list(L, IR_MAKE, at, parts, n, 0);
+}
+
 static IrValue step_get(Lower *L, IrValue v, Step *s) {
     u32 k;
     switch ((StepKind)s->kind) {
     case ST_FIELD:   return e_imm(L, IR_EXTRACT, s->type, v, 0, s->index);
     case ST_ELEM:
         if (const_member(L, v, s->dyn, &k)) return e_imm(L, IR_EXTRACT, s->type, v, 0, k);
+        if (dyn_by_select(L, v, s->dyn)) return dyn_select_get(L, s->type, v, s->dyn);
         return e_op(L, IR_EXTRACT_DYN, s->type, v, s->dyn, 0);
     case ST_SWIZZLE: return e_imm(L, IR_SWIZZLE, s->type, v, 0, s->index);
     case ST_BITS: {
@@ -657,6 +693,9 @@ static IrValue step_set(Lower *L, IrValue agg, Step *s, IrValue x) {
     case ST_ELEM: {
         u32 k;
         if (const_member(L, agg, s->dyn, &k)) return e_imm(L, IR_INSERT, at, agg, x, k);
+        if (dyn_by_select(L, agg, s->dyn) || (vary(L, x) && type_get(L->t, at)->kind == TY_ARRAY &&
+                                               type_get(L->t, at)->count <= DYN_SELECT_MAX))
+            return dyn_select_set(L, agg, s->dyn, x);
         return e_op(L, IR_INSERT_DYN, at, agg, s->dyn, x);
     }
     case ST_SWIZZLE: {
@@ -1412,7 +1451,8 @@ static IrValue element_address(Lower *L, u32 base_node, u32 index_node, TypeId *
     *elem_out = elem;
     bounds_check(L, idx, e_int(L, L->t->t_u64, (i64)type_get(L->t, place_type(&p))->count));
     if (p.kind == PL_MEM && !p.step_count) return e_op(L, IR_ELEM_ADDR, type_ptr(L->t, elem, false), p.addr, idx, 0);
-    *value_out = e_op(L, IR_EXTRACT_DYN, elem, place_read(L, &p), idx, 0);
+    IrValue whole = place_read(L, &p);
+    *value_out = dyn_by_select(L, whole, idx) ? dyn_select_get(L, elem, whole, idx) : e_op(L, IR_EXTRACT_DYN, elem, whole, idx, 0);
     return 0;
 }
 
@@ -1567,10 +1607,10 @@ static IrValue lower_builtin(Lower *L, u32 n) {
         IrValue x = lv_to(L, a[0], V), y = lv_to(L, a[1], V);
         return e_imm(L, IR_MATH, T, x, y, MATH_DOT);
     }
-    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_EXP:
+    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_TAN: case B_EXP:
     case B_LOG: case B_NORMALIZE: {
         u32 kind = b == B_ABS ? MATH_ABS : b == B_SQRT ? MATH_SQRT : b == B_FLOOR ? MATH_FLOOR : b == B_CEIL ? MATH_CEIL
-                 : b == B_ROUND ? MATH_ROUND : b == B_SIN ? MATH_SIN : b == B_COS ? MATH_COS : b == B_EXP ? MATH_EXP
+                 : b == B_ROUND ? MATH_ROUND : b == B_SIN ? MATH_SIN : b == B_COS ? MATH_COS : b == B_TAN ? MATH_TAN : b == B_EXP ? MATH_EXP
                  : b == B_LOG ? MATH_LOG : MATH_NORMALIZE;
         return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), 0, kind);
     }
@@ -1683,6 +1723,21 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     }
     case B_CPU_SPAWN:
         return lower_spawn(L, n, a, count);
+    case B_ATOMIC_ADD: case B_ATOMIC_MIN: case B_ATOMIC_MAX: case B_ATOMIC_AND: case B_ATOMIC_OR:
+    case B_ATOMIC_XOR: case B_ATOMIC_EXCHANGE: case B_ATOMIC_CAS: {
+        // One read-modify-write per lane that is on: IR_ATOMIC (threads.c).
+        TypeId V = type_get(t, L->info[a[0]].type)->elem;
+        u32 nvals = b == B_ATOMIC_CAS ? 2 : 1;
+        IrValue vals[2];
+        IrValue p = lv(L, a[0]);
+        for (u32 k = 0; k < nvals; k++) vals[k] = lv_to(L, a[1 + k], V);
+        IrValue r = emit(L, (IrInst){ .op = IR_ATOMIC, .type = V, .a = p, .c = mask, .varying = 1,
+                                      .imm = (u32)(b - B_ATOMIC_ADD), .imm2 = ni->ref2,
+                                      .list = ir_list(L->m, L->f, vals, nvals) });
+        if (b != B_ATOMIC_CAS) return r;
+        IrValue parts[2] = { r, e_op(L, IR_EQ, t->t_bool, r, vals[0], 0) };
+        return e_list(L, IR_MAKE, T, parts, 2, 0);
+    }
     case B_TAG_OF: {
         TypeId at = L->info[a[0]].type;
         bool by_ptr = tk(L, at) == TY_PTR;

@@ -301,6 +301,8 @@ typedef struct Job {
 
 typedef struct Checker {
     Arena    *arena;
+    u32       atomic_index[8];  // the indexing nodes of an atomic's `&a[i].f[j]`: addresses per lane, not gathers (threads.c)
+    u32       atomic_index_count;
     Diags    *diags;
     Types     types;
 

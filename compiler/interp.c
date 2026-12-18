@@ -537,6 +537,7 @@ static double math1(u32 kind, double x, bool is_f32) {
     case MATH_CEIL:  return ceil(x);
     case MATH_ROUND: return nearbyint(x);   // ties to even
     case MATH_SIN:   return is_f32 ? (double)sinf((float)x) : sin(x);
+    case MATH_TAN:   return is_f32 ? (double)tanf((float)x) : tan(x);
     case MATH_COS:   return is_f32 ? (double)cosf((float)x) : cos(x);
     case MATH_EXP:   return is_f32 ? (double)expf((float)x) : exp(x);
     case MATH_LOG:   return is_f32 ? (double)logf((float)x) : log(x);
@@ -1601,6 +1602,27 @@ static bool exec_texture(Interp *I, Frame *fr, IrInst *in, u8 *out) {
     }
 }
 
+// One atomic read-modify-write (IR_ATOMIC's ATOM_*): the old value.
+static u64 interp_atomic(u32 op, u32 bytes, bool sg, void *p, u64 x, u64 y) {
+    if (op == ATOM_ADD) return lane_os_atomic(LANE_ATOMIC_ADD, bytes, p, x, 0, LANE_ORDER_SEQ_CST);
+    if (op == ATOM_EXCHANGE) return lane_os_atomic(LANE_ATOMIC_EXCHANGE, bytes, p, x, 0, LANE_ORDER_SEQ_CST);
+    if (op == ATOM_CAS) return lane_os_atomic(LANE_ATOMIC_CAS, bytes, p, x, y, LANE_ORDER_SEQ_CST);
+    u64 m = bytes == 8 ? ~0ull : 0xFFFFFFFFull;
+    for (;;) {
+        u64 old = lane_os_atomic(LANE_ATOMIC_LOAD, bytes, p, 0, 0, LANE_ORDER_SEQ_CST) & m;
+        u64 nv;
+        i64 so = bytes == 8 ? (i64)old : (i64)(i32)(u32)old, sx = bytes == 8 ? (i64)x : (i64)(i32)(u32)x;
+        switch (op) {
+        case ATOM_MIN: nv = sg ? (so < sx ? old : x) : (old < (x & m) ? old : x); break;
+        case ATOM_MAX: nv = sg ? (so > sx ? old : x) : (old > (x & m) ? old : x); break;
+        case ATOM_AND: nv = old & x; break;
+        case ATOM_OR:  nv = old | x; break;
+        default:       nv = old ^ x; break;
+        }
+        if ((lane_os_atomic(LANE_ATOMIC_CAS, bytes, p, old, nv & m, LANE_ORDER_SEQ_CST) & m) == old) return old;
+    }
+}
+
 static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) {
     IrFunc *f = fr->f;
     u32 block = 0;
@@ -1889,6 +1911,26 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                     u64 p;
                     memcpy(&p, lane_ptr(P, k), 8);
                     memcpy((void *)(uintptr_t)p, lane_ptr(X, k), vs);
+                }
+            } break;
+            case IR_ATOMIC: {
+                // Lane by lane, in lane order: what x86 does, and one of the orders a GPU may pick.
+                VRef P = vref(fr, in->a);
+                u32 *items = ir_list_items(f, in->list);
+                VRef A = vref(fr, items[0]), B = ir_list_count(f, in->list) > 1 ? vref(fr, items[1]) : A;
+                bool sg = ty_is_signed(I->t, in->type);
+                for (u32 k = 0; k < nl; k++) {
+                    if (!lane_on(fr, in->c, k)) continue;
+                    u64 p = 0, x = 0, y = 0;
+                    memcpy(&p, lane_ptr(P, k), 8);
+                    memcpy(&x, lane_ptr(A, k), size);
+                    memcpy(&y, lane_ptr(B, k), size);
+                    if (!p || (p & (size - 1))) {
+                        interp_fail_at(I, f, in->node, "an atomic on a misaligned or null address (lane %u)", k);
+                        break;
+                    }
+                    u64 old = interp_atomic(in->imm, size, sg, (void *)(uintptr_t)p, x, y);
+                    memcpy(out + (u64)size * k, &old, size);
                 }
             } break;
             case IR_ALLOCA: {

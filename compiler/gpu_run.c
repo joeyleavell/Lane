@@ -3,7 +3,10 @@
 // Every cpu.dispatch in a test runs twice: in the interpreter, at the GPU's
 // lane count, and then on the GPU (through runtime/gpu) from the same
 // starting memory. Every buffer the arguments reach must come out the same,
-// bit for bit; the first difference fails the test. In this mode std.mem
+// bit for bit; the first difference fails the test. A kernel whose results
+// depend on the order its lanes' atomics run in (spec 10.1) is the exception:
+// the GPU picks that order, so its buffers must hold the same elements, in any
+// order. In this mode std.mem
 // arenas allocate from the GPU heap, so slices have device addresses.
 
 typedef struct GpuKernelEntry {
@@ -11,13 +14,14 @@ typedef struct GpuKernelEntry {
     LaneGpuKernel *kernel;
     SpvResult      spv;
     bool           approximate;   // uses sqrt or a transcendental function
+    bool           unordered;     // atomics whose order shows: buffers compared as multisets of elements
 } GpuKernelEntry;
 
 typedef struct GpuRunner {
     LaneGpu        *gpu;
     GpuKernelEntry  entries[256];
     u32             entry_count;
-    u32             dispatches, compared, approximate, gpu_only;
+    u32             dispatches, compared, approximate, gpu_only, unordered;
     u32             gpu_textures, gpu_samplers;   // created on the GPU so far (indices match the interpreter's)
 } GpuRunner;
 
@@ -105,7 +109,7 @@ static bool uses_approximate_math(Types *t, IrModule *m, u32 fi, u8 *seen) {
         IrInst *in = &f->insts[v];
         if (in->op == IR_MATH) {
             switch (in->imm) {
-            case MATH_SQRT: case MATH_SIN: case MATH_COS: case MATH_EXP: case MATH_LOG: case MATH_POW:
+            case MATH_SQRT: case MATH_SIN: case MATH_COS: case MATH_TAN: case MATH_EXP: case MATH_LOG: case MATH_POW:
             case MATH_LENGTH: case MATH_NORMALIZE: return true;
             }
         }
@@ -118,6 +122,56 @@ static bool uses_approximate_math(Types *t, IrModule *m, u32 fi, u8 *seen) {
         if (in->op == IR_CALL && uses_approximate_math(t, m, in->imm, seen)) return true;
     }
     return false;
+}
+
+// Whether the order lanes' atomics run in can show in memory: an exchange or a
+// cas, or an atomic whose old value is used (a slot taken from a counter).
+// The sums, minimums, maximums and bits atomics leave do not depend on it.
+static bool atomics_ordered(IrModule *m, u32 fi, u8 *seen) {
+    if (seen[fi]) return false;
+    seen[fi] = 1;
+    IrFunc *f = m->fns[fi];
+    for (IrValue v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        if (in->removed) continue;
+        if (in->op == IR_CALL && atomics_ordered(m, in->imm, seen)) return true;
+        if (in->op != IR_ATOMIC) continue;
+        if (in->imm == ATOM_EXCHANGE || in->imm == ATOM_CAS) return true;
+        for (IrValue w = 1; w < f->inst_count; w++) {
+            IrInst *u = &f->insts[w];
+            if (u->removed) continue;
+            const char *fmt = ir_op_formats[u->op];
+            if ((strchr(fmt, 'a') && u->a == v) || (strchr(fmt, 'b') && u->b == v) || (strchr(fmt, 'c') && u->c == v)) return true;
+            if (strchr(fmt, 'l') && u->list) {
+                u32 n = ir_list_count(f, u->list);
+                u32 *items = ir_list_items(f, u->list);
+                for (u32 k = 0; k < n; k++) if (items[k] == v) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool gpu_same(Interp *I, TypeId type, const u8 *g, const u8 *c, bool approximate);
+static u64 g_sort_size;
+static int gpu_bytes_cmp(const void *a, const void *b) { return memcmp(a, b, (size_t)g_sort_size); }
+
+// The same elements, in any order: both sorted, then compared element by element.
+static bool gpu_same_multiset(Interp *I, GpuBuffer *b, bool approximate) {
+    u64 es = tsize(I, b->elem);
+    if (!es) return true;
+    u64 n = b->size / es;
+    u8 *g = malloc(n * es + 1), *c = malloc(n * es + 1);
+    memcpy(g, b->host, n * es);
+    memcpy(c, b->cpu, n * es);
+    g_sort_size = es;
+    qsort(g, (size_t)n, (size_t)es, gpu_bytes_cmp);
+    qsort(c, (size_t)n, (size_t)es, gpu_bytes_cmp);
+    bool same = true;
+    for (u64 i = 0; i < n && same; i++) same = gpu_same(I, b->elem, g + i * es, c + i * es, approximate);
+    free(g);
+    free(c);
+    return same;
 }
 
 static GpuKernelEntry *gpu_kernel_for(Interp *I, GpuRunner *R, u32 fi, char *err, size_t err_size) {
@@ -143,6 +197,8 @@ static GpuKernelEntry *gpu_kernel_for(Interp *I, GpuRunner *R, u32 fi, char *err
     if (!e->kernel) return NULL;
     u8 *seen = calloc(I->m->fn_count + 1, 1);
     e->approximate = uses_approximate_math(I->t, I->m, fi, seen);
+    memset(seen, 0, I->m->fn_count + 1);
+    e->unordered = atomics_ordered(I->m, fi, seen);
     free(seen);
     R->entry_count++;
     return e;
@@ -352,6 +408,7 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
             // nothing to compare
         } else if (compare) {
             if (e->approximate) R->approximate++;
+            else if (e->unordered) R->unordered++;
             else R->compared++;
             for (u32 i = 0; i < a->count; i++) {
                 GpuBuffer *b = &a->buffers[i];
@@ -359,6 +416,13 @@ static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
                 bool same = true;
                 for (u64 o = 0; es && o + es <= b->size && same; o += es) {
                     same = gpu_same(I, b->elem, b->host + o, b->cpu + o, e->approximate);
+                }
+                if (!same && e->unordered) {
+                    if (gpu_same_multiset(I, b, e->approximate)) continue;
+                    interp_fail_at(I, fr->f, in->node, "GPU and interpreter disagree on kernel '%.*s' at lane_count %u: "
+                                   "%.*s holds different elements, even in any order (its atomics run in an order "
+                                   "the GPU picks)", (int)k->name.len, k->name.ptr, I->lanes, (int)b->param.len, b->param.ptr);
+                    break;
                 }
                 if (!same) {
                     gpu_mismatch(I, fr, in, k, b, e->approximate);

@@ -35,6 +35,7 @@ static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args);
 static void check_fstring(Checker *c, u32 n);   // fstring.c
 static Val check_meta(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym);   // meta.c
 static Val check_cpu(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym);    // threads.c
+static Val check_atomic(Checker *c, u16 b, u32 n, u32 args);                // threads.c
 
 static Val v_error(Checker *c) { return (Val){ .type = c->types.t_error }; }
 static bool v_err(Checker *c, Val v) { return ty_is_error(&c->types, v.type); }
@@ -63,7 +64,7 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(FMA, "fma", 0) X(ABS, "abs", 0) X(SQRT, "sqrt", 0) X(MIN, "min", 0) X(MAX, "max", 0) \
     X(CLAMP, "clamp", 0) X(DOT, "dot", 0) X(CROSS, "cross", 0) X(LENGTH, "length", 0) \
     X(NORMALIZE, "normalize", 0) X(FLOOR, "floor", 0) X(CEIL, "ceil", 0) X(ROUND, "round", 0) \
-    X(SIN, "sin", 0) X(COS, "cos", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
+    X(SIN, "sin", 0) X(COS, "cos", 0) X(TAN, "tan", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
     X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
     X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
     X(OFFSET_OF, "offset_of", 0) X(TAG_OF, "tag_of", 0) \
@@ -90,7 +91,10 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(META_FROM_NAME, "meta.from_name", BF_ATTR) \
     X(CPU_ATOMIC_LOAD, "cpu.atomic_load", BF_ATTR) X(CPU_ATOMIC_STORE, "cpu.atomic_store", BF_ATTR) \
     X(CPU_ATOMIC_ADD, "cpu.atomic_add", BF_ATTR) X(CPU_ATOMIC_EXCHANGE, "cpu.atomic_exchange", BF_ATTR) \
-    X(CPU_ATOMIC_CAS, "cpu.atomic_cas", BF_ATTR) X(CPU_SPAWN, "cpu.spawn", BF_ATTR)
+    X(CPU_ATOMIC_CAS, "cpu.atomic_cas", BF_ATTR) X(CPU_SPAWN, "cpu.spawn", BF_ATTR) \
+    X(ATOMIC_ADD, "atomic_add", BF_SPMD) X(ATOMIC_MIN, "atomic_min", BF_SPMD) X(ATOMIC_MAX, "atomic_max", BF_SPMD) \
+    X(ATOMIC_AND, "atomic_and", BF_SPMD) X(ATOMIC_OR, "atomic_or", BF_SPMD) X(ATOMIC_XOR, "atomic_xor", BF_SPMD) \
+    X(ATOMIC_EXCHANGE, "atomic_exchange", BF_SPMD) X(ATOMIC_CAS, "atomic_cas", BF_SPMD)
 
 enum {
     B_INVALID,
@@ -986,7 +990,10 @@ static Val check_index(Checker *c, u32 n) {
     Val probe = base;
     probe.type = bt;
     probe.flags = lv;
-    if (is_memory_base(c, probe) && ((idx.varying && idx.pattern != PAT_LINEAR) || (base.varying && ty.kind == TY_SLICE))) {
+    bool atomic_address = false;
+    for (u32 k = 0; k < c->atomic_index_count; k++) atomic_address |= c->atomic_index[k] == n;
+    if (is_memory_base(c, probe) && !atomic_address &&
+        ((idx.varying && idx.pattern != PAT_LINEAR) || (base.varying && ty.kind == TY_SLICE))) {
         error_at(c, n, DIAG_NEEDS_GATHER,
                  "indexing memory with an arbitrary varying index is a gather; write gather(a, i) to read "
                  "or scatter(a, i, v) to write (contiguous indices come from foreach or global_id.x)");
@@ -1657,6 +1664,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
 
     if (b >= B_META_KIND && b <= B_META_FROM_NAME) return check_meta(c, b, n, args, decl_sym);
     if (b >= B_CPU_ATOMIC_LOAD && b <= B_CPU_SPAWN) return check_cpu(c, b, n, args, decl_sym);
+    if (b >= B_ATOMIC_ADD && b <= B_ATOMIC_CAS) return check_atomic(c, b, n, args);
     switch (b) {
     case B_LEN: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
@@ -1806,7 +1814,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         return v_rvalue(ty, varying);
     }
-    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_EXP:
+    case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_TAN: case B_EXP:
     case B_LOG: case B_LENGTH: case B_NORMALIZE: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
         Val v = numeric_arg(c, a[0], b != B_ABS, name);

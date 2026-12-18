@@ -583,8 +583,9 @@ How a kernel runs on the GPU:
 - **Defined behaviour:** division by zero, `MIN / -1`, oversized shifts, and float-to-int conversions are guarded, so they give the same results as on the CPU. Integers of other widths are wrapped after every operation.
 - **Floats:** float arithmetic is decorated `NoContraction`, and f32 denormals flush to zero (`DenormFlushToZero`).
 - **Exact results:** integer arithmetic, bits, conversions, comparisons, `min`/`max`/`clamp`, `floor`/`ceil`/`round`, `abs`, float `+ - *`, `dot`, `cross`, and matrix products give the same bits on the GPU as on the CPU. `dot`, `cross` and matrix products are written out as separate rounded multiplies and adds in a fixed order, so they never fuse. Reductions give the same bits too.
-- **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `exp`, `log` and `pow` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
-- **Conflicting writes:** when several lanes `scatter` to the same element, one of them wins, and which one is unspecified. The same holds for two gangs writing the same address.
+- **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `tan`, `exp`, `log` and `pow` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
+- **Conflicting writes:** when several lanes `scatter` to the same element, one of them wins, and which one is unspecified. The same holds for two gangs writing the same address. Atomics (§10.1) run in an order the GPU picks.
+- **Aggregates:** a matrix in memory (a parameter, a struct field, an array element) is an array of its columns, Lane's layout, converted to an `OpTypeMatrix` when loaded. An array value indexed at run time is a select over its elements; on every target, an array of up to 16 elements indexed with a varying index (or a varying array) is lowered that way already.
 - **Textures and samplers:** these use descriptor set 0, which `runtime/gpu` binds for every kernel. The three bindings below are runtime arrays indexed by the texture's or sampler's value. A per-lane (varying) index is marked `NonUniform`.
   - binding 0: sampled images;
   - binding 1: storage images, declared with their exact format (`R32f`, `Rg32ui`, `Rgba32f`, ...);
@@ -593,7 +594,7 @@ How a kernel runs on the GPU:
   - cube textures;
   - local arrays, and locals whose address is taken;
   - module variables, and string and array constants;
-  - matrices in memory, and vectors of more than 4 elements;
+  - vectors of more than 4 elements, and indexing an array value of more than 64 elements at run time;
   - `bf16`, and saturating 64-bit arithmetic.
 
   Bounds checks are not performed on the GPU yet.
@@ -697,20 +698,41 @@ cpu.join(t);
 - `cpu.Order` is `relaxed`, `acquire`, `release`, `acq_rel` or `seq_cst`. On x86 a load is plain (acquire) and a store too (release) unless `seq_cst` (a locked exchange); `add`, `exchange` and `cas` are locked instructions, full fences. The pointer must be aligned to the value (L0200 for another type, L0303 for a store through `*const`, L0102 for a varying value).
 - `cpu.spawn(&arena, f, args...)` checks `args` against the `fn` `f` (not an `spmd fn`, kernel, extern or generic function), copies them into the arena, and runs `f(args...)` on a new thread with Lane's context: f32 denormals flushed, as on every Lane thread. It returns a `cpu.Thread`. `cpu.join(t)` waits for it; a failure in the thread (an `expect`, a bounds check) fails the program there, with the thread's message.
 - `lane run` runs threads for real, one at a time: the interpreter hands over between them at C calls, joins and every few thousand instructions, so a thread spinning on an atomic lets the others go on. Executables run them in parallel.
-- Not yet: atomics in SPMD code with varying addresses, and on the GPU.
+- `cpu.atomic_*` take uniform values: one atomic for the gang (L0102 for a varying one). Per-lane atomics are the SPMD forms below.
 
-The GPU forms (SPIR-V's, not implemented yet):
+In `spmd fn` and `kernel` code, on every target (the interpreter, x86 and the GPU), the atomics are per lane: each lane that is on does its own read-modify-write, and gets its own old value. Addresses and values may be uniform or varying:
 
 ```
-atomic_add(p: *u32, v: u32, scope: Scope, order: Order) -> u32
-atomic_cas / atomic_min / atomic_max / atomic_and / atomic_or / atomic_xor / atomic_exchange
-barrier(scope: Scope, order: Order)        // OpControlBarrier
-fence(scope: Scope, order: Order)          // OpMemoryBarrier
-Scope = lane | subgroup | group | device | system
-Order = relaxed | acquire | release | acq_rel
+kernel compact(xs: []const u32, count: []u32, list: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    if (keep(xs[i])) {
+        let slot = atomic_add(&count[0], 1);        // every lane its own slot
+        scatter(list, slot, i);
+    }
+}
+
+atomic_add(&bins[v >> 4], 1);                        // a histogram: varying addresses
+atomic_max(&tile.depth, d, .group, .relaxed);        // the scope and the order, together or neither
+let (seen, swapped) = atomic_cas(&owner[cell], NONE, id);
 ```
 
-On the CPU, these map onto the x86 memory model: `lock` instructions and fences.
+```
+atomic_add / atomic_min / atomic_max / atomic_and / atomic_or / atomic_xor / atomic_exchange
+    (p: *T, v: T [, scope, order]) -> T                        // the old value, per lane
+atomic_cas(p: *T, expected: T, desired: T [, scope, order]) -> (T, bool)   // the old value, swapped
+T = u32 | i32 | u64 | i64          (min and max compare signed for i32 and i64)
+scope = .subgroup | .group | .device                          (default .device)
+order = .relaxed | .acquire | .release | .acq_rel             (default .relaxed)
+```
+
+- **Per lane.** `atomic_add(&count[0], 1)` with a uniform address adds once for every lane that is on. The result is always varying. In `fn` code, use `cpu.atomic_*`; these are refused there (L0104).
+- **The pointer** is to a `u32`, `i32`, `u64` or `i64` (L0200), not `*const` (L0303), in a buffer or in `group_shared` memory, aligned to its size. `&a[i]` and `&a[i].field` are addresses, not reads, so `i` may be any varying index there (L0301 still applies to the indices' own reads, and to `&a[i]` anywhere else).
+- **Scope and order** are written as `.name` literals, both or neither (L0028; another name is L0235, a value that is not a literal L0218). There is no `.seq_cst`: GPU memory models have none (L0235). `.acq_rel` orders the lane's other memory accesses around the atomic at that scope; `.relaxed` only makes the read-modify-write itself atomic.
+- **Order between lanes.** The interpreter and x86 run the lanes one at a time in lane order (x86: `lock xadd`, `xchg`, a `lock cmpxchg` loop for min, max, and, or, xor), gangs in order, so `lane test` and `lane test --native` are deterministic and bit for bit: the first lane that is on wins every race (`tests/run/atomics_order.lane`). The GPU runs them in an order it picks.
+- **`lane test --gpu`.** Sums, minimums, maximums and bits come out the same in any order, so a kernel whose atomics' results are not used (a histogram) is compared bit for bit. A kernel that uses an old value (compaction) or exchanges or compares-and-swaps is compared buffer by buffer as a multiset: the same elements, in any order. A test that needs more (who won a race) cannot pass on the GPU, except where every racer writes the same value.
+- **SPIR-V.** `OpAtomicIAdd`, `OpAtomicSMin`/`UMin`, `OpAtomicSMax`/`UMax`, `OpAtomicAnd`/`Or`/`Xor`, `OpAtomicExchange` and `OpAtomicCompareExchange` on the PhysicalStorageBuffer pointer (or the Workgroup variable), under the lane's mask. Scope `Device`, `Workgroup` or `Subgroup`; semantics `None` for `.relaxed`, else `Acquire`, `Release` or `AcquireRelease` with `UniformMemory` (`WorkgroupMemory` for `group_shared`). A failed compare-exchange keeps only the acquire part. 64-bit atomics use `Int64Atomics` (the GPU's `shaderBufferInt64Atomics`, enabled where it has it).
+- Not yet: `barrier(scope, order)` and `fence(scope, order)` (`group_barrier()` is the workgroup barrier), float atomics, and atomic loads and stores in SPMD code.
 
 ### 10.2 Direct SPIR-V intrinsics
 
@@ -966,6 +988,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - Every buffer the arguments reach must come out the same, compared field by field. A mismatch names the kernel, the argument, the element, and both values.
   - It runs at every lane count the GPU supports (`--lanes` picks some).
   - Kernels that divide floats, or use `sqrt` or transcendental functions, are compared within a relative 1e-3.
+  - A kernel that uses an atomic's old value, or exchanges or compare-and-swaps (§10.1), is compared buffer by buffer as a multiset: the same elements in any order. The summary counts these apart.
   - In this mode `std.mem` arenas allocate from the GPU heap, so slices have device addresses.
   - `lane gpu` shows the device it would use.
 - `lane test --native <dirs>` does the same with native x86-64 code: each dispatch runs in the interpreter at lane count 8 and as AVX2 code compiled in process, from the same memory, and every buffer and texture must match bit for bit. Native f32 code flushes denormals like the interpreter. Operations the x86 backend cannot compile yet are L0701.

@@ -305,7 +305,17 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
         SPV(G, &G->globals, SpvOpTypeVector, r, e, (u32)ty.count);
     } break;
     case TY_MATRIX: {
-        if (mem) { spv_fail(G, node, "matrices in memory"); return 0; }
+        if (mem) {
+            // In memory: an array of its columns (Lane's layout; a matrix type would need a
+            // MatrixStride on every struct member and could not be loaded through a pointer).
+            // to_mem and from_mem convert.
+            u32 col = spv_type(G, type_vector(t, ty.elem, ty.bits), true, node);
+            if (!col) return 0;
+            r = spv_id(G);
+            SPV(G, &G->globals, SpvOpTypeArray, r, col, spv_const_u32(G, (u32)ty.count));
+            SPV(G, &G->annot, SpvOpDecorate, r, SpvDecArrayStride, (u32)(type_size(G->c, id) / ty.count));
+            break;
+        }
         u32 col = spv_type(G, type_vector(t, ty.elem, ty.bits), false, node);
         if (!col) return 0;
         r = spv_id(G);
@@ -353,7 +363,7 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
     // A bool register type differs from its memory type; everything else is shared.
     cache = mem ? G->mtypes : G->vtypes;
     cache[id] = r;
-    if (ty.kind != TY_BOOL && !(ty.kind == TY_VECTOR && type_kind(t, ty.elem) == TY_BOOL)) {
+    if (ty.kind != TY_BOOL && ty.kind != TY_MATRIX && !(ty.kind == TY_VECTOR && type_kind(t, ty.elem) == TY_BOOL)) {
         (mem ? G->vtypes : G->mtypes)[id] = r;
     }
     return r;
@@ -569,13 +579,28 @@ static TypeId bool_like_t(SpvGen *G, TypeId id) {
     return ty->kind == TY_VECTOR ? type_vector(G->t, G->t->t_bool, (u32)ty->count) : G->t->t_bool;
 }
 
-// Register <-> memory: only bool differs (u8 in memory).
+// A matrix's columns, rebuilt as `to` (the matrix, or its memory form: an array of columns).
+static u32 matrix_columns(SpvGen *G, TypeId type, u32 id, u32 to) {
+    const Type *ty = type_get(G->t, type);
+    u32 col = vt(G, type_vector(G->t, ty->elem, ty->bits), 0);
+    u32 words[2 + 4] = { to, spv_id(G) };
+    for (u32 c = 0; c < ty->count && c < 4; c++) {
+        words[2 + c] = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, col, words[2 + c], id, c);
+    }
+    spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + (u32)ty->count);
+    return words[1];
+}
+
+// Register <-> memory: bools (u8 in memory) and matrices (arrays of columns) differ.
 static u32 to_mem(SpvGen *G, TypeId type, u32 id) {
+    if (type_kind(G->t, type) == TY_MATRIX) return matrix_columns(G, type, id, mt(G, type, 0));
     if (type_kind(G->t, type) != TY_BOOL) return id;
     return op3(G, SpvOpSelect, spv_int(G, 8), id, spv_const(G, spv_int(G, 8), 1, 1), spv_const(G, spv_int(G, 8), 0, 1));
 }
 
 static u32 from_mem(SpvGen *G, TypeId type, u32 id) {
+    if (type_kind(G->t, type) == TY_MATRIX) return matrix_columns(G, type, id, vt(G, type, 0));
     if (type_kind(G->t, type) != TY_BOOL) return id;
     return op2(G, SpvOpINotEqual, spv_bool(G), id, spv_const(G, spv_int(G, 8), 0, 1));
 }

@@ -437,7 +437,8 @@ static void nh_tex_sample(u32 index, u32 sampler, const float *uv, u8 *out) {
 // Every C function native code calls, by name: in an executable the runtime
 // defines each (runtime/cpu), in the JIT the compiler's own copy is called.
 static const struct { const char *name; const void *fn; } nh_table[] = {
-    { "nh_sinf", (const void *)nh_sinf }, { "nh_cosf", (const void *)nh_cosf }, { "nh_expf", (const void *)nh_expf },
+    { "nh_sinf", (const void *)nh_sinf }, { "nh_cosf", (const void *)nh_cosf }, { "nh_tanf", (const void *)nh_tanf },
+    { "nh_tan", (const void *)nh_tan }, { "nh_expf", (const void *)nh_expf },
     { "nh_logf", (const void *)nh_logf }, { "nh_powf", (const void *)nh_powf }, { "nh_fmaf", (const void *)nh_fmaf },
     { "nh_fmodf", (const void *)nh_fmodf }, { "nh_u64_to_f32", (const void *)nh_u64_to_f32 },
     { "nh_i64_to_f32", (const void *)nh_i64_to_f32 }, { "nh_sin", (const void *)nh_sin }, { "nh_cos", (const void *)nh_cos },

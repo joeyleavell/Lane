@@ -127,6 +127,8 @@ The idiom for this style of code: compute both sides with `select`, and wrap exp
 - `a[i]` where `i` comes from `foreach` or `global_id` (or is that plus a uniform) is a contiguous load. Use it.
 - `a[u]` with a uniform `u` is a scalar load.
 - **Any other varying index is a compile error.** Write `gather(a, idx)` or `scatter(a, idx, v)`.
+- Atomics in `kernel`/`spmd fn` code, every target: `let slot = atomic_add(&count[0], 1);` (each lane that is on adds, and gets its own old value), `atomic_add(&bins[v], 1)` (`&a[v]` with any varying `v` is fine here), `atomic_min/max/and/or/xor/exchange`, `let (old, swapped) = atomic_cas(&p[k], expected, desired);`, on u32/i32/u64/i64. Optional scope and order, together: `atomic_add(p, v, .device, .relaxed)` (`.subgroup/.group/.device`; `.relaxed/.acquire/.release/.acq_rel`, no `.seq_cst`). CPU targets run lanes in lane order; the GPU in its own order. In `fn` code use `cpu.atomic_*`.
+- An array value (a struct's `[4]Lod`) can be indexed with a varying index: `mesh.lods[lod]`.
 - There is no global allocator. Allocate up front from an arena: `mem.alloc(arena, T, n)`. Hot functions don't take an arena.
 - `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices, and `&x` takes an address.
 - `defer stmt;` handles cleanup. There are no destructors and no exceptions.
@@ -297,7 +299,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 - Executables come with a PDB: debug them in Visual Studio, WinDbg or lldb (breakpoints on Lane lines, call stacks, locals; varying locals show their 8 lanes). Build with `lane build --debug` to keep every local visible (lldb cannot read values in vector registers otherwise). A crash prints a Lane backtrace.
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
 - `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: extern functions and `cpu.dispatch` inside a kernel (L0701).
-- `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). GPU buffers must come from an arena (`mem.alloc`).
+- `lane test --gpu <dir>`: also runs every `cpu.dispatch` on the GPU and checks the results match the interpreter (exactly, or within 1e-3 for kernels using float division, `sqrt` or transcendental functions). A kernel that uses an atomic's old value, or exchanges or compare-and-swaps, is compared as multisets (the same elements in any order), since the GPU picks the lanes' order. GPU buffers must come from an arena (`mem.alloc`).
 - `lane ir <dir>`: prints the IR. Varying values are marked `.v`, and loads and stores show `.contiguous` or `.gather`.
 - `lane bench` (planned).
 - `--json` on any command gives machine-readable diagnostics.

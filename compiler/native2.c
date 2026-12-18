@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR, M_FMA,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR, M_FMA, M_ATOMIC,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -1541,9 +1541,9 @@ static bool n2_math_call(N2 *N, IrValue v, IrInst *in) {
     IrValue ops[3] = { in->a, in->b, in->c };
     u32 nargs = kind == MATH_FMA ? 3 : kind == MATH_POW ? 2 : 1;
     for (u32 j = 0; j < nargs; j++) if (!ops[j] || (!in->varying && vy2(N, ops[j]))) return n2_no(N, "math operands");
-    const void *fn = dbl ? (kind == MATH_FMA ? (const void *)nh_fma : kind == MATH_SIN ? (const void *)nh_sin : kind == MATH_COS ? (const void *)nh_cos
+    const void *fn = dbl ? (kind == MATH_FMA ? (const void *)nh_fma : kind == MATH_SIN ? (const void *)nh_sin : kind == MATH_COS ? (const void *)nh_cos : kind == MATH_TAN ? (const void *)nh_tan
                                 : kind == MATH_EXP ? (const void *)nh_exp : kind == MATH_LOG ? (const void *)nh_log : (const void *)nh_pow)
-                         : (kind == MATH_FMA ? (const void *)nh_fmaf : kind == MATH_SIN ? (const void *)nh_sinf : kind == MATH_COS ? (const void *)nh_cosf
+                         : (kind == MATH_FMA ? (const void *)nh_fmaf : kind == MATH_SIN ? (const void *)nh_sinf : kind == MATH_COS ? (const void *)nh_cosf : kind == MATH_TAN ? (const void *)nh_tanf
                                 : kind == MATH_EXP ? (const void *)nh_expf : kind == MATH_LOG ? (const void *)nh_logf : (const void *)nh_powf);
     u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
     u32 k = 0;
@@ -1660,7 +1660,7 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
     if (in->imm == MATH_FMA && n2_type_ok(N, vt2(N, in->a)) && lf2(N, in->a, 0)->kind == LF_FLOAT) return n2_fma(N, v, in);
     {
         u32 kind = in->imm;
-        if ((kind == MATH_SIN || kind == MATH_COS || kind == MATH_EXP || kind == MATH_LOG || kind == MATH_POW || kind == MATH_FMA) &&
+        if ((kind == MATH_SIN || kind == MATH_COS || kind == MATH_TAN || kind == MATH_EXP || kind == MATH_LOG || kind == MATH_POW || kind == MATH_FMA) &&
             n2_type_ok(N, vt2(N, in->a)) && lf2(N, in->a, 0)->kind == LF_FLOAT)
             return n2_math_call(N, v, in);
     }
@@ -1993,6 +1993,46 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     MInst *c = n2_emit(N, M_CALLX);
     c->imm = (i64)(uintptr_t)x;
     if (has_ret) n2_mem_read(N, v, in->type, VR_RSP, (i32)x->ret_img);
+    return true;
+}
+
+static u32 n2_lane_bits(N2 *N, IrValue a, IrValue mask);
+
+// IR_ATOMIC: lane by lane in lane order, inline (M_ATOMIC: lock xadd, xchg,
+// lock cmpxchg). Through the scratch area: the addresses at +0 (eight qwords),
+// the values at +64 and +128, the lanes' bits at +256; the old values come
+// back at +192.
+static bool n2_atomic(N2 *N, IrValue v, IrInst *in) {
+    IrFunc *f = N->f;
+    NLeaves *ls = leaves(N->G, in->type);
+    if (!ls->ok || ls->n != 1 || ls->l[0].kind != LF_INT || (ls->l[0].bits != 32 && ls->l[0].bits != 64))
+        return n2_no(N, "an atomic of this type");
+    bool q = ls->l[0].size == 8;
+    u32 *items = ir_list_items(f, in->list);
+    u32 nvals = ir_list_count(f, in->list);
+    u32 pa[2];
+    n2_yq(N, in->a, 0, pa);
+    n2_y_store(N, VR_RSP, F_SCRATCH, pa[0]);
+    n2_y_store(N, VR_RSP, F_SCRATCH + 32, pa[1]);
+    for (u32 k = 0; k < nvals; k++) {
+        i32 at = F_SCRATCH + 64 + 64 * (i32)k;
+        if (q) {
+            u32 h[2];
+            n2_yq(N, items[k], 0, h);
+            n2_y_store(N, VR_RSP, at, h[0]);
+            n2_y_store(N, VR_RSP, at + 32, h[1]);
+        } else {
+            n2_y_store(N, VR_RSP, at, n2_y(N, items[k], 0));
+        }
+    }
+    n2_gp_store(N, VR_RSP, F_SCRATCH + 256, n2_lane_bits(N, 0, in->c), 4);
+    MInst *i = n2_emit(N, M_ATOMIC);
+    i->sub = (u8)in->imm;
+    i->w = q;
+    i->aux = ls->l[0].sg;
+    u32 *d = n2_parts_new(N, v, q ? 2 : 1);
+    d[0] = n2_y_load(N, VR_RSP, F_SCRATCH + 192);
+    if (q) d[1] = n2_y_load(N, VR_RSP, F_SCRATCH + 224);
     return true;
 }
 
@@ -3377,6 +3417,7 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_PREFIX_ADD: return n2_prefix(N, v, in);
     case IR_INTRINSIC: return n2_texture(N, v, in);
     case IR_BARRIER: n2_emit(N, M_BARRIER); return true;   // the workgroup's other gangs (fibers) catch up
+    case IR_ATOMIC: return n2_atomic(N, v, in);
     case IR_SHARED_ADDR: {   // the workgroup's shared memory (ctx->shared) + the variable's offset
         u32 *d = n2_parts_new(N, v, 1);
         u32 base = n2_gp_load(N, N->ctxp, CTX_OFF(shared), 8, false);
@@ -3563,7 +3604,7 @@ static u8 n2_csr_of(N2 *N, IrInst *in) {
 static bool n2_side_effect(u8 op) {
     switch (op) {
     case IR_STORE: case IR_BOUNDS: case IR_EXPECT: case IR_CALL: case IR_CALL_EXTERN: case IR_DISPATCH: case IR_BARRIER:
-    case IR_CALL_PTR: case IR_CALL_C:
+    case IR_CALL_PTR: case IR_CALL_C: case IR_ATOMIC:
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_INTRINSIC: case IR_PHI:
         return true;
     default:
@@ -8135,6 +8176,62 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             break;
         }
         n2_x_aos_lanes(E, i);
+        break;
+    }
+    case M_ATOMIC: {
+        // Each lane that is on, in lane order: rcx its address, r10 its value
+        // (cas: rax the expected value, r10 the desired one); the old value
+        // from rax to the scratch area. min, max, and, or, xor: a lock cmpxchg loop.
+        bool w = i->w;
+        u32 es = w ? 8 : 4;
+        x_mov_load32(x, R11, xm(RSP, F_SCRATCH + 256));
+        for (u32 k = 0; k < NL; k++) {
+            u32 skip = x_label(x);
+            x_bt_imm(x, R11, (u8)k);
+            x_jcc(x, CC_AE, skip);
+            x_mov_load64(x, RCX, xm(RSP, F_SCRATCH + (i32)(8 * k)));
+            XMem val = xm(RSP, F_SCRATCH + 64 + (i32)(es * k)), val2 = xm(RSP, F_SCRATCH + 128 + (i32)(es * k));
+            XMem at = xm(RCX, 0);
+            if (w) x_mov_load64(x, R10, val); else x_mov_load32(x, R10, val);
+            switch (i->sub) {
+            case ATOM_ADD:
+                x_mov_rr(x, RAX, R10);
+                x_byte(x, 0xF0);
+                x_op_mem(x, w, 0x0FC1, RAX, at, 0);   // lock xadd [rcx], rax
+                break;
+            case ATOM_EXCHANGE:
+                x_mov_rr(x, RAX, R10);
+                x_op_mem(x, w, 0x87, RAX, at, 0);     // xchg [rcx], rax (locked)
+                break;
+            case ATOM_CAS:
+                x_mov_rr(x, RAX, R10);
+                if (w) x_mov_load64(x, R10, val2); else x_mov_load32(x, R10, val2);
+                x_byte(x, 0xF0);
+                x_op_mem(x, w, 0x0FB1, R10, at, 0);   // lock cmpxchg [rcx], r10
+                break;
+            default: {
+                u32 again = x_label(x);
+                if (w) x_mov_load64(x, RAX, at); else x_mov_load32(x, RAX, at);
+                x_place(x, again);
+                x_mov_rr(x, RDX, RAX);
+                if (i->sub == ATOM_AND) x_alu_rr(x, ALU_AND, RDX, R10);
+                else if (i->sub == ATOM_OR) x_alu_rr(x, ALU_OR, RDX, R10);
+                else if (i->sub == ATOM_XOR) x_alu_rr(x, ALU_XOR, RDX, R10);
+                else {
+                    x_op_reg(x, w, 0x39, R10, RDX, 0);   // cmp rdx, r10 (the operation's width)
+                    int cc = i->sub == ATOM_MIN ? (i->aux ? CC_G : CC_A) : (i->aux ? CC_L : CC_B);
+                    x_cmov(x, cc, RDX, R10);
+                }
+                x_byte(x, 0xF0);
+                x_op_mem(x, w, 0x0FB1, RDX, at, 0);   // lock cmpxchg [rcx], rdx
+                x_jcc(x, CC_NE, again);
+                break;
+            }
+            }
+            if (w) x_mov_store64(x, xm(RSP, F_SCRATCH + 192 + (i32)(es * k)), RAX);
+            else x_mov_store32(x, xm(RSP, F_SCRATCH + 192 + (i32)(es * k)), RAX);
+            x_place(x, skip);
+        }
         break;
     }
     case M_MATHCALL: {

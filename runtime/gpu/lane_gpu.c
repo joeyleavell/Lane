@@ -162,6 +162,7 @@ LaneGpu *lane_gpu_create(uint64_t heap_size, char *err, size_t err_size) {
         .shaderInt8 = VK_TRUE, .bufferDeviceAddress = VK_TRUE, .scalarBlockLayout = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
         .storagePushConstant8 = VK_TRUE, .shaderSubgroupExtendedTypes = VK_TRUE, .shaderFloat16 = f12.shaderFloat16,
         .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
+        .shaderBufferInt64Atomics = f12.shaderBufferInt64Atomics, .shaderSharedInt64Atomics = f12.shaderSharedInt64Atomics,
         .shaderSampledImageArrayNonUniformIndexing = f12.shaderSampledImageArrayNonUniformIndexing,
         .shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing };
     VkPhysicalDeviceVulkan11Features e11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &e12,

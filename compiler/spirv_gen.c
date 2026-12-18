@@ -208,6 +208,7 @@ static u32 gen_math(SpvGen *G, IrInst *in) {
     case MATH_CEIL:  return ext1(G, ty, GLSL_Ceil, a);
     case MATH_ROUND: return ext1(G, ty, GLSL_RoundEven, a);
     case MATH_SIN:   return ext1(G, ty, GLSL_Sin, a);
+    case MATH_TAN:   return ext1(G, ty, 15, a);   // GLSL.std.450 Tan
     case MATH_COS:   return ext1(G, ty, GLSL_Cos, a);
     case MATH_EXP:   return ext1(G, ty, GLSL_Exp, a);
     case MATH_LOG:   return ext1(G, ty, GLSL_Log, a);
@@ -394,6 +395,53 @@ static u32 gen_load(SpvGen *G, IrInst *in) {
     }
     if (!after) return r;
     // Lanes that do not load get an undefined value: the IR never uses it.
+    u32 inner = G->cur_label;
+    end_guard(G, after);
+    u32 undef = spv_id(G);
+    SPV(G, &G->globals, SpvOpUndef, ty, undef);
+    u32 phi = spv_id(G);
+    SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
+    return phi;
+}
+
+// IR_ATOMIC: OpAtomic* on the lane's pointer (a buffer address, or group_shared
+// memory), under the lane's mask. Each lane gets its old value.
+static u32 gen_atomic(SpvGen *G, IrInst *in) {
+    IrFunc *f = G->f;
+    TypeId V = in->type;
+    u32 ty = vt(G, V, in->node);
+    u32 *items = ir_list_items(f, in->list);
+    bool shared = G->logical[in->a];
+    if (int_t(G, V).cbits == 64) spv_cap(G, 12);   // Int64Atomics
+    u32 after = 0, before = G->cur_label;
+    if (needs_guard(G, in->c)) begin_guard(G, val(G, in->c), &after);
+    u32 p;
+    if (shared) {
+        p = val(G, in->a);
+    } else {
+        u32 mty = mt(G, V, in->node);
+        p = elem_ptr(G, in->a, V, in->node);
+        if (!p) p = op1(G, SpvOpConvertUToPtr, spv_ptr(G, SpvStoragePhysical, mty), val(G, in->a));
+    }
+    static const u32 scopes[] = { [ASCOPE_SUBGROUP] = 3, [ASCOPE_GROUP] = 2, [ASCOPE_DEVICE] = 1 };
+    static const u32 orders[] = { [AORDER_RELAXED] = 0, [AORDER_ACQUIRE] = 0x2, [AORDER_RELEASE] = 0x4, [AORDER_ACQ_REL] = 0x8 };
+    u32 order = in->imm2 & 15, scope = scopes[in->imm2 >> 4];
+    u32 storage = shared ? 0x100 : 0x40;   // WorkgroupMemory, UniformMemory (buffers)
+    u32 sem = order == AORDER_RELAXED ? 0 : orders[order] | storage;
+    u32 sc = spv_const_u32(G, scope), sm = spv_const_u32(G, sem);
+    bool sg = int_t(G, V).sg;
+    u32 r = spv_id(G);
+    if (in->imm == ATOM_CAS) {
+        // The unequal case only reads: it keeps the acquire part of the order.
+        u32 unequal = (order == AORDER_ACQUIRE || order == AORDER_ACQ_REL) ? 0x2 | storage : 0;
+        SPV(G, &G->code, 230, ty, r, p, sc, sm, spv_const_u32(G, unequal), val(G, items[1]), val(G, items[0]));   // OpAtomicCompareExchange
+    } else {
+        static const u16 ops[] = { [ATOM_ADD] = 234, [ATOM_AND] = 240, [ATOM_OR] = 241, [ATOM_XOR] = 242, [ATOM_EXCHANGE] = 229 };
+        u16 op = in->imm == ATOM_MIN ? (sg ? 236 : 237) : in->imm == ATOM_MAX ? (sg ? 238 : 239) : ops[in->imm];
+        SPV(G, &G->code, op, ty, r, p, sc, sm, val(G, items[0]));
+    }
+    if (!after) return r;
+    // Lanes that are off get an undefined value: the IR never uses it.
     u32 inner = G->cur_label;
     end_guard(G, after);
     u32 undef = spv_id(G);
@@ -785,10 +833,45 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         SPV(G, &G->code, SpvOpCompositeInsert, ty, id, x, val(G, in->a), in->imm);
         return id;
     }
-    case IR_EXTRACT_DYN: case IR_INSERT_DYN:
-        if (type_kind(G->t, f->insts[in->a].type) != TY_VECTOR) { spv_fail(G, node, "indexing an array value at run time"); return 0; }
-        if (in->op == IR_EXTRACT_DYN) return op2(G, SpvOpVectorExtractDynamic, ty, val(G, in->a), val(G, in->b));
-        return op3(G, SpvOpVectorInsertDynamic, ty, val(G, in->a), val(G, in->c), val(G, in->b));
+    case IR_EXTRACT_DYN: case IR_INSERT_DYN: {
+        TypeId at = f->insts[in->a].type;
+        if (type_kind(G->t, at) == TY_VECTOR) {
+            if (in->op == IR_EXTRACT_DYN) return op2(G, SpvOpVectorExtractDynamic, ty, val(G, in->a), val(G, in->b));
+            return op3(G, SpvOpVectorInsertDynamic, ty, val(G, in->a), val(G, in->c), val(G, in->b));
+        }
+        // An array value (or a matrix's columns): every member, chosen by the index with
+        // selects. (Its bounds are checked before; an index out of range picks member 0.)
+        const Type *aty = type_get(G->t, at);
+        u32 n = (u32)aty->count;
+        if (n > 64) { spv_fail(G, node, "indexing an array value of more than 64 members at run time"); return 0; }
+        bool mem = member_in_memory(G, at);
+        TypeId et = aty->kind == TY_MATRIX ? type_vector(G->t, aty->elem, aty->bits) : aty->elem;
+        u32 ety = mem ? mt(G, et, node) : vt(G, et, node);
+        if (!ety) return 0;
+        u32 a = val(G, in->a), idx = val(G, in->b);
+        TypeId it = f->insts[in->b].type;
+        u32 bt = spv_bool(G);
+        if (in->op == IR_EXTRACT_DYN) {
+            u32 r = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, ety, r, a, 0);
+            for (u32 k = 1; k < n; k++) {
+                u32 e = spv_id(G);
+                SPV(G, &G->code, SpvOpCompositeExtract, ety, e, a, k);
+                r = op3(G, SpvOpSelect, ety, op2(G, SpvOpIEqual, bt, idx, spv_const_of(G, it, k)), e, r);
+            }
+            return mem ? from_mem(G, et, r) : r;
+        }
+        u32 x = val(G, in->c);
+        if (mem) x = to_mem(G, et, x);
+        u32 words[2 + 64] = { ty, spv_id(G) };
+        for (u32 k = 0; k < n; k++) {
+            u32 e = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, ety, e, a, k);
+            words[2 + k] = op3(G, SpvOpSelect, ety, op2(G, SpvOpIEqual, bt, idx, spv_const_of(G, it, k)), x, e);
+        }
+        spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + n);
+        return words[1];
+    }
     case IR_MAKE: {
         u32 *items = ir_list_items(f, in->list);
         u32 n = ir_list_count(f, in->list);
@@ -845,6 +928,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
     }
     case IR_LOAD:  return gen_load(G, in);
     case IR_STORE: gen_store(G, in); return 0;
+    case IR_ATOMIC: return gen_atomic(G, in);
     case IR_SHARED_ADDR:
         G->logical[v] = 1;
         return shared_var(G, in);

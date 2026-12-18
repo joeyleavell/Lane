@@ -119,3 +119,105 @@ static Val check_cpu(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym) {
     }
     return v_rvalue(T, false);
 }
+
+// ---------------------------------------------------------------------------
+// Atomics in SPMD code (spec 10.1): one read-modify-write per lane that is on,
+// on every target. Addresses and values may be varying.
+//
+//     let slot = atomic_add(&count[0], 1);                 // each lane its own slot
+//     atomic_add(&bins[v >> 4], 1, .device, .relaxed);
+//     let (seen, swapped) = atomic_cas(&owner[cell], NONE, id);
+//
+// IR_ATOMIC: imm is ATOM_*, imm2 is scope << 4 | order (stored in the call's
+// NodeInfo.ref2 for lowering). The interpreter and x86 run the lanes in lane
+// order (lock xadd, lock cmpxchg); SPIR-V's OpAtomic* run them in an order
+// the GPU picks.
+
+enum { ATOM_ADD, ATOM_MIN, ATOM_MAX, ATOM_AND, ATOM_OR, ATOM_XOR, ATOM_EXCHANGE, ATOM_CAS, ATOM_COUNT };
+static const char *atomic_op_names[ATOM_COUNT] = { "add", "min", "max", "and", "or", "xor", "exchange", "cas" };
+enum { ASCOPE_SUBGROUP, ASCOPE_GROUP, ASCOPE_DEVICE, ASCOPE_COUNT };
+static const char *atomic_scope_names[ASCOPE_COUNT] = { "subgroup", "group", "device" };
+enum { AORDER_RELAXED, AORDER_ACQUIRE, AORDER_RELEASE, AORDER_ACQ_REL, AORDER_COUNT };
+static const char *atomic_order_names[AORDER_COUNT] = { "relaxed", "acquire", "release", "acq_rel" };
+
+// `.name` from `names`, or an error (UINT32_MAX).
+static u32 atomic_word(Checker *c, u32 n, const char *what, const char **names, u32 count, const char *list) {
+    Ast *ast = cur_ast(c);
+    if (ast->kind[n] != N_ENUM_LIT) {
+        error_at(c, n, DIAG_NOT_CONST, "an atomic's %s is written as one of %s", what, list);
+        return UINT32_MAX;
+    }
+    Str name = node_str(c, n);
+    for (u32 i = 0; i < count; i++) if (str_eq(name, (Str){ names[i], (i64)strlen(names[i]) })) return i;
+    if (str_eq(name, STR("seq_cst"))) {
+        error_at(c, n, DIAG_NO_ENUM_MEMBER, "GPU memory models have no sequentially consistent atomics: use .acq_rel");
+    } else {
+        error_at(c, n, DIAG_NO_ENUM_MEMBER, "'.%.*s' is not an atomic %s: one of %s", (int)name.len, name.ptr, what, list);
+    }
+    return UINT32_MAX;
+}
+
+static Val check_atomic(Checker *c, u16 b, u32 n, u32 args) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 count = ast_list_count(ast, args);
+    const u32 *a = ast_list_items(ast, args);
+    const char *name = builtin_info[b].name;
+    u32 nvals = b == B_ATOMIC_CAS ? 2 : 1;
+    if (!arg_count(c, n, count, nvals + 1, nvals + 3, name)) {
+        for (u32 i = 0; i < count; i++) check_recover(c, a[i]);
+        return v_error(c);
+    }
+    if (count == nvals + 2) {
+        error_at(c, a[count - 1], DIAG_ARG_COUNT, "%s takes a scope and an order together (%s(p, %s, .device, .relaxed)), "
+                 "or neither", name, name, b == B_ATOMIC_CAS ? "expected, desired" : "v");
+        for (u32 i = 0; i < count; i++) check_recover(c, a[i]);
+        return v_error(c);
+    }
+    // `&a[i]`, `&a[i].field[j]`: one address per lane, whatever i is (not a gather: the atomic
+    // runs per lane). Only the indexing along the address's own path; its indices read as usual.
+    c->atomic_index_count = 0;
+    if (ast->kind[a[0]] == N_UNARY && cur_unit(c)->toks.kind[ast->token[a[0]]] == TOK_AMP) {
+        for (u32 e = ast->a[a[0]]; e && c->atomic_index_count < ARRAY_COUNT(c->atomic_index);) {
+            if (ast->kind[e] == N_INDEX) c->atomic_index[c->atomic_index_count++] = e;
+            else if (ast->kind[e] != N_FIELD) break;
+            e = ast->a[e];
+        }
+    }
+    Val p = check_value(c, a[0], 0);
+    c->atomic_index_count = 0;
+    if (v_err(c, p)) { for (u32 i = 1; i < count; i++) check_recover(c, a[i]); return p; }
+    TypeId T = type_kind(t, p.type) == TY_PTR ? type_get(t, p.type)->elem : 0;
+    if (!T || !ty_is_int(t, T) || (ty_bits(t, T) != 32 && ty_bits(t, T) != 64)) {
+        error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes a pointer to a u32, i32, u64 or i64, found %s", name,
+                 TN(c, p.type, x));
+        for (u32 i = 1; i < count; i++) check_recover(c, a[i]);
+        return v_error(c);
+    }
+    if (type_get(t, p.type)->flags & TF_CONST) {
+        error_at(c, a[0], DIAG_CONST_MEMORY, "%s writes through the pointer, so it cannot be *const", name);
+        for (u32 i = 1; i < count; i++) check_recover(c, a[i]);
+        return v_error(c);
+    }
+    bool bad = false;
+    for (u32 i = 0; i < nvals; i++) {
+        Val v = check_value(c, a[1 + i], T);
+        v = coerce(c, v, T, a[1 + i]);
+        bad |= v_err(c, v);
+    }
+    u32 scope = ASCOPE_DEVICE, order = AORDER_RELAXED;
+    if (count == nvals + 3) {
+        scope = atomic_word(c, a[nvals + 1], "scope", atomic_scope_names, ASCOPE_COUNT, ".subgroup, .group or .device");
+        order = atomic_word(c, a[nvals + 2], "order", atomic_order_names, AORDER_COUNT,
+                            ".relaxed, .acquire, .release or .acq_rel");
+        if (scope == UINT32_MAX || order == UINT32_MAX) bad = true;
+    }
+    if (bad) return v_error(c);
+    ninfo(c, n)->ref2 = scope << 4 | order;
+    if (b == B_ATOMIC_CAS) {
+        TypeId elems[2] = { T, t->t_bool };
+        return v_rvalue(type_tuple(t, elems, 2), true);
+    }
+    return v_rvalue(T, true);
+}

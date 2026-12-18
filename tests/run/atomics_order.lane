@@ -1,0 +1,84 @@
+// Atomics in SPMD code run lane by lane in lane order on the CPU (spec 10.1):
+// in the interpreter and as x86 code (lane test --native) the first lane that
+// is on wins every race. (A GPU picks its own order: tests/spirv/atomics.lane
+// has kernels whose results do not depend on it.)
+
+import std.mem;
+import std.cpu;
+
+kernel race(owner: []u32, firsts: []u32, olds: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(olds)) { return; }
+    let k = i % 3;
+    // the first lane of each gang with this k swaps; the others see its value
+    let (seen, swapped) = atomic_cas(&owner[k], 0xFFFFFFFF, i);
+    if (swapped) { atomic_add(&firsts[k], 1); }
+    olds[i] = atomic_exchange(&owner[3 + k], i) ^ seen;
+}
+
+spmd fn take(counter: uniform *u32, n: varying u32) -> varying u32
+{
+    return atomic_add(counter, n);
+}
+
+test "lane order"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let owner = mem.alloc(&arena, u32, 6);
+    let firsts = mem.alloc(&arena, u32, 3);
+    let olds = mem.alloc(&arena, u32, 40);
+    for (k in 0..u32(6)) { owner[k] = select(k < 3, u32(0xFFFFFFFF), u32(1000)); }
+    for (k in 0..u32(3)) { firsts[k] = 0; }
+    cpu.dispatch(&pool, race, 40, owner, firsts, olds);
+    // lane order: item k (0, 1, 2) took owner[k]; the exchanges chain item to item
+    for (k in 0..u32(3))
+    {
+        expect(owner[k] == k && firsts[k] == 1);
+        var last = k;
+        while (last + 3 < 40) { last += 3; }
+        expect(owner[3 + k] == last);
+    }
+    for (i in 0..u32(40))
+    {
+        let k = i % 3;
+        let prev = select(i < 3, u32(1000), i - 3);
+        let seen = select(i < 3, u32(0xFFFFFFFF), k);
+        expect(olds[i] == prev ^ seen);
+    }
+}
+
+spmd fn prefix_slots(counter: uniform *u32) -> varying u32
+{
+    return take(counter, lane_id + 1);
+}
+
+kernel slots(counter: []u32, out: []u32, lanes: []u32) grid(1) group(64)
+{
+    lanes[0] = lane_count;
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = prefix_slots(&counter[0]); }
+}
+
+test "an atomic counter in an spmd fn: each lane's old value, in lane order"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let counter = mem.alloc(&arena, u32, 1);
+    let out = mem.alloc(&arena, u32, 8);
+    let lanes = mem.alloc(&arena, u32, 1);
+    counter[0] = 5;
+    cpu.dispatch(&pool, slots, 8, counter, out, lanes);
+    // lane l adds l + 1 after the lanes before it, gang after gang
+    var want: u32 = 5;
+    var l: u32 = 0;
+    for (i in 0..u32(8))
+    {
+        expect(out[i] == want);
+        want += l + 1;
+        l += 1;
+        if (l == lanes[0]) { l = 0; }
+    }
+    expect(counter[0] == want);
+}

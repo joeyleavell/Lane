@@ -504,6 +504,7 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     if (runner) {
         printf("GPU: %u dispatch(es), %u compared with the interpreter bit for bit", runner->dispatches, runner->compared);
         if (runner->approximate) printf(", %u within 1e-3 (they divide floats, or use sqrt or transcendental functions)", runner->approximate);
+        if (runner->unordered) printf(", %u as multisets (their atomics run in an order the GPU picks)", runner->unordered);
         if (runner->gpu_only) printf(", %u run on the GPU only (the interpreter cannot run them yet)", runner->gpu_only);
         printf("\n");
         lane_gpu_destroy(runner->gpu);
