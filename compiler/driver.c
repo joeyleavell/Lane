@@ -637,6 +637,8 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
 // lane build [dir]: evaluates project.lane, checks the manifest and every
 // output's module, and prints the build plan. Code generation comes with M3/M4.
 static int cmd_build(Arena *arena, int argc, char **argv) {
+    u64 t_build = time_now_ns();
+    u64 t_link = 0, t_spirv = 0, t_front = 0;
     bool debug = false;   // --debug: locals always visible in a debugger
     int kept = 0;
     for (int a = 0; a < argc; a++) {
@@ -762,6 +764,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     Checker oc;
     IrModule oir;
     if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
+    t_front = time_now_ns() - t_build;
     u32 written = 0, failed = 0, skipped = 0, exes = 0;
     for (u64 i = 0; i < out_count; i++) {
         const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
@@ -803,7 +806,11 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
-            if (native_build_obj(&oc, &oir, fi, obj, debug, &skip) && native_link(&oc, obj, exe)) {
+            bool built = native_build_obj(&oc, &oir, fi, obj, debug, &skip);
+            u64 tl = time_now_ns();
+            built = built && native_link(&oc, obj, exe);
+            t_link += time_now_ns() - tl;
+            if (built) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
                 exes++;
             } else if (skip) {
@@ -817,6 +824,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         if (strcmp(kname, "spirv") != 0) { skipped++; continue; }
         make_dirs(out_dir);
         printf("%.*s -> %s\n", (int)oname.len, oname.ptr, out_dir);
+        u64 ts = time_now_ns();
         for (u32 fi = 0; fi < oir.fn_count; fi++) {
             IrFunc *f = oir.fns[fi];
             if (!f->built || f->broken || f->kind != FK_KERNEL) continue;
@@ -824,8 +832,18 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             if (write_kernel_spirv(&oc, &oir, fi, lane_count, out_dir)) written++;
             else failed++;
         }
+        t_spirv += time_now_ns() - ts;
     }
     if (out_diags.count) diags_print(&out_diags, false);
+    if (getenv("LANE_TIME")) {   // where the build's time went (bench/run.py's compile-time table)
+        u64 lines = 0;
+        for (u32 f = 0; f < out_diags.file_count; f++) {
+            Str text = out_diags.files[f].text;
+            for (i64 k = 0; k < text.len; k++) lines += text.ptr[k] == '\n';
+        }
+        fprintf(stderr, "T lines %llu front %.3f codegen %.3f object %.3f link %.3f spirv %.3f total %.3f\n", (unsigned long long)lines,
+                t_front / 1e6, g_time_codegen / 1e6, g_time_obj / 1e6, t_link / 1e6, t_spirv / 1e6, (time_now_ns() - t_build) / 1e6);
+    }
     printf("%u kernel(s) and %u executable(s) written", written, exes);
     if (failed) printf(", %u failed", failed);
     if (skipped) printf(", %u output(s) skipped", skipped);

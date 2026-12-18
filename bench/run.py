@@ -16,10 +16,16 @@ multiply-adds, as in Lane, so the float results are the same bits):
 GPU (bench/gpu/harness.c, same buffers and push constants, subgroup size 32):
     glsl-gpu      GLSL through glslangValidator
     lane-gpu      the Lane kernel's SPIR-V
+Compile time: an optimized lane.exe (built into bench/out/lanec) building this
+project and a corpus of CORPUS_COPIES renamed copies of it (bench/tools/
+corpus.py), phase by phase (LANE_TIME); clang-cl -O2 and -O0 on the same C;
+glslangValidator on the GLSL. The fastest of three runs each.
 """
 
 import argparse
+import glob
 import os
+import time
 import platform
 import statistics
 import subprocess
@@ -47,6 +53,8 @@ KERNELS = [  # (name in the table, CPU name, GPU name, what it stresses)
     ("horner", "horner", "horner", "16M values through a degree-10 polynomial (a chain of multiply-adds)"),
 ]
 CPU_IMPLS = ["c-scalar", "c-autovec", "c-avx2", "lane-scalar", "lane-simd-1t", "lane-simd-mt"]
+CORPUS_COPIES = 20
+LANEC = os.path.join(OUT, "lanec", "bin", "lane.exe")   # the optimized compiler: compile times
 GPU_IMPLS = ["glsl-gpu", "lane-gpu"]
 
 
@@ -69,6 +77,17 @@ def build(gpu):
     sh([CC, "/nologo"] + [os.path.join(OUT, o) for o in ("main.obj", "scalar.obj", "autovec.obj", "avx2.obj")]
        + ["/Fe" + os.path.join(OUT, "bench_c.exe")])
     sh([LANE, "build", os.path.join(BENCH, "lane")])
+    # an optimized compiler (bin/lane.exe is build.bat's debug build) and the corpus, for compile times
+    os.makedirs(os.path.join(OUT, "lanec", "obj"), exist_ok=True)
+    os.makedirs(os.path.dirname(LANEC), exist_ok=True)
+    vk = ["/I" + os.path.join(SDK, "Include"), "/DLANE_HAVE_VULKAN"] if SDK else []
+    sh([CC, "/nologo", "/std:c11", "/W4", "/WX", "/D_CRT_SECURE_NO_WARNINGS", "/O2", "/DNDEBUG", "/Zi",
+        "-fuse-ld=lld", "-Wno-unused-function", "/Fo" + os.path.join(OUT, "lanec", "obj") + "\\",
+        "/Fd" + os.path.join(OUT, "lanec", "obj") + "\\", "/Fe" + LANEC] + vk +
+       [os.path.join(ROOT, "compiler", "main.c"), "/link", "/DEBUG", "/INCREMENTAL:NO", "/STACK:0x4000000"])
+    sh([CC, "/nologo", "/std:c11", "/D_CRT_SECURE_NO_WARNINGS", "/c", "/MT", "/O2", "/Z7", "-fuse-ld=lld",
+        os.path.join(ROOT, "runtime", "cpu", "lane_cpu.c"), "/Fo" + os.path.join(os.path.dirname(LANEC), "lane_cpu.obj")])
+    sh([sys.executable, os.path.join(BENCH, "tools", "corpus.py"), os.path.join(OUT, "corpus"), str(CORPUS_COPIES)])
     if gpu:
         glsl = os.path.join(BENCH, "glsl")
         os.makedirs(os.path.join(OUT, "glsl"), exist_ok=True)
@@ -181,6 +200,83 @@ def checks(results, gpu):
     return lines, bad
 
 
+def lines_of(paths):
+    return sum(open(p, encoding="utf-8").read().count("\n") for p in paths)
+
+
+def wall(cmd, env=None, runs=3):
+    """The fastest of `runs` runs of cmd, in ms (and the last run's stderr)."""
+    best, err = None, ""
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        ms = (time.perf_counter() - t0) * 1000
+        if r.returncode != 0:
+            sys.exit("failed: %s\n%s%s" % (" ".join(cmd), r.stdout, r.stderr))
+        best = ms if best is None or ms < best else best
+        err = r.stderr
+    return best, err
+
+
+def lane_phases(project):
+    """lane build with LANE_TIME: the run with the fastest total, phase by phase."""
+    env = dict(os.environ, LANE_TIME="1", LANE_STD=os.path.join(ROOT, "std"))
+    best = None
+    for _ in range(3):
+        r = subprocess.run([LANEC, "build", project], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            sys.exit("failed: lane build %s\n%s%s" % (project, r.stdout, r.stderr))
+        line = next(l for l in r.stderr.splitlines() if l.startswith("T "))
+        f = line.split()
+        ph = {f[i]: float(f[i + 1]) for i in range(1, len(f) - 1, 2)}
+        if best is None or ph["total"] < best["total"]:
+            best = ph
+    return best
+
+
+def compile_times(gpu):
+    lines = []
+    corpus = os.path.join(OUT, "corpus")
+    head = "| program | lines | front end | x86 code | object | link | SPIR-V | total | lines/s (total) |"
+    lines += ["Lane, an optimized lane.exe, `lane build` (x86 executable with its PDB, and every kernel's SPIR-V); "
+              "milliseconds, the fastest of three:", "", head, "|---" * 9 + "|"]
+    for name, project in (("bench", os.path.join(BENCH, "lane")),
+                          ("corpus (%d copies)" % CORPUS_COPIES, os.path.join(corpus, "lane"))):
+        ph = lane_phases(project)
+        lines.append("| %s | %d | %.1f | %.1f | %.1f | %.1f | %.1f | **%.1f** | %.0f |" % (
+            name, ph["lines"], ph["front"], ph["codegen"], ph["object"], ph["link"], ph["spirv"], ph["total"],
+            ph["lines"] / (ph["total"] / 1000.0)))
+    lines += ["", "Front end: parse, check, lower to IR (std included in the lines). Link: lld-link, a process.", "",
+              "| program | lines | clang-cl -O2 | clang-cl -O0 | lines/s (-O2) |", "|---|---|---|---|---|"]
+    cdir = os.path.join(BENCH, "c")
+    common = ["/nologo", "/std:c11", "/arch:AVX2", "/clang:-ffp-contract=off", "/c", "/Fo" + os.path.join(OUT, "ct") + "\\"]
+    os.makedirs(os.path.join(OUT, "ct"), exist_ok=True)
+    for name, files in (("bench (plain.c, avx2.c, main.c)", [os.path.join(cdir, f) for f in ("plain.c", "avx2.c", "main.c")]),
+                        ("corpus (%d copies)" % CORPUS_COPIES, sorted(glob.glob(os.path.join(corpus, "c", "*.c"))))):
+        src = [os.path.join(cdir, "plain.c") if os.path.basename(f).startswith("plain") and "corpus" in f else f for f in files]
+        n = lines_of(src)
+        pre = ["/DPREFIX=x_"] if "corpus" not in name else []   # (the corpus's files define it)
+        o2, _ = wall([CC] + common + ["/O2"] + pre + files)
+        o0, _ = wall([CC] + common + ["/Od"] + pre + files)
+        lines.append("| %s | %d | **%.1f** | %.1f | %.0f |" % (name, n, o2, o0, n / (o2 / 1000.0)))
+    if gpu:
+        glsl = os.path.join(SDK, "Bin", "glslangValidator.exe")
+        lines += ["", "| program | lines | glslangValidator (a process a shader) | lines/s |", "|---|---|---|---|"]
+        for name, d in (("bench (12 shaders)", os.path.join(BENCH, "glsl")),
+                        ("corpus (%d copies)" % CORPUS_COPIES, os.path.join(corpus, "glsl"))):
+            comps = sorted(glob.glob(os.path.join(d, "*.comp")))
+            n = lines_of(comps)
+            best = None
+            for _ in range(3):
+                t0 = time.perf_counter()
+                for f in comps:
+                    sh([glsl, "--target-env", "vulkan1.3", "-V", f, "-o", os.path.join(OUT, "ct", "t.spv")])
+                ms = (time.perf_counter() - t0) * 1000
+                best = ms if best is None or ms < best else best
+            lines.append("| %s | %d | **%.1f** | %.0f |" % (name, n, best, n / (best / 1000.0)))
+    return lines
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=3)
@@ -210,7 +306,9 @@ def main():
               args.rounds, cpu_name or platform.processor(), gpu_name or "no GPU", lane_version, platform.platform()), "",
           "## Kernels", ""]
     md += ["- **%s**: %s" % (n, d) for n, _, _, d in KERNELS]
+    print("compile times...", flush=True)
     md += ["", "## Speed", ""] + table(results, gpu) + ["", "## Same results", ""] + check_lines
+    md += ["", "## Compile time", ""] + compile_times(gpu)
     text = "\n".join(md) + "\n"
     with open(os.path.join(BENCH, "results.md"), "w", encoding="utf-8", newline="\n") as f:
         f.write(text)

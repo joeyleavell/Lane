@@ -4646,7 +4646,7 @@ static void n2_dump(N2 *N, const char *when) {
 // compare and jumps there branches itself; a block that branched on v already
 // goes where the test would send it. The compares are then right before
 // their branches (cmp; jcc). Blocks left with no way in are emptied.
-static void n2_thread(N2 *N) {
+static bool n2_thread(N2 *N) {
     u32 nb = N->nb, nv = N->nvreg;
     bool any = false;
     // t = compare; v = t (t used only there): the compare makes v itself
@@ -4754,7 +4754,7 @@ static void n2_thread(N2 *N) {
         }
         any |= changed;
     }
-    if (!any) return;
+    if (!any) return false;
     // what no longer has a way in: emptied (its uses would keep values alive)
     u8 *reach = arena_array(N->G->arena, u8, nb + 1);
     u32 *stk = arena_array(N->G->arena, u32, nb + 1), sp = 0;
@@ -4774,6 +4774,7 @@ static void n2_thread(N2 *N) {
     }
     u32 *rpo;
     n2_doms(N, &rpo);
+    return true;
 }
 
 // Whether a vector instruction may read its second source from memory of the
@@ -4885,9 +4886,12 @@ static u64 *n2_live_in(N2 *N, u32 words) {
             for (u32 k = 0; k < nu; k++) U[us[k] / 64] |= 1ull << (us[k] % 64);
         }
     }
+    // in postorder (successors first, loops aside): a backward problem settles in a pass or two
+    u32 *rpo, nrpo = n2_doms(N, &rpo);
     for (bool changed = true; changed;) {
         changed = false;
-        for (u32 b = nb; b-- > 0;) {
+        for (u32 r = nrpo; r-- > 0;) {
+            u32 b = rpo[r];
             memset(out, 0, sizeof(u64) * words);
             for (u32 k = 0; k < N->b[b].nsucc; k++) {
                 u32 c = N->b[b].succ[k];
@@ -4909,7 +4913,8 @@ static u64 *n2_live_in(N2 *N, u32 words) {
 static void n2_dce_live(N2 *N) {
     Arena *A = N->G->arena;
     u32 words = (N->nvreg + 63) / 64;
-    for (bool changed = true; changed;) {
+    u32 rounds = 0;
+    for (bool changed = true; changed && rounds < 4; rounds++) {   // (each round: liveness again; a few settle it)
         changed = false;
         u64 *in = n2_live_in(N, words), *live = arena_array(A, u64, words + 1);
         for (u32 b = 0; b < N->nb; b++) {
@@ -7883,8 +7888,7 @@ static bool nx_function(NGen *G, u32 fi) {
         return false;
     }
     n2_lvn(N);
-    n2_thread(N);
-    n2_dce_live(N);
+    if (n2_thread(N)) n2_dce_live(N);   // (what threading left dead)
     n2_dump(N, "after threading");
     n2_hoist(N);
     n2_group_checks(N);

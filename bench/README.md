@@ -12,6 +12,13 @@ python bench/run.py --no-gpu   # CPU only
 It needs `lane.exe` (build.bat), clang-cl (LLVM) and, for the GPU, the Vulkan
 SDK (`VULKAN_SDK`) and a GPU with resizable BAR.
 
+Compile time is measured too (results.md's last section): an optimized
+lane.exe, built into `out/lanec`, builds this project and a corpus of 20
+renamed copies of it (`tools/corpus.py`), phase by phase (`LANE_TIME=1 lane
+build` prints `T lines .. front .. codegen .. object .. link .. spirv ..
+total ..`), next to clang-cl -O2/-O0 on the same C and glslangValidator on
+the same GLSL.
+
 To see where a Lane kernel's time goes:
 
 ```

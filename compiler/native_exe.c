@@ -727,7 +727,11 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
 // Compiles main (and everything it calls and dispatches) into an object
 // file. Diagnostics go to c->diags; `where` is the node they point at when
 // a problem is not in code (a module variable's value).
+// LANE_TIME: what lane build spent in x86 code generation and in writing the object (code, debug info).
+static u64 g_time_codegen, g_time_obj;
+
 static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, bool debug, bool *skipped) {
+    u64 t_start = time_now_ns();
     *skipped = false;
     NGen *G = arena_item(c->arena, NGen);
     G->c = c;
@@ -749,6 +753,8 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
         ng_function(G, G->queue[q]);
         ctx_leave(c, saved);
     }
+    u64 t_code = time_now_ns();
+    g_time_codegen += t_code - t_start;
     if (G->failed) { *skipped = G->gpu_host; return false; }
     if (!x_finish(&G->x)) { diag_emit(c->diags, DIAG_ERROR, 701, 0, 0, 0, "internal: a native label was never placed"); return false; }
 
@@ -897,6 +903,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
         { ".debug$T", types.b.p, (u32)types.b.n, NULL, 0, 0x42100040u, 0, 0 },
     };
     bool ok = coff_write(obj_path, secs, 7, syms, nsym);
+    g_time_obj += time_now_ns() - t_code;
     free(dbg.p);
     free(types.b.p);
     free(data);
