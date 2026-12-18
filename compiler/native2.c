@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -788,8 +788,18 @@ static bool n2_member_leaves(N2 *N, TypeId t, u32 member, u32 *first, u32 *count
     TypeId mt = 0;
     u32 before = 0;
     switch ((TypeKind)ty.kind) {
-    case TY_VECTOR: case TY_ARRAY: mt = ty.kind == TY_VECTOR ? ty.elem : ty.elem; before = member * leaves(N->G, mt)->n; break;
-    case TY_STRUCT: {
+    case TY_VECTOR: case TY_ARRAY: mt = ty.elem; before = member * leaves(N->G, mt)->n; break;
+    case TY_MATRIX: {   // a column: `bits` rows
+        u32 per = leaves(N->G, ty.elem)->n * ty.bits;
+        *first = member * per; *count = per;
+        return member < ty.count;
+    }
+    case TY_TUPLE:
+        if (member >= type_tuple_count(N->G->t, t)) return false;
+        for (u32 i = 0; i < member; i++) before += leaves(N->G, type_tuple_elem(N->G->t, t, i))->n;
+        mt = type_tuple_elem(N->G->t, t, member);
+        break;
+    case TY_STRUCT: case TY_RESOURCES: {
         Symbol *s = N->G->c->syms[ty.decl];
         if (member >= s->field_count) return false;
         for (u32 i = 0; i < member; i++) before += leaves(N->G, s->fields[i].type)->n;
@@ -1208,6 +1218,106 @@ static bool n2_vaddr(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// A reduction across the lanes, leaf by leaf, in the interpreter's order:
+// neighbours first (0+1, 2+3, ...), then pairs, then the halves; inactive
+// lanes hold the identity.
+static bool n2_reduce(N2 *N, IrValue v, IrInst *in) {
+    NLeaves *ls = leaves(N->G, in->type);
+    for (u32 li = 0; li < ls->n; li++) if (ls->l[li].size != 4) return n2_no(N, "a reduction of these leaves");
+    u32 kind = in->imm;
+    u32 mask = in->c ? n2_y(N, in->c, 0) : 0;
+    u32 *d = n2_parts_new(N, v, ls->n);
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *l = &ls->l[li];
+        u32 a = n2_y(N, in->a, li);
+        if (mask) {
+            u32 id = 0;
+            if (l->kind == LF_FLOAT) {
+                float f = kind == RED_ADD ? 0.0f : kind == RED_MIN ? INFINITY : -INFINITY;
+                memcpy(&id, &f, 4);
+            } else if (kind == RED_AND) {
+                id = ~0u;
+            } else if (l->kind == LF_INT && kind == RED_MIN) {
+                id = l->sg ? (u32)((1ull << (l->bits - 1)) - 1) : (u32)((1ull << l->bits) - 1);
+            } else if (l->kind == LF_INT && kind == RED_MAX) {
+                id = l->sg ? (u32)(-(i64)(1ull << (l->bits - 1))) : 0;
+            }
+            a = n2_y_blend(N, mask, a, n2_y_const(N, id, false));
+        }
+        for (u32 step = 0; step < 3; step++) {
+            u32 b = step == 0 ? n2_y_opi(N, VEX_0F, VEX_66, 0x70, 0, a, 0xB1)    // vpshufd: neighbours
+                  : step == 1 ? n2_y_opi(N, VEX_0F, VEX_66, 0x70, 0, a, 0x4E)    // the other pair
+                  : n2_hi128(N, a);
+            if (l->kind == LF_FLOAT) {
+                if (kind == RED_ADD) a = n2_y_op(N, VEX_0F, VEX_NP, 0x58, false, a, b);
+                else a = n2_fminmax(N, a, b, kind == RED_MAX);
+            } else {
+                u8 map = VEX_0F, opc;
+                switch (kind) {
+                case RED_ADD: opc = 0xFE; break;
+                case RED_AND: opc = 0xDB; break;
+                case RED_OR:  opc = 0xEB; break;
+                case RED_MIN: map = VEX_0F38; opc = l->sg ? 0x39 : 0x3B; break;
+                default:      map = VEX_0F38; opc = l->sg ? 0x3D : 0x3F; break;
+                }
+                a = n2_y_op(N, map, VEX_66, opc, false, a, b);
+            }
+        }
+        if (l->kind == LF_INT && kind == RED_ADD && l->bits < 32) a = n2_ynorm(N, a, l);
+        if (l->kind == LF_FLOAT) { d[li] = a; continue; }
+        u32 r = n2_vreg(N, RC_GP);
+        MInst *t = n2_emit(N, M_VTOGP);
+        t->d = r; t->u[0] = a; t->nu = 1; t->sub = l->kind == LF_BOOL || l->sg;
+        d[li] = r;
+    }
+    return true;
+}
+
+// A bit field read or written at a run-time offset, as the interpreter: the
+// base taken unsigned, offsets past 63 (or negative) touching nothing.
+static bool n2_bits(N2 *N, IrValue v, IrInst *in) {
+    bool get = in->op == IR_BITS_GET;
+    IrValue offv = get ? in->b : in->c;
+    NLeaf *bl = lf2(N, in->a, 0), *ol = lf2(N, offv, 0), *rl = lf2(N, v, 0);
+    NLeaf *xl = get ? NULL : lf2(N, in->b, 0);
+    if (bl->kind != LF_INT || ol->kind != LF_INT) return n2_no(N, "a bit field of this type");
+    u64 wmask = in->imm >= 64 ? ~0ull : (1ull << in->imm) - 1;
+    u32 *d = n2_parts_new(N, v, 1);
+    if (in->varying) {
+        if (bl->size != 4 || ol->size != 4 || rl->size != 4 || (xl && xl->size != 4)) return n2_no(N, "a varying bit field of these widths");
+        u32 base = n2_y(N, in->a, 0), off = n2_y(N, offv, 0);
+        if (bl->bits < 32) base = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, base, n2_y_const(N, (u32)((1ull << bl->bits) - 1), false));
+        u32 wm = n2_y_const(N, (u32)wmask, false), r;
+        if (get) {
+            r = n2_y_op(N, VEX_0F38, VEX_66, 0x45, false, base, off);   // vpsrlvd: counts past 31 give 0
+            r = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, r, wm);
+        } else {
+            u32 xv = n2_y_op(N, VEX_0F, VEX_66, 0xDB, false, n2_y(N, in->b, 0), wm);
+            u32 xs = n2_y_op(N, VEX_0F38, VEX_66, 0x47, false, xv, off);   // vpsllvd
+            u32 ms = n2_y_op(N, VEX_0F38, VEX_66, 0x47, false, wm, off);
+            r = n2_y_op(N, VEX_0F, VEX_66, 0xDF, false, ms, base);         // vpandn: base without the field
+            r = n2_y_op(N, VEX_0F, VEX_66, 0xEB, false, r, xs);
+        }
+        d[0] = n2_ynorm(N, r, rl);
+        return true;
+    }
+    u32 r = n2_vreg(N, RC_GP);
+    MInst *i = n2_emit(N, M_BITS);
+    i->d = r;
+    i->u[0] = n2_parts(N, in->a)[0];
+    i->u[1] = n2_parts(N, offv)[0];
+    i->nu = 2;
+    if (!get) i->u[i->nu++] = n2_parts(N, in->b)[0];
+    i->t[0] = n2_vreg(N, RC_GP);
+    i->t[1] = n2_vreg(N, RC_GP);
+    i->nt = 2;
+    i->sub = get;
+    i->imm = (i64)wmask;
+    i->aux = bl->bits;
+    d[0] = n2_gp_norm(N, r, rl);
+    return true;
+}
+
 static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
     switch ((IrOp)in->op) {
@@ -1285,7 +1395,16 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         NLeaf *l = lf2(N, v, 0);
         u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
         if (in->varying) {
-            if (l->size == 8) return n2_no(N, "negating 64-bit vectors");
+            if (l->size == 8) {   // per qword half
+                u32 q[2];
+                n2_yq(N, in->a, 0, q);
+                for (u32 h = 0; h < 2; h++) {
+                    if (in->op == IR_NOT) d[h] = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, q[h], n2_y_const(N, ~0u, false));
+                    else if (l->kind == LF_FLOAT) d[h] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, q[h], n2_y_const64(N, 0x8000000000000000ull));   // vxorpd: the sign
+                    else d[h] = n2_y_op(N, VEX_0F, VEX_66, 0xFB, false, n2_y_const(N, 0, false), q[h]);   // vpsubq
+                }
+                return true;
+            }
             u32 a = n2_y(N, in->a, 0);
             if (in->op == IR_NOT) d[0] = n2_y_op(N, VEX_0F, VEX_66, 0xEF, false, a, n2_y_const(N, ~0u, false));
             else if (l->kind == LF_FLOAT) d[0] = n2_y_op(N, VEX_0F, VEX_NP, 0x59, false, a, n2_y_const(N, 0xBF800000u, false));
@@ -1294,7 +1413,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         }
         if (l->kind == LF_FLOAT) {
             if (in->op != IR_NEG) return n2_no(N, "not on a float");
-            d[0] = n2_y_op(N, VEX_0F, VEX_F3, 0x59, false, n2_parts(N, in->a)[0], n2_y_const(N, 0xBF800000u, false));
+            if (l->size == 8) d[0] = n2_y_op(N, VEX_0F, VEX_66, 0x57, false, n2_parts(N, in->a)[0], n2_y_const64(N, 0x8000000000000000ull));
+            else d[0] = n2_y_op(N, VEX_0F, VEX_F3, 0x59, false, n2_parts(N, in->a)[0], n2_y_const(N, 0xBF800000u, false));
             return true;
         }
         u32 a = n2_parts(N, in->a)[0];
@@ -1339,7 +1459,20 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         for (u32 i = 0; i < ts->n; i++) {
             if (ts->l[i].size != ss->l[i].size) return n2_no(N, "a bitcast between sizes");
             int tc = n2_leaf_class(&ts->l[i], in->varying), sc = n2_leaf_class(&ss->l[i], in->varying);
-            if (tc == sc) { d[k] = src[k]; k++; if (in->varying && ts->l[i].size == 8) { d[k] = src[k]; k++; } continue; }
+            if (tc == sc) {
+                NLeaf *tl = &ts->l[i], *sl = &ss->l[i];
+                bool renorm = tl->kind == LF_INT && tl->bits < 64 && (sl->kind != LF_INT || sl->sg != tl->sg || sl->bits != tl->bits);
+                if (renorm && in->varying) {   // e.g. u12 -> i12: the lanes held zero-extended, now sign-extended
+                    if (tl->size == 8) return n2_no(N, "a bitcast to this integer");
+                    d[k] = tl->bits < 32 ? n2_ynorm(N, src[k], tl) : src[k];
+                    k++;
+                    continue;
+                }
+                if (renorm) { d[k] = n2_gp_norm(N, src[k], tl); k++; continue; }
+                d[k] = src[k]; k++;
+                if (in->varying && ts->l[i].size == 8) { d[k] = src[k]; k++; }
+                continue;
+            }
             if (tc == RC_GP) {   // a uniform float's bits into an integer
                 u32 r = n2_vreg(N, RC_GP);
                 MInst *x = n2_emit(N, M_VTOGP);
@@ -1830,6 +1963,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         return true;
     }
     case IR_MATH: return n2_math(N, v, in);
+    case IR_BITS_GET: case IR_BITS_SET: return n2_bits(N, v, in);
+    case IR_REDUCE: if (in->varying) return n2_no(N, "a varying reduction"); return n2_reduce(N, v, in);
     case IR_CALL: return n2_call(N, v, in);
     case IR_CALL_EXTERN: return n2_call_extern(N, v, in);
     case IR_ALLOCA: {
@@ -2217,7 +2352,7 @@ static bool n2_pure(MInst *i) {
     case M_VMOV: case M_VLOAD: case M_VMOVMSK: case M_VTOGP: case M_SLOAD: case M_VUDIV: case M_VCMPWIDE: case M_LANEIDS:
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
-    case M_GLOBAL:
+    case M_GLOBAL: case M_BITS:
         return true;
     default:
         return false;
@@ -3063,6 +3198,33 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             }
             x_place(x, skip);
         }
+        break;
+    }
+    case M_BITS: {
+        int d = P(i->d), t0 = P(i->t[0]), t1 = P(i->t[1]);
+        u32 big = x_label(x), done = x_label(x);
+        x_mov_rr(x, RCX, P(i->u[1]));
+        if (!i->sub) x_mov_rr(x, t0, P(i->u[2]));
+        x_mov_rr(x, d, P(i->u[0]));
+        if (i->aux < 64) { x_mov_imm64(x, t1, (1ull << i->aux) - 1); x_alu_rr(x, ALU_AND, d, t1); }
+        x_alu_imm(x, ALU_CMP, RCX, 64);
+        x_jcc(x, CC_AE, big);
+        x_mov_imm64(x, t1, (u64)i->imm);
+        if (i->sub) {
+            x_shift_cl(x, SH_SHR, d);
+            x_alu_rr(x, ALU_AND, d, t1);
+        } else {
+            x_alu_rr(x, ALU_AND, t0, t1);
+            x_shift_cl(x, SH_SHL, t0);
+            x_shift_cl(x, SH_SHL, t1);
+            x_not(x, t1);
+            x_alu_rr(x, ALU_AND, d, t1);
+            x_alu_rr(x, ALU_OR, d, t0);
+        }
+        x_jmp(x, done);
+        x_place(x, big);
+        if (i->sub) x_alu_rr(x, ALU_XOR, d, d);   // bits past 64 read as 0
+        x_place(x, done);
         break;
     }
     case M_VADDRS: {   // lane k: rsp + off + k * size
