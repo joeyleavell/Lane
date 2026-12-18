@@ -94,6 +94,7 @@ typedef struct N2 {
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
     u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
     float   *bw;                   // per MIR block: 10 to the loops around it
+    u32     *idom;                 // per MIR block: its immediate dominator (UINT32_MAX: unreachable)
     u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
     u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
@@ -3660,63 +3661,210 @@ static bool n2_same(MInst *a, MInst *b) {
     return true;
 }
 
+// Value numbering over the dominator tree: a block sees what the blocks that
+// dominate it computed. Registers defined more than once are phis (and the
+// entry mask): redefined only on the edges into their block, so a value made
+// from one stays good in the blocks its own block dominates; a redefinition
+// inside a block kills what used it for that block's subtree.
+typedef struct N2Lvn {
+    N2      *N;
+    u32     *ndef, *ren;
+    MInst  **ent;
+    u8      *dead;
+    u32      nent, cap;
+    u32     *kill, nkill;
+    u32     *kid_first, *kid_next;
+} N2Lvn;
+
+static void n2_lvn_block(N2Lvn *L, u32 b) {
+    N2 *N = L->N;
+    u32 ent0 = L->nent, kill0 = L->nkill;
+    for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *mi = &N->b[b].ins[i];
+        if (mi->op == M_NOP) continue;
+        for (u32 k = 0; k < mi->nu; k++) mi->u[k] = L->ren[mi->u[k]];   // operands by their kept names
+        if (mi->has_m) { mi->m.base = L->ren[mi->m.base]; mi->m.index = L->ren[mi->m.index]; }
+        bool ok = n2_lvn_ok(mi) && L->ndef[mi->d] == 1;
+        if (ok) {
+            bool dup = false;
+            for (u32 j = L->nent; j-- > 0;) {
+                if (L->dead[j] || !n2_same(L->ent[j], mi)) continue;
+                L->ren[mi->d] = L->ent[j]->d;
+                mi->op = M_NOP;
+                mi->nu = 0; mi->nt = 0; mi->has_m = 0; mi->d = mi->d2 = 0;
+                dup = true;
+                break;
+            }
+            if (dup) continue;
+        }
+        u32 ds[8];
+        u32 nd = n2_defs(mi, ds);
+        for (u32 k = 0; k < nd; k++) {
+            if (L->ndef[ds[k]] <= 1) continue;
+            for (u32 j = 0; j < L->nent; j++) {   // what used it is stale from here on (in this subtree)
+                if (L->dead[j]) continue;
+                MInst *e = L->ent[j];
+                bool uses = e->d == ds[k];
+                for (u32 q = 0; q < e->nu; q++) uses |= e->u[q] == ds[k];
+                if (e->has_m) uses |= e->m.base == ds[k] || e->m.index == ds[k];
+                if (uses) { L->dead[j] = 1; L->kill[L->nkill++] = j; }
+            }
+        }
+        if (ok && L->nent < L->cap) { L->dead[L->nent] = 0; L->ent[L->nent++] = mi; }
+    }
+    for (u32 c = L->kid_first[b]; c != UINT32_MAX; c = L->kid_next[c]) n2_lvn_block(L, c);
+    while (L->nkill > kill0) L->dead[L->kill[--L->nkill]] = 0;
+    L->nent = ent0;
+}
+
 static void n2_lvn(N2 *N) {
     Arena *A = N->G->arena;
-    u32 nv = N->nvreg;
-    u32 *ndef = arena_array(A, u32, nv + 1), *ren = arena_array(A, u32, nv + 1);
-    for (u32 b = 0; b < N->nb; b++) {
+    u32 nv = N->nvreg, nb = N->nb;
+    N2Lvn L = { .N = N };
+    L.ndef = arena_array(A, u32, nv + 1);
+    L.ren = arena_array(A, u32, nv + 1);
+    u32 ninst = 0;
+    for (u32 b = 0; b < nb; b++) {
+        ninst += N->b[b].n;
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            u32 ds[8];
+            u32 nd = n2_defs(&N->b[b].ins[i], ds);
+            for (u32 k = 0; k < nd; k++) L.ndef[ds[k]]++;
+        }
+    }
+    for (u32 v = 0; v <= nv; v++) L.ren[v] = v;
+    L.cap = ninst + 1;
+    L.ent = arena_array(A, MInst *, L.cap);
+    L.dead = arena_array(A, u8, L.cap);
+    L.kill = arena_array(A, u32, ninst * 4 + 16);
+    // Dominators (Cooper, Harvey and Kennedy) over the MIR blocks from the entry, in reverse postorder.
+    u32 *rpo = arena_array(A, u32, nb + 1), *num = arena_array(A, u32, nb + 1), *stk = arena_array(A, u32, nb + 1);
+    u32 *it = arena_array(A, u32, nb + 1), nrpo = 0, sp = 0;
+    for (u32 b = 0; b < nb; b++) num[b] = UINT32_MAX;
+    u8 *vis = arena_array(A, u8, nb + 1);
+    u32 *post = arena_array(A, u32, nb + 1), npost = 0;
+    stk[sp++] = N->entry_b; vis[N->entry_b] = 1;
+    while (sp) {
+        u32 b = stk[sp - 1];
+        if (it[b] < N->b[b].nsucc) {
+            u32 c = N->b[b].succ[it[b]++];
+            if (c < nb && !vis[c]) { vis[c] = 1; stk[sp++] = c; }
+        } else {
+            post[npost++] = b;
+            sp--;
+        }
+    }
+    for (u32 k = 0; k < npost; k++) { rpo[nrpo] = post[npost - 1 - k]; num[rpo[nrpo]] = nrpo; nrpo++; }
+    u32 *pcount = arena_array(A, u32, nb + 2);
+    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) if (N->b[b].succ[k] < nb) pcount[N->b[b].succ[k] + 1]++;
+    for (u32 b = 0; b < nb; b++) pcount[b + 1] += pcount[b];
+    u32 *preds = arena_array(A, u32, pcount[nb] + 1), *pfill = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) {
+        u32 c = N->b[b].succ[k];
+        if (c < nb) preds[pcount[c] + pfill[c]++] = b;
+    }
+    u32 *idom = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) idom[b] = UINT32_MAX;
+    idom[N->entry_b] = N->entry_b;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 k = 1; k < nrpo; k++) {
+            u32 b = rpo[k], nd = UINT32_MAX;
+            for (u32 q = pcount[b]; q < pcount[b + 1]; q++) {
+                u32 p = preds[q];
+                if (idom[p] == UINT32_MAX) continue;
+                if (nd == UINT32_MAX) { nd = p; continue; }
+                u32 x = p, y = nd;
+                while (x != y) {
+                    while (num[x] > num[y]) x = idom[x];
+                    while (num[y] > num[x]) y = idom[y];
+                }
+                nd = x;
+            }
+            if (nd != UINT32_MAX && idom[b] != nd) { idom[b] = nd; changed = true; }
+        }
+    }
+    N->idom = idom;
+    L.kid_first = arena_array(A, u32, nb + 1);
+    L.kid_next = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) { L.kid_first[b] = UINT32_MAX; L.kid_next[b] = UINT32_MAX; }
+    for (u32 k = nrpo; k-- > 1;) {   // children in reverse postorder
+        u32 b = rpo[k];
+        if (idom[b] == UINT32_MAX || idom[b] == b) continue;
+        L.kid_next[b] = L.kid_first[idom[b]];
+        L.kid_first[idom[b]] = b;
+    }
+    n2_lvn_block(&L, N->entry_b);
+    // Uses everywhere (unreachable blocks too, phis, the latch's mask) by the kept names.
+    for (u32 b = 0; b < nb; b++) {
         for (u32 i = 0; i < N->b[b].n; i++) {
             MInst *mi = &N->b[b].ins[i];
+            for (u32 k = 0; k < mi->nu; k++) mi->u[k] = L.ren[mi->u[k]];
+            if (mi->has_m) { mi->m.base = L.ren[mi->m.base]; mi->m.index = L.ren[mi->m.index]; }
+        }
+    }
+    if (N->entry_mask) N->entry_mask = L.ren[N->entry_mask];
+}
+
+// Kernels: what the gang loop computes, in a block every gang runs (one that
+// dominates the latch), from values made before it (pure, not a load) is made
+// once, in the entry block, again and again until nothing more moves. Not
+// from code only some gangs run: its values would hold registers all along.
+static void n2_hoist(N2 *N) {
+    if (!N->kernel) return;
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg;
+    u32 *ndef = arena_array(A, u32, nv + 1);
+    u8 *inv = arena_array(A, u8, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
             u32 ds[8];
-            u32 nd = n2_defs(mi, ds);
+            u32 nd = n2_defs(&N->b[b].ins[i], ds);
             for (u32 k = 0; k < nd; k++) ndef[ds[k]]++;
         }
     }
-    for (u32 v = 0; v <= nv; v++) ren[v] = v;
-    MInst **seen = arena_array(A, MInst *, 4096);
-    for (u32 b = 0; b < N->nb; b++) {
-        u32 nseen = 0;
-        for (u32 i = 0; i < N->b[b].n; i++) {
-            MInst *mi = &N->b[b].ins[i];
-            if (mi->op == M_NOP) continue;
-            for (u32 k = 0; k < mi->nu; k++) mi->u[k] = ren[mi->u[k]];   // operands by their kept names
-            if (mi->has_m) { mi->m.base = ren[mi->m.base]; mi->m.index = ren[mi->m.index]; }
-            bool dup = false;
-            if (n2_lvn_ok(mi) && ndef[mi->d] == 1) {
-                for (u32 j = 0; j < nseen; j++) {
-                    if (!n2_same(seen[j], mi)) continue;
-                    ren[mi->d] = seen[j]->d;
-                    mi->op = M_NOP;
-                    mi->nu = 0; mi->nt = 0; mi->has_m = 0; mi->d = mi->d2 = 0;
-                    dup = true;
-                    break;
-                }
+    MBlock *e = &N->b[N->entry_b];
+    for (u32 i = 0; i < e->n; i++) if (e->ins[i].d && ndef[e->ins[i].d] == 1) inv[e->ins[i].d] = 1;
+    inv[VR_RSP] = 1;
+    u8 *every = arena_array(A, u8, N->nb + 1);   // the blocks every gang runs
+    for (u32 b = N->latch, hops = 0; b != UINT32_MAX && hops <= N->nb; b = N->idom[b], hops++) {
+        every[b] = 1;
+        if (b == N->entry_b || N->idom[b] == b) break;
+    }
+    u32 cap = 64, nm = 0;
+    MInst *moved = arena_array(A, MInst, cap);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 oi = 0; oi < N->norder; oi++) {
+            u32 b = N->order[oi];
+            if (b == N->entry_b || !every[b]) continue;
+            for (u32 i = 0; i < N->b[b].n; i++) {
+                MInst *mi = &N->b[b].ins[i];
+                if (!n2_lvn_ok(mi) || ndef[mi->d] != 1 || mi->op == M_LANEIDS) continue;
+                u32 us[8];
+                u32 nu = n2_uses(mi, us);
+                bool all = true;
+                for (u32 k = 0; k < nu && all; k++) all = us[k] < nv && inv[us[k]];
+                if (!all) continue;
+                if (nm == cap) { MInst *nmv = arena_array(A, MInst, cap * 2); memcpy(nmv, moved, sizeof(MInst) * nm); moved = nmv; cap *= 2; }
+                moved[nm++] = *mi;
+                inv[mi->d] = 1;
+                mi->op = M_NOP;
+                mi->nu = 0; mi->nt = 0; mi->has_m = 0; mi->d = mi->d2 = 0;
+                changed = true;
             }
-            if (dup) continue;
-            // A register defined more than once: what was known about it is not any more.
-            u32 ds[8];
-            u32 nd = n2_defs(mi, ds);
-            for (u32 k = 0; k < nd; k++) {
-                if (ndef[ds[k]] <= 1) continue;
-                for (u32 j = 0; j < nseen;) {
-                    bool uses = seen[j]->d == ds[k];
-                    for (u32 q = 0; q < seen[j]->nu; q++) uses |= seen[j]->u[q] == ds[k];
-                    if (seen[j]->has_m) uses |= seen[j]->m.base == ds[k] || seen[j]->m.index == ds[k];
-                    if (uses) seen[j] = seen[--nseen]; else j++;
-                }
-            }
-            if (n2_lvn_ok(mi) && ndef[mi->d] == 1 && nseen < 4096) seen[nseen++] = mi;
         }
     }
-    // Uses in other blocks (and phis, the latch's mask) by the kept names.
-    for (u32 b = 0; b < N->nb; b++) {
-        for (u32 i = 0; i < N->b[b].n; i++) {
-            MInst *mi = &N->b[b].ins[i];
-            for (u32 k = 0; k < mi->nu; k++) mi->u[k] = ren[mi->u[k]];
-            if (mi->has_m) { mi->m.base = ren[mi->m.base]; mi->m.index = ren[mi->m.index]; }
-        }
-    }
-    if (N->entry_mask) N->entry_mask = ren[N->entry_mask];
+    if (!nm) return;
+    // into the entry block, before its jump to the loop
+    MInst *ins = arena_array(A, MInst, e->n + nm + 1);
+    u32 n = 0;
+    for (u32 i = 0; i + 1 < e->n; i++) ins[n++] = e->ins[i];
+    for (u32 k = 0; k < nm; k++) ins[n++] = moved[k];
+    if (e->n) ins[n++] = e->ins[e->n - 1];
+    e->ins = ins;
+    e->n = n;
+    e->cap = n;
 }
 
 // Constants a register is defined by and nothing else: if spilled, made again
@@ -5667,6 +5815,7 @@ static bool nx_function(NGen *G, u32 fi) {
         return false;
     }
     n2_lvn(N);
+    n2_hoist(N);
     n2_dce(N);
     n2_mark_remat(N);
     n2_intervals(N);
