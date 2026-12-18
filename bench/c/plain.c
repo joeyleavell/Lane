@@ -181,3 +181,80 @@ void NAME(raytrace)(float *restrict out, const Sphere *sp, uint32_t ns, const Sc
         out[4 * i + 3] = 1.0f;
     }
 }
+
+void NAME(matmul)(float *restrict c, const float *restrict a, const float *restrict b, uint32_t n) {
+    for (uint32_t row = 0; row < n; row++) {
+        for (uint32_t col = 0; col < n; col++) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < n; k++) acc += a[row * n + k] * b[k * n + col];
+            c[row * n + col] = acc;
+        }
+    }
+}
+
+void NAME(nbody)(float *restrict out, const float *restrict px, const float *restrict py, const float *restrict pz,
+                 const float *restrict m, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        float x = px[i], y = py[i], z = pz[i], ax = 0.0f, ay = 0.0f, az = 0.0f;
+        for (uint32_t j = 0; j < n; j++) {
+            float dx = px[j] - x, dy = py[j] - y, dz = pz[j] - z;
+            float d2 = dx * dx + dy * dy + dz * dz + 0.01f;
+            float inv = 1.0f / sqrtf(d2);
+            float s = m[j] * inv * inv * inv;
+            ax += dx * s;
+            ay += dy * s;
+            az += dz * s;
+        }
+        out[i] = ax + ay + az;
+    }
+}
+
+void NAME(collatz)(uint32_t *restrict steps, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t n = i + 1, s = 0;
+        while (n != 1) {
+            n = (n & 1) == 0 ? n >> 1 : 3 * n + 1;
+            s++;
+        }
+        steps[i] = s;
+    }
+}
+
+void NAME(grayscale)(float *restrict out, const uint32_t *restrict px, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = px[i];
+        float r = (float)(p & 0xFF), g = (float)((p >> 8) & 0xFF), b = (float)((p >> 16) & 0xFF);
+        out[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) * (1.0f / 255.0f);
+    }
+}
+
+void NAME(particles)(Particle *restrict out, const Particle *restrict ps, float dt, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        Particle p = ps[i];
+        f3 vel = { p.vel.x, p.vel.y - 9.81f * dt, p.vel.z };
+        f3 pos = { p.pos.x + vel.x * dt, p.pos.y + vel.y * dt, p.pos.z + vel.z * dt };
+        if (pos.y < 0.0f) {
+            pos.y = -pos.y;
+            vel.y = -vel.y * 0.9f;
+        }
+        out[i].pos = pos;
+        out[i].vel = vel;
+    }
+}
+
+void NAME(horner)(float *restrict out, const float *restrict xs, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        float x = xs[i], r = 0.0137f;
+        r = r * x - 0.0421f;
+        r = r * x + 0.1234f;
+        r = r * x - 0.2071f;
+        r = r * x + 0.3333f;
+        r = r * x - 0.4142f;
+        r = r * x + 0.5f;
+        r = r * x - 0.6180f;
+        r = r * x + 0.7071f;
+        r = r * x - 0.8660f;
+        r = r * x + 1.0f;
+        out[i] = r;
+    }
+}

@@ -8,7 +8,11 @@
 #include <math.h>
 
 enum {
-    BENCH_N        = 1 << 24,   // saxpy, sum, gather
+    BENCH_N        = 1 << 24,   // saxpy, sum, gather, grayscale, horner
+    BENCH_MN       = 512,       // matmul
+    BENCH_NB       = 2048,      // n-body
+    BENCH_NC       = 1 << 17,   // Collatz (every trajectory below 2^32)
+    BENCH_NP       = 1 << 21,   // particles
     BENCH_TABLE    = 1 << 20,   // gather's table
     BENCH_PARTIALS = 1 << 16,   // sum: items
     BENCH_MW       = 1024,      // Mandelbrot
@@ -38,7 +42,9 @@ static inline uint32_t bench_index(uint32_t i, uint32_t stream, uint32_t mask) {
     return bench_hash(i ^ (stream * 0x85EBCA77u)) & mask;
 }
 
-// Streams: saxpy xs 1, ys 2; gather table 4, indices 5; blur image 6; sum uses xs.
+// Streams: saxpy xs 1, ys 2; gather table 4, indices 5; blur image 6; sum and
+// horner use xs; particles 7-12; n-body x y z 13-15, mass 16; matmul a 17,
+// b 18; grayscale pixels 19 (all 32 bits).
 
 typedef struct { float x, y, z; } f3;
 typedef struct { f3 center; float radius; f3 color; float reflect; } Sphere;
@@ -51,6 +57,16 @@ typedef struct {
     float floor_reflect;
 } Scene;
 typedef struct { uint32_t width, height, samples; } View;
+typedef struct { f3 pos, vel; } Particle;   // Lane's: 24 bytes
+
+#define BENCH_DT 0.01f
+
+static inline Particle bench_particle(uint32_t i) {
+    Particle p;
+    p.pos = (f3){ bench_unit(i, 7) * 10.0f, bench_unit(i, 8) * 10.0f, bench_unit(i, 9) * 10.0f };
+    p.vel = (f3){ (bench_unit(i, 10) - 0.5f) * 4.0f, (bench_unit(i, 11) - 0.5f) * 4.0f, (bench_unit(i, 12) - 0.5f) * 4.0f };
+    return p;
+}
 
 static inline f3 v3(float x, float y, float z) { f3 r = { x, y, z }; return r; }
 static inline f3 add3(f3 a, f3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }

@@ -279,5 +279,58 @@ int main(int argc, char **argv) {
         bench("shade", &p, (uint32_t)n, 64, &out, check_rgb);
         buf_free(&out); buf_free(&spheres);
     }
+    {   // matmul
+        uint64_t n = (uint64_t)BENCH_MN * BENCH_MN;
+        Buf c = buf_new(n * 4), a = buf_new(n * 4), b = buf_new(n * 4);
+        fill_unit(&a, 17);
+        fill_unit(&b, 18);
+        Push p = { 0 };
+        push_slice(&p, &c, n); push_slice(&p, &a, n); push_slice(&p, &b, n);
+        bench("matmul", &p, (uint32_t)n, BENCH_MN, &c, check_f32);
+        buf_free(&c); buf_free(&a); buf_free(&b);
+    }
+    {   // n-body
+        uint64_t n = BENCH_NB;
+        Buf out = buf_new(n * 4), x = buf_new(n * 4), y = buf_new(n * 4), z = buf_new(n * 4), m = buf_new(n * 4);
+        fill_unit(&x, 13); fill_unit(&y, 14); fill_unit(&z, 15); fill_unit(&m, 16);
+        Push p = { 0 };
+        push_slice(&p, &out, n); push_slice(&p, &x, n); push_slice(&p, &y, n); push_slice(&p, &z, n); push_slice(&p, &m, n);
+        bench("nbody", &p, (uint32_t)n, 64, &out, check_f32);
+        buf_free(&out); buf_free(&x); buf_free(&y); buf_free(&z); buf_free(&m);
+    }
+    {   // Collatz
+        Buf steps = buf_new((uint64_t)BENCH_NC * 4);
+        Push p = { 0 };
+        push_slice(&p, &steps, BENCH_NC);
+        bench("collatz", &p, BENCH_NC, 64, &steps, check_u32);
+        buf_free(&steps);
+    }
+    {   // grayscale
+        Buf out = buf_new(N * 4), px = buf_new(N * 4);
+        uint32_t *c = px.map;
+        for (uint32_t i = 0; i < BENCH_N; i++) c[i] = bench_index(i, 19, 0xFFFFFFFFu);
+        Push p = { 0 };
+        push_slice(&p, &out, N); push_slice(&p, &px, N);
+        bench("grayscale", &p, BENCH_N, 256, &out, check_f32);
+        buf_free(&out); buf_free(&px);
+    }
+    {   // particles
+        uint64_t n = BENCH_NP;
+        Buf out = buf_new(n * sizeof(Particle)), ps = buf_new(n * sizeof(Particle));
+        Particle *q = ps.map;
+        for (uint32_t i = 0; i < BENCH_NP; i++) q[i] = bench_particle(i);
+        Push p = { 0 };
+        push_slice(&p, &out, n); push_slice(&p, &ps, n); push_f32(&p, BENCH_DT);
+        bench("particles", &p, (uint32_t)n, 64, &out, check_f32);
+        buf_free(&out); buf_free(&ps);
+    }
+    {   // Horner
+        Buf out = buf_new(N * 4), xs = buf_new(N * 4);
+        fill_unit(&xs, 1);
+        Push p = { 0 };
+        push_slice(&p, &out, N); push_slice(&p, &xs, N);
+        bench("horner", &p, BENCH_N, 256, &out, check_f32);
+        buf_free(&out); buf_free(&xs);
+    }
     return 0;
 }

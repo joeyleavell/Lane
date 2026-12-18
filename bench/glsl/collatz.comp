@@ -1,0 +1,15 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { U32 steps; uint64_t steps_len; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.steps_len) return;
+    uint n = i + 1u, s = 0u;
+    while (n != 1u) {
+        n = (n & 1u) == 0u ? n >> 1 : 3u * n + 1u;
+        s++;
+    }
+    p.steps.v[i] = s;
+}

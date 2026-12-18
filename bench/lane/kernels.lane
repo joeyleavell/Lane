@@ -273,3 +273,133 @@ pub kernel shade(out: []f32x4, spheres: []const Sphere, scene: Scene, view: View
         out[i] = f32x4(acc / f32(view.samples), 1.0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Matrix multiply, 512 x 512: a workgroup a row (uniform), a lane a column,
+// k in order (as C: the same sums).
+
+pub const MN: u32 = 512;
+
+pub kernel matmul(c: []f32, a: []const f32, b: []const f32) grid(1) group(512) {
+    let row = group_id.x;
+    let col = local_id.x;
+    var acc: f32 = 0.0;
+    for (k in 0..MN) {
+        acc += a[row * MN + k] * b[k * MN + col];
+    }
+    c[row * MN + col] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// 8. N-body: each body's acceleration from every body (a square root and a
+// division an interaction); the result is ax + ay + az.
+
+pub kernel nbody(out: []f32, px: []const f32, py: []const f32, pz: []const f32, m: []const f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let x = px[i];
+        let y = py[i];
+        let z = pz[i];
+        var ax: f32 = 0.0;
+        var ay: f32 = 0.0;
+        var az: f32 = 0.0;
+        for (j in 0..len(px)) {
+            let dx = px[j] - x;
+            let dy = py[j] - y;
+            let dz = pz[j] - z;
+            let d2 = dx * dx + dy * dy + dz * dz + 0.01;
+            let inv = 1.0 / sqrt(d2);
+            let s = m[j] * inv * inv * inv;
+            ax += dx * s;
+            ay += dy * s;
+            az += dz * s;
+        }
+        out[i] = ax + ay + az;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Collatz: the steps from i + 1 to 1 (integer; lanes leave the loop after
+// very different counts).
+
+pub kernel collatz(steps: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(steps)) {
+        var n = i + 1;
+        var s: u32 = 0;
+        while (n != 1) {
+            if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
+            s += 1;
+        }
+        steps[i] = s;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. RGBA8 pixels to luminance: byte unpacking, integer to float.
+
+pub kernel grayscale(out: []f32, px: []const u32) grid(1) group(256) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let p = px[i];
+        let r = f32(p & 0xFF);
+        let g = f32((p >> 8) & 0xFF);
+        let b = f32((p >> 16) & 0xFF);
+        out[i] = (0.2126 * r + 0.7152 * g + 0.0722 * b) * (1.0 / 255.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Particles, an array of structs (24 bytes each): a step under gravity,
+// bouncing off the floor.
+
+pub struct Particle {
+    pos: f32x3,
+    vel: f32x3,
+}
+
+pub kernel particles(out: []Particle, ps: []const Particle, dt: f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let p = ps[i];
+        var vel = f32x3(p.vel.x, p.vel.y - 9.81 * dt, p.vel.z);
+        var pos = p.pos + vel * dt;
+        if (pos.y < 0.0) {
+            pos = f32x3(pos.x, -pos.y, pos.z);
+            vel = f32x3(vel.x, -vel.y * 0.9, vel.z);
+        }
+        out[i] = Particle{ pos = pos, vel = vel };
+    }
+}
+
+pub kernel fill_particles(out: []Particle) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let pos = f32x3(unit(i, 7) * 10.0, unit(i, 8) * 10.0, unit(i, 9) * 10.0);
+        let vel = f32x3((unit(i, 10) - 0.5) * 4.0, (unit(i, 11) - 0.5) * 4.0, (unit(i, 12) - 0.5) * 4.0);
+        out[i] = Particle{ pos = pos, vel = vel };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. A degree-10 polynomial of each value (Horner: ten multiply-adds in a
+// chain; float throughput against memory).
+
+pub kernel horner(out: []f32, xs: []const f32) grid(1) group(256) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let x = xs[i];
+        var r: f32 = 0.0137;
+        r = r * x - 0.0421;
+        r = r * x + 0.1234;
+        r = r * x - 0.2071;
+        r = r * x + 0.3333;
+        r = r * x - 0.4142;
+        r = r * x + 0.5;
+        r = r * x - 0.6180;
+        r = r * x + 0.7071;
+        r = r * x - 0.8660;
+        r = r * x + 1.0;
+        out[i] = r;
+    }
+}

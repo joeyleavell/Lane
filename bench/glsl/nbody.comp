@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    F32 out_; uint64_t out_len; F32R px; uint64_t px_len; F32R py; uint64_t py_len; F32R pz; uint64_t pz_len; F32R m; uint64_t m_len;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.out_len) return;
+    float x = p.px.v[i], y = p.py.v[i], z = p.pz.v[i], ax = 0.0, ay = 0.0, az = 0.0;
+    for (uint j = 0; j < uint(p.px_len); j++) {
+        float dx = p.px.v[j] - x, dy = p.py.v[j] - y, dz = p.pz.v[j] - z;
+        float d2 = dx * dx + dy * dy + dz * dz + 0.01;
+        float inv = 1.0 / sqrt(d2);
+        float s = p.m.v[j] * inv * inv * inv;
+        ax += dx * s;
+        ay += dy * s;
+        az += dz * s;
+    }
+    p.out_.v[i] = ax + ay + az;
+}

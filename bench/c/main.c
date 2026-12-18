@@ -12,7 +12,14 @@
     void p##sum(float *restrict, const float *restrict, uint32_t, uint32_t);                              \
     void p##mandelbrot(uint32_t *restrict, uint32_t, uint32_t);                                          \
     void p##gather(float *restrict, const uint32_t *restrict, const float *restrict, uint32_t);          \
-    void p##blur(float *restrict, const float *restrict, uint32_t, uint32_t);
+    void p##blur(float *restrict, const float *restrict, uint32_t, uint32_t);                             \
+    void p##matmul(float *restrict, const float *restrict, const float *restrict, uint32_t);              \
+    void p##nbody(float *restrict, const float *restrict, const float *restrict, const float *restrict,   \
+                  const float *restrict, uint32_t);                                                      \
+    void p##collatz(uint32_t *restrict, uint32_t);                                                       \
+    void p##grayscale(float *restrict, const uint32_t *restrict, uint32_t);                              \
+    void p##particles(Particle *restrict, const Particle *restrict, float, uint32_t);                    \
+    void p##horner(float *restrict, const float *restrict, uint32_t);
 DECLARE(scalar_)
 DECLARE(autovec_)
 DECLARE(avx2_)
@@ -46,6 +53,16 @@ static double sum_rgb(const float *x, size_t n) {
 
 static void *alloc(size_t bytes) { return _aligned_malloc(bytes, 64); }
 
+// As bench/lane/main.lane's: each float added in memory order.
+static double sum_particles(const Particle *x, size_t n) {
+    double s = 0;
+    for (size_t i = 0; i < n; i++) {
+        s += x[i].pos.x; s += x[i].pos.y; s += x[i].pos.z;
+        s += x[i].vel.x; s += x[i].vel.y; s += x[i].vel.z;
+    }
+    return s;
+}
+
 #define TIME(impl, kernel, call, check)                                                     \
     do {                                                                                    \
         Samples s = { 0 };                                                                  \
@@ -71,6 +88,16 @@ int main(void) {
     Sphere spheres[4];
     View view;
     bench_scene(&scene, spheres, &view);
+    size_t mm = (size_t)BENCH_MN * BENCH_MN;
+    float *ma = alloc(sizeof(float) * mm), *mb = alloc(sizeof(float) * mm), *mc = alloc(sizeof(float) * mm);
+    for (uint32_t i = 0; i < mm; i++) { ma[i] = bench_unit(i, 17); mb[i] = bench_unit(i, 18); }
+    float *bx = alloc(sizeof(float) * BENCH_NB), *by = alloc(sizeof(float) * BENCH_NB), *bz = alloc(sizeof(float) * BENCH_NB);
+    float *bm = alloc(sizeof(float) * BENCH_NB), *bacc = alloc(sizeof(float) * BENCH_NB);
+    for (uint32_t i = 0; i < BENCH_NB; i++) { bx[i] = bench_unit(i, 13); by[i] = bench_unit(i, 14); bz[i] = bench_unit(i, 15); bm[i] = bench_unit(i, 16); }
+    uint32_t *steps = alloc(sizeof(uint32_t) * BENCH_NC), *rgba = alloc(sizeof(uint32_t) * BENCH_N);
+    for (uint32_t i = 0; i < BENCH_N; i++) rgba[i] = bench_index(i, 19, 0xFFFFFFFFu);
+    Particle *parts = alloc(sizeof(Particle) * BENCH_NP), *pout = alloc(sizeof(Particle) * BENCH_NP);
+    for (uint32_t i = 0; i < BENCH_NP; i++) parts[i] = bench_particle(i);
 
     struct { const char *name; int which; } impls[] = { { "c-scalar", 0 }, { "c-autovec", 1 }, { "c-avx2", 2 } };
     for (int k = 0; k < 3; k++) {
@@ -108,5 +135,38 @@ int main(void) {
     TIME("c-scalar", "raytrace", scalar_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
     memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
     TIME("c-autovec", "raytrace", autovec_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(mc, 0, sizeof(float) * mm);
+        TIME(impls[k].name, "matmul", (w == 0 ? scalar_matmul : w == 1 ? autovec_matmul : avx2_matmul)(mc, ma, mb, BENCH_MN), sum_f32(mc, mm));
+    }
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(bacc, 0, sizeof(float) * BENCH_NB);
+        TIME(impls[k].name, "nbody", (w == 0 ? scalar_nbody : w == 1 ? autovec_nbody : avx2_nbody)(bacc, bx, by, bz, bm, BENCH_NB),
+             sum_f32(bacc, BENCH_NB));
+    }
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(steps, 0, sizeof(uint32_t) * BENCH_NC);
+        TIME(impls[k].name, "collatz", (w == 0 ? scalar_collatz : w == 1 ? autovec_collatz : avx2_collatz)(steps, BENCH_NC), sum_u32(steps, BENCH_NC));
+    }
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(out, 0, sizeof(float) * BENCH_N);
+        TIME(impls[k].name, "grayscale", (w == 0 ? scalar_grayscale : w == 1 ? autovec_grayscale : avx2_grayscale)(out, rgba, BENCH_N),
+             sum_f32(out, BENCH_N));
+    }
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(pout, 0, sizeof(Particle) * BENCH_NP);
+        TIME(impls[k].name, "particles", (w == 0 ? scalar_particles : w == 1 ? autovec_particles : avx2_particles)(pout, parts, BENCH_DT, BENCH_NP),
+             sum_particles(pout, BENCH_NP));
+    }
+    for (int k = 0; k < 3; k++) {
+        int w = impls[k].which;
+        memset(out, 0, sizeof(float) * BENCH_N);
+        TIME(impls[k].name, "horner", (w == 0 ? scalar_horner : w == 1 ? autovec_horner : avx2_horner)(out, xs, BENCH_N), sum_f32(out, BENCH_N));
+    }
     return 0;
 }

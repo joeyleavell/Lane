@@ -39,6 +39,12 @@ KERNELS = [  # (name in the table, CPU name, GPU name, what it stresses)
     ("gather", "gather", "gather_table", "16M random reads from a 4 MB table"),
     ("blur", "blur", "blur", "3x3 box blur of 2048x2048, clamped edges (stencil)"),
     ("raytrace", "raytrace", "shade", "640x360, 4 samples: examples/raytracer's shade (calls, structs, branches)"),
+    ("matmul", "matmul", "matmul", "512x512 matrices: a row a workgroup (uniform), a column a lane (compute)"),
+    ("nbody", "nbody", "nbody", "2048 bodies, every pair: a square root and a division each (compute)"),
+    ("collatz", "collatz", "collatz", "steps to 1 from each of 1..131072 (integer, very divergent loops)"),
+    ("grayscale", "grayscale", "grayscale", "16M RGBA8 pixels to luminance (byte unpacking, int to float)"),
+    ("particles", "particles", "particles", "2M particles of two f32x3, a step under gravity (array of structs)"),
+    ("horner", "horner", "horner", "16M values through a degree-10 polynomial (a chain of multiply-adds)"),
 ]
 CPU_IMPLS = ["c-scalar", "c-autovec", "c-avx2", "lane-scalar", "lane-simd-1t", "lane-simd-mt"]
 GPU_IMPLS = ["glsl-gpu", "lane-gpu"]

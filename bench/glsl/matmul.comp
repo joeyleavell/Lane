@@ -1,0 +1,12 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// A workgroup a row, an invocation a column (as the Lane kernel).
+layout(local_size_x = 512) in;
+layout(push_constant, scalar) uniform P { F32 c; uint64_t c_len; F32R a; uint64_t a_len; F32R b; uint64_t b_len; } p;
+void main() {
+    uint row = gl_WorkGroupID.x, col = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint k = 0; k < 512u; k++) acc += p.a.v[row * 512u + k] * p.b.v[k * 512u + col];
+    p.c.v[row * 512u + col] = acc;
+}

@@ -1,6 +1,6 @@
 # bench
 
-The benchmark matrix: the same six kernels in Lane, C and GLSL, on the CPU
+The benchmark matrix: the same twelve kernels in Lane, C and GLSL, on the CPU
 (x86-64, AVX2) and the GPU (Vulkan), with checks that every implementation
 computed the same thing. The latest numbers are in [results.md](results.md).
 
@@ -15,7 +15,9 @@ SDK (`VULKAN_SDK`) and a GPU with resizable BAR.
 To see where a Lane kernel's time goes:
 
 ```
-python bench/tools/profile.py saxpy     # or sum, mandelbrot, gather, blur, saxpy-scalar, mandelbrot-scalar
+python bench/tools/profile.py saxpy     # any kernel (sum, mandelbrot, gather, blur, raytrace, matmul, nbody,
+                                        # collatz, grayscale, particles, horner), or saxpy-scalar, sum-scalar,
+                                        # mandelbrot-scalar, gather-scalar, blur-scalar
 ```
 
 It runs the kernel alone on one thread (`bench.exe profile <kernel>`) under
@@ -51,6 +53,12 @@ Rules that keep it fair:
   buffer references, so their parameters are laid out as Lane's), the same
   subgroup size (32, full subgroups), alternating Lane and GLSL, timed with
   GPU timestamps around the dispatch alone.
+- **The C AVX2 code of matmul, nbody, collatz, grayscale, particles and
+  horner is the Lane kernel written with intrinsics**: the same loops, eight
+  values at a time, so the gap is code quality alone. (sum and blur's AVX2
+  code is laid out differently from their Lane kernels: sum walks rows where
+  the kernel walks columns, blur loops over rows with no division or edge
+  test inside: that part of their gap is the program, not the compiler.)
 - **Idiomatic code in each language**, including Lane's rule that a varying
   `if` runs both sides (spec 6.2): the blur kernel guards its edge path with
   `if (any(...))`. Written the C way, without it, the Lane blur took 735 ms

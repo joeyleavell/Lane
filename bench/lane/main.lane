@@ -16,7 +16,10 @@ import std.os;
 const WARMUP: u32 = 2;
 const REPS: u32 = 10;
 
-const N: u32 = 1 << 24;          // saxpy, sum, gather
+const N: u32 = 1 << 24;          // saxpy, sum, gather, grayscale, horner
+const NB: u32 = 2048;             // n-body
+const NC: u32 = 1 << 17;          // Collatz (every trajectory below 2^32)
+const NP: u32 = 1 << 21;          // particles
 const TABLE: u32 = 1 << 20;      // gather's table: 4 MB
 const PARTIALS: u32 = 1 << 16;   // sum: items, each adding N / PARTIALS values
 const MW: u32 = 1024;            // Mandelbrot
@@ -77,6 +80,24 @@ fn sum_f32x4(xs: []const f32x4) -> f64 {
     return s;
 }
 
+// As bench/common.h's: each float added in memory order.
+fn sum_particles(xs: []const Particle) -> f64 {
+    var s: f64 = 0.0;
+    for (i in 0..len(xs)) {
+        s += f64(xs[i].pos.x);
+        s += f64(xs[i].pos.y);
+        s += f64(xs[i].pos.z);
+        s += f64(xs[i].vel.x);
+        s += f64(xs[i].vel.y);
+        s += f64(xs[i].vel.z);
+    }
+    return s;
+}
+
+fn clear_particles(xs: []Particle) {
+    for (i in 0..len(xs)) { xs[i] = Particle{ pos = f32x3(0.0), vel = f32x3(0.0) }; }
+}
+
 fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera {
     let forward = normalize(target - eye);
     let right = normalize(cross(f32x3(0.0, 1.0, 0.0), forward));
@@ -108,6 +129,26 @@ pub fn main() -> i32 {
     let counts = mem.alloc(&arena, u32, u64(MW) * u64(MW));
     let blurred = mem.alloc(&arena, f32, u64(BW) * u64(BW));
     let colors = mem.alloc(&arena, f32x4, u64(RW) * u64(RH));
+    let ma = mem.alloc(&arena, f32, u64(MN) * u64(MN));
+    let mb = mem.alloc(&arena, f32, u64(MN) * u64(MN));
+    let mc = mem.alloc(&arena, f32, u64(MN) * u64(MN));
+    cpu.dispatch(&all, fill_unit, MN * MN, ma, 17);
+    cpu.dispatch(&all, fill_unit, MN * MN, mb, 18);
+    let bx = mem.alloc(&arena, f32, u64(NB));
+    let by = mem.alloc(&arena, f32, u64(NB));
+    let bz = mem.alloc(&arena, f32, u64(NB));
+    let bm = mem.alloc(&arena, f32, u64(NB));
+    let bacc = mem.alloc(&arena, f32, u64(NB));
+    cpu.dispatch(&all, fill_unit, NB, bx, 13);
+    cpu.dispatch(&all, fill_unit, NB, by, 14);
+    cpu.dispatch(&all, fill_unit, NB, bz, 15);
+    cpu.dispatch(&all, fill_unit, NB, bm, 16);
+    let steps = mem.alloc(&arena, u32, u64(NC));
+    let pixels = mem.alloc(&arena, u32, u64(N));
+    cpu.dispatch(&all, fill_index, N, pixels, 19, 0xFFFFFFFF);
+    let parts = mem.alloc(&arena, Particle, u64(NP));
+    let pout = mem.alloc(&arena, Particle, u64(NP));
+    cpu.dispatch(&all, fill_particles, NP, parts);
 
     // bench.exe profile <kernel>: that kernel alone, on one thread, many times
     // (for bench/tools/profile.py).
@@ -145,6 +186,12 @@ pub fn main() -> i32 {
             if (str.equal(k, "sum-scalar")) { sum_scalar(partials, xs); }
             if (str.equal(k, "gather-scalar")) { gather_scalar(out, idx, table); }
             if (str.equal(k, "raytrace")) { cpu.dispatch(&one, shade, RW * RH, colors, spheres, scene, view); }
+            if (str.equal(k, "matmul")) { cpu.dispatch(&one, matmul, MN * MN, mc, ma, mb); }
+            if (str.equal(k, "nbody")) { cpu.dispatch(&one, nbody, NB, bacc, bx, by, bz, bm); }
+            if (str.equal(k, "collatz")) { cpu.dispatch(&one, collatz, NC, steps); }
+            if (str.equal(k, "grayscale")) { cpu.dispatch(&one, grayscale, N, out, pixels); }
+            if (str.equal(k, "particles")) { cpu.dispatch(&one, particles, NP, pout, parts, 0.01); }
+            if (str.equal(k, "horner")) { cpu.dispatch(&one, horner, N, out, xs); }
         }
         return 0;
     }
@@ -238,5 +285,88 @@ pub fn main() -> i32 {
     clear_f32x4(colors);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, shade, RW * RH, colors, spheres, scene, view); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "raytrace", sum_f32x4(colors), &s);
+    // matmul
+    s = Samples{ n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); matmul_scalar(mc, ma, mb); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "matmul", sum_f32(mc), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, matmul, MN * MN, mc, ma, mb); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "matmul", sum_f32(mc), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, matmul, MN * MN, mc, ma, mb); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "matmul", sum_f32(mc), &s);
+
+    // n-body
+    s = Samples{ n = 0, .. };
+    clear_f32(bacc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); nbody_scalar(bacc, bx, by, bz, bm); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "nbody", sum_f32(bacc), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(bacc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, nbody, NB, bacc, bx, by, bz, bm); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "nbody", sum_f32(bacc), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(bacc);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, nbody, NB, bacc, bx, by, bz, bm); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "nbody", sum_f32(bacc), &s);
+
+    // Collatz
+    s = Samples{ n = 0, .. };
+    clear_u32(steps);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); collatz_scalar(steps); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "collatz", sum_u32(steps), &s);
+    s = Samples{ n = 0, .. };
+    clear_u32(steps);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, collatz, NC, steps); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "collatz", sum_u32(steps), &s);
+    s = Samples{ n = 0, .. };
+    clear_u32(steps);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, collatz, NC, steps); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "collatz", sum_u32(steps), &s);
+
+    // grayscale
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); grayscale_scalar(out, pixels); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "grayscale", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, grayscale, N, out, pixels); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "grayscale", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, grayscale, N, out, pixels); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "grayscale", sum_f32(out), &s);
+
+    // particles
+    s = Samples{ n = 0, .. };
+    clear_particles(pout);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); particles_scalar(pout, parts, 0.01); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "particles", sum_particles(pout), &s);
+    s = Samples{ n = 0, .. };
+    clear_particles(pout);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, particles, NP, pout, parts, 0.01); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "particles", sum_particles(pout), &s);
+    s = Samples{ n = 0, .. };
+    clear_particles(pout);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, particles, NP, pout, parts, 0.01); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "particles", sum_particles(pout), &s);
+
+    // Horner
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); horner_scalar(out, xs); add(&s, r, t0); }
+    report(&arena, "lane-scalar", "horner", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, horner, N, out, xs); add(&s, r, t0); }
+    report(&arena, "lane-simd-1t", "horner", sum_f32(out), &s);
+    s = Samples{ n = 0, .. };
+    clear_f32(out);
+    for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, horner, N, out, xs); add(&s, r, t0); }
+    report(&arena, "lane-simd-mt", "horner", sum_f32(out), &s);
     return 0;
 }

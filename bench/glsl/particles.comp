@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Lane's Particle: two f32x3, 24 bytes (scalar layout).
+struct Particle { vec3 pos; vec3 vel; };
+layout(buffer_reference, scalar) buffer Parts { Particle v[]; };
+layout(buffer_reference, scalar) readonly buffer PartsR { Particle v[]; };
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P { Parts out_; uint64_t out_len; PartsR ps; uint64_t ps_len; float dt; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.out_len) return;
+    Particle q = p.ps.v[i];
+    vec3 vel = vec3(q.vel.x, q.vel.y - 9.81 * p.dt, q.vel.z);
+    vec3 pos = q.pos + vel * p.dt;
+    if (pos.y < 0.0) {
+        pos.y = -pos.y;
+        vel.y = -vel.y * 0.9;
+    }
+    p.out_.v[i] = Particle(pos, vel);
+}
