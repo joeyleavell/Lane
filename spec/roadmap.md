@@ -147,10 +147,18 @@ Milestones are ordered so that each one produces something that runs.
       LICM in every loop (speculating cheap ops), bounds facts, loop versioning, load folding, block merging, 64-byte
       loop alignment, rbp allocatable, trip-count loop weights, liveness DCE; kernels: group guards as one compare
       with hot copies after them, a latch that updates only the ids read
+- [x] bench: six more cases (matmul, nbody, collatz, grayscale, particles, horner) and compile times in the matrix
+      (`LANE_TIME`, an optimized lane.exe, a 20-copy corpus, against clang-cl and glslangValidator)
+- [x] x86: arrays of small structs by 4x4 transposes; no select for a local updated under the mask it was declared
+      under; uniform loops keep their entry mask (no mask phi); versioning on masked checks and on a lane being on;
+      if-conversion to cmov; 32-bit forms of u32 arithmetic; lea for x3/x5/x9; immediate vector shifts; broadcast
+      loads folded
 - x86, next: loop unrolling (clang unrolls scalar saxpy and sum 2x-4x), unswitching (blur's row test), strength
   reduction of addresses, registers for hot code over rarely run paths; the sum kernel's column walk (a Lane
   formulation with C's row order)
-- GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
+- Compile time: the link (lld-link, a process, and its PDB: about 150 ms of a 220 ms build) done in process
+- GPU: divergent control flow as structured branches instead of explicit masks (collatz 1.8x, nbody 1.5x and the
+  ray tracer 2.2x slower than GLSL carry the CPU's masking: a per-iteration mask, selects, a subgroup any)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse
 

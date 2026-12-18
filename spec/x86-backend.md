@@ -185,6 +185,50 @@ are written before every operand is read.
 - **Fused tests.** `any`/`all`/`none` feeding a branch are one `vmovmskps`
   and a jump; `mask | false` and `mask & true` are the mask; a comparison
   with a constant flips the constant's sign bit, not the register's.
+- **Uniform loops keep their mask.** Lowering runs a uniform loop that no
+  lane leaves early (no `break`, `continue` or `return` in it) under the mask
+  it was entered with, as that one value: no mask phi per iteration, so what
+  is declared in a varying `if` and updated in the loop needs no blend, and
+  the loop's masked accesses see the `if`'s mask. Loop versioning then takes
+  the loop's uniform bounds checks (masked or not) and its tests of whether a
+  lane of that mask is on: the copy runs when the lengths hold and a lane is
+  on, with neither (nbody 2.2 -> 1.44 ms, C 1.41; matmul 28 -> 22 ms, faster
+  than C's 27; the ray tracer 32 -> 27 ms).
+- **If-conversion.** A uniform `if` whose two ways are a few pure
+  instructions (no load, store, division or call), each entered only from
+  the test and both going on to one block, is both ways and a `cmov` per
+  value they set, with the condition's compare made again at each `cmov`. A
+  `cmov` needs no scratch register: the flags first, then the result, which
+  may share a register with any operand.
+- **32-bit forms.** An add, sub, logic operation, multiply, left shift or lea
+  whose result is only zero-extended from 32 bits is done in its 32-bit form
+  (which zero-extends): u32 arithmetic has no `mov r32, r32` after each
+  operation. Multiplications by 3, 5 and 9 are `lea [a + a*2/4/8]`, with a
+  constant added folded in (`3n + 1`: one lea). Collatz's `fn` 19.3 -> 10.3
+  ms, C 9.97.
+- **Vector details.** Shifts by a constant are immediates; u32 -> f32 of a
+  value below 2^31 (`x & 0xFF`, `x >> 8`) is one `vcvtdq2ps`; a 4-byte load
+  only a broadcast reads is folded into it (`vpbroadcastd ymm, [m]`); arrays
+  of structs of 2 to 8 consecutive 4-byte fields (`f32x3`, a 24-byte
+  particle) move four lanes at a time through 4x4 transposes. Memory keeps
+  the layout the program declared: these change which instructions read it,
+  never where the bytes are. A program that wants a struct of arrays writes
+  one.
+
+## Compile time
+
+Compile speed is one of Lane's tenets, measured with run time in the
+benchmark matrix (`bench/results.md`, Compile time): an optimized `lane.exe`
+builds the bench and a corpus of 20 renamed copies of it, phase by phase
+(`LANE_TIME=1 lane build` prints `T lines .. front .. codegen .. object ..
+link .. spirv .. total ..`), next to clang-cl -O2/-O0 on the same C and
+glslangValidator on the same GLSL. First numbers: the corpus (12k lines, an
+executable and 300 SPIR-V kernels) in about 530 ms, 23k lines/s; clang -O2
+the same C at 1.1k lines/s. A pass is written to be linear or close to it
+(liveness iterates in postorder, cleanup rounds are bounded); a profile of
+the compiler (bench/tools/sample.c over `lane build`) found a liveness
+fixpoint that was half the code generation, now a fifth. The largest piece
+left is the link: lld-link, a process (about 95 ms to start) and its PDB.
 
 ## Order of work
 
