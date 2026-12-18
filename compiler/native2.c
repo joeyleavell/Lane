@@ -92,6 +92,7 @@ typedef struct N2 {
     u32     *ir_mb, *ir_n;         // per IR value: the MIR block its code ended in, and that block's length then
     u32     *lane0;                // per linear varying index: lane 0's value in a GPR (lane k's is it + k)
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
+    u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
     u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
     u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
@@ -3580,7 +3581,10 @@ static bool n2_select_function(N2 *N) {
         l->u[0] = N->ctxp;
         l->u[1] = N->maskp;
         l->nu = 2;
-        l->d = N->entry_mask;   // reloaded when the group is not whole gangs
+        // The entry mask is reloaded when the group is not whole gangs; otherwise
+        // every gang keeps it, so it is live around the gang loop (a use here).
+        if ((f->group[0] * f->group[1] * f->group[2]) % NL) l->d = N->entry_mask;
+        else if (N->entry_mask) l->u[l->nu++] = N->entry_mask;
         l->tgt[0] = N->top;
         N->b[N->latch].succ[0] = N->top;
         N->b[N->latch].nsucc = 1;
@@ -3848,6 +3852,71 @@ static void n2_intervals(N2 *N) {
             if (BG(out, b, v)) { if (bend[b] > N->hi[v]) N->hi[v] = bend[b]; if (bend[b] < N->lo[v]) N->lo[v] = bend[b]; }
         }
     }
+    // Live ranges with holes: per block, backward from its live-out set, a
+    // value is live from its definition (or the block's start) to its last
+    // use (or the block's end). Sorted and merged per value.
+    {
+        u32 cap = 1024, cnt = 0;
+        u32 *tv = arena_array(A, u32, cap * 3);
+        u32 *endp = arena_array(A, u32, nv + 1);
+        u8 *live = arena_array(A, u8, nv + 1);
+        #define ADDSEG(v_, s_, e_) do { \
+            if (cnt == cap) { u32 *nt = arena_array(A, u32, cap * 6); memcpy(nt, tv, sizeof(u32) * cap * 3); tv = nt; cap *= 2; } \
+            tv[3 * cnt] = (v_); tv[3 * cnt + 1] = (s_); tv[3 * cnt + 2] = (e_); cnt++; } while (0)
+        for (u32 oi = 0; oi < N->norder; oi++) {
+            u32 b = N->order[oi];
+            memset(live, 0, nv + 1);
+            for (u32 v = VR_FIRST; v < nv; v++) if (BG(out, b, v)) { live[v] = 1; endp[v] = bend[b]; }
+            for (u32 i = N->b[b].n; i-- > 0;) {
+                MInst *mi = &N->b[b].ins[i];
+                u32 p2 = bstart[b] + 2 * i;
+                u32 us[8], ds[8];
+                u32 nu = n2_uses(mi, us), nd = n2_defs(mi, ds);
+                u32 dp = n2_early(mi) ? p2 : p2 + 1;
+                for (u32 k = 0; k < nd; k++) {
+                    u32 v = ds[k];
+                    bool temp = k >= (u32)((mi->d ? 1 : 0) + (mi->d2 ? 1 : 0));
+                    if (temp) { ADDSEG(v, p2, p2 + 1); continue; }
+                    if (live[v]) { ADDSEG(v, dp, endp[v]); live[v] = 0; }
+                    else ADDSEG(v, dp, dp);
+                }
+                for (u32 k = 0; k < nu; k++) {
+                    u32 v = us[k];
+                    if (v < VR_FIRST || live[v]) continue;
+                    live[v] = 1;
+                    endp[v] = p2;
+                }
+            }
+            for (u32 v = VR_FIRST; v < nv; v++) if (live[v]) ADDSEG(v, bstart[b], endp[v]);
+        }
+        #undef ADDSEG
+        // counting sort by value, then each value's by start, merged
+        N->sg_first = arena_array(A, u32, nv + 1);
+        N->sg_n = arena_array(A, u32, nv + 1);
+        u32 *cntv = arena_array(A, u32, nv + 2);
+        for (u32 k = 0; k < cnt; k++) cntv[tv[3 * k] + 1]++;
+        for (u32 v = 0; v < nv; v++) cntv[v + 1] += cntv[v];
+        u32 *ord = arena_array(A, u32, cnt + 1), *fill = arena_array(A, u32, nv + 1);
+        for (u32 k = 0; k < cnt; k++) { u32 v = tv[3 * k]; ord[cntv[v] + fill[v]++] = k; }
+        N->sg = arena_array(A, u32, 2 * cnt + 2);
+        u32 at = 0;
+        for (u32 v = 0; v < nv; v++) {
+            u32 f0 = cntv[v], n0 = cntv[v + 1] - cntv[v];
+            for (u32 x = 1; x < n0; x++) {   // insertion sort by start (few per value)
+                u32 key = ord[f0 + x], j = x;
+                while (j > 0 && tv[3 * ord[f0 + j - 1] + 1] > tv[3 * key + 1]) { ord[f0 + j] = ord[f0 + j - 1]; j--; }
+                ord[f0 + j] = key;
+            }
+            N->sg_first[v] = at;
+            for (u32 x = 0; x < n0; x++) {
+                u32 k = ord[f0 + x], s0 = tv[3 * k + 1], e0 = tv[3 * k + 2];
+                if (at > N->sg_first[v] && s0 <= N->sg[at - 1] + 1) { if (e0 > N->sg[at - 1]) N->sg[at - 1] = e0; continue; }
+                N->sg[at++] = s0;
+                N->sg[at++] = e0;
+            }
+            N->sg_n[v] = (at - N->sg_first[v]) / 2;
+        }
+    }
     // Spill weights: each use and definition, 10x for each loop around it
     // (loops: a branch back to an earlier block in the layout covers the blocks between).
     u32 *depth = arena_array(A, u32, N->nb + 1), *at = arena_array(A, u32, N->nb + 1);
@@ -3890,6 +3959,25 @@ static int n2_iv_cmp(const void *a, const void *b) {
     return x->lo != y->lo ? (x->lo < y->lo ? -1 : 1) : (x->v < y->v ? -1 : x->v > y->v);
 }
 
+static u32 n2_find(u32 *grp, u32 x) {   // union-find with path halving
+    while (grp[x] != x) x = grp[x] = grp[grp[x]];
+    return x;
+}
+
+// Whether two values are live at a common position (their segments meet).
+static bool n2_seg_overlap(N2 *N, u32 a, u32 b) {
+    if (N->hi[a] < N->lo[b] || N->hi[b] < N->lo[a]) return false;
+    const u32 *x = N->sg + N->sg_first[a], *y = N->sg + N->sg_first[b];
+    u32 nx = N->sg_n[a], ny = N->sg_n[b], i = 0, j = 0;
+    while (i < nx && j < ny) {
+        u32 xs = x[2 * i], xe = x[2 * i + 1], ys = y[2 * j], ye = y[2 * j + 1];
+        if (xe < ys) i++;
+        else if (ye < xs) j++;
+        else return true;
+    }
+    return false;
+}
+
 static void n2_allocate(N2 *N) {
     Arena *A = N->G->arena;
     u32 nv = N->nvreg;
@@ -3922,6 +4010,22 @@ static void n2_allocate(N2 *N) {
             }
         }
     }
+    // Copies link values that should share a register (phis and their sources):
+    // a union of each copy's source and destination.
+    u32 *grp = arena_array(A, u32, nv + 1);
+    for (u32 v = 0; v <= nv; v++) grp[v] = v;
+    #define FIND(x_) n2_find(grp, (x_))
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *mi = &N->b[b].ins[i];
+            if ((mi->op != M_MOV && mi->op != M_VMOV) || !mi->d || mi->u[0] < VR_FIRST) continue;
+            if (N->vclass[mi->d] != N->vclass[mi->u[0]]) continue;
+            u32 a = FIND(mi->d), c = FIND(mi->u[0]);
+            if (a != c) grp[a] = c;
+        }
+    }
+    i8 *pref = arena_array(A, i8, nv + 1);
+    for (u32 v = 0; v <= nv; v++) pref[v] = -1;
     N2Iv *iv = arena_array(A, N2Iv, nv + 1);
     u32 n = 0;
     for (u32 v = VR_FIRST; v < nv; v++) {
@@ -3932,64 +4036,79 @@ static void n2_allocate(N2 *N) {
     N->phys[VR_RSP] = RSP;
     qsort(iv, n, sizeof *iv, n2_iv_cmp);
     N->spill_size = 0;
+    static int spill_all = -1;   // LANE_NO_REGALLOC=1: every value in its spill slot (the spill paths, tested)
+    if (spill_all < 0) spill_all = getenv("LANE_NO_REGALLOC") != NULL;
     for (int cls = 0; cls < 2; cls++) {
         u32 nregs = cls == RC_GP ? (u32)ARRAY_COUNT(n2_gp_pool) : N2_Y_POOL;
-        N2Iv *active[32];
-        u32 nact = 0;
-        bool used[32] = { false };
-        static int spill_all = -1;   // LANE_NO_REGALLOC=1: every value in its spill slot (the spill paths, tested)
-        if (spill_all < 0) spill_all = getenv("LANE_NO_REGALLOC") != NULL;
+        // Per register: the intervals given it that may still overlap what comes (hull hi >= current lo).
+        u32 *on[16], non[16] = { 0 }, oncap[16];
+        for (u32 r = 0; r < nregs; r++) { oncap[r] = 64; on[r] = arena_array(A, u32, 64); }
         for (u32 i = 0; i < n; i++) {
             N2Iv *it = &iv[i];
             if (N->vclass[it->v] != cls) continue;
             if (spill_all && !it->temp) continue;
-            for (u32 a = 0; a < nact;) {
-                if (active[a]->hi < it->lo) {
-                    int r = N->phys[active[a]->v];
-                    u32 idx = 0;
-                    if (cls == RC_Y) idx = (u32)r;
-                    else while (n2_gp_pool[idx] != r) idx++;
-                    used[idx] = false;
-                    active[a] = active[--nact];
-                } else {
-                    a++;
-                }
-            }
-            // Across a call: callee-saved GP registers only; ymm registers are not kept.
+            u32 v = it->v;
+            // Across a call (live on both sides of one): callee-saved GP registers only; ymm registers are not kept.
             bool across = false;
-            for (u32 c = 0; c < n2_ncalls && !across; c++) across = it->lo < n2_calls[c] && n2_calls[c] < it->hi;
-            if (across && cls == RC_Y) { N->phys[it->v] = -1; continue; }
-            int pick = -1;
+            for (u32 c = 0; c < n2_ncalls && !across; c++) {
+                for (u32 q = 0; q < N->sg_n[v] && !across; q++) {
+                    u32 s0 = N->sg[N->sg_first[v] + 2 * q], e0 = N->sg[N->sg_first[v] + 2 * q + 1];
+                    across = s0 < n2_calls[c] && n2_calls[c] < e0;
+                }
+            }
+            if (across && cls == RC_Y && !it->temp) continue;
+            // Which registers are free for every segment of it, and what holds the others.
+            bool busy[16] = { false };
+            float cost[16] = { 0 };
+            bool pinned[16] = { false };
             for (u32 r = 0; r < nregs; r++) {
-                if (used[r]) continue;
-                if (across && (n2_gp_pool[r] == R8 || n2_gp_pool[r] == R9)) continue;
-                pick = (int)r;
-                break;
+                if (across && cls == RC_GP && (n2_gp_pool[r] == R8 || n2_gp_pool[r] == R9)) { busy[r] = true; pinned[r] = true; continue; }
+                for (u32 k = 0; k < non[r];) {
+                    u32 j = on[r][k];
+                    if (N->phys[j] < 0 || N->hi[j] < it->lo) { on[r][k] = on[r][--non[r]]; continue; }   // gone, or behind
+                    if (n2_seg_overlap(N, j, v)) {
+                        busy[r] = true;
+                        if (is_temp[j]) pinned[r] = true;
+                        float dj = n2_density(N, j);
+                        if (dj > cost[r]) cost[r] = dj;
+                    }
+                    k++;
+                }
             }
+            int pick = -1;
+            i8 pr = pref[FIND(v)];
+            if (pr >= 0) {   // the register a linked value has
+                u32 r = cls == RC_Y ? (u32)pr : 0;
+                if (cls == RC_GP) while (r < nregs && n2_gp_pool[r] != pr) r++;
+                if (r < nregs && !busy[r]) pick = (int)r;
+            }
+            for (u32 r = 0; r < nregs && pick < 0; r++) if (!busy[r]) pick = (int)r;
             if (pick < 0) {
-                // Spill whichever is worth least per position held (never a temporary).
-                u32 victim = UINT32_MAX;
-                for (u32 a = 0; a < nact; a++) {
-                    if (active[a]->temp) continue;
-                    if (victim == UINT32_MAX || n2_density(N, active[a]->v) < n2_density(N, active[victim]->v)) victim = a;
+                // Evict from the register whose overlapping values are worth least per position (never a temporary).
+                int best = -1;
+                for (u32 r = 0; r < nregs; r++) if (!pinned[r] && (best < 0 || cost[r] < cost[best])) best = (int)r;
+                if (!it->temp && (best < 0 || cost[best] >= n2_density(N, v))) continue;   // it is spilled
+                if (best < 0) { N->why = "too many temporaries"; return; }
+                for (u32 k = 0; k < non[best];) {
+                    u32 j = on[best][k];
+                    if (N->phys[j] >= 0 && n2_seg_overlap(N, j, v)) { N->phys[j] = -1; on[best][k] = on[best][--non[best]]; continue; }
+                    k++;
                 }
-                if (!it->temp && (victim == UINT32_MAX || n2_density(N, active[victim]->v) >= n2_density(N, it->v))) {
-                    N->phys[it->v] = -1;
-                    continue;
-                }
-                if (victim == UINT32_MAX) { N->why = "too many temporaries"; return; }
-                int r = N->phys[active[victim]->v];
-                if (across && (r == R8 || r == R9)) { N->phys[it->v] = -1; continue; }
-                N->phys[active[victim]->v] = -1;
-                N->phys[it->v] = (i8)r;
-                active[victim] = it;
-                continue;
+                pick = best;
             }
-            used[pick] = true;
-            N->phys[it->v] = (i8)(cls == RC_Y ? pick : n2_gp_pool[pick]);
-            active[nact++] = it;
+            int reg = cls == RC_Y ? pick : n2_gp_pool[pick];
+            N->phys[v] = (i8)reg;
+            if (pref[FIND(v)] < 0) pref[FIND(v)] = (i8)reg;
+            if (non[pick] == oncap[pick]) {
+                u32 *nl = arena_array(A, u32, oncap[pick] * 2);
+                memcpy(nl, on[pick], sizeof(u32) * oncap[pick]);
+                on[pick] = nl;
+                oncap[pick] *= 2;
+            }
+            on[pick][non[pick]++] = v;
         }
     }
+    #undef FIND
     for (u32 v = VR_FIRST; v < nv; v++) {
         if (N->phys[v] >= 0 || N->lo[v] == UINT32_MAX || N->remat[v]) continue;
         u32 size = N->vclass[v] == RC_Y ? 32 : 8;

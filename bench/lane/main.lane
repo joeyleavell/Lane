@@ -54,6 +54,11 @@ fn report(a: *mem.Arena, impl_name: []const u8, name: []const u8, check: f64, s:
     io.print(str.text(&b));
 }
 
+// Each implementation's own output is checked: cleared before its runs.
+fn clear_f32(xs: []f32) { for (i in 0..len(xs)) { xs[i] = 0.0; } }
+fn clear_u32(xs: []u32) { for (i in 0..len(xs)) { xs[i] = 0; } }
+fn clear_f32x4(xs: []f32x4) { for (i in 0..len(xs)) { xs[i] = f32x4(0.0, 0.0, 0.0, 0.0); } }
+
 fn sum_f32(xs: []const f32) -> f64 {
     var s: f64 = 0.0;
     for (i in 0..len(xs)) { s += f64(xs[i]); }
@@ -123,21 +128,26 @@ pub fn main() -> i32 {
 
     // saxpy
     var s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); saxpy_scalar(out, xs, ys, 2.5); add(&s, r, t0); }
     report(&arena, "lane-scalar", "saxpy", sum_f32(out), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, saxpy, N, out, xs, ys, 2.5); add(&s, r, t0); }
     report(&arena, "lane-simd-1t", "saxpy", sum_f32(out), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, saxpy, N, out, xs, ys, 2.5); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "saxpy", sum_f32(out), &s);
 
     // sum
     s = Samples{ n = 0, .. };
+    clear_f32(partials);
     var check: f64 = 0.0;
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); sum_scalar(partials, xs); check = sum_f32(partials); add(&s, r, t0); }
     report(&arena, "lane-scalar", "sum", check, &s);
     s = Samples{ n = 0, .. };
+    clear_f32(partials);
     for (r in 0..WARMUP + REPS) {
         let t0 = time.now_ns();
         cpu.dispatch(&one, sum_strided, PARTIALS, partials, xs);
@@ -146,6 +156,7 @@ pub fn main() -> i32 {
     }
     report(&arena, "lane-simd-1t", "sum", check, &s);
     s = Samples{ n = 0, .. };
+    clear_f32(partials);
     for (r in 0..WARMUP + REPS) {
         let t0 = time.now_ns();
         cpu.dispatch(&all, sum_strided, PARTIALS, partials, xs);
@@ -156,34 +167,43 @@ pub fn main() -> i32 {
 
     // Mandelbrot
     s = Samples{ n = 0, .. };
+    clear_u32(counts);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); mandelbrot_scalar(counts, MW, MW); add(&s, r, t0); }
     report(&arena, "lane-scalar", "mandelbrot", sum_u32(counts), &s);
     s = Samples{ n = 0, .. };
+    clear_u32(counts);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, mandelbrot, MW * MW, counts, MW, MW); add(&s, r, t0); }
     report(&arena, "lane-simd-1t", "mandelbrot", sum_u32(counts), &s);
     s = Samples{ n = 0, .. };
+    clear_u32(counts);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, mandelbrot, MW * MW, counts, MW, MW); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "mandelbrot", sum_u32(counts), &s);
 
     // gather
     s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); gather_scalar(out, idx, table); add(&s, r, t0); }
     report(&arena, "lane-scalar", "gather", sum_f32(out), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, gather_table, N, out, idx, table); add(&s, r, t0); }
     report(&arena, "lane-simd-1t", "gather", sum_f32(out), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, gather_table, N, out, idx, table); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "gather", sum_f32(out), &s);
 
     // blur
     s = Samples{ n = 0, .. };
+    clear_f32(blurred);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); blur_scalar(blurred, image, BW, BW); add(&s, r, t0); }
     report(&arena, "lane-scalar", "blur", sum_f32(blurred), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(blurred);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, blur, BW * BW, blurred, image, BW, BW); add(&s, r, t0); }
     report(&arena, "lane-simd-1t", "blur", sum_f32(blurred), &s);
     s = Samples{ n = 0, .. };
+    clear_f32(blurred);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, blur, BW * BW, blurred, image, BW, BW); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "blur", sum_f32(blurred), &s);
 
@@ -206,9 +226,11 @@ pub fn main() -> i32 {
     };
     let view = View{ width = RW, height = RH, samples = RS };
     s = Samples{ n = 0, .. };
+    clear_f32x4(colors);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&one, shade, RW * RH, colors, spheres, scene, view); add(&s, r, t0); }
     report(&arena, "lane-simd-1t", "raytrace", sum_f32x4(colors), &s);
     s = Samples{ n = 0, .. };
+    clear_f32x4(colors);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); cpu.dispatch(&all, shade, RW * RH, colors, spheres, scene, view); add(&s, r, t0); }
     report(&arena, "lane-simd-mt", "raytrace", sum_f32x4(colors), &s);
     return 0;

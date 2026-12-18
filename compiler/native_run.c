@@ -107,12 +107,25 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
     G->csr = _mm_getcsr();
     u8 *shared = k->shared_size ? calloc(1, k->shared_size) : NULL;
     g_native_interp = I;
+    // Each gang's local ids and mask, as the runtime has them: without
+    // barriers one call runs a workgroup's gangs (the kernel's gang loop).
+    u32 (*gang_local)[3][NL] = calloc(gangs, sizeof *gang_local);
+    u32 (*gang_mask)[NL] = calloc(gangs, sizeof *gang_mask);
+    for (u32 g = 0; g < gangs; g++) {
+        for (u32 l = 0; l < NL; l++) {
+            u32 linear = g * NL + l;
+            gang_local[g][0][l] = linear % group_size[0];
+            gang_local[g][1][l] = (linear / group_size[0]) % group_size[1];
+            gang_local[g][2][l] = linear / (group_size[0] * group_size[1]);
+            gang_mask[g][l] = linear < group_lanes ? 0xFFFFFFFFu : 0;
+        }
+    }
     u32 total = group_count[0] * group_count[1] * group_count[2];
     NativeCtx *failed = NULL;
     for (u32 gi = 0; gi < total && !failed; gi++) {
         u32 group_id[3] = { gi % group_count[0], (gi / group_count[0]) % group_count[1], gi / (group_count[0] * group_count[1]) };
         if (shared) memset(shared, 0, k->shared_size);
-        for (u32 g = 0; g < gangs && !failed; g++) {
+        for (u32 g = 0; g < (fibers ? gangs : 1u) && !failed; g++) {
             u32 slot = fibers ? g : 0;
             NativeCtx *ctx = &G->ctx[slot];
             memset(ctx, 0, sizeof *ctx);
@@ -120,7 +133,14 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
             ctx->csr_ftz = G->csr | 0x8040;
             ctx->csr_default = G->csr & ~0x8040u;
             ctx->subgroup = g;
-            for (u32 d = 0; d < 3; d++) { ctx->group_id[d] = group_id[d]; ctx->group_count[d] = group_count[d]; }
+            ctx->gang_end = fibers ? 0 : gangs;   // without barriers: the kernel goes on to the next gangs
+            ctx->gang_local = &gang_local[0][0][0];
+            ctx->gang_mask = &gang_mask[0][0];
+            for (u32 d = 0; d < 3; d++) {
+                ctx->group_id[d] = group_id[d];
+                ctx->group_count[d] = group_count[d];
+                ctx->group_base[d] = group_id[d] * group_size[d];
+            }
             for (u32 l = 0; l < NL; l++) {
                 u32 linear = g * NL + l;
                 u32 local[3] = { linear % group_size[0], (linear / group_size[0]) % group_size[1],
@@ -142,6 +162,8 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
         }
     }
     free(shared);
+    free(gang_local);
+    free(gang_mask);
     bool ok = !failed;
     if (failed) {
         IrFunc *where = I->m->fns[failed->fail_fn];

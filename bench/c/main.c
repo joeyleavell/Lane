@@ -76,30 +76,37 @@ int main(void) {
     for (int k = 0; k < 3; k++) {
         const char *nm = impls[k].name;
         int w = impls[k].which;
+        memset(out, 0, sizeof(float) * BENCH_N);   // each implementation's own output is checked
         TIME(nm, "saxpy", (w == 0 ? scalar_saxpy : w == 1 ? autovec_saxpy : avx2_saxpy)(out, xs, ys, BENCH_SAXPY_A, BENCH_N),
              sum_f32(out, BENCH_N));
     }
     for (int k = 0; k < 3; k++) {
         int w = impls[k].which;
+        memset(partials, 0, sizeof(float) * BENCH_PARTIALS);
         TIME(impls[k].name, "sum", (w == 0 ? scalar_sum : w == 1 ? autovec_sum : avx2_sum)(partials, xs, BENCH_N, BENCH_PARTIALS),
              sum_f32(partials, BENCH_PARTIALS));
     }
     for (int k = 0; k < 3; k++) {
         int w = impls[k].which;
+        memset(counts, 0, sizeof(uint32_t) * BENCH_MW * BENCH_MW);
         TIME(impls[k].name, "mandelbrot", (w == 0 ? scalar_mandelbrot : w == 1 ? autovec_mandelbrot : avx2_mandelbrot)(counts, BENCH_MW, BENCH_MW),
              sum_u32(counts, (size_t)BENCH_MW * BENCH_MW));
     }
     for (int k = 0; k < 3; k++) {
         int w = impls[k].which;
+        memset(out, 0, sizeof(float) * BENCH_N);
         TIME(impls[k].name, "gather", (w == 0 ? scalar_gather : w == 1 ? autovec_gather : avx2_gather)(out, idx, table, BENCH_N),
              sum_f32(out, BENCH_N));
     }
     for (int k = 0; k < 3; k++) {
         int w = impls[k].which;
+        memset(blurred, 0, sizeof(float) * pixels);
         TIME(impls[k].name, "blur", (w == 0 ? scalar_blur : w == 1 ? autovec_blur : avx2_blur)(blurred, image, BENCH_BW, BENCH_BW),
              sum_f32(blurred, pixels));
     }
+    memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
     TIME("c-scalar", "raytrace", scalar_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
+    memset(colors, 0, sizeof(float) * 4 * BENCH_RW * BENCH_RH);
     TIME("c-autovec", "raytrace", autovec_raytrace(colors, spheres, 4, &scene, &view), sum_rgb(colors, (size_t)BENCH_RW * BENCH_RH));
     return 0;
 }
