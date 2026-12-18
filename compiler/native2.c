@@ -6290,12 +6290,54 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         // The next gang of the workgroup (as runtime/cpu's gang_setup), or the exit.
         IrFunc *f = N->f;
         int ctx = P(i->u[0]);
+        bool whole = f->group[1] == 1 && f->group[2] == 1 && f->group[0] % NL == 0;
+        u32 next_group = x_label(x);
         x_mov_load32(x, RAX, xm(ctx, CTX_OFF(subgroup)));
         x_alu_imm(x, ALU_ADD, RAX, 1);
         x_mov_load32(x, RCX, xm(ctx, CTX_OFF(gang_end)));
         x_alu_rr(x, ALU_CMP, RAX, RCX);
-        x_jcc(x, CC_AE, G->exit_label);
+        x_jcc(x, CC_AE, whole ? next_group : G->exit_label);
         x_mov_store32(x, xm(ctx, CTX_OFF(subgroup)), RAX);
+        if (whole) {   // the workgroup's next gang; after its last, the next workgroup's first (if the call has it)
+            u32 top = N->b[i->tgt[0]].label;
+            x_mov_imm64(x, RCX, NL);
+            x_vmovd_xr(x, 15, RCX);
+            x_vpbroadcastd_rr(x, 15, 15);
+            for (int which = 0; which < 2; which++) {
+                i32 at = which ? CTX_OFF(local_id) : CTX_OFF(global_id);
+                x_vmovdqu_load(x, 14, xm(ctx, at));
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 14, 14, 15);
+                x_vmovdqu_store(x, xm(ctx, at), 14);
+            }
+            x_jmp(x, top);
+            u32 cs = x_cold_begin(x, UINT32_MAX);   // (the jump back stays: top is not after the cold code)
+            x_place(x, next_group);
+            x_mov_load32(x, RAX, xm(ctx, CTX_OFF(group_id)));
+            x_alu_imm(x, ALU_ADD, RAX, 1);
+            x_mov_load32(x, RCX, xm(ctx, CTX_OFF(group_end)));
+            x_alu_rr(x, ALU_CMP, RAX, RCX);
+            x_jcc(x, CC_AE, G->exit_label);
+            x_mov_store32(x, xm(ctx, CTX_OFF(group_id)), RAX);
+            x_mov_load32(x, RAX, xm(ctx, CTX_OFF(group_base)));
+            x_alu_imm(x, ALU_ADD, RAX, (i32)f->group[0]);
+            x_mov_store32(x, xm(ctx, CTX_OFF(group_base)), RAX);
+            x_alu_rr(x, ALU_XOR, RAX, RAX);
+            x_mov_store32(x, xm(ctx, CTX_OFF(subgroup)), RAX);
+            x_mov_imm64(x, RCX, NL);   // global ids: on by a gang; local ids: back to the first gang's
+            x_vmovd_xr(x, 15, RCX);
+            x_vpbroadcastd_rr(x, 15, 15);
+            x_vmovdqu_load(x, 14, xm(ctx, CTX_OFF(global_id)));
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 14, 14, 15);
+            x_vmovdqu_store(x, xm(ctx, CTX_OFF(global_id)), 14);
+            x_mov_imm64(x, RCX, (u64)(u32)(NL - f->group[0]));
+            x_vmovd_xr(x, 15, RCX);
+            x_vpbroadcastd_rr(x, 15, 15);
+            x_vmovdqu_load(x, 14, xm(ctx, CTX_OFF(local_id)));
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 14, 14, 15);
+            x_vmovdqu_store(x, xm(ctx, CTX_OFF(local_id)), 14);
+            x_cold_end(x, cs, top);
+            break;
+        }
         if (f->group[1] == 1 && f->group[2] == 1) {
             x_mov_imm64(x, RCX, NL);
             x_vmovd_xr(x, 15, RCX);

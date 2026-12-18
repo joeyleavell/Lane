@@ -42,6 +42,10 @@ typedef struct LaneCtx {
     uint32_t    group_base[3];    // group_id * the group size, per dimension
     const uint32_t *gang_local;   // [gang][3][LANE_CPU_LANES]
     const uint32_t *gang_mask;    // [gang][LANE_CPU_LANES]
+    // Kernels with one-dimensional workgroups of whole gangs: after its last
+    // gang the call goes on to workgroup group_id[0] + 1, up to group_end - 1
+    // (0: this one only), with no barrier or shared memory between them.
+    uint32_t    group_end;
 } LaneCtx;
 
 typedef void (*LaneFn)(uint8_t *args, uint8_t *ret, LaneCtx *ctx, uint8_t *mask);

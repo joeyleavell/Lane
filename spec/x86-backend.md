@@ -125,6 +125,14 @@ are written before every operand is read.
   paths of contiguous accesses, divisions and transposes are moved after the
   function's code (`x_cold_begin`/`x_cold_end`, `x_relayout`); the fast path
   runs straight through with no taken jump. Line records follow the code.
+- **Workgroups chained in one call.** A kernel with one-dimensional
+  workgroups of whole gangs, in a one-dimensional grid, without barriers or
+  shared memory, goes on from its last gang to the next workgroup's first
+  (`group_id.x` + 1, local ids back to the start, `subgroup` 0) up to
+  `ctx->group_end`: the runtime (and `lane test --native`) runs a chunk of
+  workgroups in one call, so the ids' divisions, `gang_setup`, and the
+  kernel's entry and exit are paid per chunk, not per workgroup. A failure
+  is recorded for the workgroup the call stopped in.
 - **Gang-loop hoisting.** In kernels, what blocks every gang runs compute from
   values made before the gang loop is made once per workgroup.
 - **Spills cost little.** A vector instruction reads a spilled source from
@@ -200,7 +208,7 @@ are written before every operand is read.
    machine, the compute-bound ones about 1%) checks each of its nine loads
    (one compare each; the indices differ by constants, so one check could
    cover three: now one guard), and its rarely run edge path's values,
-   weighted as loops, take registers from the hot path. Its time is now
-   mostly per workgroup (8 gangs): the kernel's entry and exit (26%: saved
-   registers, the division's multiplier by a 64-bit div) and the runtime's
-   gang_setup (14%).
+   weighted as loops, take registers from the hot path. Per-workgroup cost
+   (the kernel's entry and exit 26%, gang_setup 14%) is gone: workgroups
+   are chained in one call. What is left is its own work: `i % w` (16%),
+   `inside` (13%), `any()` (10%), the store (10%).

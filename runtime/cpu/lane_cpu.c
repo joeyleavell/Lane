@@ -237,6 +237,7 @@ static void gang_setup(Pool *p, Worker *w, u32 slot, u32 gang, const u32 group_i
     ctx->csr_ftz = g_csr_ftz;
     ctx->csr_default = g_csr_default;
     ctx->gang_end = 0;   // one gang; run_group widens it
+    ctx->group_end = 0;  // one workgroup; run_groups widens it
     ctx->gang_local = &p->gang_local[0][0][0];
     ctx->gang_mask = &p->gang_mask[0][0];
     for (u32 d = 0; d < 3; d++) {
@@ -313,6 +314,25 @@ static void run_group(Pool *p, Worker *w, u32 gi) {
     }
 }
 
+// Workgroups first .. last - 1 in one call, when the kernel can go from one
+// to the next itself: one-dimensional workgroups of whole gangs in a
+// one-dimensional grid, without barriers or shared memory (so nothing is
+// reset between them). Saves the ids' divisions, gang_setup and the call
+// with its entry and exit, per workgroup.
+static int run_groups(Pool *p, Worker *w, u32 first, u32 last) {
+    const LaneDispatch *j = p->job;
+    if (j->barrier || j->shared_size || j->group[1] != 1 || j->group[2] != 1 || j->group[0] % LANE_CPU_LANES ||
+        p->group_count[1] != 1 || p->group_count[2] != 1)
+        return 0;
+    u32 group_id[3] = { first, 0, 0 };
+    gang_setup(p, w, 0, 0, group_id);
+    w->ctx[0].gang_end = p->gangs;
+    w->ctx[0].group_end = last;
+    j->fn(j->args, NULL, &w->ctx[0], (u8 *)w->masks[0]);
+    if (w->ctx[0].failed) record_failure(p, &w->ctx[0], w->ctx[0].group_id[0]);   // the workgroup it stopped in
+    return 1;
+}
+
 // Takes chunks of workgroups until none are left (or a gang failed).
 static void work(Pool *p, Worker *w) {
     if (p->job->shared_size > w->shared_cap) {
@@ -328,6 +348,7 @@ static void work(Pool *p, Worker *w) {
         u32 first = (u32)c * p->chunk, last = first + p->chunk;
         if (last > p->total_groups) last = p->total_groups;
         if ((LONG)first > p->fail_group) return;   // chunks come in order: the rest are above it too
+        if (run_groups(p, w, first, last)) continue;
         for (u32 gi = first; gi < last && (LONG)gi < p->fail_group; gi++) run_group(p, w, gi);
     }
 }

@@ -122,7 +122,12 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
     }
     u32 total = group_count[0] * group_count[1] * group_count[2];
     NativeCtx *failed = NULL;
-    for (u32 gi = 0; gi < total && !failed; gi++) {
+    // As the runtime: one call for every workgroup when the kernel can go on
+    // from one to the next itself (1-D workgroups of whole gangs, a 1-D grid,
+    // no barriers or shared memory).
+    bool chain = !fibers && !shared && group_size[1] == 1 && group_size[2] == 1 && group_size[0] % NL == 0 &&
+                 group_count[1] == 1 && group_count[2] == 1;
+    for (u32 gi = 0; gi < total && !failed; gi = chain ? total : gi + 1) {
         u32 group_id[3] = { gi % group_count[0], (gi / group_count[0]) % group_count[1], gi / (group_count[0] * group_count[1]) };
         if (shared) memset(shared, 0, k->shared_size);
         for (u32 g = 0; g < (fibers ? gangs : 1u) && !failed; g++) {
@@ -134,6 +139,7 @@ static bool native_run_grid(Interp *I, Frame *fr, IrInst *in, NativeKernel *nk, 
             ctx->csr_default = G->csr & ~0x8040u;
             ctx->subgroup = g;
             ctx->gang_end = fibers ? 0 : gangs;   // without barriers: the kernel goes on to the next gangs
+            ctx->group_end = chain ? total : 0;
             ctx->gang_local = &gang_local[0][0][0];
             ctx->gang_mask = &gang_mask[0][0];
             for (u32 d = 0; d < 3; d++) {

@@ -1,0 +1,43 @@
+// One native call runs a chunk of workgroups when they are one-dimensional
+// and whole gangs, without barriers or shared memory: the gang loop goes on
+// to the next workgroup itself. The ids must be each workgroup's (lane test
+// --native compares with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel ids64(out: []u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000 + group_count.x * 1000000; }
+}
+
+kernel ids16(out: []u32) grid(1) group(16) {
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000 + group_count.x * 1000000; }
+}
+
+kernel ids8(out: []u32) grid(1) group(8) {
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000; }
+}
+
+kernel ids12(out: []u32) grid(1) group(12) {   // not whole gangs: a call per workgroup
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = local_id.x + group_id.x * 1000; }
+}
+
+test "workgroups run in one call" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let out = mem.alloc(&arena, u32, 300);
+    let n: u32 = 300;
+    cpu.dispatch(&pool, ids64, n, out);
+    expect(out[299] == 299 - 256 + 4 * 1000 + 5 * 1000000);
+    cpu.dispatch(&pool, ids16, n, out);
+    expect(out[17] == 1 + 1000 + 19 * 1000000);
+    cpu.dispatch(&pool, ids8, n, out);
+    expect(out[17] == 1 + 2000);
+    cpu.dispatch(&pool, ids12, n, out);
+    expect(out[13] == 1 + 1000);
+}
