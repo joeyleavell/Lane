@@ -49,6 +49,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
   if (layout == .discard) { return .general; }
   ```
   `let x = .discard;` has no type to infer from (L0234): write `gpu.Layout.discard`. Module members are always qualified (`gpu.barrier`); there is no `use`/import-all.
+- Tagged unions: `union Action { none, move: Move, delete: u64 }`; build with `Action{ move = m }`, `{ delete = id }` or `.none`; read only with `switch (a) { case .move(m): { ... } case .none, .delete: { } }` (`switch (&a)` makes `m` a `*Move` to change in place); `tag_of(a) == .move`. Exhaustive like enums.
 - Constants can call functions: `const TABLE: [256]u32 = make_table();` runs `make_table` at compile time. So can array lengths, `bits` bounds, comptime arguments and `static_assert`. They cannot use parameters, locals or module variables.
 - Every local is initialized; `var buf: [64]u8 = undefined;` is the explicit opt-out. No shadowing: a name can be declared once per function.
 - Untyped literals with no context default to `i32` / `f32`: `let n = 5;` is `i32`. Write `let n: u32 = 5;` when you mean `u32`.

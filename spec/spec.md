@@ -179,6 +179,40 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
 - A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 
+#### Tagged unions
+
+```
+union Action : u8 {                  // the tag type is optional (u8, or u16 past 256 variants)
+    none,                            // a variant that carries nothing
+    move: Move,
+    rename: Rename,
+    delete: u64,
+}
+
+let a = Action{ move = { id = 7, delta = d } };   // one variant and its payload
+let b: Action = .none;                            // or Action.none
+history[n] = { delete = id };                     // typed by context, like a struct literal
+
+switch (a) {                                      // by value: m is a Move
+    case .move(m): { apply(m.delta); }
+    case .rename(r): { log(r.name); }
+    case .none, .delete: { }
+}
+switch (&history[i]) {                            // by pointer: m is a *Move into the union
+    case .move(m): { m.delta.y = 0.0; }
+    default: { }
+}
+if (tag_of(a) == .move) { ... }                   // tag_of gives an Action.Tag
+```
+
+- A `union` is a tag and one payload at a time: a variant is `name` (nothing) or `name: T`. `union` is a keyword only where it starts such a declaration.
+- **Layout**: the tag (an unsigned integer, `u8` unless written) at offset 0, then every variant's payload at one offset, the tag's size rounded up to the largest payload alignment; the size is rounded to the union's alignment. `size_of` and `align_of` give it; it is the same on the CPU and in SPIR-V. A value built in Lane has zeros everywhere else.
+- **Values**: `U{ variant = payload }` names exactly one variant (L0213 for none, two, `..`, or a variant that carries nothing); `U.variant` and `.variant` are the variants that carry nothing. Struct-literal rules of §4.3 apply, so `{ move = { .. } }` works where a `U` is expected. Memory that is all zeros (as `mem.alloc` gives it) holds the first variant with a zero payload.
+- **Reading** is only by `switch`: a payload is not a field (L0212). A case names variants (`.v`, `U.v`); a case of one variant may take its payload, `case .v(x):`. On a union value, `x` is a copy of the payload; on a pointer to a union (`switch (&u)`, or a `*U` / `*const U`), `x` is a pointer to the payload inside it (`*const` for a `*const U`), so the case can change it in place. A switch on a union must handle every variant or have a `default` (L0221), and then counts as returning when its cases do (§4.1).
+- **`tag_of(u)`** (`u` a union or a pointer to one) is its tag, of the enum `U.Tag`, which has a member per variant, numbered in order from 0. It compares with `.variant`, and prints its name in an f-string.
+- Unions are values like structs: assigned, passed, returned, stored in arrays, slices and other structs and unions, and constants and module variables (a module variable's payload pointers are relocated in executables). `==` does not compare them.
+- **Not yet:** a varying union (one per lane) in SPMD code (L0102): a kernel reads a union with a uniform index (`cmd[0]`), or keeps its parts in separate arrays.
+
 #### Literals typed by context
 
 Where the type a value must have is already known, a struct literal can leave out its type name and an enum value its enum, as C++'s `f({ .image = img })` does:
@@ -799,7 +833,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0217 | `concat` result wider than 64 bits |
   | L0218 | value must be a compile-time constant |
   | L0219 | declaration defined in terms of itself |
-  | L0221 | `switch` on an enum misses a value and has no `default` |
+  | L0221 | `switch` on an enum or tagged union misses a value or variant and has no `default` |
   | L0222 | duplicate `case` value |
   | L0223 | `undefined` without a declared type |
   | L0224 | missing initializer |
@@ -877,7 +911,7 @@ This EBNF matches `compiler/parse.c`. `{ x }` means zero or more, `[ x ]` means 
 file          = { decl } EOF ;
 decl          = { attr } [ "pub" ] decl_body ;
 decl_body     = import | const_decl | var_decl | fn_decl | extern_decl
-              | struct_decl | packed_decl | resources_decl | enum_decl | type_alias | test_decl ;
+              | struct_decl | packed_decl | resources_decl | enum_decl | union_decl | type_alias | test_decl ;
 attr          = "@" IDENT [ "(" [ expr_list ] ")" ] ;
 
 import        = "import" name_path [ "as" IDENT ] ";" ;
@@ -902,6 +936,8 @@ field         = { attr } IDENT ":" type [ "=" expr ] ;
 type_alias    = "type" IDENT "=" type ";" ;
 enum_decl     = "enum" IDENT ":" type "{" [ enum_value { "," enum_value } [ "," ] ] "}" ;
 enum_value    = IDENT [ "=" expr ] ;
+union_decl    = "union" IDENT [ ":" type ] "{" [ variant { "," variant } [ "," ] ] "}" ;   (* "union" here only *)
+variant       = { attr } IDENT [ ":" type ] ;
 test_decl     = ( "test" | "bench" ) STRING block ;
 
 type          = ( "uniform" | "varying" ) type
@@ -930,7 +966,7 @@ stmt_body     = block
               | "defer" stmt
               | "fast" block
               | expr [ assign_op expr ] ";" ;
-case          = ( "case" expr { "," expr } | "default" ) ":" block ;
+case          = ( "case" expr { "," expr } | "default" ) ":" block ;   (* on a union: .v or .v(name) *)
 range         = expr ".." expr ;
 assign_op     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 

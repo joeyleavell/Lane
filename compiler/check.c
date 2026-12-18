@@ -161,6 +161,7 @@ typedef struct Symbol {
     u16      active_bodies;    // bodies of this function being checked right now
     bool     clobbered;        // another instance's check overwrote this body's node info
     u8      *const_bytes;      // constants that are not numbers: the value computed at compile time
+    u32      link_sym;         // a union: its tag enum (`U.Tag`); a tag enum: its union
 } Symbol;
 
 enum { BODY_NONE, BODY_ACTIVE, BODY_DONE };
@@ -200,6 +201,7 @@ enum {
     NK_CALL_CONVERT,   // T(x...)
     NK_FIELD_INIT,     // struct literal field: ref = field index
     NK_SLICE_PTR,      // s.ptr
+    NK_UNION_MAKE,     // a tagged union's value: U{ v = x }, U.v, .v (ref = variant index)
 };
 
 enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID,
@@ -735,7 +737,7 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     case N_CONST:         sk = SYM_CONST; break;
     case N_VAR:           sk = SYM_GLOBAL; break;
     case N_FN:            sk = SYM_FN; break;
-    case N_STRUCT: case N_PACKED_STRUCT: case N_ENUM: case N_RESOURCES: case N_TYPE_ALIAS:
+    case N_STRUCT: case N_PACKED_STRUCT: case N_ENUM: case N_RESOURCES: case N_TYPE_ALIAS: case N_UNION:
         sk = SYM_TYPE; break;
     case N_TEST: case N_BENCH:
         sk = SYM_TEST; break;
@@ -748,8 +750,22 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     sym->is_pub = is_pub;
 
     if (sk == SYM_TYPE && k != N_TYPE_ALIAS) {   // an alias's type comes when it is resolved
-        TypeKind tk = k == N_STRUCT ? TY_STRUCT : k == N_PACKED_STRUCT ? TY_PACKED : k == N_ENUM ? TY_ENUM : TY_RESOURCES;
+        TypeKind tk = k == N_STRUCT ? TY_STRUCT : k == N_PACKED_STRUCT ? TY_PACKED : k == N_ENUM ? TY_ENUM
+                    : k == N_UNION ? TY_UNION : TY_RESOURCES;
         sym->type = type_nominal(&c->types, tk, s, name);
+    }
+    if (k == N_UNION) {
+        // Its tag is an enum of its own, named U.Tag, with a member per variant: tag_of(u) gives one.
+        char *tn = arena_array(c->arena, char, (u64)name.len + 5);
+        memcpy(tn, name.ptr, (size_t)name.len);
+        memcpy(tn + name.len, ".Tag", 5);
+        Str tag_name = { tn, name.len + 4 };
+        u32 ts = new_symbol(c, mod, unit, SYM_TYPE, tag_name, decl, 0);
+        c->syms[ts]->type = type_nominal(&c->types, TY_ENUM, ts, tag_name);
+        c->syms[ts]->is_pub = is_pub;
+        c->syms[ts]->link_sym = s;
+        sym = c->syms[s];
+        sym->link_sym = ts;
     }
     if (sk == SYM_FN) {
         // A sink (an @fmt parameter) needs std.fmt for the holes of the f-strings passed to it.
@@ -907,7 +923,7 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
         }
         *size = (off + al - 1) & ~(al - 1); *align = al; return;
     }
-    case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES: {
+    case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES: case TY_UNION: {
         Symbol *s = c->syms[ty.decl];
         resolve_symbol(c, ty.decl);
         if (s->layout_state == RES_DONE) { *size = s->size; *align = s->align; return; }
@@ -926,6 +942,23 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
         u64 sz = 0, al = 1;
         if (ty.kind == TY_PACKED || ty.kind == TY_ENUM) {
             type_layout(c, s->backing, &sz, &al);
+        } else if (ty.kind == TY_UNION) {
+            // The tag, then every variant's payload at one offset: after the tag, at the
+            // largest payload alignment. Identical on the CPU and the GPU.
+            type_layout(c, s->backing, &sz, &al);
+            u64 ps = 0, pa = 1;
+            for (u32 i = 0; i < s->field_count; i++) {
+                if (!s->fields[i].type || s->fields[i].type == c->types.t_void) continue;
+                u64 fs, fa;
+                type_layout(c, s->fields[i].type, &fs, &fa);
+                if (fs > ps) ps = fs;
+                if (fa > pa) pa = fa;
+            }
+            u64 off = (sz + pa - 1) & ~(pa - 1);
+            for (u32 i = 0; i < s->field_count; i++) s->fields[i].offset = off;
+            if (pa > al) al = pa;
+            sz = off + ps;
+            sz = (sz + al - 1) & ~(al - 1);
         } else {
             for (u32 i = 0; i < s->field_count; i++) {
                 u64 fs, fa;
@@ -951,6 +984,15 @@ static u64 type_size(Checker *c, TypeId id) {
     u64 s, a;
     type_layout(c, id, &s, &a);
     return s;
+}
+
+// A tagged union's value as plain storage: [size / align]uN, N the alignment
+// in bits. Lowering and the backends move union values as these words.
+static TypeId union_storage(Checker *c, TypeId id) {
+    u64 size, align;
+    type_layout(c, id, &size, &align);
+    if (!align) align = 1;
+    return type_array(&c->types, type_int(&c->types, (u32)align * 8, false), size / align);
 }
 
 // Byte offset of element i of a tuple.

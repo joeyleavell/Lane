@@ -456,6 +456,53 @@ static void resolve_type_decl(Checker *c, Symbol *s) {
                      offset, TN(c, s->backing, x), want, offset < want ? want - offset : 0);
         }
     } break;
+    case N_UNION: {
+        if (type_kind(t, s->type) == TY_ENUM) {   // the union's tag enum: what the union says
+            resolve_symbol(c, s->link_sym);
+            Symbol *us = c->syms[s->link_sym];
+            s->backing = us->backing;
+            s->values = us->values;
+            s->value_count = us->value_count;
+            break;
+        }
+        u32 list = ast->a[n];
+        u32 count = ast_list_count(ast, list);
+        if (ast->b[n]) {
+            s->backing = resolve_type(c, ast->b[n]);
+            if (!ty_is_error(t, s->backing) && (!ty_is_int(t, s->backing) || ty_is_signed(t, s->backing))) {
+                error_at(c, ast->b[n], DIAG_ENUM_VALUE, "a union's tag type is an unsigned integer, found %s",
+                         TN(c, s->backing, x));
+                s->backing = t->t_u8;
+            }
+        } else {
+            s->backing = count > 256 ? type_int(t, 16, false) : t->t_u8;
+        }
+        u32 tag_bits = ty_is_error(t, s->backing) ? 64 : ty_bits(t, s->backing);
+        if (count && tag_bits < 32 && (count - 1) >= (1u << tag_bits)) {
+            error_at(c, n, DIAG_ENUM_VALUE, "%u variants do not fit in the tag type %s", count, TN(c, s->backing, x));
+        }
+        s->fields = arena_array(c->arena, Field, count + 1);
+        s->values = arena_array(c->arena, EnumValue, count + 1);
+        s->field_count = s->value_count = 0;
+        for (u32 i = 0; i < count; i++) {
+            u32 item = ast_list_items(ast, list)[i];
+            u32 fn = unwrap_attrs(ast, item);
+            Field *f = &s->fields[s->field_count];
+            f->name = node_str(c, fn);
+            f->node = fn;
+            f->type = ast->a[fn] ? resolve_type(c, ast->a[fn]) : t->t_void;
+            if (ast->kind[item] == N_ATTRS) field_attrs(c, f, ast->a[item]);
+            TypeKind pk = type_kind(t, f->type);
+            if (pk == TY_STRUCT || pk == TY_UNION || pk == TY_PACKED) resolve_symbol(c, type_get(t, f->type)->decl);
+            for (u32 j = 0; j < s->field_count; j++) {
+                if (str_eq(s->fields[j].name, f->name)) {
+                    error_at(c, fn, DIAG_DUPLICATE_DECL, "variant '%.*s' is declared twice", (int)f->name.len, f->name.ptr);
+                }
+            }
+            s->values[s->value_count++] = (EnumValue){ .name = f->name, .value = i };
+            s->field_count++;
+        }
+    } break;
     case N_ENUM: {
         s->backing = resolve_type(c, ast->a[n]);
         if (ty_is_error(t, s->backing)) break;
@@ -731,12 +778,123 @@ static bool always_returns(Checker *c, u32 n) {
     }
 }
 
+// A case value of a union switch: .v, U.v, or either with a capture, .v(x).
+// Returns the variant index (-1: reported), and the capture's name node in *cap.
+static i64 union_case(Checker *c, u32 e, TypeId ut, Symbol *us, u32 *cap) {
+    Ast *ast = cur_ast(c);
+    char x[96];
+    *cap = 0;
+    u32 vn = e;
+    if (ast->kind[e] == N_CALL) {
+        vn = ast->a[e];
+        u32 args = ast->b[e];
+        u32 an = ast_list_count(ast, args);
+        u32 arg = an ? ast_list_items(ast, args)[0] : 0;
+        if (an != 1 || ast->kind[arg] != N_IDENT) {
+            error_at(c, e, DIAG_TYPE_MISMATCH, "a case takes the variant's payload as one name: case .variant(name):");
+            return -1;
+        }
+        *cap = arg;
+    }
+    if (ast->kind[vn] == N_FIELD) {
+        Val b = check_expr(c, ast->a[vn], 0);
+        if (v_err(c, b)) return -1;
+        if (!(b.flags & VF_TYPE) || b.type != ut) {
+            error_at(c, vn, DIAG_TYPE_MISMATCH, "a case of a switch on %s is one of its variants: .variant or %s.variant",
+                     TN(c, ut, x), TN(c, ut, x));
+            return -1;
+        }
+    } else if (ast->kind[vn] != N_ENUM_LIT) {
+        error_at(c, vn, DIAG_TYPE_MISMATCH, "a case of a switch on %s is one of its variants: .variant or %s.variant",
+                 TN(c, ut, x), TN(c, ut, x));
+        return -1;
+    }
+    Str name = node_str(c, vn);
+    i64 f = find_field(us, name);
+    if (f < 0) error_at(c, vn, DIAG_NO_ENUM_MEMBER, "%s has no variant '%.*s'", TN(c, ut, x), (int)name.len, name.ptr);
+    return f;
+}
+
+// switch on a tagged union, or on a pointer to one: each case names
+// variants, and a case of one variant may capture its payload, by value, or
+// as a pointer into the union when the switch is on a pointer.
+static void check_union_switch(Checker *c, u32 n, Val v) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    bool by_ptr = type_kind(t, v.type) == TY_PTR;
+    bool const_ptr = by_ptr && (type_get(t, v.type)->flags & TF_CONST);
+    TypeId ut = by_ptr ? type_get(t, v.type)->elem : v.type;
+    u32 decl = type_get(t, ut)->decl;
+    resolve_symbol(c, decl);
+    Symbol *us = c->syms[decl];
+    if (v.varying) error_at(c, ast->a[n], DIAG_VARYING_TO_UNIFORM, "a tagged union cannot be varying yet");
+    bool seen[1024] = {0};
+    bool has_default = false;
+    u32 cases = ast->b[n];
+    u32 count = ast_list_count(ast, cases);
+    for (u32 i = 0; i < count; i++) {
+        u32 cs = ast_list_items(ast, cases)[i];
+        if (ast->flags[cs] & NF_DEFAULT) has_default = true;
+        u32 vals = ast->a[cs];
+        u32 nv = ast_list_count(ast, vals);
+        u32 capture = 0;
+        i64 captured = -1;
+        for (u32 j = 0; j < nv; j++) {
+            u32 e = ast_list_items(ast, vals)[j];
+            u32 cap;
+            i64 f = union_case(c, e, ut, us, &cap);
+            ninfo(c, e)->ref = f < 0 ? UINT32_MAX : (u32)f;
+            ninfo(c, e)->ref2 = cap;
+            if (f < 0) continue;
+            if (f < 1024 && seen[f]) error_at(c, e, DIAG_SWITCH_DUPLICATE, "this variant appears twice");
+            if (f < 1024) seen[f] = true;
+            if (!cap) continue;
+            if (nv > 1) {
+                error_at(c, cap, DIAG_TYPE_MISMATCH, "a case that takes a payload names one variant");
+            } else if (us->fields[f].type == t->t_void) {
+                error_at(c, cap, DIAG_TYPE_MISMATCH, "variant '%.*s' carries nothing to take",
+                         (int)us->fields[f].name.len, us->fields[f].name.ptr);
+            } else {
+                capture = cap;
+                captured = f;
+            }
+        }
+        u32 mark = c->local_count;
+        if (capture) {
+            TypeId pt = us->fields[captured].type;
+            if (by_ptr) pt = type_ptr(t, pt, const_ptr);
+            declare_local(c, capture, node_str(c, capture), LK_LET, pt, v_rvalue(pt, false), 0, false);
+        }
+        check_block(c, ast->b[cs]);
+        c->local_count = mark;
+    }
+    ninfo(c, n)->ref2 = 0;
+    if (has_default) return;
+    for (u32 f = 0; f < us->field_count; f++) {
+        if (f < 1024 && !seen[f]) {
+            error_at(c, n, DIAG_SWITCH_EXHAUSTIVE, "switch does not handle %s.%.*s; add the case or a default",
+                     TN(c, ut, x), (int)us->fields[f].name.len, us->fields[f].name.ptr);
+            return;
+        }
+    }
+    ninfo(c, n)->ref2 = SWITCH_EXHAUSTIVE;
+}
+
 static void check_switch(Checker *c, u32 n) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
     char x[96];
     Val v = check_value(c, ast->a[n], 0);
     v = default_type(c, v, ast->a[n]);
+    {
+        TypeId ut = v.type;
+        if (!v_err(c, v) && type_kind(t, ut) == TY_PTR) ut = type_get(t, ut)->elem;
+        if (!v_err(c, v) && type_kind(t, ut) == TY_UNION) {
+            check_union_switch(c, n, v);
+            return;
+        }
+    }
     bool ok_type = !v_err(c, v) && (ty_is_int(t, v.type) || type_kind(t, v.type) == TY_ENUM);
     if (!v_err(c, v) && !ok_type) {
         error_at(c, ast->a[n], DIAG_TYPE_MISMATCH, "switch needs an integer or enum, found %s", TN(c, v.type, x));

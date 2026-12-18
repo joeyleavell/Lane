@@ -1,0 +1,52 @@
+// expect: L0221 L0222 L0235 L0235 L0213 L0213 L0213 L0213 L0212 L0200 L0200 L0200 L0102 L0216 L0207
+union UeShape : u8 { none, circle: f32, rect: f32x2 }
+union UeTooMany : u1 { a, b, c }
+
+fn ue_area(s: UeShape) -> f32
+{
+    switch (s)   // L0221: misses .none
+    {
+        case .circle(r): { return r * r * 3.14; }
+        case .rect(wh): { return wh.x * wh.y; }
+    }
+    return 0.0;
+}
+
+fn ue_errors(s: UeShape, p: *UeShape, n: u32)
+{
+    switch (s)
+    {
+        case .circle, .circle: {}                         // L0222
+        case .triangle: {}                                // L0235
+        default: {}
+    }
+    let a = UeShape{ square = 1.0 };                      // L0235
+    let b = UeShape{ circle = 1.0, rect = f32x2(1.0) };   // L0213: one variant
+    let c = UeShape{ none = 0 };                          // L0213: carries nothing
+    let d: UeShape = .circle;                             // L0213: needs its payload
+    let e = UeShape{ circle = 1.0, .. };                  // L0213: no '..'
+    let f = s.circle;                                     // L0212: read with switch
+    let g = tag_of(n);                                    // L0200
+    switch (s)
+    {
+        case .circle(r), .rect: {}                        // L0200: one variant with a payload
+        case .none(x): {}                                 // L0200: carries nothing
+        default: {}
+    }
+}
+
+spmd fn ue_varying(r: varying f32) -> varying f32
+{
+    let s = UeShape{ circle = r };   // L0102
+    return r;
+}
+
+fn ue_falls(s: UeShape) -> u32   // L0207: .rect can finish without returning
+{
+    switch (s)
+    {
+        case .none: { return 0; }
+        case .circle: { return 1; }
+        case .rect(wh): { if (wh.x > 0.0) { return 2; } }
+    }
+}

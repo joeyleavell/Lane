@@ -105,7 +105,7 @@ static bool type_has_pointers(Checker *c, TypeId id) {
             if (type_has_pointers(c, type_tuple_elem(&c->types, id, i))) return true;
         }
         return false;
-    case TY_STRUCT: case TY_RESOURCES: {
+    case TY_STRUCT: case TY_RESOURCES: case TY_UNION: {
         Symbol *s = c->syms[ty.decl];
         for (u32 i = 0; i < s->field_count; i++) if (type_has_pointers(c, s->fields[i].type)) return true;
         return false;
@@ -287,6 +287,18 @@ static void print_value(FILE *out, Checker *c, TypeId type, const u8 *p, u32 dep
         }
         print_indent(out, depth);
         fputc('}', out);
+        return;
+    }
+    case TY_UNION: {   // Name.variant, or Name{ variant = payload }
+        Symbol *s = c->syms[ty.decl];
+        type_size(c, type);
+        u64 tag = (u64)const_from_bytes(t, c->syms, s->backing, p);
+        if (tag >= s->field_count) { fprintf(out, "<%s with tag %llu>", TN(c, type, tn), (unsigned long long)tag); return; }
+        Field *f = &s->fields[tag];
+        if (f->type == t->t_void) { fprintf(out, "%.*s.%.*s", (int)s->name.len, s->name.ptr, (int)f->name.len, f->name.ptr); return; }
+        fprintf(out, "%.*s{ %.*s = ", (int)s->name.len, s->name.ptr, (int)f->name.len, f->name.ptr);
+        print_value(out, c, f->type, p + f->offset, depth + 1);
+        fputs(" }", out);
         return;
     }
     case TY_PTR: {

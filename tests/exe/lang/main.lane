@@ -159,9 +159,62 @@ fn phase2()
     check("str.append", str.equal(str.text(&b), "42 + -17 = 25"));
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: tagged unions
+
+struct Rename { id: u32, name: []const u8 }
+
+union Action
+{
+    none,
+    move: f32x3,
+    rename: Rename,
+    delete: u64,
+}
+
+fn describe(a: Action) -> []const u8
+{
+    switch (a)
+    {
+        case .none: { return "none"; }
+        case .move(d): { if (d.x > 0.0) { return "move right"; } return "move left"; }
+        case .rename(r): { return r.name; }
+        case .delete: { return "delete"; }
+    }
+}
+
+fn phase3()
+{
+    var hist: [8]Action = undefined;
+    var n: u32 = 0;
+    for (i in 0..u32(8))
+    {
+        if (i % 4 == 0) { hist[i] = .none; }
+        if (i % 4 == 1) { hist[i] = { move = f32x3(f32(i) - 4.0, 0.0, 1.0) }; }
+        if (i % 4 == 2) { hist[i] = { rename = { id = i, name = "renamed" } }; }
+        if (i % 4 == 3) { hist[i] = { delete = u64(i) << 40 }; }
+    }
+    for (i in 0..len(hist))
+    {
+        io.print(f"{i}: {describe(hist[i])} ({tag_of(hist[i])})\n");
+        switch (&hist[i])
+        {
+            case .rename(r): { r.id += 100; n += r.id; }
+            case .move(d): { d.x = 5.0; }
+            default: {}
+        }
+    }
+    check("union switch by pointer", n == 102 + 106 && str.equal(describe(hist[1]), "move right"));
+    check(
+        "union layout",
+        size_of(Action) == 32 && align_of(Action) == 8 && size_of(Action.Tag) == 1,
+    );
+}
+
 pub fn main() -> i32
 {
     phase1();
     phase2();
+    phase3();
     return failures;
 }

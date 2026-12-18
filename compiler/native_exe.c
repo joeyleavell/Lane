@@ -716,6 +716,14 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
                                     globals_base)) return false;
         }
         return true;
+    case TY_UNION: {   // the pointers of the variant its tag names
+        Symbol *s = G->c->syms[ty.decl];
+        type_size(G->c, t);
+        u64 tag = (u64)const_from_bytes(G->t, G->c->syms, s->backing, bytes + off);
+        if (tag >= s->field_count || s->fields[tag].type == G->t->t_void) return true;
+        return native_global_ptrs(G, I, s->fields[tag].type, bytes, off + (u32)s->fields[tag].offset, relocs, nrel, cap,
+                                  globals_base);
+    }
     default:
         return true;
     }

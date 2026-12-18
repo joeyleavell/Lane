@@ -73,6 +73,13 @@ static bool is_stage_start(Parser *p) {
            peek_n(p, 1) == TOK_IDENT && peek_n(p, 2) == TOK_LPAREN;
 }
 
+// `union Name {` or `union Name : u16 {`: a tagged union. `union` is a
+// keyword only there.
+static bool is_union_start(Parser *p) {
+    return peek(p) == TOK_IDENT && token_is_word(p, p->pos, "union") && peek_n(p, 1) == TOK_IDENT &&
+           (peek_n(p, 2) == TOK_LBRACE || peek_n(p, 2) == TOK_COLON);
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 
@@ -1098,6 +1105,32 @@ static u32 parse_enum(Parser *p) {
     return node(p, N_ENUM, name, backing, list_end(p, mark), 0);
 }
 
+// union Action : u8 { none, move: Move, delete: u32 }: a variant without a
+// type carries nothing.
+static u32 parse_union(Parser *p) {
+    advance(p);   // union
+    u32 name = expect_ident(p, "for the union");
+    u32 tag = accept(p, TOK_COLON) ? parse_type(p) : 0;
+    expect(p, TOK_LBRACE, "to start the union's variants");
+    ListRecovery r = list_recovery_begin(p);
+    u32 mark = list_begin(p);
+    while (peek(p) != TOK_RBRACE && peek(p) != TOK_EOF) {
+        u32 before = p->pos;
+        list_recovery_item_start(p, &r);
+        u32 attrs = parse_attrs(p);
+        u32 v = expect_ident(p, "for the variant");
+        u32 type = accept(p, TOK_COLON) ? parse_type(p) : 0;
+        list_push(p, wrap_attrs(p, attrs, node(p, N_FIELD_DECL, v, type, 0, 0)));
+        if (peek(p) != TOK_COMMA && peek(p) != TOK_RBRACE) expect(p, TOK_COMMA, "between variants");
+        list_recovery_item_end(p, &r);
+        if (!accept(p, TOK_COMMA)) break;
+        if (p->pos == before) advance(p);
+    }
+    list_recovery_end(p, &r);
+    expect(p, TOK_RBRACE, "to close the union");
+    return node(p, N_UNION, name, list_end(p, mark), tag, 0);
+}
+
 static u32 parse_import(Parser *p) {
     u32 kw = advance(p);
     u32 path = parse_name_path(p, "for the module to import");
@@ -1148,6 +1181,7 @@ static u32 parse_decl(Parser *p) {
     case TOK_KW_BENCH:     d = parse_test(p, N_BENCH); break;
     case TOK_IDENT:
         if (is_stage_start(p)) { d = parse_fn(p, 0, 0); break; }
+        if (is_union_start(p)) { d = parse_union(p); break; }
         // fall through
     default: {
         char buf[64];

@@ -842,10 +842,66 @@ static IrValue e_zero(Lower *L, TypeId T) {
         for (u32 i = 0; i < count; i++) vals[i] = e_zero(L, type_tuple_elem(L->t, T, i));
         return e_list(L, IR_MAKE, T, vals, count, 0);
     }
+    case TY_UNION:   // its storage words, all zero: tag 0 (the first variant) and a zero payload
+        return e_op(L, IR_BITCAST, T, e_zero(L, union_storage(L->c, T)), 0, 0);
     default: break;
     }
     lower_fail(L, "a zero value of this type");
     return e_int(L, L->t->t_u32, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Tagged unions: built and read through memory (the tag at 0, the payload at
+// the variants' offset), so the backends only ever move their storage words.
+
+static TypeId union_tag_type(Lower *L, TypeId ut) {
+    return L->c->syms[L->c->syms[type_get(L->t, ut)->decl]->link_sym]->type;
+}
+
+// The address of a union value: its own when it is a variable or element in
+// memory, else a copy on the stack.
+static IrValue union_addr(Lower *L, u32 n) {
+    NodeInfo *ni = &L->info[n];
+    NodeKind k = (NodeKind)L->ast->kind[n];
+    TypeId T = ni->type;
+    IrValue v;
+    if ((k == N_IDENT || k == N_FIELD || k == N_INDEX) && ni->kind != NK_UNION_MAKE) {
+        Place p = lower_place(L, n);
+        if (p.kind == PL_MEM && !p.step_count) return p.addr;
+        v = place_read(L, &p);
+    } else {
+        v = lv(L, n);
+    }
+    IrValue a = e_alloca(L, T, false);
+    e_op(L, IR_STORE, 0, a, v, 0);
+    return a;
+}
+
+static IrValue union_tag_at(Lower *L, IrValue addr, TypeId ut) {
+    TypeId tt = union_tag_type(L, ut);
+    IrValue p = e_imm(L, IR_FIELD_ADDR, type_ptr(L->t, tt, true), addr, 0, 0);
+    return e_op(L, IR_LOAD, tt, p, 0, 0);
+}
+
+// U{ v = x }, U.v, .v: zero storage, the tag, the payload.
+static IrValue lower_union_make(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    NodeInfo *ni = &L->info[n];
+    TypeId T = ni->type;
+    Symbol *us = L->c->syms[type_get(L->t, T)->decl];
+    type_size(L->c, T);   // lays out the variants: their offset
+    Field *fd = &us->fields[ni->ref];
+    IrValue a = e_alloca(L, T, false);
+    e_op(L, IR_STORE, 0, a, e_zero(L, T), 0);
+    TypeId tt = union_tag_type(L, T);
+    e_op(L, IR_STORE, 0, e_imm(L, IR_FIELD_ADDR, type_ptr(L->t, tt, false), a, 0, 0),
+         e_const(L, tt, (i64)ni->ref, false), 0);
+    if (ast->kind[n] == N_STRUCT_LIT) {
+        u32 fi = ast_list_items(ast, ast->b[n])[0];
+        IrValue x = lv_to(L, ast->a[fi], fd->type);
+        e_op(L, IR_STORE, 0, e_imm(L, IR_FIELD_ADDR, type_ptr(L->t, fd->type, false), a, 0, (u32)fd->offset), x, 0);
+    }
+    return e_op(L, IR_LOAD, T, a, 0, 0);
 }
 
 // A field the literal does not give: its default, or zero.
@@ -1352,6 +1408,12 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     }
     case B_SLICE:
         return e_op(L, IR_SLICE_MAKE, T, lv(L, a[0]), lv_to(L, a[1], t->t_u64), 0);
+    case B_TAG_OF: {
+        TypeId at = L->info[a[0]].type;
+        bool by_ptr = tk(L, at) == TY_PTR;
+        TypeId ut = by_ptr ? type_get(t, at)->elem : at;
+        return union_tag_at(L, by_ptr ? lv(L, a[0]) : union_addr(L, a[0]), ut);
+    }
     case B_EXPECT:
         return emit(L, (IrInst){ .op = IR_EXPECT, .a = lv_to(L, a[0], t->t_bool), .c = mask, .node = n });
     case B_STATIC_ASSERT:
@@ -1492,6 +1554,11 @@ static IrValue lv_natural(Lower *L, u32 n) {
     u32 saved = L->node;
     L->node = n;
     IrValue v = 0;
+    if (ni->kind == NK_UNION_MAKE) {
+        v = lower_union_make(L, n);
+        L->node = saved;
+        return v;
+    }
     switch ((NodeKind)ast->kind[n]) {
     case N_IDENT:
         if (ni->kind == NK_BUILTIN_VALUE) { v = lower_builtin_value(L, n); break; }
@@ -1840,9 +1907,73 @@ static void lower_if(Lower *L, u32 n) {
     mask_set(L, e_op(L, IR_OR, t->t_bool, then_end, else_end, 0));
 }
 
+// A switch on a tagged union (or a pointer to one): the tag picks the case,
+// and a capture is the payload, or a pointer to it.
+static void lower_union_switch(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    Types *t = L->t;
+    u32 operand = ast->a[n];
+    TypeId ot = L->info[operand].type;
+    bool by_ptr = tk(L, ot) == TY_PTR;
+    TypeId ut = by_ptr ? type_get(t, ot)->elem : ot;
+    Symbol *us = L->c->syms[type_get(t, ut)->decl];
+    type_size(L->c, ut);   // lays out the variants: their offset
+    IrValue addr = by_ptr ? lv(L, operand) : union_addr(L, operand);
+    IrValue tag = union_tag_at(L, addr, ut);
+    TypeId tt = vtype(L, tag);
+    u32 cases = ast->b[n];
+    u32 count = ast_list_count(ast, cases);
+    u32 default_case = 0;
+    u32 merges[256];
+    u32 nm = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 cs = ast_list_items(ast, cases)[i];
+        u32 vals = ast->a[cs];
+        u32 nv = ast_list_count(ast, vals);
+        if (!nv) { default_case = cs; continue; }
+        if (nm == ARRAY_COUNT(merges)) { lower_fail(L, "a switch with this many cases"); return; }
+        IrValue match = 0;
+        u32 cap = 0, variant = 0;
+        for (u32 j = 0; j < nv; j++) {
+            u32 e = ast_list_items(ast, vals)[j];
+            IrValue eq = e_op(L, IR_EQ, t->t_bool, tag, e_const(L, tt, (i64)L->info[e].ref, false), 0);
+            match = match ? e_op(L, IR_OR, t->t_bool, match, eq, 0) : eq;
+            if (L->info[e].ref2) { cap = L->info[e].ref2; variant = L->info[e].ref; }
+        }
+        u32 body = new_block(L), next = new_block(L), merge = new_block(L);
+        structured(L, CONSTRUCT_SELECTION, merge, 0);
+        branch(L, match, body, next);
+        ir_seal(L->m, L->f, body);
+        begin(L, body);
+        if (cap) {
+            Field *fd = &us->fields[variant];
+            bool cst = by_ptr && (type_get(t, ot)->flags & TF_CONST);
+            IrValue at = e_imm(L, IR_FIELD_ADDR, type_ptr(t, fd->type, cst), addr, 0, (u32)fd->offset);
+            TypeId ct = L->info[cap].type;
+            declare(L, cap, ct, false, by_ptr ? at : e_op(L, IR_LOAD, fd->type, at, 0, 0));
+        }
+        lower_block(L, ast->b[cs]);
+        if (!terminated(L)) jump(L, merge);
+        ir_seal(L->m, L->f, next);
+        begin(L, next);
+        merges[nm++] = merge;
+    }
+    if (default_case) lower_block(L, ast->b[default_case]);
+    for (u32 i = nm; i > 0; i--) {
+        if (!terminated(L)) jump(L, merges[i - 1]);
+        ir_seal(L->m, L->f, merges[i - 1]);
+        begin(L, merges[i - 1]);
+    }
+}
+
 static void lower_switch(Lower *L, u32 n) {
     Ast *ast = L->ast;
     Types *t = L->t;
+    {
+        TypeId ot = L->info[ast->a[n]].type;
+        if (tk(L, ot) == TY_PTR) ot = type_get(t, ot)->elem;
+        if (tk(L, ot) == TY_UNION) { lower_union_switch(L, n); return; }
+    }
     IrValue v = lv(L, ast->a[n]);
     TypeId vt = vtype(L, v);
     u32 cases = ast->b[n];

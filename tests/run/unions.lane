@@ -1,0 +1,201 @@
+// Tagged unions: layout, literals, switches with payloads (by value and by
+// pointer), exhaustiveness, arrays and rings of them, and in a kernel.
+
+import std.mem;
+import std.cpu;
+
+struct UnMove
+{
+    id: u32,
+    delta: f32x3,
+}
+
+struct UnRename
+{
+    id: u32,
+    name: []const u8,
+}
+
+union UnAction
+{
+    none,
+    move: UnMove,
+    rename: UnRename,
+    delete: u64,
+    flag: bool,
+}
+
+union UnSmall : u32 { off, level: u8 }   // a 4-byte tag
+
+union UnNested
+{
+    empty,
+    action: UnAction,
+    pair: [2]u16,
+}
+
+struct UnRing
+{
+    items: [4]UnAction,
+    head: u32,
+    count: u32,
+}
+
+fn un_code(a: UnAction) -> u64
+{
+    switch (a)
+    {
+        case .none: { return 0; }
+        case .move(m): { return 1000 + u64(m.id); }
+        case .rename(r): { return 2000 + len(r.name); }
+        case .delete(id): { return 3000 + id; }
+        case .flag(b): { return 4000 + u64(u1(b)); }
+    }
+}
+
+fn un_bump(a: *UnAction)
+{
+    switch (a)
+    {
+        case .move(m): { m.id += 1; m.delta.y = 9.0; }
+        case .delete(id): { let v = slice(id, 1); v[0] = v[0] * 2; }   // id: *u64
+        case .none, .rename, .flag: {}
+    }
+}
+
+fn un_push(r: *UnRing, a: UnAction)
+{
+    r.items[(r.head + r.count) % 4] = a;
+    if (r.count == 4) { r.head = (r.head + 1) % 4; } else { r.count += 1; }
+}
+
+fn un_pop(r: *UnRing) -> UnAction
+{
+    if (r.count == 0) { return .none; }
+    r.count -= 1;
+    return r.items[(r.head + r.count) % 4];
+}
+
+test "layout: the tag, then every payload at one offset"
+{
+    // tag u8, payload at 8: UnRename's 24 bytes
+    expect(size_of(UnAction) == 32 && align_of(UnAction) == 8);
+    expect(size_of(UnAction.Tag) == 1);
+    expect(size_of(UnSmall) == 8 && align_of(UnSmall) == 4);   // tag u32, then a u8, rounded to 4
+    expect(size_of(UnNested) == 40);
+    let zero: UnAction = undefined;
+    expect(size_of(UnRing) == 4 * 32 + 8);
+}
+
+test "literals, tag_of and the tag enum"
+{
+    let a = UnAction{ move = { id = 7, delta = f32x3(1.0, 2.0, 3.0) } };
+    let b: UnAction = { rename = { id = 3, name = "renamed" } };
+    let c: UnAction = .none;
+    let d = UnAction.none;
+    expect(tag_of(a) == .move
+        && tag_of(b) == UnAction.Tag.rename
+        && tag_of(c) == .none
+        && tag_of(d) == .none);
+    expect(un_code(a) == 1007 && un_code(b) == 2007 && un_code(c) == 0);
+    expect(un_code({ delete = 5 }) == 3005 && un_code({ flag = true }) == 4001);
+    let k: UnAction.Tag = tag_of(&b);
+    expect(k == .rename && bitcast(u8, k) == 2);
+    let s = UnSmall{ level = 200 };
+    switch (s)
+    {
+        case .level(l): { expect(l == 200); }
+        case .off: { expect(false); }
+    }
+}
+
+test "switch on a pointer changes the payload in place"
+{
+    var a = UnAction{ move = { id = 1, delta = f32x3(0.0) } };
+    un_bump(&a);
+    un_bump(&a);
+    switch (&a)
+    {
+        case .move(m): { expect(m.id == 3 && m.delta.y == 9.0); }
+        default: { expect(false); }
+    }
+    var d: UnAction = { delete = 21 };
+    un_bump(&d);
+    expect(un_code(d) == 3042);
+    let p: *const UnAction = &d;
+    switch (p) { case .delete(id): { expect(slice(id, 1)[0] == 42); } default: {} }
+}
+
+test "arrays and rings of unions"
+{
+    var hist: [5]UnAction = [
+        .none,
+        { delete = 1 },
+        { flag = false },
+        { move = { id = 4, delta = f32x3(0.0) } },
+        .none,
+    ];
+    var total: u64 = 0;
+    for (i in 0..len(hist)) { total += un_code(hist[i]); }
+    expect(total == 0 + 3001 + 4000 + 1004 + 0);
+    un_bump(&hist[3]);
+    expect(un_code(hist[3]) == 1005);
+    var r = UnRing{ items = undefined, head = 0, count = 0 };
+    for (i in 0..u64(6)) { un_push(&r, { delete = i }); }
+    expect(r.count == 4 && un_code(un_pop(&r)) == 3005 && un_code(un_pop(&r)) == 3004);
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    let many = mem.alloc(&arena, UnAction, 100);
+    for (i in 0..u32(100))
+    {
+        if (i % 3 == 0) { many[i] = { move = { id = i, delta = f32x3(0.0) } }; }
+    }
+    var moves: u32 = 0;
+    for (i in 0..len(many)) { if (tag_of(many[i]) == .move) { moves += 1; } }
+    expect(moves == 34);   // the rest stay zero: .none
+}
+
+test "unions inside unions and structs"
+{
+    let n = UnNested{ action = { rename = { id = 1, name = "abc" } } };
+    switch (n)
+    {
+        case .action(a): { expect(un_code(a) == 2003); }
+        case .pair(p): { expect(p[0] == 0); }
+        case .empty: { expect(false); }
+    }
+    let q: UnNested = { pair = [7, 8] };
+    switch (q) { case .pair(p): { expect(p[1] == 8); } default: { expect(false); } }
+}
+
+// A kernel reads one command (a uniform union) and applies it to every lane.
+kernel un_apply(cmd: []const UnAction, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        var add: u32 = 0;
+        switch (cmd[0])
+        {
+            case .move(m): { add = m.id; }
+            case .delete(id): { add = trunc(u32, id); }
+            default: { add = 1; }
+        }
+        out[i] = i + add;
+    }
+}
+
+test "a union read in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let cmd = mem.alloc(&arena, UnAction, 1);
+    let out = mem.alloc(&arena, u32, 40);
+    cmd[0] = { move = { id = 100, delta = f32x3(0.0) } };
+    cpu.dispatch(&pool, un_apply, 40, cmd, out);
+    expect(out[0] == 100 && out[39] == 139);
+    cmd[0] = { delete = 7 };
+    cpu.dispatch(&pool, un_apply, 40, cmd, out);
+    expect(out[5] == 12);
+}

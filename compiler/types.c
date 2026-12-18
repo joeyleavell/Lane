@@ -25,6 +25,7 @@ typedef enum TypeKind {
     TY_PACKED,
     TY_ENUM,
     TY_RESOURCES,
+    TY_UNION,           // a tagged union: decl = symbol (variants in fields, tag type in backing)
     TY_TEXTURE,         // elem, bits = dimension (TEX_*), TF_RW
     TY_SAMPLER,
     TY_ACCEL,
@@ -295,7 +296,7 @@ static void type_name_into(const Types *t, TypeId id, StrBuf *b) {
         }
         sb_puts(b, ")");
     } break;
-    case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES:
+    case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES: case TY_UNION:
         sb_put(b, ty->name.ptr, (size_t)ty->name.len);
         break;
     case TY_TEXTURE: {

@@ -310,6 +310,8 @@ static bool leaves_into(NGen *G, TypeId id, NLeaf *out, u32 *n, u32 cap, u32 bas
             if (!leaves_into(G, type_tuple_elem(t, id, i), out, n, cap, base + (u32)tuple_offset(G->c, id, i))) return false;
         }
         return true;
+    case TY_UNION:   // its storage words (union_storage): the tag and payload are read through memory
+        return leaves_into(G, union_storage(G->c, id), out, n, cap, base);
     default:
         return false;
     }

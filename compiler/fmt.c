@@ -254,8 +254,14 @@ static void fmt_match_brackets(Fmt *f, Arena *arena) {
 // ---------------------------------------------------------------------------
 // Spacing
 
-static bool fmt_backing_colon(Fmt *f, u32 t) {   // enum E : u8, packed struct F : u32
-    return t >= 2 && (fk(f, t - 2) == TOK_KW_ENUM || fk(f, t - 2) == TOK_KW_STRUCT);
+// `union Name`: a tagged union (union is a keyword only there).
+static bool fmt_union_word(Fmt *f, u32 t) {
+    return t + 1 < f->toks.count && fk(f, t) == TOK_IDENT && f->toks.length[t] == 5 &&
+           memcmp(ftext(f, t), "union", 5) == 0 && fk(f, t + 1) == TOK_IDENT;
+}
+
+static bool fmt_backing_colon(Fmt *f, u32 t) {   // enum E : u8, packed struct F : u32, union U : u8
+    return t >= 2 && (fk(f, t - 2) == TOK_KW_ENUM || fk(f, t - 2) == TOK_KW_STRUCT || fmt_union_word(f, t - 2));
 }
 
 // Spaces between `a` (a token, or FMT_COMMENT / FMT_COMMA) and token `b` on one line.
@@ -632,7 +638,7 @@ static FmtCtx fmt_block_ctx(Fmt *f, u32 lo, u32 hi) {
     for (u32 t = lo; t < hi; t++) {
         TokenKind k = fk(f, t);
         if ((k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_FSTR_HEAD) && f->match[t] != FMT_NONE) { t = f->match[t]; continue; }
-        if (k == TOK_KW_STRUCT || k == TOK_KW_ENUM || k == TOK_KW_RESOURCES) return FCTX_FIELDS;
+        if (k == TOK_KW_STRUCT || k == TOK_KW_ENUM || k == TOK_KW_RESOURCES || fmt_union_word(f, t)) return FCTX_FIELDS;
         if (k == TOK_KW_SWITCH) return FCTX_SWITCH;
     }
     return FCTX_STMTS;

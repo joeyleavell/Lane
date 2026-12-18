@@ -1,0 +1,17 @@
+// Tagged unions: laid out like enums and structs.
+union Action : u8
+{
+    none,
+    move: Move,
+    delete: u64,
+}
+union Small { off, on: bool }
+fn f(a: Action) -> u32
+{
+    switch (a)
+    {
+        case .move(m): { return m.id; }
+        case .delete(id): { return 1; }
+        case .none: { return 0; }
+    }
+}

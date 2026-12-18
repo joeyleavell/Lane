@@ -64,7 +64,7 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(SIN, "sin", 0) X(COS, "cos", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
     X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
     X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
-    X(OFFSET_OF, "offset_of", 0) \
+    X(OFFSET_OF, "offset_of", 0) X(TAG_OF, "tag_of", 0) \
     X(EXPECT, "expect", 0) X(STATIC_ASSERT, "static_assert", 0) \
     X(GROUP_BARRIER, "group_barrier", BF_KERNEL) \
     X(SAMPLE_LOD, "sample_lod", 0) X(LOAD, "load", 0) X(STORE, "store", 0) \
@@ -707,6 +707,30 @@ static Val enum_member(Checker *c, TypeId type, Str name, u32 n) {
     return v_error(c);
 }
 
+// A variant of tagged union `type` named on its own (U.none, .none): only a
+// variant that carries nothing is a value by itself.
+static Val union_variant(Checker *c, TypeId type, Str name, u32 n) {
+    Types *t = &c->types;
+    char x[96];
+    u32 decl = type_get(t, type)->decl;
+    resolve_symbol(c, decl);
+    Symbol *s = c->syms[decl];
+    i64 f = find_field(s, name);
+    if (f < 0) {
+        error_at(c, n, DIAG_NO_ENUM_MEMBER, "%s has no variant '%.*s'", TN(c, type, x), (int)name.len, name.ptr);
+        return v_error(c);
+    }
+    if (s->fields[f].type != t->t_void) {
+        char y[96];
+        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "variant '%.*s' carries a payload (%s): write %s{ %.*s = ... }", (int)name.len,
+                 name.ptr, TN(c, s->fields[f].type, x), TN(c, type, y), (int)name.len, name.ptr);
+        return v_error(c);
+    }
+    ninfo(c, n)->kind = NK_UNION_MAKE;
+    ninfo(c, n)->ref = (u32)f;
+    return v_rvalue(type, false);
+}
+
 // `.member`: an enum value whose enum is the type expected here.
 static Val check_enum_lit(Checker *c, u32 n, TypeId want) {
     Types *t = &c->types;
@@ -718,6 +742,7 @@ static Val check_enum_lit(Checker *c, u32 n, TypeId want) {
                  (int)name.len, name.ptr, (int)name.len, name.ptr);
         return v_error(c);
     }
+    if (type_kind(t, want) == TY_UNION) return union_variant(c, want, name, n);
     if (type_kind(t, want) != TY_ENUM) {
         error_at(c, n, DIAG_CANNOT_INFER, "'.%.*s' is an enum value, but %s is expected here", (int)name.len, name.ptr,
                  TN(c, want, x));
@@ -768,6 +793,14 @@ static Val check_field(Checker *c, u32 n) {
 
     if (base.flags & VF_TYPE) {
         if (type_kind(t, base.type) == TY_ENUM) return enum_member(c, base.type, name, n);
+        if (type_kind(t, base.type) == TY_UNION) {
+            if (str_eq(name, STR("Tag"))) {   // U.Tag: the union's tag enum
+                Val v = v_rvalue(c->syms[c->syms[type_get(t, base.type)->decl]->link_sym]->type, false);
+                v.flags |= VF_TYPE;
+                return v;
+            }
+            return union_variant(c, base.type, name, n);
+        }
         error_at(c, n, DIAG_NO_FIELD, "type %s has no member '%.*s'", TN(c, base.type, x), (int)name.len, name.ptr);
         return v_error(c);
     }
@@ -786,6 +819,11 @@ static Val check_field(Checker *c, u32 n) {
     }
 
     TypeKind k = type_kind(t, bt);
+    if (k == TY_UNION) {
+        error_at(c, n, DIAG_NO_FIELD, "a tagged union's payload is read with a switch: switch (u) { case .%.*s(x): "
+                 "{ ... } }; tag_of(u) gives its tag", (int)name.len, name.ptr);
+        return v_error(c);
+    }
     if (k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED) {
         Symbol *s = c->syms[type_get(t, bt)->decl];
         resolve_symbol(c, type_get(t, bt)->decl);
@@ -1039,6 +1077,48 @@ static Val check_part_select(Checker *c, u32 n) {
 // ---------------------------------------------------------------------------
 // Literals of aggregates
 
+// U{ variant = payload }: one variant and its payload.
+static Val check_union_lit(Checker *c, u32 n, TypeId type, Symbol *s) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    char x[96];
+    u32 inits = ast->b[n];
+    u32 count = ast_list_count(ast, inits);
+    if (ast->flags[n] & NF_REST) {
+        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "a union literal names one variant; '..' has nothing to fill");
+    }
+    if (count != 1) {
+        error_at(c, n, DIAG_STRUCT_LIT_FIELDS, "a %s literal names one variant and its payload: %s{ variant = value }%s",
+                 TN(c, type, x), TN(c, type, x), count ? "" : ", or U.variant for one that carries nothing");
+        for (u32 i = 0; i < count; i++) check_recover(c, ast->a[ast_list_items(ast, inits)[i]]);
+        return v_error(c);
+    }
+    u32 fi = ast_list_items(ast, inits)[0];
+    Str fname = node_str(c, fi);
+    i64 f = find_field(s, fname);
+    if (f < 0) {
+        error_at(c, fi, DIAG_NO_ENUM_MEMBER, "%s has no variant '%.*s'", TN(c, type, x), (int)fname.len, fname.ptr);
+        check_recover(c, ast->a[fi]);
+        return v_error(c);
+    }
+    if (s->fields[f].type == t->t_void) {
+        error_at(c, fi, DIAG_STRUCT_LIT_FIELDS, "variant '%.*s' carries nothing: write %s.%.*s", (int)fname.len,
+                 fname.ptr, TN(c, type, x), (int)fname.len, fname.ptr);
+        check_recover(c, ast->a[fi]);
+        return v_error(c);
+    }
+    ninfo(c, fi)->kind = NK_FIELD_INIT;
+    ninfo(c, fi)->ref = (u32)f;
+    Val v = check_value(c, ast->a[fi], s->fields[f].type);
+    v = coerce(c, v, s->fields[f].type, ast->a[fi]);
+    if (v.varying) {
+        error_at(c, n, DIAG_VARYING_TO_UNIFORM, "a tagged union cannot be varying yet: build it from uniform values");
+    }
+    ninfo(c, n)->kind = NK_UNION_MAKE;
+    ninfo(c, n)->ref = (u32)f;
+    return v_rvalue(type, false);
+}
+
 static Val check_struct_lit(Checker *c, u32 n, TypeId want) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -1049,7 +1129,7 @@ static Val check_struct_lit(Checker *c, u32 n, TypeId want) {
         tv = check_expr(c, ast->a[n], 0);
         if (v_err(c, tv)) return tv;
         k = type_kind(t, tv.type);
-        if (!(tv.flags & VF_TYPE) || !(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
+        if (!(tv.flags & VF_TYPE) || !(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED || k == TY_UNION)) {
             error_at(c, ast->a[n], DIAG_NOT_A_TYPE, "a struct literal needs a struct type before '{'");
             return v_error(c);
         }
@@ -1057,7 +1137,7 @@ static Val check_struct_lit(Checker *c, u32 n, TypeId want) {
         // { ... }: the struct type expected here.
         if (want && ty_is_error(t, want)) return v_error(c);
         k = want ? type_kind(t, want) : TY_NONE;
-        if (!(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
+        if (!(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED || k == TY_UNION)) {
             if (want) {
                 error_at(c, n, DIAG_CANNOT_INFER, "'{ ... }' is a struct literal, but %s is expected here; "
                          "write the type: T{ ... }", TN(c, want, x));
@@ -1071,6 +1151,7 @@ static Val check_struct_lit(Checker *c, u32 n, TypeId want) {
     u32 decl = type_get(t, tv.type)->decl;
     resolve_symbol(c, decl);
     Symbol *s = c->syms[decl];
+    if (k == TY_UNION) return check_union_lit(c, n, tv.type, s);
     bool given[256] = {0};
     bool varying = false, all_const = false;
     u32 inits = ast->b[n];
@@ -1781,6 +1862,25 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         error_at(c, a[1], DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, to.type, x), (int)fname.len, fname.ptr);
         return v_error(c);
+    }
+    case B_TAG_OF: {
+        // tag_of(u): a tagged union's tag, a value of its enum U.Tag (u may be a pointer to one).
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], 0);
+        if (v_err(c, v)) return v;
+        TypeId ut = v.type;
+        if (type_kind(t, ut) == TY_PTR) ut = type_get(t, ut)->elem;
+        if (type_kind(t, ut) != TY_UNION) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "tag_of needs a tagged union (or a pointer to one), found %s",
+                     TN(c, v.type, x));
+            return v_error(c);
+        }
+        if (v.varying) {
+            error_at(c, a[0], DIAG_VARYING_TO_UNIFORM, "a tagged union cannot be varying yet");
+            return v_error(c);
+        }
+        resolve_symbol(c, type_get(t, ut)->decl);
+        return v_rvalue(c->syms[c->syms[type_get(t, ut)->decl]->link_sym]->type, false);
     }
     case B_EXPECT: case B_STATIC_ASSERT: {
         if (!arg_count(c, n, count, 1, b == B_EXPECT ? 1 : 2, name)) return v_error(c);

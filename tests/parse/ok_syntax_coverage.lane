@@ -15,6 +15,7 @@ extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
 pub var frame_counter: u64 = 0;
 
 enum Op : u3 { add, sub = 3, mul, }
+union Action : u16 { none, idle, move: Wrapper, }
 
 struct Wrapper
 {
@@ -37,6 +38,7 @@ fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }
 {
     let (q, r) = divmod(10, 3);
     var (q2, r2) = divmod(10, 3);
+    switch (act) { case .move(m): {} case Action.none, .idle: {} default: {} }
     var acc: u32 = 0;
     @unroll(4) for (i in 0..len(src) step 2)
     {

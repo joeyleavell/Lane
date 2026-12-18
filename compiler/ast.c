@@ -34,6 +34,7 @@ typedef enum SlotKind {
     X(FIELD_DECL,    "field",         NODE, NODE, NONE) /* tok: name, a: type, b: default value */ \
     X(ENUM,          "enum",          NODE, LIST, NONE) /* tok: name, a: backing type, b: values */ \
     X(ENUM_VALUE,    "enum_value",    NODE, NONE, NONE) /* tok: name, a: explicit value */ \
+    X(UNION,         "union",         LIST, NODE, NONE) /* tok: name, a: variants (FIELD_DECL, a: payload type or 0), b: tag type */ \
     X(TYPE_ALIAS,    "type_alias",    NODE, NONE, NONE) /* tok: name, a: the aliased type */ \
     X(TEST,          "test",          NODE, NONE, NONE) /* tok: name string, a: block */ \
     X(BENCH,         "bench",         NODE, NONE, NONE) /* tok: name string, a: block */ \
