@@ -63,6 +63,7 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(SIN, "sin", 0) X(COS, "cos", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
     X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
     X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
+    X(OFFSET_OF, "offset_of", 0) \
     X(EXPECT, "expect", 0) X(STATIC_ASSERT, "static_assert", 0) \
     X(GROUP_BARRIER, "group_barrier", BF_KERNEL) \
     X(SAMPLE_LOD, "sample_lod", 0) X(LOAD, "load", 0) X(STORE, "store", 0) \
@@ -1746,6 +1747,35 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         r.flags |= VF_CONST;
         r.cv = (ConstVal){ .kind = CV_INT, .i = (i64)(b == B_SIZE_OF ? size : align) };
         return r;
+    }
+    case B_OFFSET_OF: {
+        // offset_of(T, field): the field's byte offset in T, a compile-time u64.
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val to = type_arg(c, a[0]);
+        if (v_err(c, to)) return v_error(c);
+        TypeKind k = type_kind(t, to.type);
+        if (k != TY_STRUCT && k != TY_RESOURCES) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "offset_of needs a struct type, found %s%s", TN(c, to.type, x),
+                     k == TY_PACKED ? " (a packed struct's fields are bits, not bytes)" : "");
+            return v_error(c);
+        }
+        if (ast->kind[a[1]] != N_IDENT) {
+            error_at(c, a[1], DIAG_TYPE_MISMATCH, "offset_of takes the field's name: offset_of(%s, field)",
+                     TN(c, to.type, x));
+            return v_error(c);
+        }
+        type_size(c, to.type);   // computes the field offsets
+        Symbol *ss = c->syms[type_get(t, to.type)->decl];
+        Str fname = node_str(c, a[1]);
+        for (u32 i = 0; i < ss->field_count; i++) {
+            if (!str_eq(ss->fields[i].name, fname)) continue;
+            Val r = v_rvalue(t->t_u64, false);
+            r.flags |= VF_CONST;
+            r.cv = (ConstVal){ .kind = CV_INT, .i = (i64)ss->fields[i].offset };
+            return r;
+        }
+        error_at(c, a[1], DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, to.type, x), (int)fname.len, fname.ptr);
+        return v_error(c);
     }
     case B_EXPECT: case B_STATIC_ASSERT: {
         if (!arg_count(c, n, count, 1, b == B_EXPECT ? 1 : 2, name)) return v_error(c);

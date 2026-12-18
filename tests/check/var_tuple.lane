@@ -1,0 +1,12 @@
+// expect: L0211
+fn pair() -> (u32, bool) { return (1, true); }
+
+fn f() -> u32
+{
+    var (n, ok) = pair();
+    n += 1;
+    ok = false;
+    let (m, _) = pair();
+    m = 3;
+    return n + m;
+}

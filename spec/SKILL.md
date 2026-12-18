@@ -41,7 +41,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - Functions are free functions only: no methods, no overloading, no default arguments.
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
-- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();` (or `var (a, b) = f();` to change them).
 - Where the type is already known, leave it out: `{ x = 1, .. }` for a struct and `.member` for an enum value. It works for arguments, fields, array elements, assignments, typed `let`/`var`/`const`, `return`, comparisons and `case` values:
   ```
   gpu.barrier(dev, cmd, [], [{ image = img, dst_access = { copy_write = 1, .. }, old_layout = .discard, new_layout = .copy_dst, .. }]);
@@ -258,7 +258,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0208 | condition is not bool | compare: `if (x != 0)`; for vectors use `any`/`all` |
 | L0213 | struct literal misses a field | name it, or end the literal with `..` (the rest are zero or their defaults) |
 | L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
-| L0221 | switch misses an enum value | add the `case` or a `default` |
+| L0221 | switch misses an enum value | add the `case` or a `default`; a switch with a case for every value (all returning) ends the function, no `return` after it |
 | L0234 | cannot infer the type of `{ ... }` / `.member` here | write the type: `T{ ... }`, `E.member`, or give the `let` a type |
 | L0235 | enum has no such member | check the spelling (the message suggests the closest member) |
 | L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
@@ -283,7 +283,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 - `lane build [dir]`: evaluates `project.lane`, checks the manifest and the output modules, writes SPIR-V for `build.spirv` outputs and an AVX2 executable for each `build.exe` output (`lane-out/<name>/<name>.exe`; needs `pub fn main() -> i32` and `build.avx2` in `cpu_targets`). Print with `std.io` (`io.print`, `io.print_int`, `io.print_uint`, `io.print_float`); time with `std.time` (`time.now_ns()`, a monotonic clock). Files: `let (bytes, err) = fs.read_file(&arena, path);` and `fs.write_file(path, bytes)` return `fs.Error` (`fs.describe(err)` for a message); `os.args(&arena)` is the command line after the program's name (`lane run dir -- a b` passes `a b`), `os.env(&arena, name)` gives `(value, found)`. Not at compile time.
 - `lane run [dir]`: runs the module's `main` in the interpreter. The executable prints exactly the same.
 - Text is `[]const u8` (UTF-8). `std.str`: `var b = str.builder(&arena, 64); str.append(&b, "x = "); str.append_float(&b, x); io.print(str.text(&b));` (also `append_int`, `append_uint`, `append_fixed(&b, v, decimals)`, `append_byte`); `str.parse_float(s)` / `parse_int` / `parse_uint` return `(value, ok)` and reject anything but the whole number; `str.lines`, `str.words`, `str.split(&arena, s, ',')` and `str.trim` return views, not copies; `str.equal`, `str.find`, `str.starts_with`.
-- Type arguments can be any type: `mem.alloc(&arena, []const u8, n)`, `mem.alloc(&arena, [4]f32, n)`.
+- Type arguments can be any type: `mem.alloc(&arena, []const u8, n)`, `mem.alloc(&arena, [4]f32, n)`. `size_of(T)`, `align_of(T)` and `offset_of(T, field)` are compile-time `u64`s.
 - Executables come with a PDB: debug them in Visual Studio, WinDbg or lldb (breakpoints on Lane lines, call stacks, locals; varying locals show their 8 lanes). Build with `lane build --debug` to keep every local visible (lldb cannot read values in vector registers otherwise). A crash prints a Lane backtrace.
 - `lane spirv <dir> [--lanes 32]`: one SPIR-V module plus reflection JSON per kernel. On the GPU a kernel's first `group(...)` size must be a multiple of the lane count, so write `group(64, 1)`, not `group(8, 8)` (L0602). Not supported there yet: cube textures, local arrays, module variables (L0601).
 - `lane test --native <dir>`: also runs every `cpu.dispatch` as native AVX2 code (lane count 8); results must match the interpreter bit for bit. Not supported natively yet: extern functions and `cpu.dispatch` inside a kernel (L0701).

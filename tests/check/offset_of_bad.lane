@@ -1,0 +1,12 @@
+// expect: L0212 L0200 L0200 L0028
+struct OfsPoint { x: f32, y: f32 }
+packed struct OfsBits : u8 { a: u4, b: u4 }
+
+fn f() -> u64
+{
+    let a = offset_of(OfsPoint, z);
+    let b = offset_of(OfsBits, a);
+    let c = offset_of(OfsPoint, "x");
+    let d = offset_of(OfsPoint);
+    return a + b + c + d;
+}

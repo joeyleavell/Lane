@@ -1,0 +1,137 @@
+// Language features in fn code, compiled to an executable: test.bat checks it
+// prints what lane run prints. Each check prints its name and ok, or FAIL.
+
+import std.io;
+
+var failures: i32 = 0;
+
+fn check(name: []const u8, ok: bool)
+{
+    io.print(name);
+    io.print(if_text(ok));
+    if (!ok) { failures += 1; }
+}
+
+fn if_text(ok: bool) -> []const u8
+{
+    if (ok) { return ": ok\n"; }
+    return ": FAIL\n";
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: arrays of structs by value, var (a, b), exhaustive switches, offset_of
+
+enum Shape : u8 { circle, square, triangle }
+
+struct Win
+{
+    id: u32,
+    pos: f32x2,
+    size: f32x2,
+    scroll: f32,
+    collapsed: bool,
+    z: u32,
+    frame: u64,
+    shapes: []const u32,
+    count: u32,
+}
+
+struct Ctx
+{
+    pad: [5]f32,
+    windows: [16]Win,
+    z_top: u32,
+    frame: u64,
+}
+
+struct Header
+{
+    magic: u32,
+    size: u64,
+    flags: u8,
+    bounds: f32x4,
+}
+
+fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }
+
+fn sides(s: Shape) -> u32
+{
+    switch (s)
+    {
+        case .circle: { return 0; }
+        case .square: { return 4; }
+        case .triangle: { return 3; }
+    }
+}
+
+fn front(c: *const Ctx) -> u32
+{
+    var best: u32 = 0;
+    for (i in 0..len(c.windows))
+    {
+        if (c.windows[i].id != 0 && c.windows[i].z > c.windows[best].z) { best = trunc(u32, i); }
+    }
+    return best;
+}
+
+fn sum_frames(c: *const Ctx) -> u64
+{
+    var s: u64 = 0;
+    for (i in 0..len(c.windows))
+    {
+        let w = c.windows[i];
+        s += w.frame + u64(w.count) + u64(len(w.shapes));
+        if (w.collapsed) { s += 1000; }
+    }
+    return s;
+}
+
+fn copy_out(c: *const Ctx, i: u32) -> Win { return c.windows[i]; }
+
+fn phase1()
+{
+    var c = Ctx{ z_top = 3, .. };
+    let ids: [3]u32 = [4, 5, 6];
+    for (i in 0..u32(16))
+    {
+        c.windows[i] = {
+            id = i + 1,
+            z = (i * 7) % 16,
+            frame = u64(i) << 32,
+            count = i,
+            collapsed = i == 3,
+            shapes = ids[0..i % 4],
+            pos = f32x2(f32(i), 0.5),
+            ..
+        };
+    }
+    let w = c.windows[2];
+    check(
+        "struct array element by value",
+        w.id == 3 && w.z == 14 && w.pos.x == 2.0 && len(w.shapes) == 2,
+    );
+    check("struct array runtime index", front(&c) == 9 && copy_out(&c, 9).count == 9);
+    check("struct array copies in a loop", sum_frames(&c) == 515396075520 + 120 + 24 + 1000);
+
+    var (q, r) = divmod(23, 4);
+    q += 1;
+    r *= 10;
+    check("var (a, b)", q == 6 && r == 30);
+    check(
+        "exhaustive switch",
+        sides(.circle) + sides(.square) * 10 + sides(.triangle) * 100 == 340,
+    );
+    check(
+        "offset_of",
+        offset_of(Header, size) == 8
+            && offset_of(Header, flags) == 16
+            && offset_of(Header, bounds) == 20
+            && offset_of(Win, count) == 56,
+    );
+}
+
+pub fn main() -> i32
+{
+    phase1();
+    return failures;
+}

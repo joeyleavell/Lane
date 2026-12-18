@@ -1,0 +1,33 @@
+// expect: L0207 L0207 L0221
+// A switch with a case for every value returns when every case does; one
+// case that can finish without returning, or a missing value, still falls
+// off the end.
+enum SxKind : u8 { a, b, c }
+
+fn ok(k: SxKind) -> u32
+{
+    switch (k)
+    {
+        case .a: { return 1; }
+        case .b, .c: { return 2; }
+    }
+}
+
+fn one_case_falls_through(k: SxKind, x: bool) -> u32
+{
+    switch (k)
+    {
+        case .a: { return 1; }
+        case .b: { if (x) { return 2; } }
+        case .c: { return 3; }
+    }
+}
+
+fn misses_a_value(k: SxKind) -> u32
+{
+    switch (k)
+    {
+        case .a: { return 1; }
+        case .b: { return 2; }
+    }
+}

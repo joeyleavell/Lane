@@ -25,7 +25,7 @@ typedef enum SlotKind {
     X(CONST,         "const",         NODE, NODE, NONE) /* tok: name, a: type, b: value */ \
     X(VAR,           "var",           NODE, NODE, NONE) /* tok: name, a: type, b: init */ \
     X(LET,           "let",           NODE, NODE, NONE) /* tok: name, a: type, b: init */ \
-    X(LET_TUPLE,     "let_tuple",     LIST, NODE, NONE) /* a: names, b: init */ \
+    X(LET_TUPLE,     "let_tuple",     LIST, NODE, NONE) /* a: names, b: init; flag mutable: var (a, b) = ... */ \
     X(FN,            "fn",            FN,   NONE, NONE) /* tok: name, a: FnExtra */ \
     X(PARAM,         "param",         NODE, NONE, NONE) /* tok: name, a: type */ \
     X(STRUCT,        "struct",        LIST, NONE, NONE) /* tok: name, a: fields */ \
@@ -124,11 +124,12 @@ typedef enum NodeFlags {
     NF_REST         = 1 << 12,  // struct literal ending in '..': the rest take their defaults, or zero
     NF_VERTEX       = 1 << 13,  // a vertex stage
     NF_FRAGMENT     = 1 << 14,  // a fragment stage
+    NF_MUTABLE      = 1 << 15,  // var (a, b) = ...: the names are vars
 } NodeFlags;
 
 static const char *node_flag_names[] = {
     "pub", "spmd", "kernel", "const", "comptime", "uniform", "varying",
-    "group_shared", "fast", "default", "extern_c", "extern_spirv", "rest", "vertex", "fragment",
+    "group_shared", "fast", "default", "extern_c", "extern_spirv", "rest", "vertex", "fragment", "mutable",
 };
 
 // Function records are too wide for three slots, so they live in extra.

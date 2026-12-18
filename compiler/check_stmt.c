@@ -700,6 +700,8 @@ static void check_condition(Checker *c, u32 n, Val *out) {
     *out = v;
 }
 
+enum { SWITCH_EXHAUSTIVE = 1 };   // NodeInfo.ref2 of a switch: it has a case for every enum value
+
 static bool always_returns(Checker *c, u32 n) {
     Ast *ast = cur_ast(c);
     if (!n) return false;
@@ -721,7 +723,8 @@ static bool always_returns(Checker *c, u32 n) {
             if (ast->flags[cs] & NF_DEFAULT) has_default = true;
             if (!always_returns(c, ast->b[cs])) return false;
         }
-        return has_default && count > 0;
+        // An enum switch with a case for every value needs no default (check_switch).
+        return (has_default || ninfo(c, n)->ref2 == SWITCH_EXHAUSTIVE) && count > 0;
     }
     default: return false;
     }
@@ -765,18 +768,23 @@ static void check_switch(Checker *c, u32 n) {
         }
         check_block(c, ast->b[cs]);
     }
+    ninfo(c, n)->ref2 = 0;
     if (ok_type && !has_default && type_kind(t, v.type) == TY_ENUM) {
         Symbol *es = c->syms[type_get(t, v.type)->decl];
         resolve_symbol(c, type_get(t, v.type)->decl);
+        bool all = true;
         for (u32 i = 0; i < es->value_count; i++) {
             bool found = false;
             for (u32 k = 0; k < nseen; k++) if (seen[k] == es->values[i].value) found = true;
             if (!found) {
                 error_at(c, n, DIAG_SWITCH_EXHAUSTIVE, "switch does not handle %s.%.*s; add the case or a default",
                          TN(c, v.type, x), (int)es->values[i].name.len, es->values[i].name.ptr);
+                all = false;
                 break;
             }
         }
+        // Every value has a case: when they all return, so does the switch (always_returns).
+        if (all) ninfo(c, n)->ref2 = SWITCH_EXHAUSTIVE;
     }
     if (v.varying) c->fn->vcf--;
 }
@@ -856,7 +864,8 @@ static void check_stmt(Checker *c, u32 n) {
         for (u32 i = 0; i < count; i++) {
             u32 nn = ast_list_items(ast, names)[i];
             TypeId et = v_err(c, v) ? t->t_error : type_tuple_elem(t, v.type, i);
-            declare_local(c, nn, node_str(c, nn), LK_LET, et, v_rvalue(et, v.varying), 0, false);
+            bool mut = (ast->flags[n] & NF_MUTABLE) != 0;
+            declare_local(c, nn, node_str(c, nn), mut ? LK_VAR : LK_LET, et, v_rvalue(et, v.varying), 0, mut);
         }
     } break;
     case N_ASSIGN: {

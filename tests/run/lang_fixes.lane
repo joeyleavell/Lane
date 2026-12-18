@@ -1,0 +1,178 @@
+// Mutable tuple destructuring, exhaustive switches that return, offset_of, and
+// arrays of structs (8- and 4-byte fields mixed) indexed by value, in fn code
+// and in a kernel (lane test --native runs the dispatch as AVX2 code).
+
+import std.mem;
+import std.cpu;
+
+enum LfShape : u8 { circle, square, triangle }
+
+struct LfWin
+{
+    id: u32,
+    pos: f32x2,
+    collapsed: bool,
+    z: u32,
+    frame: u64,
+    shapes: []const u32,
+    count: u32,
+}
+
+struct LfCtx
+{
+    pad: [3]f32,
+    windows: [8]LfWin,
+    frame: u64,
+}
+
+struct LfHeader
+{
+    magic: u32,
+    size: u64,
+    flags: u8,
+    bounds: f32x4,
+}
+
+const LF_SIZE_AT: u64 = offset_of(LfHeader, size);
+const LF_BOUNDS_AT: u64 = offset_of(LfHeader, bounds);
+var lf_table: [offset_of(LfHeader, flags)]u8 = undefined;   // an array length
+
+fn lf_divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }
+
+fn lf_sides(s: LfShape) -> u32
+{
+    switch (s)
+    {
+        case .circle: { return 0; }
+        case .square: { return 4; }
+        case .triangle: { return 3; }
+    }
+}
+
+// Every case returns, some under nested ifs.
+fn lf_name_len(s: LfShape, short: bool) -> u32
+{
+    switch (s)
+    {
+        case LfShape.circle, LfShape.square:
+        {
+            if (short) { return 1; } else { return 6; }
+        }
+        case LfShape.triangle: { return 8; }
+    }
+}
+
+fn lf_front(c: *const LfCtx) -> u32
+{
+    var best: u32 = 0;
+    for (i in 0..len(c.windows))
+    {
+        if (c.windows[i].z > c.windows[best].z) { best = trunc(u32, i); }
+    }
+    return best;
+}
+
+fn lf_copy(c: *const LfCtx, i: u32) -> LfWin { return c.windows[i]; }
+
+fn lf_offset_in_fn() -> u64
+{
+    static_assert(offset_of(LfHeader, bounds) == 20, "bounds right after flags, 4-byte aligned");
+    return offset_of(LfHeader, flags);
+}
+
+test "var (a, b) = f() makes both names mutable"
+{
+    var (q, r) = lf_divmod(17, 5);
+    expect(q == 3 && r == 2);
+    q += 10;
+    r = r * 2;
+    expect(q == 13 && r == 4);
+    let (q2, _) = lf_divmod(9, 2);
+    var (_, r2) = lf_divmod(9, 2);
+    r2 += 1;
+    expect(q2 == 4 && r2 == 2);
+}
+
+test "an exhaustive switch returns on every path"
+{
+    expect(lf_sides(.circle) == 0 && lf_sides(.square) == 4 && lf_sides(.triangle) == 3);
+    expect(lf_name_len(.square, true) == 1
+        && lf_name_len(.circle, false) == 6
+        && lf_name_len(.triangle, true) == 8);
+}
+
+test "offset_of"
+{
+    expect(LF_SIZE_AT == 8 && LF_BOUNDS_AT == 20);
+    expect(len(lf_table) == 16);
+    expect(lf_offset_in_fn() == 16);
+    let at = offset_of(LfWin, frame);
+    expect(at == size_of(u32) * 2 + size_of(f32x2) + 8);
+    expect(offset_of(LfWin, count) == 48);   // after the 16-byte slice at 32
+}
+
+test "arrays of structs by value"
+{
+    var c = LfCtx{ frame = 3, .. };
+    let ids: [2]u32 = [7, 8];
+    for (i in 0..u32(8))
+    {
+        c.windows[i] = {
+            id = i + 1,
+            pos = f32x2(f32(i), 1.0),
+            collapsed = i == 2,
+            z = (i * 5) % 8,
+            frame = u64(i),
+            shapes = ids[..],
+            count = i,
+        };
+    }
+    let w = c.windows[3];
+    expect(w.id == 4 && w.z == 7 && w.frame == 3 && len(w.shapes) == 2 && w.shapes[1] == 8);
+    expect(lf_front(&c) == 3);
+    let k: u32 = 2;
+    expect(c.windows[k].collapsed && !c.windows[k + 1].collapsed);
+    expect(lf_copy(&c, 6).pos.x == 6.0);
+}
+
+kernel lf_gather_ids(ws: []const LfWin, out: []u64) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let w = ws[i];
+        var (q, r) = (w.frame, u64(w.z));
+        q += r;
+        out[i] = q + u64(w.count) * 1000 + select(w.collapsed, u64(1000000), u64(0));
+    }
+}
+
+test "arrays of structs by value in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let n: u32 = 40;
+    let ws = mem.alloc(&arena, LfWin, n);
+    let out = mem.alloc(&arena, u64, n);
+    for (i in 0..n)
+    {
+        ws[i] = {
+            id = i,
+            z = i % 3,
+            frame = u64(i) << 33,
+            count = i * 2,
+            collapsed = i % 4 == 0,
+            ..
+        };
+    }
+    cpu.dispatch(&pool, lf_gather_ids, n, ws, out);
+    for (i in 0..n)
+    {
+        expect(out[i]
+            == (u64(i) << 33)
+                + u64(i % 3)
+                + u64(i * 2) * 1000
+                + select(i % 4 == 0, u64(1000000), u64(0)));
+    }
+}

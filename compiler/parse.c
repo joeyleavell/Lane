@@ -695,23 +695,29 @@ static u32 parse_var(Parser *p, u16 flags) {
     return n;
 }
 
+// `let (a, b) = f();` and `var (a, b) = f();` (every name a var).
+static u32 parse_tuple_decl(Parser *p, u32 kw) {
+    accept(p, TOK_LPAREN);
+    u32 mark = list_begin(p);
+    while (peek(p) != TOK_RPAREN && peek(p) != TOK_EOF) {
+        u32 before = p->pos;
+        u32 t = expect_ident(p, "in the destructuring pattern");
+        list_push(p, node(p, N_IDENT, t, 0, 0, 0));
+        if (p->pos == before || !accept(p, TOK_COMMA)) break;
+    }
+    expect(p, TOK_RPAREN, "to close the destructuring pattern");
+    u32 names = list_end(p, mark);
+    expect(p, TOK_EQ, "after the destructuring pattern");
+    u32 init = parse_expr(p);
+    expect_semi(p, "after the declaration");
+    u32 n = node(p, N_LET_TUPLE, kw, names, init, 0);
+    if (p->toks->kind[kw] == TOK_KW_VAR) p->ast->flags[n] |= NF_MUTABLE;
+    return n;
+}
+
 static u32 parse_let(Parser *p) {
     u32 kw = advance(p);   // let
-    if (accept(p, TOK_LPAREN)) {                     // let (a, b) = f();
-        u32 mark = list_begin(p);
-        while (peek(p) != TOK_RPAREN && peek(p) != TOK_EOF) {
-            u32 before = p->pos;
-            u32 t = expect_ident(p, "in the destructuring pattern");
-            list_push(p, node(p, N_IDENT, t, 0, 0, 0));
-            if (p->pos == before || !accept(p, TOK_COMMA)) break;
-        }
-        expect(p, TOK_RPAREN, "to close the destructuring pattern");
-        u32 names = list_end(p, mark);
-        expect(p, TOK_EQ, "after the destructuring pattern");
-        u32 init = parse_expr(p);
-        expect_semi(p, "after the declaration");
-        return node(p, N_LET_TUPLE, kw, names, init, 0);
-    }
+    if (peek(p) == TOK_LPAREN) return parse_tuple_decl(p, kw);
     u32 name = expect_ident(p, "after 'let'");
     u32 type = accept(p, TOK_COLON) ? parse_type(p) : 0;
     expect(p, TOK_EQ, "('let' needs an initial value)");
@@ -826,7 +832,9 @@ static u32 parse_stmt_inner(Parser *p) {
     switch (peek(p)) {
     case TOK_LBRACE:          return parse_block(p, "");
     case TOK_KW_LET:          return parse_let(p);
-    case TOK_KW_VAR:          return parse_var(p, 0);
+    case TOK_KW_VAR:
+        if (peek_n(p, 1) == TOK_LPAREN) return parse_tuple_decl(p, advance(p));   // var (a, b) = f();
+        return parse_var(p, 0);
     case TOK_KW_CONST:        return parse_const(p);
     case TOK_KW_GROUP_SHARED: advance(p); return parse_var(p, NF_GROUP_SHARED);
     case TOK_KW_IF:           return parse_if(p);

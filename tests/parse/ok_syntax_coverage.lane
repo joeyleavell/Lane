@@ -36,6 +36,7 @@ fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }
 @export("lane_tick") @inline fn tick(@alias dst: []u32, src: []const u32)
 {
     let (q, r) = divmod(10, 3);
+    var (q2, r2) = divmod(10, 3);
     var acc: u32 = 0;
     @unroll(4) for (i in 0..len(src) step 2)
     {

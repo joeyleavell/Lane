@@ -74,6 +74,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 - Pointer arithmetic is not allowed; index a slice instead.
 - A slice can be made from a pointer and a length: `slice(p, n)`. It can also be taken from an array or another slice: `a[lo..hi]`, `a[lo..]`, `a[..]`.
 - `len(s)` gives the length of a slice or array as `u64`.
+- `size_of(T)` and `align_of(T)` are a type's size and alignment in bytes, and `offset_of(T, field)` a struct field's byte offset (`offset_of(Header, bounds)`); all three are compile-time `u64` constants, usable in `const`s, array lengths and `static_assert`. A packed struct's fields are bits, so `offset_of` refuses one (L0200).
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
@@ -129,9 +130,9 @@ spmd fn shade(n: varying f32x3, l: uniform f32x3) -> varying f32 {
 - `spmd fn` runs across a gang. It can be called from `spmd fn` or `kernel` code. `fn` code can call it directly if every one of its parameters is `uniform`; it then runs on one gang on the calling thread. To spread work across cores, use `cpu.dispatch` with a kernel.
 - `fn` can be called from SPMD code only with uniform arguments, and it runs once for the gang. To call a helper per lane, declare it `spmd fn`.
 - Passing a uniform argument to a `varying` parameter broadcasts it.
-- A function with a return type must return on every path (L0207).
+- A function with a return type must return on every path (L0207). A `switch` returns on every path when each of its cases does and it has a `default` or, on an enum, a case for every value.
 - There is no overloading and no default argument value. Recursion is a compile error in `spmd fn` and `kernel`, which keeps stack size statically known. In `fn` it is allowed.
-- Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }`, destructured with `let (q, r) = divmod(a, b);`. A tuple value is written `(a, b)` and has at least two elements; `(a)` is just a parenthesized `a`.
+- Multiple return values: `fn divmod(a: u32, b: u32) -> (u32, u32) { return (a / b, a % b); }`, destructured with `let (q, r) = divmod(a, b);`, or with `var (q, r) = divmod(a, b);` when the names are to change. Every name of a pattern is a `let`, or every one a `var`; `_` drops an element. A tuple value is written `(a, b)` and has at least two elements; `(a)` is just a parenthesized `a`.
 
 ### 4.2 Kernels
 
@@ -321,7 +322,19 @@ switch (op) {                      // no fall-through
 }
 ```
 
-A `switch` on an enum must handle every value or have a `default`.
+A `switch` on an enum must handle every value or have a `default` (L0221). Such a switch covers every value, so a function whose cases all return needs nothing after it:
+
+```
+fn sides(s: Shape) -> u32 {
+    switch (s) {
+        case .circle: { return 0; }
+        case .square: { return 4; }
+        case .triangle: { return 3; }
+    }
+}
+```
+
+A value outside the enum (made with `bitcast`) reaches the end of such a function, which traps as `unreachable` does.
 
 ### 6.2 Varying control flow
 
@@ -879,7 +892,7 @@ block         = "{" { stmt } "}" ;
 stmt          = { attr } stmt_body ;
 stmt_body     = block
               | "let" IDENT [ ":" type ] "=" expr ";"
-              | "let" "(" IDENT { "," IDENT } ")" "=" expr ";"
+              | ( "let" | "var" ) "(" IDENT { "," IDENT } ")" "=" expr ";"
               | "var" IDENT [ ":" type ] [ "=" expr ] ";"
               | "group_shared" "var" IDENT ":" type ";"
               | const_decl
