@@ -1,0 +1,256 @@
+// std.bits: bitsets, one bit per element, 64 to a u64 word.
+//
+// A Bitset is a view of u64 words and a capacity in bits. Bit i lives in
+// word i / 64, at position i % 64 (the least-significant bit is element 0).
+// Make one in an arena with `create`, or over words you already own with
+// `view` (a `[4]u64` in a struct or on the stack: `bits.view(keys[..], 256)`).
+//
+// Bits past `cap` in the last word are kept zero by every function here, so
+// `count`, `any` and the iterators never see them. `bool` and `[]bool` stay
+// one byte per element: use them when elements need their own address or are
+// written from several threads at once. Two threads writing bits of the same
+// word of a Bitset race.
+//
+// Visiting the set bits costs one step per set bit plus one per word:
+//
+//     var it = bits.iter(&alive);
+//     while (bits.next(&it)) { touch(it.index); }
+//
+// and `iter_and(&a, &b)` / `iter_and3(&a, &b, &c)` visit the bits set in
+// every one of them in a single pass, without building the intersection.
+
+import std.mem;
+
+pub struct Bitset
+{
+    words: []u64,
+    cap: u32,
+}
+
+// The number of u64 words that hold `cap` bits.
+pub fn word_count(cap: u32) -> u64 { return (u64(cap) + 63) / 64; }
+
+// The valid bits of the last word of a set of `cap` bits (all ones when cap
+// is a multiple of 64).
+pub fn tail_mask(cap: u32) -> u64
+{
+    let r = cap & 63;
+    return select(r == 0, ~u64(0), (u64(1) << u64(r)) - 1);
+}
+
+// An empty set of `cap` bits, its words in the arena.
+pub fn create(a: *mem.Arena, cap: u32) -> Bitset
+{
+    return { words = mem.alloc(a, u64, word_count(cap)), cap = cap };
+}
+
+// A set of `cap` bits over words the caller owns: at least word_count(cap)
+// of them. The words are used as they are, so bits past `cap` must be zero.
+pub fn view(words: []u64, cap: u32) -> Bitset
+{
+    return { words = words[0..word_count(cap)], cap = cap };
+}
+
+// ---------------------------------------------------------------------------
+// One bit
+
+pub fn get(b: *const Bitset, i: u32) -> bool
+{
+    return ((b.words[i >> 6] >> u64(i & 63)) & 1) != 0;
+}
+
+pub fn set(b: *Bitset, i: u32)
+{
+    b.words[i >> 6] |= u64(1) << u64(i & 63);
+}
+
+pub fn clear(b: *Bitset, i: u32)
+{
+    b.words[i >> 6] &= ~(u64(1) << u64(i & 63));
+}
+
+// Sets bit i to v.
+pub fn put(b: *Bitset, i: u32, v: bool)
+{
+    let m = u64(1) << u64(i & 63);
+    let w = b.words[i >> 6];
+    b.words[i >> 6] = select(v, w | m, w & ~m);
+}
+
+pub fn toggle(b: *Bitset, i: u32)
+{
+    b.words[i >> 6] ^= u64(1) << u64(i & 63);
+}
+
+// ---------------------------------------------------------------------------
+// Whole sets, a word at a time
+
+pub fn clear_all(b: *Bitset)
+{
+    for (w in 0..len(b.words)) { b.words[w] = 0; }
+}
+
+// Sets bits 0..cap; the bits past cap stay zero.
+pub fn set_all(b: *Bitset)
+{
+    let n = len(b.words);
+    if (n == 0) { return; }
+    for (w in 0..n - 1) { b.words[w] = ~u64(0); }
+    b.words[n - 1] = tail_mask(b.cap);
+}
+
+// dst = src. Where dst is larger, the rest of dst is cleared; where src is
+// larger, its bits past dst.cap are dropped.
+pub fn copy_from(dst: *Bitset, src: *const Bitset)
+{
+    let n = len(dst.words);
+    let m = min(n, len(src.words));
+    for (w in 0..m) { dst.words[w] = src.words[w]; }
+    for (w in m..n) { dst.words[w] = 0; }
+    mask_tail(dst);
+}
+
+// dst &= src (bits past the end of src count as zero).
+pub fn and_into(dst: *Bitset, src: *const Bitset)
+{
+    let n = len(dst.words);
+    let m = min(n, len(src.words));
+    for (w in 0..m) { dst.words[w] &= src.words[w]; }
+    for (w in m..n) { dst.words[w] = 0; }
+}
+
+// dst |= src (bits of src past dst.cap are dropped).
+pub fn or_into(dst: *Bitset, src: *const Bitset)
+{
+    let m = min(len(dst.words), len(src.words));
+    for (w in 0..m) { dst.words[w] |= src.words[w]; }
+    mask_tail(dst);
+}
+
+// dst &= ~src: removes from dst every bit set in src.
+pub fn and_not_into(dst: *Bitset, src: *const Bitset)
+{
+    let m = min(len(dst.words), len(src.words));
+    for (w in 0..m) { dst.words[w] &= ~src.words[w]; }
+}
+
+// The number of set bits.
+pub fn count(b: *const Bitset) -> u32
+{
+    let n = len(b.words);
+    if (n == 0) { return 0; }
+    var c: u32 = 0;
+    for (w in 0..n - 1) { c += popcount(b.words[w]); }
+    return c + popcount(b.words[n - 1] & tail_mask(b.cap));
+}
+
+pub fn any(b: *const Bitset) -> bool
+{
+    for (w in 0..len(b.words))
+    {
+        if (b.words[w] != 0) { return true; }
+    }
+    return false;
+}
+
+pub fn none(b: *const Bitset) -> bool { return !any(b); }
+
+// The lowest set bit at or after `from`, or cap when there is none.
+pub fn first_set(b: *const Bitset, from: u32) -> u32
+{
+    if (from >= b.cap) { return b.cap; }
+    var w = u64(from >> 6);
+    var m = b.words[w] & (~u64(0) << u64(from & 63));
+    while (m == 0)
+    {
+        w += 1;
+        if (w >= len(b.words)) { return b.cap; }
+        m = b.words[w];
+    }
+    return min(trunc(u32, w) * 64 + ctz(m), b.cap);
+}
+
+// The lowest clear bit at or after `from`, or cap when there is none: a free
+// slot in an allocation bitmap.
+pub fn first_clear(b: *const Bitset, from: u32) -> u32
+{
+    if (from >= b.cap) { return b.cap; }
+    var w = u64(from >> 6);
+    var m = ~b.words[w] & (~u64(0) << u64(from & 63));
+    while (m == 0)
+    {
+        w += 1;
+        if (w >= len(b.words)) { return b.cap; }
+        m = ~b.words[w];
+    }
+    return min(trunc(u32, w) * 64 + ctz(m), b.cap);
+}
+
+fn mask_tail(b: *Bitset)
+{
+    let n = len(b.words);
+    if (n > 0) { b.words[n - 1] &= tail_mask(b.cap); }
+}
+
+// ---------------------------------------------------------------------------
+// Visiting set bits
+
+// Walks the bits set in a (and in b and c, when given), lowest first. After
+// `next` returns true, `index` is the bit. Changing a bit at or below `index`
+// does not disturb the walk; a word is read when the walk reaches it.
+pub struct Iter
+{
+    a: []const u64,
+    b: []const u64,   // empty: not part of the walk
+    c: []const u64,
+    words: u64,       // the words the walk covers
+    word: u64,        // the word being walked
+    left: u64,        // its set bits not yet visited
+    index: u32,
+}
+
+pub fn iter(a: *const Bitset) -> Iter
+{
+    return start(a.words, a.words[0..0], a.words[0..0], len(a.words));
+}
+
+// The bits set in both a and b.
+pub fn iter_and(a: *const Bitset, b: *const Bitset) -> Iter
+{
+    return start(a.words, b.words, a.words[0..0], min(len(a.words), len(b.words)));
+}
+
+// The bits set in all of a, b and c.
+pub fn iter_and3(a: *const Bitset, b: *const Bitset, c: *const Bitset) -> Iter
+{
+    return start(a.words, b.words, c.words, min(len(a.words), min(len(b.words), len(c.words))));
+}
+
+fn start(a: []const u64, b: []const u64, c: []const u64, words: u64) -> Iter
+{
+    var it = Iter{ a = a, b = b, c = c, words = words, word = 0, left = 0, index = 0 };
+    if (words > 0) { it.left = load(&it, 0); }
+    return it;
+}
+
+fn load(it: *const Iter, w: u64) -> u64
+{
+    var m = it.a[w];
+    if (len(it.b) > 0) { m &= it.b[w]; }
+    if (len(it.c) > 0) { m &= it.c[w]; }
+    return m;
+}
+
+// Moves to the next set bit: true with `it.index` set, or false at the end.
+pub fn next(it: *Iter) -> bool
+{
+    while (it.left == 0)
+    {
+        it.word += 1;
+        if (it.word >= it.words) { return false; }
+        it.left = load(it, it.word);
+    }
+    it.index = trunc(u32, it.word) * 64 + ctz(it.left);
+    it.left &= it.left - 1;
+    return true;
+}

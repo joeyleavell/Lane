@@ -1,0 +1,142 @@
+// popcount, clz and ctz at the edges: 0 (clz and ctz give the bit width, as
+// lzcnt and tzcnt), 1, the top bit, all ones and alternating patterns, in u32
+// and u64, folded at compile time, uniform and varying (lane test --native
+// compares the native kernels with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+fn id32(x: u32) -> u32 { return x; }
+fn id64(x: u64) -> u64 { return x; }
+
+const CTZ0_32: u32 = ctz(u32(0));
+const CLZ0_32: u32 = clz(u32(0));
+const CTZ0_64: u32 = ctz(u64(0));
+const CLZ0_64: u32 = clz(u64(0));
+const POP_ALL: u32 = popcount(u64(0xFFFF_FFFF_FFFF_FFFF));
+const CTZ_TOP: u32 = ctz(u64(1) << 63);
+
+test "bit counts of u32, folded and at run time"
+{
+    static_assert(CTZ0_32 == 32 && CLZ0_32 == 32 && CTZ0_64 == 64 && CLZ0_64 == 64);
+    static_assert(POP_ALL == 64 && CTZ_TOP == 63 && clz(u64(1)) == 63 && clz(u32(1) << 31) == 0);
+    static_assert(popcount(u32(0xAAAA_AAAA)) == 16
+        && ctz(u32(0xAAAA_AAAA)) == 1
+        && clz(u32(0x5555_5555)) == 1);
+    expect(CTZ0_32 == 32 && CLZ0_32 == 32);
+    expect(ctz(id32(0)) == 32);
+    expect(clz(id32(0)) == 32);
+    expect(popcount(id32(0)) == 0);
+    expect(ctz(id32(1)) == 0 && clz(id32(1)) == 31 && popcount(id32(1)) == 1);
+    let top = id32(1) << 31;
+    expect(ctz(top) == 31 && clz(top) == 0 && popcount(top) == 1);
+    let ones = id32(0xFFFF_FFFF);
+    expect(ctz(ones) == 0 && clz(ones) == 0 && popcount(ones) == 32);
+    let alt = id32(0xAAAA_AAAA);
+    expect(ctz(alt) == 1 && clz(alt) == 0 && popcount(alt) == 16);
+    let alt5 = id32(0x5555_5555);
+    expect(ctz(alt5) == 0 && clz(alt5) == 1 && popcount(alt5) == 16);
+}
+
+test "bit counts of u64, folded and at run time"
+{
+    expect(CTZ0_64 == 64 && CLZ0_64 == 64 && POP_ALL == 64 && CTZ_TOP == 63);
+    expect(ctz(id64(0)) == 64);
+    expect(clz(id64(0)) == 64);
+    expect(popcount(id64(0)) == 0);
+    expect(ctz(id64(1)) == 0 && clz(id64(1)) == 63 && popcount(id64(1)) == 1);
+    let b31 = id64(1) << 31;
+    expect(ctz(b31) == 31 && clz(b31) == 32);
+    let b32 = id64(1) << 32;
+    expect(ctz(b32) == 32 && clz(b32) == 31);
+    let top = id64(1) << 63;
+    expect(ctz(top) == 63 && clz(top) == 0 && popcount(top) == 1);
+    let ones = id64(0xFFFF_FFFF_FFFF_FFFF);
+    expect(ctz(ones) == 0 && clz(ones) == 0 && popcount(ones) == 64);
+    let alt = id64(0xAAAA_AAAA_AAAA_AAAA);
+    expect(ctz(alt) == 1 && clz(alt) == 0 && popcount(alt) == 32);
+    let alt5 = id64(0x5555_5555_5555_5555);
+    expect(ctz(alt5) == 0 && clz(alt5) == 1 && popcount(alt5) == 32);
+    // narrower types count in their own width
+    expect(ctz(u8(0)) == 8 && clz(u16(0)) == 16 && clz(u8(1)) == 7);
+}
+
+const P32: [12]u32 = [
+    0, 1, 2, 0x8000_0000, 0xFFFF_FFFF, 0xAAAA_AAAA, 0x5555_5555, 0x0001_0000, 0x7FFF_FFFF,
+    0xF0F0_F0F0, 12345, 0x8000_0001,
+];
+const P64: [12]u64 = [
+    0, 1, 0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0xAAAA_AAAA_AAAA_AAAA,
+    0x5555_5555_5555_5555, 0x0000_0001_0000_0000, 0x0000_0000_8000_0000, 0x7FFF_FFFF_FFFF_FFFF,
+    0x0F0F_0000_0000_F0F0, 123_456_789_000, 0x8000_0000_0000_0001,
+];
+
+fn expected32(x: u32) -> u32 { return popcount(x) | clz(x) << 8 | ctz(x) << 16; }
+fn expected64(x: u64) -> u32 { return popcount(x) | clz(x) << 8 | ctz(x) << 16; }
+
+pub kernel counts_varying(
+    o32: []u32,
+    o64: []u32,
+    a32: []const u32,
+    a64: []const u64,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(a32))
+    {
+        let x = a32[i];
+        o32[i] = popcount(x) | clz(x) << 8 | ctz(x) << 16;
+        let y = a64[i];
+        o64[i] = popcount(y) | clz(y) << 8 | ctz(y) << 16;
+    }
+}
+
+pub kernel counts_uniform(out: []u32, x: u32, y: u64) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let k = u32(i) & 3;
+        out[i] = select(
+            k == 0,
+            popcount(x),
+            select(
+                k == 1,
+                clz(x),
+                select(k == 2, ctz(x), popcount(y) | clz(y) << 8 | ctz(y) << 16),
+            ),
+        );
+    }
+}
+
+test "bit counts in kernels, varying and uniform"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u64 = 12;
+    let a32 = mem.alloc(&arena, u32, n);
+    let a64 = mem.alloc(&arena, u64, n);
+    for (i in 0..n)
+    {
+        a32[i] = P32[i];
+        a64[i] = P64[i];
+    }
+    let o32 = mem.alloc(&arena, u32, n);
+    let o64 = mem.alloc(&arena, u32, n);
+    cpu.dispatch(&pool, counts_varying, 12, o32, o64, a32, a64);
+    for (i in 0..n)
+    {
+        expect(o32[i] == expected32(P32[i]));
+        expect(o64[i] == expected64(P64[i]));
+    }
+    expect(o32[0] == (32 << 8 | 32 << 16));
+    expect(o64[0] == (64 << 8 | 64 << 16));
+    let out = mem.alloc(&arena, u32, 4);
+    for (i in 0..n)
+    {
+        cpu.dispatch(&pool, counts_uniform, 4, out, P32[i], P64[i]);
+        expect(out[0] == popcount(P32[i]) && out[1] == clz(P32[i]) && out[2] == ctz(P32[i]));
+        expect(out[3] == expected64(P64[i]));
+    }
+}

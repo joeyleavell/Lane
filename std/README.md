@@ -9,6 +9,7 @@ The standard library, written in Lane. Planned modules:
 | `std.reduce` | deterministic reductions in canonical 64-element blocks |
 | `std.cpu` | `Pool`, `dispatch`; threads (`spawn`, `join`); atomics (`atomic_load`, `atomic_store`, `atomic_add`, `atomic_exchange`, `atomic_cas`, `Order`) |
 | `std.time` | `now_ns`: a monotonic clock |
+| `std.bits` | `Bitset` (one bit per element in `u64` words): `create`, `view`, `get`/`set`/`clear`/`put`/`toggle`, word-wise `and_into`/`or_into`/`and_not_into`/`copy_from`, `count`, `first_set`/`first_clear`, and `iter`/`iter_and`/`iter_and3` walks over set bits |
 | `std.str` | `Builder` (arena-backed), `append_int`/`append_float`/`append_fixed`, `parse_int`/`parse_uint`/`parse_float`, `equal`, `find`, `trim`, `split`, `lines`, `words` |
 | `std.fs` | `read_file`, `write_file`: whole files, UTF-8 paths, `fs.Error` codes |
 | `std.os` | `args`: the command line after the program's name; `env`: environment variables |

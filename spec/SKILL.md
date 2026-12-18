@@ -107,6 +107,9 @@ packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add u
 enum Op : u3 { add, sub, mul }
 ```
 
+- `popcount`, `clz`, `ctz` give a `u32` counted in the operand's width; `clz(0)` and `ctz(0)` are the width (32 for `u32`, 64 for `u64`) on every target, compile time included.
+- Flags per element: `std.bits`, not `[]bool` and not hand-written `>> 6` / `& 63`. `var b = bits.create(&arena, cap);` (or `bits.view(words[..], cap)` over a `[N]u64`), `bits.get/set/clear/put/toggle(&b, i)`, word-wise `clear_all`, `set_all`, `copy_from`, `and_into`, `or_into`, `and_not_into`, `count`, `any`, `none`, `first_set(&b, from)`, `first_clear(&b, from)` (both give `cap` when there is none). Walk set bits: `var it = bits.iter_and(&alive, &visible); while (bits.next(&it)) { use(it.index); }` (`iter`, `iter_and`, `iter_and3`). `bool`/`[]bool` stay one byte per element, addressable and race-free; bits of one word are not.
+
 ## Branches and loops in SPMD code
 
 | You want | Write |

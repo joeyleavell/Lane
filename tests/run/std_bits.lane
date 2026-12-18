@@ -1,0 +1,252 @@
+// std.bits: bitsets over u64 words; caps of 1, 63, 64, 65 and 200, bits at
+// word boundaries, tail masking, word-by-word set operations and the order of
+// the ctz-driven walk. The kernel runs the same code natively under
+// lane test --native.
+
+import std.mem;
+import std.cpu;
+import std.bits;
+
+const CAPS: [5]u32 = [1, 63, 64, 65, 200];
+
+test "word counts and tail masks"
+{
+    expect(bits.word_count(0) == 0 && bits.word_count(1) == 1 && bits.word_count(64) == 1);
+    expect(bits.word_count(65) == 2 && bits.word_count(200) == 4);
+    expect(bits.tail_mask(1) == 1 && bits.tail_mask(63) == 0x7FFF_FFFF_FFFF_FFFF);
+    expect(bits.tail_mask(64) == 0xFFFF_FFFF_FFFF_FFFF && bits.tail_mask(65) == 1);
+    expect(bits.tail_mask(200) == 0xFF);
+}
+
+test "single bits at the word boundaries"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var b = bits.create(&arena, 200);
+    expect(len(b.words) == 4 && b.cap == 200);
+    expect(bits.none(&b) && bits.count(&b) == 0);
+    let edges: [7]u32 = [0, 63, 64, 127, 128, 191, 199];
+    for (k in 0..u64(7)) { bits.set(&b, edges[k]); }
+    expect(bits.count(&b) == 7 && bits.any(&b));
+    expect(b.words[0] == (u64(1) | u64(1) << 63));
+    expect(b.words[1] == (u64(1) | u64(1) << 63));
+    expect(b.words[2] == (u64(1) | u64(1) << 63));
+    expect(b.words[3] == u64(1) << 7);
+    for (i in 0..u32(200))
+    {
+        let on = i == 0 || i == 63 || i == 64 || i == 127 || i == 128 || i == 191 || i == 199;
+        expect(bits.get(&b, i) == on);
+    }
+    bits.clear(&b, 64);
+    bits.toggle(&b, 63);
+    bits.toggle(&b, 62);
+    bits.put(&b, 127, false);
+    bits.put(&b, 100, true);
+    expect(!bits.get(&b, 64)
+        && !bits.get(&b, 63)
+        && bits.get(&b, 62)
+        && !bits.get(&b, 127)
+        && bits.get(&b, 100));
+    expect(bits.count(&b) == 6);
+}
+
+test "set_all and count mask the tail"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    for (k in 0..u64(5))
+    {
+        let cap = CAPS[k];
+        var b = bits.create(&arena, cap);
+        bits.set_all(&b);
+        expect(bits.count(&b) == cap);
+        expect(b.words[len(b.words) - 1] == bits.tail_mask(cap));
+        expect(bits.get(&b, cap - 1) && bits.get(&b, 0));
+        bits.clear(&b, cap - 1);
+        expect(bits.count(&b) == cap - 1);
+        bits.clear_all(&b);
+        expect(bits.none(&b) && bits.count(&b) == 0);
+    }
+    // a view whose last word has stray bits past cap: count ignores them
+    var raw: [2]u64 = [~u64(0), ~u64(0)];
+    let v = bits.view(raw[..], 65);
+    expect(bits.count(&v) == 65);
+    let one = bits.view(raw[..], 64);
+    expect(len(one.words) == 1 && bits.count(&one) == 64);
+}
+
+test "word-by-word and, or, and-not and copy"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var a = bits.create(&arena, 200);
+    var b = bits.create(&arena, 200);
+    for (i in 0..u32(200))
+    {
+        if (i % 2 == 0) { bits.set(&a, i); }
+        if (i % 3 == 0) { bits.set(&b, i); }
+    }
+    var x = bits.create(&arena, 200);
+    bits.copy_from(&x, &a);
+    expect(bits.count(&x) == 100);
+    bits.and_into(&x, &b);   // multiples of 6
+    expect(bits.count(&x) == 34);
+    for (i in 0..u32(200)) { expect(bits.get(&x, i) == (i % 6 == 0)); }
+    bits.copy_from(&x, &a);
+    bits.or_into(&x, &b);
+    for (i in 0..u32(200)) { expect(bits.get(&x, i) == (i % 2 == 0 || i % 3 == 0)); }
+    bits.copy_from(&x, &a);
+    bits.and_not_into(&x, &b);
+    for (i in 0..u32(200)) { expect(bits.get(&x, i) == (i % 2 == 0 && i % 3 != 0)); }
+
+    // between sizes: a smaller source clears the rest; a larger one is cut at cap
+    var small = bits.create(&arena, 65);
+    bits.set_all(&small);
+    bits.set_all(&x);
+    bits.and_into(&x, &small);
+    expect(bits.count(&x) == 65);
+    bits.copy_from(&x, &small);
+    expect(bits.count(&x) == 65 && !bits.get(&x, 65));
+    bits.set_all(&x);
+    bits.copy_from(&small, &x);
+    expect(bits.count(&small) == 65 && small.words[1] == 1);
+    bits.clear_all(&small);
+    bits.or_into(&small, &x);
+    expect(bits.count(&small) == 65 && small.words[1] == 1);
+}
+
+test "the walk visits set bits in order"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    for (k in 0..u64(5))
+    {
+        let cap = CAPS[k];
+        var b = bits.create(&arena, cap);
+        var it = bits.iter(&b);
+        expect(!bits.next(&it));
+        bits.set_all(&b);
+        var expect_next: u32 = 0;
+        it = bits.iter(&b);
+        while (bits.next(&it))
+        {
+            expect(it.index == expect_next);
+            expect_next += 1;
+        }
+        expect(expect_next == cap);
+    }
+    var b = bits.create(&arena, 200);
+    let picks: [8]u32 = [0, 5, 63, 64, 65, 127, 128, 199];
+    for (k in 0..u64(8)) { bits.set(&b, picks[k]); }
+    var it = bits.iter(&b);
+    var n: u64 = 0;
+    while (bits.next(&it))
+    {
+        expect(it.index == picks[n]);
+        n += 1;
+    }
+    expect(n == 8);
+    expect(!bits.next(&it));   // stays at the end
+}
+
+test "walking an intersection"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var alive = bits.create(&arena, 200);
+    var visible = bits.create(&arena, 200);
+    var has_mesh = bits.create(&arena, 200);
+    for (i in 0..u32(200))
+    {
+        bits.put(&alive, i, i % 2 == 0);
+        bits.put(&visible, i, i % 3 == 0);
+        bits.put(&has_mesh, i, i % 5 == 0);
+    }
+    var it = bits.iter_and3(&alive, &visible, &has_mesh);
+    var n: u32 = 0;
+    while (bits.next(&it))
+    {
+        expect(it.index == n * 30);
+        n += 1;
+    }
+    expect(n == 7);   // 0, 30, ..., 180
+    var it2 = bits.iter_and(&alive, &visible);
+    var m: u32 = 0;
+    while (bits.next(&it2))
+    {
+        expect(it2.index == m * 6);
+        m += 1;
+    }
+    expect(m == 34);
+}
+
+test "first set and first clear"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var b = bits.create(&arena, 200);
+    expect(bits.first_set(&b, 0) == 200 && bits.first_clear(&b, 0) == 0);
+    bits.set(&b, 64);
+    bits.set(&b, 130);
+    expect(bits.first_set(&b, 0) == 64
+        && bits.first_set(&b, 64) == 64
+        && bits.first_set(&b, 65) == 130);
+    expect(bits.first_set(&b, 131) == 200 && bits.first_set(&b, 500) == 200);
+    bits.set_all(&b);
+    expect(bits.first_clear(&b, 0) == 200);
+    bits.clear(&b, 127);
+    expect(bits.first_clear(&b, 3) == 127 && bits.first_clear(&b, 128) == 200);
+}
+
+test "a set embedded in a struct: 256 keys in four words"
+{
+    var keys: [4]u64 = [0, 0, 0, 0];
+    var k = bits.view(keys[..], 256);
+    bits.set(&k, 65);
+    bits.set(&k, 255);
+    expect(keys[1] == 2 && keys[3] == u64(1) << 63 && bits.count(&k) == 2);
+}
+
+// Every lane walks the intersection of two sets given as words and reports
+// the n-th bit it finds; lane i also counts the bits of word i.
+pub kernel walk_words(out: []u32, a: []u64, b: []u64, cap: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var sa = bits.view(a, cap);
+    var sb = bits.view(b, cap);
+    var it = bits.iter_and(&sa, &sb);
+    var found: u32 = 0;
+    var nth: u32 = 0xFFFF_FFFF;
+    while (bits.next(&it))
+    {
+        if (u64(found) == i) { nth = it.index; }
+        found += 1;
+    }
+    if (i < len(out))
+    {
+        out[i] = nth ^ bits.count(&sa) << 16 ^ bits.first_set(&sb, 70) << 24;
+    }
+}
+
+test "the walk in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    var a = bits.create(&arena, 200);
+    var b = bits.create(&arena, 200);
+    for (i in 0..u32(200))
+    {
+        bits.put(&a, i, i % 3 != 1);
+        bits.put(&b, i, i % 7 == 0 || i == 199);
+    }
+    let out = mem.alloc(&arena, u32, 40);
+    cpu.dispatch(&pool, walk_words, 40, out, a.words, b.words, 200);
+    var it = bits.iter_and(&a, &b);
+    for (i in 0..u64(40))
+    {
+        var want: u32 = 0xFFFF_FFFF;
+        if (bits.next(&it)) { want = it.index; }
+        expect(out[i] == want ^ bits.count(&a) << 16 ^ bits.first_set(&b, 70) << 24);
+    }
+}

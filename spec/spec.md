@@ -296,6 +296,8 @@ w.bits[7..12] = rd;                   // insert; rd must convert implicitly to u
 - `x.bits[o +: n]` needs a compile-time `n`. `o` may be a runtime value. Bits beyond the width read as 0.
 - `concat(a, b, …)` gives an unsigned integer whose width is the sum of the arguments' widths, which must be at most 64.
 - Built-ins: `popcount`, `clz`, `ctz`, `bit_reverse`, `byte_swap`, `rotl`, `rotr`. `ballot(mask)` gives a `uniform u64` with one bit per lane.
+- `popcount(x)`, `clz(x)` and `ctz(x)` take any sized integer (uniform or varying) and give a `u32`, counted in the width of `x`'s type. They are defined for every input: `clz(0)` and `ctz(0)` are the bit width (32 for `u32`, 64 for `u64`, 8 for `u8`), as x86's `lzcnt` and `tzcnt`. Every target computes the same: compile-time evaluation, the interpreter, x86 (`popcnt`, `lzcnt` and `tzcnt`, which every AVX2 CPU has; varying operands a lane at a time, as AVX2 has no vector forms) and SPIR-V (`OpBitCount`, `FindUMsb` and `FindILsb`, with 64-bit operands in two halves).
+- Bitsets are a library, `std.bits` (§7.5), not a type: `bool` is one byte and `[]bool` one byte per element, so every element has an address and threads can write neighbouring elements without a race.
 - On SPIR-V these lower to `OpBitFieldUExtract`/`OpBitFieldInsert`. On x86 they lower to shift and mask, or to BMI where the target table marks it as fast.
 
 ### 5.3 Conversions
@@ -458,6 +460,35 @@ Slices and pointers passed as parameters to `spmd fn` and `kernel` are assumed *
   ```
 - A function can only allocate if it receives an arena. A hot function does not take one, so the signature alone proves it never allocates.
 - `defer stmt;` runs `stmt` when the scope exits. It is the only scope-exit mechanism.
+
+### 7.5 Bitsets (`std.bits`)
+
+A table of flags, one bit per element, is a `bits.Bitset`: `u64` words and a capacity in bits. Bit `i` is bit `i % 64` of word `i / 64`; the bits past `cap` in the last word stay zero.
+
+```
+import std.bits;
+
+var alive = bits.create(&arena, cap);       // zeroed, word_count(cap) words in the arena
+var keys_words: [4]u64 = [0, 0, 0, 0];
+var keys = bits.view(keys_words[..], 256);  // over words you own (in a struct, on the stack)
+bits.set(&alive, i);                        // get, set, clear, put(&b, i, v), toggle
+bits.and_into(&dirty, &alive);              // dirty &= alive, a word at a time
+var it = bits.iter_and3(&alive, &visible, &has_mesh);
+while (bits.next(&it)) { draw(it.index); }  // lowest first; one step per set bit
+```
+
+| Function | Meaning |
+|---|---|
+| `word_count(cap) -> u64`, `tail_mask(cap) -> u64` | the words that hold `cap` bits; the valid bits of the last one |
+| `create(arena, cap)`, `view(words, cap)` | a set in an arena; a set over `words[0..word_count(cap)]` |
+| `get`, `set`, `clear`, `put`, `toggle` | one bit |
+| `clear_all`, `set_all` | every bit; `set_all` leaves the bits past `cap` zero |
+| `copy_from(dst, src)`, `and_into`, `or_into`, `and_not_into` | word by word; where the sizes differ, `src`'s missing words count as zero and its bits past `dst.cap` are dropped |
+| `count`, `any`, `none` | `count` is the sum of `popcount` over the words, the last one masked |
+| `first_set(b, from)`, `first_clear(b, from)` | the lowest set (clear) bit at or after `from`, or `cap` |
+| `iter(a)`, `iter_and(a, b)`, `iter_and3(a, b, c)`, `next(&it) -> bool` | walks the bits set in every operand with `ctz` and `m &= m - 1`; `it.index` is the bit |
+
+Two threads that write bits of the same word race; give each thread whole words, or use `[]bool`. Lane has no packed bit arrays (`packed [N]u1`): a bit has no address, and a library type keeps that visible.
 
 ### 7.4 Workgroup memory
 
