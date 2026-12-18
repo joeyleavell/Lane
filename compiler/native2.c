@@ -2498,6 +2498,15 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     case IR_GLOBAL_ID: case IR_LOCAL_ID: case IR_GROUP_ID: case IR_GROUP_COUNT: {
         u32 *d = n2_parts_new(N, v, 3);
         for (u32 k = 0; k < 3; k++) {
+            if (in->op == IR_GLOBAL_ID && k == 0 && N->kernel && f->group[1] == 1 && f->group[2] == 1) {
+                // 1-D: lane 0's and the lane numbers (lane k's is lane 0's + k where a lane is on), in
+                // registers: the latch then adds to lane 0's in the context alone
+                u32 l0 = n2_gp_load(N, N->ctxp, CTX_OFF(global_id), 4, false);
+                u32 ids = n2_vreg(N, RC_Y);
+                n2_emit(N, M_LANEIDS)->d = ids;
+                d[k] = n2_y_op(N, VEX_0F, VEX_66, 0xFE, false, n2_y_bcast(N, l0, false), ids);
+                continue;
+            }
             if (in->op == IR_GLOBAL_ID || in->op == IR_LOCAL_ID) {
                 i32 base = in->op == IR_GLOBAL_ID ? CTX_OFF(global_id) : CTX_OFF(local_id);
                 d[k] = n2_y_load(N, N->ctxp, base + (i32)(k * NL * 4));
@@ -4423,7 +4432,7 @@ static void n2_licm(N2 *N) {
                 if (!in[b]) continue;
                 for (u32 i = 0; i < N->b[b].n; i++) {
                     MInst *mi = &N->b[b].ins[i];
-                    if (!n2_lvn_ok(mi) || ndef[mi->d] != 1 || mi->op == M_LANEIDS || mi->d2) continue;
+                    if (!n2_lvn_ok(mi) || ndef[mi->d] != 1 || mi->d2) continue;
                     // from blocks some iterations skip: only what costs a cycle and cannot trap (speculated, as clang does)
                     bool cheap = mi->op == M_MOVI || mi->op == M_ALU || mi->op == M_ALUI || mi->op == M_MINMAXI || mi->op == M_SHIFTI ||
                                  mi->op == M_NORM || mi->op == M_LEA || mi->op == M_MOV;
@@ -5176,7 +5185,7 @@ static void n2_hoist(N2 *N) {
             if (b == N->entry_b || !every[b]) continue;
             for (u32 i = 0; i < N->b[b].n; i++) {
                 MInst *mi = &N->b[b].ins[i];
-                if (!n2_lvn_ok(mi) || ndef[mi->d] != 1 || mi->op == M_LANEIDS) continue;
+                if (!n2_lvn_ok(mi) || ndef[mi->d] != 1) continue;
                 u32 us[8];
                 u32 nu = n2_uses(mi, us);
                 bool all = true;
@@ -5850,6 +5859,7 @@ typedef struct N2Emit {
     MInst *next;                // the next instruction of the block (NULL: the last)
     MInst *br;                  // a branch whose condition the compare before it left in the flags ...
     int  br_cc;                 // ... as this condition code
+    bool gid_vec, lid;          // kernels: the latch updates global_id.x's lanes, local_id.x (something may read them)
     u32 *nuse;                  // per virtual register: its uses, ...
     u32 *nbr;                   // ... and those by a branch right after a compare making it
 } N2Emit;
@@ -7491,14 +7501,26 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_mov_store32(x, xm(ctx, CTX_OFF(subgroup)), RAX);
         if (whole) {   // the workgroup's next gang; after its last, the next workgroup's first (if the call has it)
             u32 top = N->b[i->tgt[0]].label;
-            x_mov_imm64(x, RCX, NL);
-            x_vmovd_xr(x, 15, RCX);
-            x_vpbroadcastd_rr(x, 15, 15);
+            // Only the ids something reads: global_id.x's lane 0 alone when nothing loads the vector
+            // (one add to memory), local_id not at all when nothing loads it (no calls read the context).
+            if (E->gid_vec || E->lid) {
+                x_mov_imm64(x, RCX, NL);
+                x_vmovd_xr(x, 15, RCX);
+                x_vpbroadcastd_rr(x, 15, 15);
+            }
             for (int which = 0; which < 2; which++) {
+                if (which ? !E->lid : !E->gid_vec) continue;
                 i32 at = which ? CTX_OFF(local_id) : CTX_OFF(global_id);
                 x_vmovdqu_load(x, 14, xm(ctx, at));
                 x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, 14, 14, 15);
                 x_vmovdqu_store(x, xm(ctx, at), 14);
+            }
+            if (!E->gid_vec) {   // add dword [ctx + global_id], NL
+                XMem g = xm(ctx, CTX_OFF(global_id));
+                x_rex(x, false, 0, g.index, g.base, false);
+                x_byte(x, 0x83);
+                x_modrm_mem(x, 0, g);
+                x_byte(x, (u8)NL);
             }
             x_jmp(x, top);
             u32 cs = x_cold_begin(x, UINT32_MAX);   // (the jump back stays: top is not after the cold code)
@@ -7846,6 +7868,15 @@ static bool nx_function(NGen *G, u32 fi) {
     }
     N2Emit E = { .N = N, .spill_base = spill_base };
     E.nuse = arena_array(G->arena, u32, N->nvreg + 1);
+    // the ids the latch keeps: whatever a call could read, or a load of the vectors here
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_CALL || m->op == M_CALLX || m->op == M_BARRIER || m->op == M_DISPATCH || (m->op == M_MOV && m->u[0] == N->ctxp)) E.gid_vec = E.lid = true;
+        if (!m->has_m || m->m.base != N->ctxp) continue;
+        i32 at = m->m.disp;
+        if (at >= CTX_OFF(global_id) && at < CTX_OFF(global_id) + (i32)(NL * 4) && !(m->op == M_LOAD && at == CTX_OFF(global_id) && m->aux != 8)) E.gid_vec = true;
+        if (at >= CTX_OFF(local_id) && at < CTX_OFF(local_id) + (i32)(NL * 4)) E.lid = true;
+    }
     E.nbr = arena_array(G->arena, u32, N->nvreg + 1);
     for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
         u32 us[8];
