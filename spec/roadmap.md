@@ -134,8 +134,10 @@ Milestones are ordered so that each one produces something that runs.
       index arithmetic); blur's time did not move: it is now mostly per-workgroup cost
 - [x] x86 and runtime/cpu: workgroups chained in one call (1-D workgroups of whole gangs, no barriers or shared
       memory): blur 1T 7.5 -> 5.6 ms side by side, its per-workgroup cost (40%) gone
-- x86, next: `i / w` and `i % w` stepped from gang to gang instead of a multiply each (blur 16%), registers for hot
-  code over rarely run paths (blur's `any()` edge path), saxpy and gather toward parity (memory-bound)
+- [x] x86: `global_id.x / w` and `% w` stepped from gang to gang (no multiply): Mandelbrot 2% faster, blur unchanged
+      (its carried quotient and remainder spill)
+- x86, next: registers for hot code over rarely run paths (blur's `any()` edge path: its GP values spill), saxpy and
+  gather toward parity (memory-bound)
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse

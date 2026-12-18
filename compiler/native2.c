@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_GUARD,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_GUARD, M_LDIVS, M_STEPQR,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -4063,6 +4063,69 @@ static void n2_group_checks(N2 *N) {
     if (N->nb != nb0) { u32 *rpo; n2_doms(N, &rpo); }   // new blocks: dominators again (rotation reads them)
 }
 
+// i / w and i % w with i global_id.x (1-D workgroups): lane 0's quotient and
+// remainder are carried from gang to gang (global_id.x goes up by 8 within a
+// call), not made by a multiply each time. In the entry block, a division for
+// the first gang; per gang, the lanes from them (M_LDIVS) and then a step:
+// r += 8, past w: r -= w, q += 1 (M_STEPQR). Only where the division runs
+// once in every gang (its block dominates the latch, in no loop inside the
+// gang loop).
+static void n2_step_div(N2 *N) {
+    if (!N->kernel || N->f->group[1] != 1 || N->f->group[2] != 1 || !N->latch) return;
+    Arena *A = N->G->arena;
+    n2_loops(N);
+    u32 nv = N->nvreg;
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    u32 *ndef = arena_array(A, u32, nv + 1), *defb = arena_array(A, u32, nv + 1);
+    for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = &N->b[b].ins[i]; defb[ds[k]] = b; }
+    }
+    u32 depth = N->loops[N->latch];
+    for (u32 b = 0; b < N->nb; b++) {
+        if (b == N->entry_b || N->loops[b] != depth || !n2_dominates(N, b, N->latch)) continue;
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *li = &N->b[b].ins[i];
+            if (li->op != M_LDIV) continue;
+            u32 l0 = li->u[0], dv = li->u[1];
+            MInst *ld = ndef[l0] == 1 ? def[l0] : NULL;
+            if (!ld || ld->op != M_LOAD || !ld->has_m || ld->m.base != N->ctxp || ld->m.index || ld->m.disp != CTX_OFF(global_id)) continue;
+            if (ndef[dv] != 1 || defb[dv] != N->entry_b) continue;   // w made before the gang loop
+            // the entry block: the first gang's quotient and remainder, w in every lane
+            u32 q = n2_vreg(N, RC_GP), r = n2_vreg(N, RC_GP), l0e = n2_vreg(N, RC_GP), dB = n2_vreg(N, RC_Y);
+            MInst add[4];
+            memset(add, 0, sizeof add);
+            add[0] = *ld; add[0].d = l0e;
+            add[1].op = M_DIVU; add[1].d = q; add[1].u[0] = l0e; add[1].u[1] = dv; add[1].nu = 2;
+            add[2].op = M_DIVU; add[2].d = r; add[2].u[0] = l0e; add[2].u[1] = dv; add[2].nu = 2; add[2].sub = 1;
+            add[3].op = M_VBCAST; add[3].d = dB; add[3].u[0] = dv; add[3].nu = 1;
+            MBlock *e = &N->b[N->entry_b];
+            MInst *ins = arena_array(A, MInst, e->n + 4);
+            u32 n = 0;
+            for (u32 k = 0; k + 1 < e->n; k++) ins[n++] = e->ins[k];
+            for (u32 k = 0; k < 4; k++) ins[n++] = add[k];
+            if (e->n) ins[n++] = e->ins[e->n - 1];
+            e->ins = ins; e->n = n; e->cap = n;
+            // in the gang: the lanes, then the next gang's q and r
+            MBlock *B = &N->b[b];
+            MInst *bi = arena_array(A, MInst, B->n + 1);
+            memcpy(bi, B->ins, sizeof(MInst) * B->n);
+            MInst lv = bi[i];
+            MInst *a = &bi[i];
+            memset(a, 0, sizeof *a);
+            a->op = M_LDIVS; a->d = lv.d; a->d2 = lv.d2; a->u[0] = q; a->u[1] = r; a->u[2] = l0;
+            a->u[3] = lv.u[3]; a->u[4] = dB; a->nu = 5; a->t[0] = lv.t[0]; a->nt = 1; a->node = lv.node;
+            memmove(&bi[i + 2], &bi[i + 1], sizeof(MInst) * (B->n - i - 1));
+            MInst *st = &bi[i + 1];
+            memset(st, 0, sizeof *st);
+            st->op = M_STEPQR; st->d = q; st->d2 = r; st->u[0] = q; st->u[1] = r; st->u[2] = dv; st->nu = 3; st->node = lv.node;
+            B->ins = bi; B->n++; B->cap = B->n;
+            return;   // (one: def[] and the arrays are stale now; a kernel rarely has more)
+        }
+    }
+}
+
 // Kernels: what the gang loop computes, in a block every gang runs (one that
 // dominates the latch), from values made before it (pure, not a load) is made
 // once, in the entry block, again and again until nothing more moves. Not
@@ -4352,7 +4415,7 @@ static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
     case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
-    case M_GUARD:
+    case M_GUARD: case M_LDIVS:
         return true;
     default:
         return false;
@@ -5157,6 +5220,79 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_not(x, d);
             x_alu_rr(x, ALU_AND, d, RCX);
         } else x_mov_rr(x, d, RCX);
+        break;
+    }
+    case M_STEPQR: {
+        // the next gang's lane 0 (+ 8): r += 8; at w or past it, r -= w and q += 1 (w >= 8; else unused)
+        int qi = P(i->u[0]), ri = P(i->u[1]), dv = P(i->u[2]), qo = P(i->d), ro = P(i->d2);
+        u32 wrap = x_label(x), end = x_label(x);
+        x_mov_rr(x, RCX, ri);
+        x_alu_imm(x, ALU_ADD, RCX, NL);
+        x_alu_rr(x, ALU_CMP, RCX, dv);
+        x_jcc(x, CC_AE, wrap);
+        if (qo != qi) x_mov_rr(x, qo, qi);
+        x_mov_rr(x, ro, RCX);
+        x_jmp(x, end);
+        u32 cs = x_cold_begin(x, end);
+        x_place(x, wrap);   // once every w / 8 gangs
+        x_alu_rr(x, ALU_SUB, RCX, dv);
+        if (qo != qi) x_mov_rr(x, qo, qi);
+        x_alu_imm(x, ALU_ADD, qo, 1);
+        x_mov_rr(x, ro, RCX);
+        x_cold_end(x, cs, end);
+        x_place(x, end);
+        break;
+    }
+    case M_LDIVS: {
+        // As M_LDIV, from lane 0's quotient and remainder (carried): q, r, lane0, lane ids, d in every lane.
+        int qs = P(i->u[0]), rs = P(i->u[1]), l0 = P(i->u[2]), ids = P(i->u[3]), dB = P(i->u[4]);
+        int oq = P(i->d), orr = P(i->d2), t = P(i->t[0]);
+        u32 slow = x_label(x), done = x_label(x);
+        x_vmovd_rx(x, RCX, dB);   // d (zero-extended)
+        x_alu_imm(x, ALU_SUB, RCX, 8);
+        x_alu_imm(x, ALU_CMP, RCX, 0x7FFFFFE8);
+        x_jcc(x, CC_A, slow);
+        x_alu_imm32(x, ALU_CMP, l0, 0xFFFFFFF8u);
+        x_jcc(x, CC_A, slow);
+        x_vmovd_xr(x, t, rs);
+        x_vpbroadcastd_rr(x, t, t);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, t, t, ids);      // remainders before correcting
+        x_vop_rrr(x, VEX_0F, VEX_66, 0x66, oq, dB, t);      // d > r: -1
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, orr, oq, dB);    // d where r >= d
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, orr, t, orr);
+        x_mov_rr(x, RCX, qs);
+        x_alu_imm(x, ALU_ADD, RCX, 1);
+        x_vmovd_xr(x, t, RCX);
+        x_vpbroadcastd_rr(x, t, t);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, oq, t, oq);      // q + 1, less one where r < d
+        x_jmp(x, done);
+        u32 cs = x_cold_begin(x, done);
+        x_place(x, slow);
+        x_mov_store64(x, xm(RSP, F_SCRATCH + 32), l0);
+        x_vmovd_rx(x, RCX, dB);
+        for (u32 k = 0; k < NL; k++) {
+            u32 zero = x_label(x), next = x_label(x);
+            x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + 32));
+            x_alu_imm(x, ALU_ADD, RAX, (i32)k);
+            x_shift_imm(x, SH_SHL, RAX, 32);
+            x_shift_imm(x, SH_SHR, RAX, 32);
+            x_test_rr(x, RCX, RCX);
+            x_jcc(x, CC_E, zero);
+            x_alu_rr(x, ALU_XOR, RDX, RDX);
+            x_f7(x, 6, RCX);   // div
+            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), RDX);
+            x_jmp(x, next);
+            x_place(x, zero);   // a / 0 is 0, a % 0 is a
+            x_mov_store32(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), RAX);
+            x_alu_rr(x, ALU_XOR, RAX, RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
+            x_place(x, next);
+        }
+        x_vmovdqu_load(x, oq, xm(RSP, F_SCRATCH));
+        x_vmovdqu_load(x, orr, xm(RSP, F_SCRATCH + 64));
+        x_cold_end(x, cs, done);
+        x_place(x, done);
         break;
     }
     case M_LDIV: {
@@ -6558,6 +6694,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_lvn(N);
     n2_hoist(N);
     n2_group_checks(N);
+    n2_step_div(N);
     n2_reassoc(N);
     n2_dce(N);
     n2_rotate(N);

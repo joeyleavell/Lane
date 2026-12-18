@@ -105,6 +105,12 @@ are written before every operand is read.
   rounded up, made once per workgroup; exact for 32-bit operands, after
   Lemire, Kaser and Kurz), the other lanes from it by a compare. A divisor
   below 8 or of 2^31 and up, or indices wrapping past 2^32, go lane by lane.
+- **Division stepped from gang to gang.** `global_id.x / w` and `% w` in a
+  kernel with 1-D workgroups, run once in every gang: lane 0's quotient and
+  remainder are made by one `div` in the entry block and stepped per gang
+  (r += 8; at w, r -= w and q += 1: no multiply), the lanes from them as
+  before. Mandelbrot 2% faster; blur unchanged (its q and r are spilled:
+  a reload and a store a gang for the multiply).
 - **`f32x4` elements.** Contiguous 16-byte elements of four 4-byte leaves move
   as four 32-byte loads or stores and a transpose (`vperm2f128`,
   `vunpcklps`/`vunpckhps`, `vshufps`) when every lane is on.
