@@ -97,7 +97,8 @@ typedef struct N2 {
     float   *bw;                   // per MIR block: 10 to the loops around it
     u32     *idom;                 // per MIR block: its immediate dominator (UINT32_MAX: unreachable)
     u32     *pcount, *preds;       // per MIR block: predecessors preds[pcount[b] .. pcount[b + 1])
-    u32     *loops;                // per MIR block: the natural loops it is in (n2_loops)
+    u32     *loops;                // per MIR block: the natural loops it is in (n2_loops) ...
+    float   *lw;                   // ... and its weight from them (10 a loop, or a small constant trip count)
     u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
     u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
@@ -3935,9 +3936,32 @@ static u32 n2_loop_list(N2 *N, u32 **heads, u8 ***bodies);
 static void n2_loops(N2 *N) {
     u32 *head;
     u8 **body;
-    u32 nl = n2_loop_list(N, &head, &body), nb = N->nb;
+    u32 nl = n2_loop_list(N, &head, &body), nb = N->nb, nv = N->nvreg;
     N->loops = arena_array(N->G->arena, u32, nb + 1);
-    for (u32 li = 0; li < nl; li++) for (u32 b = 0; b < nb; b++) if (body[li][b]) N->loops[b]++;
+    N->lw = arena_array(N->G->arena, float, nb + 1);
+    for (u32 b = 0; b < nb; b++) N->lw[b] = 1.0f;
+    MInst **def = arena_array(N->G->arena, MInst *, nv + 1);
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) def[ds[k]] = &N->b[b].ins[i];
+    }
+    for (u32 li = 0; li < nl; li++) {
+        // its weight: 10, or the trip count when a way out compares with a small constant (for (d in 0..3))
+        float mult = 10.0f;
+        for (u32 b = 0; b < nb; b++) {
+            if (!body[li][b] || !N->b[b].n) continue;
+            MInst *t = &N->b[b].ins[N->b[b].n - 1];
+            if (t->op != M_BR || (body[li][t->tgt[0]] && body[li][t->tgt[1]])) continue;
+            MInst *c = def[t->u[0]];
+            if (!c || c->op != M_SETCC) continue;
+            for (u32 k = 0; k < 2; k++) {
+                MInst *m = def[c->u[k]];
+                if (m && m->op == M_MOVI && m->imm >= 1 && m->imm < 10 && (float)m->imm < mult) mult = (float)m->imm;
+            }
+        }
+        for (u32 b = 0; b < nb; b++) if (body[li][b]) { N->loops[b]++; N->lw[b] *= mult; }
+    }
 }
 
 // The natural loops: each one's header and body (dominators computed again).
@@ -4864,8 +4888,8 @@ static void n2_intervals(N2 *N) {
         bend[b] = N->b[b].n ? pos - 1 : bstart[b];
         static int blk_trace = -1;
         if (blk_trace < 0) blk_trace = getenv("LANE_RA_TRACE") != NULL;
-        if (blk_trace) fprintf(stderr, "blk %.*s b%u [%u,%u] depth %u%s succ %u %u\n", (int)N->f->name.len, N->f->name.ptr, b, bstart[b], bend[b],
-                                             N->loops ? N->loops[b] : 0, N->b[b].cold ? " cold" : "", N->b[b].nsucc > 0 ? N->b[b].succ[0] : 0, N->b[b].nsucc > 1 ? N->b[b].succ[1] : 0);
+        if (blk_trace) fprintf(stderr, "blk %.*s b%u [%u,%u] depth %u w %.0f%s succ %u %u\n", (int)N->f->name.len, N->f->name.ptr, b, bstart[b], bend[b],
+                                             N->loops ? N->loops[b] : 0, N->lw ? N->lw[b] : 0.0f, N->b[b].cold ? " cold" : "", N->b[b].nsucc > 0 ? N->b[b].succ[0] : 0, N->b[b].nsucc > 1 ? N->b[b].succ[1] : 0);
     }
     u64 *use = arena_array(A, u64, (u64)N->nb * words + 1), *def = arena_array(A, u64, (u64)N->nb * words + 1);
     u64 *in = arena_array(A, u64, (u64)N->nb * words + 1), *out = arena_array(A, u64, (u64)N->nb * words + 1);
@@ -4992,8 +5016,8 @@ static void n2_intervals(N2 *N) {
     N->weight = arena_array(A, float, nv + 1);
     N->bw = arena_array(A, float, N->nb + 1);
     for (u32 b = 0; b < N->nb; b++) {
-        float w = 1.0f;
-        for (u32 d = 0; d < depth[b] && d < 6; d++) w *= 10.0f;
+        float w = N->lw[b] > 1e6f ? 1e6f : N->lw[b];
+        (void)depth;
         N->bw[b] = w;
         for (u32 i = 0; i < N->b[b].n; i++) {
             u32 us[8], ds[8];
@@ -5017,7 +5041,7 @@ static float n2_density(N2 *N, u32 v) {
     return N->remat && N->remat[v] ? d * 0.05f : d;   // a constant spilled is only made again at its uses
 }
 
-static const int n2_gp_pool[] = { RBX, RSI, RDI, R8, R9, R12, R13, R14, R15 };
+static const int n2_gp_pool[] = { RBX, RSI, RDI, R8, R9, R12, R13, R14, R15, RBP };   // rbp: pushed in every prologue
 enum { N2_Y_POOL = 11 };   // ymm0-10; ymm11-15 hold spilled values
 
 typedef struct N2Iv { u32 v, lo, hi; bool temp; } N2Iv;
@@ -7281,7 +7305,7 @@ static bool nx_function(NGen *G, u32 fi) {
         for (int r = 6; r < 16; r++) if (xmm_saved >> r & 1) x_movdqu_load128(x, r, xm(RSP, (i32)(G->save_area + 64 + 16 * (r - 6))));
     }
     x_vzeroupper(x);
-    x_mov_rr(x, RSP, RBP);
+    if (G->frame) x_alu_imm(x, ALU_ADD, RSP, (i32)G->frame);   // (rbp is allocated: not the frame's base)
     x_pop(x, RBP);
     x_ret(x);
     if (G->func_count == G->func_cap) {
