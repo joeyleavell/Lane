@@ -1,27 +1,31 @@
 // expect: L0231 L0231 L0231 L0231 L0231
 // A stage's outputs and inputs follow the interface rules.
 
-struct NoPosition { uv: f32x2 }                       // no @position field
+struct NoPosition { uv: f32x2 }   // no @position field
 
-struct BadFields {
+struct BadFields
+{
     @position clip: f32x4,
-    id: u32,                                          // an integer must be @flat
-    ok: bool,                                         // bools do not cross between stages
-    @target(0) color: f32x4,                          // a target in a vertex stage's outputs
+    id: u32,                   // an integer must be @flat
+    ok: bool,                  // bools do not cross between stages
+    @target(0) color: f32x4,   // a target in a vertex stage's outputs
 }
 
-struct Unmarked { color: f32x4 }                      // a fragment output without @target or @depth
+struct Unmarked { color: f32x4 }   // a fragment output without @target or @depth
 
-vertex no_position() -> NoPosition {
+vertex no_position() -> NoPosition
+{
     return NoPosition{ uv = f32x2(0.0, 0.0) };
 }
 
-vertex bad_fields() -> BadFields {
+vertex bad_fields() -> BadFields
+{
     return BadFields{ clip = f32x4(0.0), id = 0, ok = true, color = f32x4(0.0) };
 }
 
 struct V { @position clip: f32x4 }
 
-fragment unmarked(input: V) -> Unmarked {
+fragment unmarked(input: V) -> Unmarked
+{
     return Unmarked{ color = input.clip };
 }

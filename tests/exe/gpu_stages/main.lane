@@ -14,30 +14,42 @@ const SIDE: u32 = 64;
 
 struct Corner { pos: f32x2 }
 
-struct Varyings {
+struct Varyings
+{
     @position clip: f32x4,
-    uv:           f32x2,          // 0..1 across the target
-    @flat id:     u32,
+    uv: f32x2,   // 0..1 across the target
+    @flat id: u32,
 }
 
-struct Targets {
-    @target(0) color: f32x4,      // rgba8: uv, the sampled texel
-    @target(1) ids:   u32x2,      // rg32_uint: the flat id, the derivative of uv.x in thousandths of a pixel
-    @depth     depth: f32,
+struct Targets
+{
+    @target(0) color: f32x4,   // rgba8: uv, the sampled texel
+    // rg32_uint: the flat id, the derivative of uv.x in thousandths of a pixel
+    @target(1) ids: u32x2,
+    @depth depth: f32,
 }
 
 // Shared by both stages' push constants.
-pub vertex cover_vs(corners: []const Corner, picture: tex2d<f32x4>, smp: sampler) -> Varyings {
-    let c = gather(corners, vertex_id);                   // vertex pulling: no vertex input state
+pub vertex cover_vs(corners: []const Corner, picture: tex2d<f32x4>, smp: sampler) -> Varyings
+{
+    let c = gather(corners, vertex_id);   // vertex pulling: no vertex input state
     return Varyings{ clip = f32x4(c.pos, 0.5, 1.0), uv = c.pos * 0.5 + 0.5, id = instance_id + 7 };
 }
 
-spmd fn per_pixel(uv: varying f32) -> varying u32 {
-    return u32(round(ddx(uv) * f32(SIDE) * 1000.0));      // derivatives also work in spmd fns a fragment stage calls
+spmd fn per_pixel(uv: varying f32) -> varying u32
+{
+    // derivatives also work in spmd fns a fragment stage calls
+    return u32(round(ddx(uv) * f32(SIDE) * 1000.0));
 }
 
-pub fragment cover_fs(corners: []const Corner, picture: tex2d<f32x4>, smp: sampler, input: Varyings) -> Targets {
-    if (input.clip.x < 8.0) { discard; }                  // the fragment's @position is its frag_coord
+pub fragment cover_fs(
+    corners: []const Corner,
+    picture: tex2d<f32x4>,
+    smp: sampler,
+    input: Varyings,
+) -> Targets
+{
+    if (input.clip.x < 8.0) { discard; }   // the fragment's @position is its frag_coord
     let texel = sample(picture, smp, input.uv);
     return Targets{
         color = f32x4(input.uv, texel.x, 1.0),
@@ -48,19 +60,29 @@ pub fragment cover_fs(corners: []const Corner, picture: tex2d<f32x4>, smp: sampl
 
 // ---------------------------------------------------------------------------
 
-fn need(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool {
+fn need(dev: *gpu.Device, e: gpu.Error, what: []const u8) -> bool
+{
     if (e == gpu.Error.ok) { return true; }
-    io.print("FAIL "); io.print(what); io.print(": "); io.print(gpu.describe(e));
-    io.print(" ("); io.print(gpu.message(dev)); io.print(")\n");
+    io.print("FAIL ");
+    io.print(what);
+    io.print(": ");
+    io.print(gpu.describe(e));
+    io.print(" (");
+    io.print(gpu.message(dev));
+    io.print(")\n");
     return false;
 }
 
-fn check(ok: bool, what: []const u8) -> bool {
-    io.print(select(ok, "ok   ", "FAIL ")); io.print(what); io.print("\n");
+fn check(ok: bool, what: []const u8) -> bool
+{
+    io.print(select(ok, "ok   ", "FAIL "));
+    io.print(what);
+    io.print("\n");
     return ok;
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+{
     var arena = mem.arena_reserve(1 << 26);
     defer mem.arena_release(&arena);
     let args = os.args(&arena);
@@ -73,15 +95,75 @@ pub fn main() -> i32 {
     gpu.check_pipeline(cover_vs, cover_fs);
 
     // A triangle that covers the target, a 4x4 texture of one color, and the targets.
-    let (upload, e1) = gpu.create_buffer(dev, gpu.BufferDesc{ size = 4096, usage = gpu.BufferUsage{ storage = 1, copy_src = 1, .. }, memory = gpu.Memory.upload, .. });
-    let (back, e2) = gpu.create_buffer(dev, gpu.BufferDesc{ size = 1 << 20, usage = gpu.BufferUsage{ copy_dst = 1, .. }, memory = gpu.Memory.readback, .. });
-    let (picture, e3) = gpu.create_image(dev, gpu.ImageDesc{ format = gpu.Format.rgba32_float, usage = gpu.ImageUsage{ sampled = 1, copy_dst = 1, .. }, width = 4, height = 4, .. });
+    let (upload, e1) = gpu.create_buffer(
+        dev,
+        gpu.BufferDesc{
+            size = 4096,
+            usage = gpu.BufferUsage{ storage = 1, copy_src = 1, .. },
+            memory = gpu.Memory.upload,
+            ..
+        },
+    );
+    let (back, e2) = gpu.create_buffer(
+        dev,
+        gpu.BufferDesc{
+            size = 1 << 20,
+            usage = gpu.BufferUsage{ copy_dst = 1, .. },
+            memory = gpu.Memory.readback,
+            ..
+        },
+    );
+    let (picture, e3) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = gpu.Format.rgba32_float,
+            usage = gpu.ImageUsage{ sampled = 1, copy_dst = 1, .. },
+            width = 4,
+            height = 4,
+            ..
+        },
+    );
     let (smp, e4) = gpu.create_sampler(dev, gpu.SamplerDesc{ .. });
-    let (color, e5) = gpu.create_image(dev, gpu.ImageDesc{ format = gpu.Format.rgba8_unorm, usage = gpu.ImageUsage{ color_target = 1, copy_src = 1, .. }, width = SIDE, height = SIDE, .. });
-    let (ids, e6) = gpu.create_image(dev, gpu.ImageDesc{ format = gpu.Format.rg32_uint, usage = gpu.ImageUsage{ color_target = 1, copy_src = 1, .. }, width = SIDE, height = SIDE, .. });
-    let (depth, e7) = gpu.create_image(dev, gpu.ImageDesc{ format = gpu.Format.d32_float, usage = gpu.ImageUsage{ depth_target = 1, copy_src = 1, .. }, width = SIDE, height = SIDE, .. });
-    if (!need(dev, e1, "upload") || !need(dev, e2, "readback") || !need(dev, e3, "texture") || !need(dev, e4, "sampler") ||
-        !need(dev, e5, "color") || !need(dev, e6, "ids") || !need(dev, e7, "depth")) { return 1; }
+    let (color, e5) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = gpu.Format.rgba8_unorm,
+            usage = gpu.ImageUsage{ color_target = 1, copy_src = 1, .. },
+            width = SIDE,
+            height = SIDE,
+            ..
+        },
+    );
+    let (ids, e6) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = gpu.Format.rg32_uint,
+            usage = gpu.ImageUsage{ color_target = 1, copy_src = 1, .. },
+            width = SIDE,
+            height = SIDE,
+            ..
+        },
+    );
+    let (depth, e7) = gpu.create_image(
+        dev,
+        gpu.ImageDesc{
+            format = gpu.Format.d32_float,
+            usage = gpu.ImageUsage{ depth_target = 1, copy_src = 1, .. },
+            width = SIDE,
+            height = SIDE,
+            ..
+        },
+    );
+    if (!need(dev, e1, "upload")
+        || !need(dev, e2, "readback")
+        || !need(dev, e3, "texture")
+        || !need(dev, e4, "sampler")
+        || !need(dev, e5, "color")
+        || !need(dev, e6, "ids")
+        || !need(dev, e7, "depth"))
+    {
+        return 1;
+    }
 
     let corners = gpu.range(upload, 0, 3 * size_of(Corner));
     let cs = gpu.values(dev, corners, Corner);
@@ -92,61 +174,201 @@ pub fn main() -> i32 {
     let tv = gpu.values(dev, texels, f32x4);
     for (i in 0..u32(16)) { tv[i] = f32x4(0.25, 0.5, 0.75, 1.0); }
 
-    let targets: [2]gpu.ColorTarget = [gpu.ColorTarget{ format = gpu.Format.rgba8_unorm, .. }, gpu.ColorTarget{ format = gpu.Format.rg32_uint, .. }];
-    let (pipeline, pe) = gpu.create_graphics_pipeline(dev, gpu.GraphicsDesc{
-        vs = gpu.StageCode{ code = gpu.spirv(cover_vs), entry = gpu.stage_info(cover_vs).name },
-        fs = gpu.StageCode{ code = gpu.spirv(cover_fs), entry = gpu.stage_info(cover_fs).name },
-        colors = targets[..],
-        cull = gpu.Cull.none,
-        depth_format = gpu.Format.d32_float, depth_test = true, depth_write = true, depth_compare = gpu.Compare.greater,
-        ..
-    });
+    let targets: [2]gpu.ColorTarget = [
+        gpu.ColorTarget{ format = gpu.Format.rgba8_unorm, .. },
+        gpu.ColorTarget{ format = gpu.Format.rg32_uint, .. },
+    ];
+    let (pipeline, pe) = gpu.create_graphics_pipeline(
+        dev,
+        gpu.GraphicsDesc{
+            vs = gpu.StageCode{ code = gpu.spirv(cover_vs), entry = gpu.stage_info(cover_vs).name },
+            fs = gpu.StageCode{ code = gpu.spirv(cover_fs), entry = gpu.stage_info(cover_fs).name },
+            colors = targets[..],
+            cull = gpu.Cull.none,
+            depth_format = gpu.Format.d32_float,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = gpu.Compare.greater,
+            ..
+        },
+    );
     let (cmd, ce) = gpu.create_command_buffer(dev);
     let (timeline, te) = gpu.create_timeline(dev, 0);
-    if (!need(dev, pe, "create_graphics_pipeline") || !need(dev, ce, "command buffer") || !need(dev, te, "timeline")) { return 1; }
+    if (!need(dev, pe, "create_graphics_pipeline")
+        || !need(dev, ce, "command buffer")
+        || !need(dev, te, "timeline"))
+    {
+        return 1;
+    }
 
     let copy = gpu.Stages{ copy = 1, .. };
     let out = gpu.Stages{ color_output = 1, .. };
     let tests = gpu.Stages{ early_tests = 1, late_tests = 1, .. };
     let to_copy = gpu.Access{ copy_read = 1, .. };
     gpu.begin(dev, cmd, gpu.Record.once);
-    gpu.barrier(dev, cmd, [], [
-        gpu.ImageBarrier{ image = picture, dst_stages = copy, dst_access = gpu.Access{ copy_write = 1, .. }, old_layout = gpu.Layout.discard, new_layout = gpu.Layout.copy_dst, .. },
-        gpu.ImageBarrier{ image = color, dst_stages = out, dst_access = gpu.Access{ color_write = 1, .. }, old_layout = gpu.Layout.discard, new_layout = gpu.Layout.target, .. },
-        gpu.ImageBarrier{ image = ids, dst_stages = out, dst_access = gpu.Access{ color_write = 1, .. }, old_layout = gpu.Layout.discard, new_layout = gpu.Layout.target, .. },
-        gpu.ImageBarrier{ image = depth, dst_stages = tests, dst_access = gpu.Access{ depth_read = 1, depth_write = 1, .. }, old_layout = gpu.Layout.discard, new_layout = gpu.Layout.target, .. },
-    ]);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            gpu.ImageBarrier{
+                image = picture,
+                dst_stages = copy,
+                dst_access = gpu.Access{ copy_write = 1, .. },
+                old_layout = gpu.Layout.discard,
+                new_layout = gpu.Layout.copy_dst,
+                ..
+            },
+            gpu.ImageBarrier{
+                image = color,
+                dst_stages = out,
+                dst_access = gpu.Access{ color_write = 1, .. },
+                old_layout = gpu.Layout.discard,
+                new_layout = gpu.Layout.target,
+                ..
+            },
+            gpu.ImageBarrier{
+                image = ids,
+                dst_stages = out,
+                dst_access = gpu.Access{ color_write = 1, .. },
+                old_layout = gpu.Layout.discard,
+                new_layout = gpu.Layout.target,
+                ..
+            },
+            gpu.ImageBarrier{
+                image = depth,
+                dst_stages = tests,
+                dst_access = gpu.Access{ depth_read = 1, depth_write = 1, .. },
+                old_layout = gpu.Layout.discard,
+                new_layout = gpu.Layout.target,
+                ..
+            },
+        ],
+    );
     gpu.copy_buffer_to_image(dev, cmd, texels, picture, gpu.ImageRegion{ .. });
-    gpu.barrier(dev, cmd, [], [gpu.ImageBarrier{ image = picture, src_stages = copy, src_access = gpu.Access{ copy_write = 1, .. },
-                                                 dst_stages = gpu.Stages{ fragment_shader = 1, .. }, dst_access = gpu.Access{ sampled_read = 1, .. },
-                                                 old_layout = gpu.Layout.copy_dst, new_layout = gpu.Layout.read, .. }]);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            gpu.ImageBarrier{
+                image = picture,
+                src_stages = copy,
+                src_access = gpu.Access{ copy_write = 1, .. },
+                dst_stages = gpu.Stages{ fragment_shader = 1, .. },
+                dst_access = gpu.Access{ sampled_read = 1, .. },
+                old_layout = gpu.Layout.copy_dst,
+                new_layout = gpu.Layout.read,
+                ..
+            },
+        ],
+    );
     let attachments: [2]gpu.Attachment = [
         gpu.Attachment{ image = color, clear = f32x4(0.0, 0.0, 0.0, 0.0), .. },
         gpu.Attachment{ image = ids, clear_uint = u32x4(99, 99, 0, 0), .. },
     ];
-    gpu.begin_rendering(dev, cmd, gpu.Rendering{ width = SIDE, height = SIDE, colors = attachments[..],
-                                                 depth = gpu.Attachment{ image = depth, clear_depth = 0.0, .. }, .. });
+    gpu.begin_rendering(
+        dev,
+        cmd,
+        gpu.Rendering{
+            width = SIDE,
+            height = SIDE,
+            colors = attachments[..],
+            depth = gpu.Attachment{ image = depth, clear_depth = 0.0, .. },
+            ..
+        },
+    );
     gpu.set_viewport(dev, cmd, gpu.Viewport{ width = f32(SIDE), height = f32(SIDE), .. });
     gpu.set_scissor(dev, cmd, 0, 0, SIDE, SIDE);
     gpu.bind_pipeline(dev, cmd, pipeline);
-    var push = gpu.push_constants(cover_vs, corners, bitcast(tex2d<f32x4>, gpu.texture(picture)), bitcast(sampler, gpu.sampler_index(smp)));
+    var push = gpu.push_constants(
+        cover_vs,
+        corners,
+        bitcast(tex2d<f32x4>, gpu.texture(picture)),
+        bitcast(sampler, gpu.sampler_index(smp)),
+    );
     gpu.push(dev, cmd, push[..]);
     gpu.draw(dev, cmd, 3, 1, 0, 0);
     gpu.end_rendering(dev, cmd);
     let pixels = u64(SIDE) * u64(SIDE);
-    gpu.barrier(dev, cmd, [], [
-        gpu.ImageBarrier{ image = color, src_stages = out, src_access = gpu.Access{ color_write = 1, .. }, dst_stages = copy, dst_access = to_copy, old_layout = gpu.Layout.target, new_layout = gpu.Layout.copy_src, .. },
-        gpu.ImageBarrier{ image = ids, src_stages = out, src_access = gpu.Access{ color_write = 1, .. }, dst_stages = copy, dst_access = to_copy, old_layout = gpu.Layout.target, new_layout = gpu.Layout.copy_src, .. },
-        gpu.ImageBarrier{ image = depth, src_stages = tests, src_access = gpu.Access{ depth_write = 1, .. }, dst_stages = copy, dst_access = to_copy, old_layout = gpu.Layout.target, new_layout = gpu.Layout.copy_src, .. },
-    ]);
-    gpu.copy_image_to_buffer(dev, cmd, color, gpu.range(back, 0, pixels * 4), gpu.ImageRegion{ .. });
-    gpu.copy_image_to_buffer(dev, cmd, ids, gpu.range(back, pixels * 4, pixels * 8), gpu.ImageRegion{ .. });
-    gpu.copy_image_to_buffer(dev, cmd, depth, gpu.range(back, pixels * 12, pixels * 4), gpu.ImageRegion{ .. });
-    gpu.barrier(dev, cmd, [gpu.MemoryBarrier{ src_stages = copy, src_access = gpu.Access{ copy_write = 1, .. },
-                                              dst_stages = gpu.Stages{ host = 1, .. }, dst_access = gpu.Access{ host_read = 1, .. } }], []);
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            gpu.ImageBarrier{
+                image = color,
+                src_stages = out,
+                src_access = gpu.Access{ color_write = 1, .. },
+                dst_stages = copy,
+                dst_access = to_copy,
+                old_layout = gpu.Layout.target,
+                new_layout = gpu.Layout.copy_src,
+                ..
+            },
+            gpu.ImageBarrier{
+                image = ids,
+                src_stages = out,
+                src_access = gpu.Access{ color_write = 1, .. },
+                dst_stages = copy,
+                dst_access = to_copy,
+                old_layout = gpu.Layout.target,
+                new_layout = gpu.Layout.copy_src,
+                ..
+            },
+            gpu.ImageBarrier{
+                image = depth,
+                src_stages = tests,
+                src_access = gpu.Access{ depth_write = 1, .. },
+                dst_stages = copy,
+                dst_access = to_copy,
+                old_layout = gpu.Layout.target,
+                new_layout = gpu.Layout.copy_src,
+                ..
+            },
+        ],
+    );
+    gpu.copy_image_to_buffer(
+        dev,
+        cmd,
+        color,
+        gpu.range(back, 0, pixels * 4),
+        gpu.ImageRegion{ .. },
+    );
+    gpu.copy_image_to_buffer(
+        dev,
+        cmd,
+        ids,
+        gpu.range(back, pixels * 4, pixels * 8),
+        gpu.ImageRegion{ .. },
+    );
+    gpu.copy_image_to_buffer(
+        dev,
+        cmd,
+        depth,
+        gpu.range(back, pixels * 12, pixels * 4),
+        gpu.ImageRegion{ .. },
+    );
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            gpu.MemoryBarrier{
+                src_stages = copy,
+                src_access = gpu.Access{ copy_write = 1, .. },
+                dst_stages = gpu.Stages{ host = 1, .. },
+                dst_access = gpu.Access{ host_read = 1, .. },
+            },
+        ],
+        [],
+    );
     gpu.end(dev, cmd);
     let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = timeline, value = 1 }];
-    if (!need(dev, gpu.submit(dev, cmd, [], signal[..]), "submit") || !need(dev, gpu.wait(dev, timeline, 1, 5000000000), "wait")) { return 1; }
+    if (!need(dev, gpu.submit(dev, cmd, [], signal[..]), "submit")
+        || !need(dev, gpu.wait(dev, timeline, 1, 5000000000), "wait"))
+    {
+        return 1;
+    }
 
     let rgba = gpu.values(dev, gpu.range(back, 0, pixels * 4), u32);
     let id_px = gpu.values(dev, gpu.range(back, pixels * 4, pixels * 8), u32x2);
@@ -157,11 +379,14 @@ pub fn main() -> i32 {
     var ddx_ok = true;
     var discard_ok = true;
     var depth_ok = true;
-    for (y in 0..SIDE) {
-        for (x in 0..SIDE) {
+    for (y in 0..SIDE)
+    {
+        for (x in 0..SIDE)
+        {
             let i = y * SIDE + x;
             let c = rgba[i];
-            if (x < 8) {
+            if (x < 8)
+            {
                 discard_ok = discard_ok && c == 0 && id_px[i].x == 99 && depths[i] == 0.0;
                 continue;
             }

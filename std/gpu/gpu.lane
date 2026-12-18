@@ -30,14 +30,16 @@
 // gpu.push_constants takes one for every slice and pointer parameter.
 // Buffers made by create_buffer also carry their handle, so copies, index
 // buffers and indirect arguments can name a range of them directly.
-pub struct Buffer {
+pub struct Buffer
+{
     address: u64,
-    size:    u64,
-    handle:  u32 = 0,   // 0: a raw address range, not made by create_buffer
+    size: u64,
+    handle: u32 = 0,   // 0: a raw address range, not made by create_buffer
 }
 
 // The workgroup count that covers `count` items in groups of `group_size`.
-pub fn groups(count: u32, group_size: u32) -> u32x3 {
+pub fn groups(count: u32, group_size: u32) -> u32x3
+{
     return u32x3((count + group_size - 1) / group_size, 1, 1);
 }
 
@@ -63,11 +65,12 @@ pub enum Wrap : u8 { repeat, clamp, mirror }
 // or for code that drives std.vk itself. Nothing here allocates, caches or waits.
 
 // A kernel's entry point and shape, all known at compile time.
-pub struct KernelInfo {
-    name:      []const u8,   // the SPIR-V entry point (name.ptr is a C string, for pName)
-    group:     [3]u32,       // the workgroup size, group(...)
-    push_size: u32,          // bytes of push constants (a multiple of 4): the VkPushConstantRange size
-    lanes:     u32,          // the project's gpu_lane_count: the requiredSubgroupSize
+pub struct KernelInfo
+{
+    name: []const u8,   // the SPIR-V entry point (name.ptr is a C string, for pName)
+    group: [3]u32,      // the workgroup size, group(...)
+    push_size: u32,     // bytes of push constants (a multiple of 4): the VkPushConstantRange size
+    lanes: u32,         // the project's gpu_lane_count: the requiredSubgroupSize
 }
 
 // gpu.spirv(kernel or stage) -> []const u32: the SPIR-V, built into the program
@@ -86,9 +89,11 @@ pub struct KernelInfo {
 @builtin("gpu.push_constants") pub fn push_constants();
 
 // A vertex or fragment stage's entry point and push constants.
-pub struct StageInfo {
-    name:      []const u8,   // the SPIR-V entry point (name.ptr is a C string)
-    push_size: u32,          // bytes of push constants: the stage's parameters (a fragment stage's inputs excluded)
+pub struct StageInfo
+{
+    name: []const u8,   // the SPIR-V entry point (name.ptr is a C string)
+    // bytes of push constants: the stage's parameters (a fragment stage's inputs excluded)
+    push_size: u32,
 }
 
 // gpu.stage_info(stage) -> gpu.StageInfo
