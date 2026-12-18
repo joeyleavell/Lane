@@ -7902,15 +7902,27 @@ static bool nx_function(NGen *G, u32 fi) {
         if (B->cold) continue;
         for (u32 k = 0; k < B->nsucc; k++) if (B->succ[k] < N->nb && lay_at[B->succ[k]] <= oi && !N->b[B->succ[k]].cold) loop_top[B->succ[k]] = 1;
     }
+    // blocks nothing reaches (threaded around, merged away) take no code, nor the place after a block
+    u8 *reach = arena_array(G->arena, u8, N->nb + 1);
+    u32 *rstk = arena_array(G->arena, u32, N->nb + 1), rsp = 0;
+    reach[N->entry_b] = 1;
+    rstk[rsp++] = N->entry_b;
+    while (rsp) {
+        u32 b = rstk[--rsp];
+        for (u32 k = 0; k < N->b[b].nsucc; k++) { u32 c = N->b[b].succ[k]; if (c < N->nb && !reach[c]) { reach[c] = 1; rstk[rsp++] = c; } }
+    }
     for (u32 oi = 0; oi < N->norder; oi++) {
         u32 b = N->order[oi];
-        if (loop_top[b]) x_align_nops(x, 64);
+        if (loop_top[b] && reach[b]) x_align_nops(x, 64);
         x_place(x, N->b[b].label);
         memset(E.held, 0, sizeof E.held);   // other code jumps here
         memset(E.held_y, 0, sizeof E.held_y);
-        u32 next = oi + 1 < N->norder ? N->order[oi + 1] : UINT32_MAX;
+        u32 nxo = oi + 1;
+        while (nxo < N->norder && !reach[N->order[nxo]]) nxo++;
+        u32 next = nxo < N->norder ? N->order[nxo] : UINT32_MAX;
         E.csr = 2;   // every block starts (and ends) flush-to-zero
         N->mb_first[b] = gi;
+        if (!reach[b]) { for (u32 i = 0; i < N->b[b].n; i++) N->mi_end[gi++] = x->n; continue; }
         for (u32 i = 0; i < N->b[b].n; i++) {
             u32 nx = i + 1;
             while (nx < N->b[b].n && N->b[b].ins[nx].op == M_NOP) nx++;
