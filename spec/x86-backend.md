@@ -139,6 +139,23 @@ are written before every operand is read.
   workgroups in one call, so the ids' divisions, `gang_setup`, and the
   kernel's entry and exit are paid per chunk, not per workgroup. A failure
   is recorded for the workgroup the call stopped in.
+- **Scalar loops as clang compiles them.** A compare feeding a branch is
+  `cmp; jcc`; `a && b` chains are threaded to branches (no bools made);
+  constants are immediates and float constants fold; loop-invariant code
+  leaves every natural loop (cheap ops even from paths some iterations
+  skip); bounds checks implied by a dominating `i < len` are dropped, and a
+  loop whose checks are on `i + a` (`i < n` its test) gets a copy without
+  them, run when `n + a <= len` holds, tested once before it; loads fold
+  into the arithmetic reading them (`vaddss xmm, xmm, [m]`); straight-line
+  blocks merge; loop tops are 64-byte aligned (Zen 3).
+- **Group guards as one compare, hot copies after them.** Loads at constant
+  offsets from one index (`src[i - 1]`, `src[i]`, `src[i + 1]`) share
+  `t < max(len, span) - span` (`lea; cmp; jae`, the limit outside the
+  loop); after it the code between the loads runs in copies where it holds
+  (no further tests, the loads folded), and the cold path keeps the checks.
+- **The gang latch updates only the ids something reads**: lane 0 of
+  `global_id.x` alone (`add dword [ctx], 8`) in a kernel with no calls that
+  makes its id vector from lane 0 in registers.
 - **Gang-loop hoisting.** In kernels, what blocks every gang runs compute from
   values made before the gang loop is made once per workgroup.
 - **Spills cost little.** A vector instruction reads a spilled source from
@@ -218,3 +235,12 @@ are written before every operand is read.
    (the kernel's entry and exit 26%, gang_setup 14%) is gone: workgroups
    are chained in one call. What is left is its own work: `i % w` (16%),
    `inside` (13%), `any()` (10%), the store (10%).
+   Scalar code (`fn`): compare-and-branch, threading, immediates, constant
+   folding, LICM everywhere, bounds facts, loop versioning, load folding,
+   loop alignment, rbp allocatable, trip-count weights. Side by side with
+   C (bench/tools/ab.py --vs-c, minimum times): scalar Mandelbrot 1.01x,
+   gather 1.03-1.25x, saxpy 1.24x, sum 1.57x, blur 3.1x (C's blur is
+   loop-unswitched and strength-reduced: 19 instructions a pixel); kernels:
+   the ray tracer 0.70x, saxpy 1.2x, Mandelbrot 1.17x, gather 1.3x, blur
+   4.3x, sum 5x (the kernel walks columns, 256 KB apart; C's AVX2 walks
+   rows: a different loop order, not code quality).

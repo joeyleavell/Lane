@@ -136,8 +136,13 @@ Milestones are ordered so that each one produces something that runs.
       memory): blur 1T 7.5 -> 5.6 ms side by side, its per-workgroup cost (40%) gone
 - [x] x86: `global_id.x / w` and `% w` stepped from gang to gang (no multiply): Mandelbrot 2% faster, blur unchanged
       (its carried quotient and remainder spill)
-- x86, next: registers for hot code over rarely run paths (blur's `any()` edge path: its GP values spill), saxpy and
-  gather toward parity (memory-bound)
+- [x] x86 scalar code: compare-and-branch fusion, jump threading of && chains, immediates, float constant folding,
+      LICM in every loop (speculating cheap ops), bounds facts, loop versioning, load folding, block merging, 64-byte
+      loop alignment, rbp allocatable, trip-count loop weights, liveness DCE; kernels: group guards as one compare
+      with hot copies after them, a latch that updates only the ids read
+- x86, next: loop unrolling (clang unrolls scalar saxpy and sum 2x-4x), unswitching (blur's row test), strength
+  reduction of addresses, registers for hot code over rarely run paths; the sum kernel's column walk (a Lane
+  formulation with C's row order)
 - GPU: the ray tracer's `shade` at parity with GLSL (2.2x slower; the others are within 14%)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse
