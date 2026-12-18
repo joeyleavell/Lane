@@ -345,6 +345,14 @@ static u32 n2_y_blend(N2 *N, u32 mask, u32 yes, u32 no) {
 
 static u32 n2_const_bits(N2 *N, IrValue v) { return (u32)N->f->consts[N->f->insts[v].imm]; }
 
+// A kernel's parameter selected in the entry block (in the gang prefix): what is
+// made from it may go there too. A parameter after the prefix (behind a local
+// array's alloca, say) is loaded in the gang loop: its broadcast in the entry
+// block would read the register before the load.
+static bool n2_param_at_entry(N2 *N, IrValue v) {
+    return N->kernel && N->f->insts[v].op == IR_PARAM && N->ir_mb[v] == N->entry_b;
+}
+
 // Part k of v as eight lanes: varying parts as they are, uniform ones broadcast.
 // Constants and a kernel's parameters are broadcast once, in the entry block.
 static u32 n2_y(N2 *N, IrValue v, u32 k) {
@@ -353,7 +361,7 @@ static u32 n2_y(N2 *N, IrValue v, u32 k) {
     IrInst *in = &N->f->insts[v];
     NLeaves *ls = leaves(N->G, in->type);
     NLeaf *l = &ls->l[k];   // uniform: one part per leaf
-    bool hoist = (in->op == IR_CONST || (N->kernel && in->op == IR_PARAM)) && ls->n == 1;
+    bool hoist = (in->op == IR_CONST || n2_param_at_entry(N, v)) && ls->n == 1;
     if (hoist && N->hoisted[v]) return N->hoisted[v];
     u32 saved = N->cur;
     if (hoist) N->cur = N->entry_b;
@@ -652,7 +660,7 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                 // vector instructions, so a % b and a / b share the division, and a uniform
                 // divisor (a parameter, a constant) is converted once, in the entry block.
                 IrInst *bi = &N->f->insts[in->b];
-                bool hoist_b = !vy2(N, in->b) && (bi->op == IR_CONST || (N->kernel && bi->op == IR_PARAM)) && N->entry_ok;
+                bool hoist_b = !vy2(N, in->b) && (bi->op == IR_CONST || n2_param_at_entry(N, in->b)) && N->entry_ok;
                 u32 l0 = vy2(N, in->a) && l->bits == 32 ? n2_lane0_of(N, in->a) : 0;
                 if (l0 && hoist_b) {
                     // A linear index (lanes lane0 + k) by a uniform divisor: lane 0's quotient by

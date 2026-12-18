@@ -1,0 +1,65 @@
+// A local array in a kernel (an alloca, a copy per lane): its stores and
+// loads, and everything after them, stay under the kernel's masks. Lanes off
+// write nothing, and a select on a lane compare picks per lane (lane test
+// --native compares every dispatch with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+const TAB: [4]u32 = [u32(11), 22, 33, 44];
+
+kernel with_array(out: []u32, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < n)
+    {
+        var t: [4]u32 = undefined;
+        for (k in 0..4) { t[k] = i + trunc(u32, k); }
+        out[i] = t[0] + t[3];
+    }
+}
+
+kernel clamp_select(out: []u32, src: []const u32, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var t: [4]u32 = undefined;
+    for (k in 0..4) { t[k] = trunc(u32, k) * 2; }
+    let j = select(i < n, i, n - 1);
+    out[i] = gather(src, j) + t[i % 4];
+}
+
+kernel const_copy(out: []u32, n: u32, flag: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < n)
+    {
+        var v = i;
+        if (flag == 7)
+        {
+            let tab = TAB;
+            v += tab[i % 4];
+        }
+        out[i] = v;
+    }
+}
+
+test "local arrays keep the masks"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let out = mem.alloc(&arena, u32, 64);
+    for (k in 0..64) { out[k] = 0xDEAD; }
+    cpu.dispatch(&pool, with_array, 64, out, 5);
+    expect(out[4] == 4 + 7 && out[5] == 0xDEAD && out[7] == 0xDEAD && out[63] == 0xDEAD);
+    let src = mem.alloc(&arena, u32, 10);
+    let ten: u32 = 10;
+    for (k in 0..ten) { src[k] = k * 100; }
+    let out2 = mem.alloc(&arena, u32, 64);
+    cpu.dispatch(&pool, clamp_select, 64, out2, src, 10);
+    expect(out2[63] == 900 + 6 && out2[3] == 300 + 6);
+    let out3 = mem.alloc(&arena, u32, 64);
+    for (k in 0..64) { out3[k] = 0xDEAD; }
+    cpu.dispatch(&pool, const_copy, 64, out3, 6, 0);
+    expect(out3[5] == 5 && out3[6] == 0xDEAD);
+}
