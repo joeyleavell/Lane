@@ -96,6 +96,8 @@ typedef struct N2 {
     u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
     float   *bw;                   // per MIR block: 10 to the loops around it
     u32     *idom;                 // per MIR block: its immediate dominator (UINT32_MAX: unreachable)
+    u32     *pcount, *preds;       // per MIR block: predecessors preds[pcount[b] .. pcount[b + 1])
+    u32     *loops;                // per MIR block: the natural loops it is in (n2_loops)
     u32     *mb_first, *mi_end;    // after emission: each block's first instruction (layout order), each one's code end
     u32      spill_at;             // the spill area's frame offset
     u32     *alloca_off;    // per IR value (alloca): frame offset
@@ -3737,6 +3739,65 @@ typedef struct N2Lvn {
     u32     *kid_first, *kid_next;
 } N2Lvn;
 
+// Dominators (Cooper, Harvey and Kennedy) over the MIR blocks from the entry,
+// in reverse postorder: N->idom, N->pcount and N->preds (each block's
+// predecessors). Returns the reverse postorder's length.
+static u32 n2_doms(N2 *N, u32 **rpo_out) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb;
+    u32 *rpo = arena_array(A, u32, nb + 1), *num = arena_array(A, u32, nb + 1), *stk = arena_array(A, u32, nb + 1);
+    u32 *it = arena_array(A, u32, nb + 1), nrpo = 0, sp = 0;
+    for (u32 b = 0; b < nb; b++) num[b] = UINT32_MAX;
+    u8 *vis = arena_array(A, u8, nb + 1);
+    u32 *post = arena_array(A, u32, nb + 1), npost = 0;
+    stk[sp++] = N->entry_b; vis[N->entry_b] = 1;
+    while (sp) {
+        u32 b = stk[sp - 1];
+        if (it[b] < N->b[b].nsucc) {
+            u32 c = N->b[b].succ[it[b]++];
+            if (c < nb && !vis[c]) { vis[c] = 1; stk[sp++] = c; }
+        } else {
+            post[npost++] = b;
+            sp--;
+        }
+    }
+    for (u32 k = 0; k < npost; k++) { rpo[nrpo] = post[npost - 1 - k]; num[rpo[nrpo]] = nrpo; nrpo++; }
+    u32 *pcount = arena_array(A, u32, nb + 2);
+    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) if (N->b[b].succ[k] < nb) pcount[N->b[b].succ[k] + 1]++;
+    for (u32 b = 0; b < nb; b++) pcount[b + 1] += pcount[b];
+    u32 *preds = arena_array(A, u32, pcount[nb] + 1), *pfill = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) {
+        u32 c = N->b[b].succ[k];
+        if (c < nb) preds[pcount[c] + pfill[c]++] = b;
+    }
+    u32 *idom = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) idom[b] = UINT32_MAX;
+    idom[N->entry_b] = N->entry_b;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 k = 1; k < nrpo; k++) {
+            u32 b = rpo[k], nd = UINT32_MAX;
+            for (u32 q = pcount[b]; q < pcount[b + 1]; q++) {
+                u32 p = preds[q];
+                if (idom[p] == UINT32_MAX) continue;
+                if (nd == UINT32_MAX) { nd = p; continue; }
+                u32 x = p, y = nd;
+                while (x != y) {
+                    while (num[x] > num[y]) x = idom[x];
+                    while (num[y] > num[x]) y = idom[y];
+                }
+                nd = x;
+            }
+            if (nd != UINT32_MAX && idom[b] != nd) { idom[b] = nd; changed = true; }
+        }
+    }
+    N->idom = idom;
+    N->pcount = pcount;
+    N->preds = preds;
+    *rpo_out = rpo;
+    return nrpo;
+}
+
 static void n2_lvn_block(N2Lvn *L, u32 b) {
     N2 *N = L->N;
     u32 ent0 = L->nent, kill0 = L->nkill;
@@ -3799,54 +3860,8 @@ static void n2_lvn(N2 *N) {
     L.ent = arena_array(A, MInst *, L.cap);
     L.dead = arena_array(A, u8, L.cap);
     L.kill = arena_array(A, u32, ninst * 4 + 16);
-    // Dominators (Cooper, Harvey and Kennedy) over the MIR blocks from the entry, in reverse postorder.
-    u32 *rpo = arena_array(A, u32, nb + 1), *num = arena_array(A, u32, nb + 1), *stk = arena_array(A, u32, nb + 1);
-    u32 *it = arena_array(A, u32, nb + 1), nrpo = 0, sp = 0;
-    for (u32 b = 0; b < nb; b++) num[b] = UINT32_MAX;
-    u8 *vis = arena_array(A, u8, nb + 1);
-    u32 *post = arena_array(A, u32, nb + 1), npost = 0;
-    stk[sp++] = N->entry_b; vis[N->entry_b] = 1;
-    while (sp) {
-        u32 b = stk[sp - 1];
-        if (it[b] < N->b[b].nsucc) {
-            u32 c = N->b[b].succ[it[b]++];
-            if (c < nb && !vis[c]) { vis[c] = 1; stk[sp++] = c; }
-        } else {
-            post[npost++] = b;
-            sp--;
-        }
-    }
-    for (u32 k = 0; k < npost; k++) { rpo[nrpo] = post[npost - 1 - k]; num[rpo[nrpo]] = nrpo; nrpo++; }
-    u32 *pcount = arena_array(A, u32, nb + 2);
-    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) if (N->b[b].succ[k] < nb) pcount[N->b[b].succ[k] + 1]++;
-    for (u32 b = 0; b < nb; b++) pcount[b + 1] += pcount[b];
-    u32 *preds = arena_array(A, u32, pcount[nb] + 1), *pfill = arena_array(A, u32, nb + 1);
-    for (u32 b = 0; b < nb; b++) if (vis[b]) for (u32 k = 0; k < N->b[b].nsucc; k++) {
-        u32 c = N->b[b].succ[k];
-        if (c < nb) preds[pcount[c] + pfill[c]++] = b;
-    }
-    u32 *idom = arena_array(A, u32, nb + 1);
-    for (u32 b = 0; b < nb; b++) idom[b] = UINT32_MAX;
-    idom[N->entry_b] = N->entry_b;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (u32 k = 1; k < nrpo; k++) {
-            u32 b = rpo[k], nd = UINT32_MAX;
-            for (u32 q = pcount[b]; q < pcount[b + 1]; q++) {
-                u32 p = preds[q];
-                if (idom[p] == UINT32_MAX) continue;
-                if (nd == UINT32_MAX) { nd = p; continue; }
-                u32 x = p, y = nd;
-                while (x != y) {
-                    while (num[x] > num[y]) x = idom[x];
-                    while (num[y] > num[x]) y = idom[y];
-                }
-                nd = x;
-            }
-            if (nd != UINT32_MAX && idom[b] != nd) { idom[b] = nd; changed = true; }
-        }
-    }
-    N->idom = idom;
+    u32 *rpo, nrpo = n2_doms(N, &rpo);
+    u32 *idom = N->idom;
     L.kid_first = arena_array(A, u32, nb + 1);
     L.kid_next = arena_array(A, u32, nb + 1);
     for (u32 b = 0; b < nb; b++) { L.kid_first[b] = UINT32_MAX; L.kid_next[b] = UINT32_MAX; }
@@ -3866,6 +3881,46 @@ static void n2_lvn(N2 *N) {
         }
     }
     if (N->entry_mask) N->entry_mask = L.ren[N->entry_mask];
+}
+
+static bool n2_dominates(N2 *N, u32 a, u32 b) {
+    for (u32 hops = 0; b != UINT32_MAX && hops <= N->nb; hops++) {
+        if (b == a) return true;
+        if (N->idom[b] == b) return false;
+        b = N->idom[b];
+    }
+    return false;
+}
+
+// Natural loops (a branch to a block that dominates it): per block, how many
+// it is in (N->loops). A loop's body: the blocks that reach such a branch
+// without passing its header.
+static void n2_loops(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb, *rpo;
+    n2_doms(N, &rpo);
+    u32 *head = arena_array(A, u32, nb + 1), nl = 0;
+    u8 **body = arena_array(A, u8 *, nb + 1);
+    u32 *stk = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) {
+        if (N->idom[b] == UINT32_MAX) continue;
+        for (u32 k = 0; k < N->b[b].nsucc; k++) {
+            u32 h = N->b[b].succ[k];
+            if (h >= nb || !n2_dominates(N, h, b)) continue;
+            u32 li = 0;
+            while (li < nl && head[li] != h) li++;
+            if (li == nl) { head[nl] = h; body[nl] = arena_array(A, u8, nb + 1); body[nl][h] = 1; nl++; }
+            u8 *in = body[li];
+            u32 sp = 0;
+            if (!in[b]) { in[b] = 1; stk[sp++] = b; }
+            while (sp) {
+                u32 x = stk[--sp];
+                for (u32 q = N->pcount[x]; q < N->pcount[x + 1]; q++) if (!in[N->preds[q]]) { in[N->preds[q]] = 1; stk[sp++] = N->preds[q]; }
+            }
+        }
+    }
+    N->loops = arena_array(A, u32, nb + 1);
+    for (u32 li = 0; li < nl; li++) for (u32 b = 0; b < nb; b++) if (body[li][b]) N->loops[b]++;
 }
 
 // Kernels: what the gang loop computes, in a block every gang runs (one that
@@ -4184,6 +4239,10 @@ static void n2_intervals(N2 *N) {
         }
         pos += 2 * N->b[b].n;
         bend[b] = N->b[b].n ? pos - 1 : bstart[b];
+        static int blk_trace = -1;
+        if (blk_trace < 0) blk_trace = getenv("LANE_RA_TRACE") != NULL;
+        if (blk_trace) fprintf(stderr, "blk %.*s b%u [%u,%u] depth %u%s succ %u %u\n", (int)N->f->name.len, N->f->name.ptr, b, bstart[b], bend[b],
+                                             N->loops ? N->loops[b] : 0, N->b[b].cold ? " cold" : "", N->b[b].nsucc > 0 ? N->b[b].succ[0] : 0, N->b[b].nsucc > 1 ? N->b[b].succ[1] : 0);
     }
     u64 *use = arena_array(A, u64, (u64)N->nb * words + 1), *def = arena_array(A, u64, (u64)N->nb * words + 1);
     u64 *in = arena_array(A, u64, (u64)N->nb * words + 1), *out = arena_array(A, u64, (u64)N->nb * words + 1);
@@ -4303,17 +4362,11 @@ static void n2_intervals(N2 *N) {
             N->sg_n[v] = (at - N->sg_first[v]) / 2;
         }
     }
-    // Spill weights: each use and definition, 10x for each loop around it
-    // (loops: a branch back to an earlier block in the layout covers the blocks between).
-    u32 *depth = arena_array(A, u32, N->nb + 1), *at = arena_array(A, u32, N->nb + 1);
-    for (u32 oi = 0; oi < N->norder; oi++) at[N->order[oi]] = oi;
-    for (u32 oi = 0; oi < N->norder; oi++) {
-        u32 b = N->order[oi];
-        for (u32 k = 0; k < N->b[b].nsucc; k++) {
-            u32 j = at[N->b[b].succ[k]];
-            if (j <= oi) for (u32 q = j; q <= oi; q++) depth[N->order[q]]++;
-        }
-    }
+    // Spill weights: each use and definition, 10x for each natural loop around it
+    // (not each branch back in the layout: cold blocks, laid out last, return to
+    // the middle, and made everything between look a loop deeper).
+    n2_loops(N);
+    u32 *depth = N->loops;
     N->weight = arena_array(A, float, nv + 1);
     N->bw = arena_array(A, float, N->nb + 1);
     for (u32 b = 0; b < N->nb; b++) {
@@ -4333,7 +4386,12 @@ static void n2_intervals(N2 *N) {
 
 // How much keeping v in a register is worth per position it occupies.
 static float n2_density(N2 *N, u32 v) {
-    float d = N->weight[v] / (float)(N->hi[v] - N->lo[v] + 2);
+    // per position it is live: over its segments, not its hull (a value also live in a cold block
+    // laid out at the end of the function spans most of it, live in little of that)
+    u32 len = 0;
+    for (u32 q = 0; q < N->sg_n[v]; q++) len += N->sg[N->sg_first[v] + 2 * q + 1] - N->sg[N->sg_first[v] + 2 * q] + 1;
+    if (!N->sg_n[v]) len = N->hi[v] - N->lo[v] + 1;
+    float d = N->weight[v] / (float)(len + 1);
     return N->remat && N->remat[v] ? d * 0.05f : d;   // a constant spilled is only made again at its uses
 }
 
@@ -4433,6 +4491,8 @@ static void n2_allocate(N2 *N) {
     N->phys[VR_RSP] = RSP;
     qsort(iv, n, sizeof *iv, n2_iv_cmp);
     N->spill_size = 0;
+    static int ra_trace = -1;   // LANE_RA_TRACE=1: each value's segments and register, spills, evictions
+    if (ra_trace < 0) ra_trace = getenv("LANE_RA_TRACE") != NULL;
     static int spill_all = -1;   // LANE_NO_REGALLOC=1: every value in its spill slot (the spill paths, tested)
     if (spill_all < 0) spill_all = getenv("LANE_NO_REGALLOC") != NULL;
     for (int cls = 0; cls < 2; cls++) {
@@ -4506,20 +4566,28 @@ static void n2_allocate(N2 *N) {
                 // Evict from the register whose overlapping values are worth least per position (never a temporary).
                 int best = -1;
                 for (u32 r = 0; r < nregs; r++) if (!pinned[r] && (best < 0 || cost[r] < cost[best])) best = (int)r;
-                if (!it->temp && (best < 0 || cost[best] >= n2_density(N, v))) continue;   // it is spilled
+                if (!it->temp && (best < 0 || cost[best] >= n2_density(N, v))) {   // it is spilled
+                    if (ra_trace) {
+                        fprintf(stderr, "ra %.*s v%u cls%d SPILL dens %.3f best %d cost %.3f segs", (int)N->f->name.len, N->f->name.ptr, v, cls, n2_density(N, v), best, best >= 0 ? cost[best] : -1.0f);
+                        for (u32 q = 0; q < N->sg_n[v]; q++) fprintf(stderr, " [%u,%u]", N->sg[N->sg_first[v] + 2 * q], N->sg[N->sg_first[v] + 2 * q + 1]);
+                        fprintf(stderr, "\n");
+                    }
+                    continue;
+                }
                 if (best < 0) { N->why = "too many temporaries"; return; }
                 for (u32 k = 0; k < non[best];) {
                     u32 j = on[best][k];
-                    if (N->phys[j] >= 0 && n2_seg_overlap(N, j, v)) { N->phys[j] = -1; on[best][k] = on[best][--non[best]]; continue; }
+                    if (N->phys[j] >= 0 && n2_seg_overlap(N, j, v)) {
+                        if (ra_trace) fprintf(stderr, "ra %.*s v%u EVICTED by v%u dens %.3f\n", (int)N->f->name.len, N->f->name.ptr, j, v, n2_density(N, j));
+                        N->phys[j] = -1; on[best][k] = on[best][--non[best]]; continue;
+                    }
                     k++;
                 }
                 pick = best;
             }
             int reg = cls == RC_Y ? pick : n2_gp_pool[pick];
-            static int ra_trace = -1;   // LANE_RA_TRACE=1: each value's segments, preference and register
-            if (ra_trace < 0) ra_trace = getenv("LANE_RA_TRACE") != NULL;
             if (ra_trace) {
-                fprintf(stderr, "ra %.*s v%u cls%d pref%d -> %d segs", (int)N->f->name.len, N->f->name.ptr, v, cls, pr, reg);
+                fprintf(stderr, "ra %.*s v%u cls%d pref%d -> %d dens %.1f w %.0f segs", (int)N->f->name.len, N->f->name.ptr, v, cls, pr, reg, n2_density(N, v), N->weight[v]);
                 for (u32 q = 0; q < N->sg_n[v]; q++) fprintf(stderr, " [%u,%u]", N->sg[N->sg_first[v] + 2 * q], N->sg[N->sg_first[v] + 2 * q + 1]);
                 if (pr >= 0) for (u32 r = 0; r < nregs; r++) if (busy[r]) fprintf(stderr, " busy%u", r);
                 fprintf(stderr, "\n");
@@ -4831,7 +4899,8 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     for (u32 k = 0; k < nu; k++)   // constants made again first: a vector one uses rax
         if (N->phys[us[k]] < 0 && us[k] != VR_RSP && N->remat[us[k]] && N->vclass[us[k]] == RC_Y) n2_spilled(E, us[k], true);
-    for (u32 k = 0; k < nu; k++) if (N->phys[us[k]] < 0 && us[k] != VR_RSP && us[k] != E->fold) n2_spilled(E, us[k], true);
+    u32 skip = E->fused == i ? i->u[i->nu - 1] : 0;   // a fused load's bound: its bounds check read it
+    for (u32 k = 0; k < nu; k++) if (N->phys[us[k]] < 0 && us[k] != VR_RSP && us[k] != E->fold && us[k] != skip) n2_spilled(E, us[k], true);
     if (!n2_early(i)) { E->next_gp = 0; E->next_y = 0; }   // operands are read before results are written
     for (u32 k = 0; k < nd; k++) if (N->phys[ds[k]] < 0) n2_spilled(E, ds[k], false);
     #define P(v) n2_r(E, (v))
@@ -5386,12 +5455,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         while (c0 < cb->n && cb->ins[c0].op == M_NOP) c0++;   // (what value numbering dropped)
         MInst *cl = i->w == 3 && i->imm8 != 64 && i->tgt[1] == next_block && c0 < cb->n ? &cb->ins[c0] : NULL;
         if (cl && cl->op == M_CLOAD && cl->pp == 1 && cl->u[1] == i->u[0] && (u32)cl->imm == i->u[1] &&
-            N->phys[cl->u[0]] >= 0 && N->phys[cl->u[1]] >= 0 && N->phys[cl->u[cl->nu - 1]] >= 0 && N->phys[cl->d] >= 0) {
+            N->phys[cl->u[0]] >= 0 && N->phys[cl->u[1]] >= 0 && N->phys[cl->d] >= 0) {
             // The load right after: lane 0 + NL - 1 below min(length, the index's range) passes
             // both, and the load is unmasked. The exact check returns to the load's general path.
-            int lenc = n2_r(E, cl->u[cl->nu - 1]);
+            u32 lv = cl->u[cl->nu - 1];
             x_lea(x, RAX, xm(idx, NL - 1));
-            x_alu_rr(x, ALU_CMP, RAX, lenc);
+            if (N->phys[lv] >= 0) x_alu_rr(x, ALU_CMP, RAX, n2_r(E, lv));
+            else if (N->remat[lv]) { x_mov_imm64(x, RCX, (u64)N->remat[lv]->imm); x_alu_rr(x, ALU_CMP, RAX, RCX); }
+            else x_op_mem(x, true, 0x3B, RAX, n2_slot(E, lv), 0);   // cmp rax, [its slot]
             x_jcc(x, CC_AE, cold);
             E->fused = cl;
             E->fused_done = x_label(x);

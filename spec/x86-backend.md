@@ -129,10 +129,16 @@ are written before every operand is read.
   (always for i32 indices), else two `vpgatherqd` on 64-bit indices.
 
 - **Spill choice by use density.** When registers run out, the interval with
-  the fewest uses per position held goes to the stack, each use counting 10x
-  per loop around it (loops: a branch back to an earlier block in the
-  layout). Spilling the interval that ends last instead spilled loop-carried
-  values and made Mandelbrot 2x slower.
+  the fewest uses per position it is live (over its segments, not from its
+  first position to its last) goes to the stack, each use counting 10x per
+  natural loop around it (a branch to a block that dominates it). Spilling
+  the interval that ends last instead spilled loop-carried values and made
+  Mandelbrot 2x slower. Counting a branch back in the layout as a loop made
+  every cold block (laid out last, returning to the middle) a loop level
+  around the code between: blur's running sum, also live in such a block,
+  spanned the function and was spilled first. Splitting live ranges at loop
+  entries and around inner loops was tried: blur gained nothing, the ray
+  tracer lost 30% (copies in loops), so it is not done.
 - **Hoisting.** Constants are selected into the entry block, and their
   broadcasts and those of a kernel's parameters are made once there.
 - **Cold code out of line.** A bounds check is its fast test in the hot path
@@ -180,12 +186,12 @@ are written before every operand is read.
    indices, folded spill loads, one gather, jump threading, reassociation,
    loop rotation, division of linear indices by a multiply, `f32x4` elements
    by transposes, slow paths out of line, one check per contiguous load
-   (Mandelbrot 1.52x -> 1.24x of AVX2 C, the ray tracer 1.33x -> 0.83-0.9x:
-   faster than C; blur 13.2 -> 7.6 ms).
-   What is left in Mandelbrot: `n < 256` is a vector compare where C has a
-   scalar counter. Blur (5.2x of a C that runs at memory speed; the
-   memory-bound kernels swing 20-30% between runs on this machine, the
-   compute-bound ones about 1%) still checks each of its nine loads (one
-   compare each; the indices differ by constants, so one check could cover
-   three) and spills its running sum; next: interval splitting, checks
-   covering loads at constant offsets.
+   spill weights from natural loops and live segments (Mandelbrot 1.52x ->
+   1.18x of AVX2 C, the ray tracer 1.33x -> 0.67x: faster than C; blur
+   13.2 -> 6.3 ms). What is left in Mandelbrot: `n < 256` is a vector
+   compare where C has a scalar counter. Blur (4x of a C that runs at memory
+   speed; the memory-bound kernels swing 20-30% between runs on this
+   machine, the compute-bound ones about 1%) checks each of its nine loads
+   (one compare each; the indices differ by constants, so one check could
+   cover three), and its rarely run edge path's values, weighted as loops,
+   take registers from the hot path (a spilled bound, read from its slot).
