@@ -52,9 +52,9 @@ typedef enum SlotKind {
     X(TYPE_TYPE,     "type_type",     NONE, NONE, NONE) /* the `type` keyword */ \
     /* statements */ \
     X(BLOCK,         "block",         LIST, NONE, NONE) /* a: statements; flag fast */ \
-    X(IF,            "if",            NODE, NODE, NODE) /* a: cond, b: then, c: else */ \
+    X(IF,            "if",            NODE, NODE, NODE) /* a: cond, b: then, c: else; flag comptime: one side */ \
     X(WHILE,         "while",         NODE, NODE, NONE) /* a: cond, b: body */ \
-    X(FOR,           "for",           NODE, NODE, NODE) /* tok: var, a: range, b: body, c: step */ \
+    X(FOR,           "for",           NODE, NODE, NODE) /* tok: var, a: range, b: body, c: step; flag comptime: unrolled */ \
     X(FOREACH,       "foreach",       LIST, NODE, NONE) /* a: dims, b: body */ \
     X(FOREACH_DIM,   "dim",           NODE, NONE, NONE) /* tok: var, a: range */ \
     X(SWITCH,        "switch",        NODE, LIST, NONE) /* a: value, b: cases */ \
@@ -213,6 +213,38 @@ static u32 ast_extra_push(Ast *ast, u32 value) {
 
 static u32 ast_list_count(const Ast *ast, u32 list) { return ast->extra[list]; }
 static const u32 *ast_list_items(const Ast *ast, u32 list) { return &ast->extra[list + 1]; }
+
+// A list of the given nodes, appended to extra.
+static u32 ast_list_make(Ast *ast, const u32 *items, u32 n) {
+    u32 at = ast_extra_push(ast, n);
+    for (u32 i = 0; i < n; i++) ast_extra_push(ast, items[i]);
+    return at;
+}
+
+// A deep copy of the subtree at n, appended to the tree: the same tokens, so
+// diagnostics point at the original source. `comptime for` checks and lowers
+// one copy of its body per iteration.
+static u32 ast_clone(Ast *ast, u32 n) {
+    if (!n) return 0;
+    u8 k = ast->kind[n];
+    u16 flags = ast->flags[n];
+    u32 tok = ast->token[n];
+    u32 slots[3] = { ast->a[n], ast->b[n], ast->c[n] };
+    for (u32 i = 0; i < 3; i++) {
+        if (node_slots[k][i] == SLOT_NODE) {
+            slots[i] = ast_clone(ast, slots[i]);
+        } else if (node_slots[k][i] == SLOT_LIST && slots[i]) {
+            u32 count = ast_list_count(ast, slots[i]);
+            u32 *items = arena_array(ast->arena, u32, count + 1);
+            memcpy(items, ast_list_items(ast, slots[i]), sizeof(u32) * count);
+            for (u32 j = 0; j < count; j++) items[j] = ast_clone(ast, items[j]);
+            slots[i] = ast_list_make(ast, items, count);
+        }
+    }
+    u32 m = ast_add(ast, (NodeKind)k, tok, slots[0], slots[1], slots[2]);
+    ast->flags[m] = flags;
+    return m;
+}
 
 static FnExtra ast_fn(const Ast *ast, u32 node) {
     FnExtra f;

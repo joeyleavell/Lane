@@ -305,6 +305,21 @@ static void scan_resident(Lower *L, u32 n) {
         u32 base = ast_list_items(ast, ast->b[n])[0];
         if (tk(L, L->info[base].type) == TY_ARRAY) mark_root_resident(L, base);   // slices already point at memory
     }
+    if (k == N_FOR && (ast->flags[n] & NF_COMPTIME)) {   // the copies that are compiled, not the original body
+        NodeInfo *ni = &L->info[n];
+        if (ni->ref2) {
+            Unrolled *u = &L->c->unrolled[ni->ref2 - 1];
+            for (u32 j = 0; j < ni->ref && j < u->count; j++) scan_resident(L, u->bodies[j]);
+        }
+        scan_resident(L, ast->a[n]);
+        return;
+    }
+    if (k == N_IF && (ast->flags[n] & NF_COMPTIME)) {
+        scan_resident(L, ast->a[n]);
+        if (L->info[n].ref == 1) scan_resident(L, ast->b[n]);
+        if (L->info[n].ref == 2) scan_resident(L, ast->c[n]);
+        return;
+    }
     u32 slots[3] = { ast->a[n], ast->b[n], ast->c[n] };
     for (u32 i = 0; i < 3; i++) {
         u8 sk = node_slots[k][i];
@@ -602,10 +617,28 @@ static Place lower_place(Lower *L, u32 n) {
     return p;
 }
 
+// An element index that is a constant inside the aggregate (a literal, a
+// const, a comptime for's variable): the element is a member like a field's,
+// so every backend reads it directly, from varying values too.
+static bool const_member(Lower *L, IrValue agg, IrValue idx, u32 *out) {
+    IrInst *in = &L->f->insts[idx];
+    if (in->op != IR_CONST || in->varying) return false;
+    const Type *ty = type_get(L->t, vtype(L, agg));
+    u64 count = ty->kind == TY_ARRAY || ty->kind == TY_VECTOR || ty->kind == TY_MATRIX ? ty->count : 0;
+    u64 k = L->f->consts[in->imm];
+    if (ty_is_signed(L->t, in->type) && (i64)k < 0) return false;
+    if (k >= count) return false;
+    *out = (u32)k;
+    return true;
+}
+
 static IrValue step_get(Lower *L, IrValue v, Step *s) {
+    u32 k;
     switch ((StepKind)s->kind) {
     case ST_FIELD:   return e_imm(L, IR_EXTRACT, s->type, v, 0, s->index);
-    case ST_ELEM:    return e_op(L, IR_EXTRACT_DYN, s->type, v, s->dyn, 0);
+    case ST_ELEM:
+        if (const_member(L, v, s->dyn, &k)) return e_imm(L, IR_EXTRACT, s->type, v, 0, k);
+        return e_op(L, IR_EXTRACT_DYN, s->type, v, s->dyn, 0);
     case ST_SWIZZLE: return e_imm(L, IR_SWIZZLE, s->type, v, 0, s->index);
     case ST_BITS: {
         TypeId u = type_int(L->t, s->index, false);
@@ -620,7 +653,11 @@ static IrValue step_set(Lower *L, IrValue agg, Step *s, IrValue x) {
     TypeId at = vtype(L, agg);
     switch ((StepKind)s->kind) {
     case ST_FIELD: return e_imm(L, IR_INSERT, at, agg, x, s->index);
-    case ST_ELEM:  return e_op(L, IR_INSERT_DYN, at, agg, s->dyn, x);
+    case ST_ELEM: {
+        u32 k;
+        if (const_member(L, agg, s->dyn, &k)) return e_imm(L, IR_INSERT, at, agg, x, k);
+        return e_op(L, IR_INSERT_DYN, at, agg, s->dyn, x);
+    }
     case ST_SWIZZLE: {
         u32 count = s->index & 15;
         TypeId elem = type_get(L->t, at)->elem;
@@ -1408,6 +1445,67 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     }
     case B_SLICE:
         return e_op(L, IR_SLICE_MAKE, T, lv(L, a[0]), lv_to(L, a[1], t->t_u64), 0);
+    case B_META_TYPE_NAME: {
+        char tn[256];
+        type_name(t, L->info[a[0]].type, tn, sizeof tn);
+        return e_text(L, tn, strlen(tn));
+    }
+    case B_META_FIELD_NAME: case B_META_VARIANT_NAME: {
+        TypeId ty = L->info[a[0]].type;
+        u32 i = (u32)L->info[a[1]].cv;
+        if (b == B_META_VARIANT_NAME && tk(L, ty) == TY_UNION) ty = union_tag_type(L, ty);
+        Symbol *s = L->c->syms[type_get(t, ty)->decl];
+        Str nm = b == B_META_FIELD_NAME ? s->fields[i].name : s->values[i].name;
+        return e_text(L, nm.ptr, (u64)nm.len);
+    }
+    case B_META_FIELD: {
+        TypeId pt = L->info[a[0]].type;
+        Symbol *s = L->c->syms[type_get(t, type_get(t, pt)->elem)->decl];
+        type_size(L->c, type_get(t, pt)->elem);
+        Field *f = &s->fields[(u32)L->info[a[1]].cv];
+        return e_imm(L, IR_FIELD_ADDR, T, lv(L, a[0]), 0, (u32)f->offset);
+    }
+    case B_META_ATTR: {   // not a constant: a float's bits, or a string literal in the struct's file
+        u64 val = L->c->attr_values[ni->ref2];
+        if (ni->deref == 1) return e_const_bits(L, T, val);
+        if (ni->deref == 2) {
+            Unit *u = &L->c->modules[(u32)(val >> 44)]->units[(u32)(val >> 24) & 0xFFFFF];
+            Str lit = tok_str(u, u->ast.token[(u32)val & 0xFFFFFF]);
+            return fstr_text(L, (Str){ lit.ptr + 1, lit.len - 2 });
+        }
+        lower_fail(L, "this attribute value");
+        return 0;
+    }
+    case B_META_NAME_OF: case B_META_FROM_NAME: {
+        // A lookup in tables of the enum's names (std.meta.name_in / value_in).
+        Symbol *decl = L->c->syms[ni->ref2];
+        Str helper = b == B_META_NAME_OF ? STR("name_in") : STR("value_in");
+        u32 hs = module_lookup(L->c, L->c->modules[decl->module], helper) - 1;
+        TypeId et = b == B_META_NAME_OF ? L->info[a[0]].type : L->info[a[0]].type;
+        Symbol *es = L->c->syms[type_get(t, et)->decl];
+        IrValue tables[3];
+        fstr_enum_tables(L, et, tables);
+        TypeId i64t = type_int(t, 64, true);
+        IrValue args[4];
+        if (b == B_META_NAME_OF) {
+            IrValue bits = e_op(L, IR_BITCAST, es->backing, lv(L, a[0]), 0, 0);
+            if (ty_is_signed(t, es->backing)) bits = convert_implicit(L, bits, i64t);
+            else bits = e_op(L, IR_BITCAST, i64t, convert_implicit(L, bits, t->t_u64), 0, 0);
+            args[0] = bits;
+        } else {
+            args[0] = lv_to(L, a[1], t->t_string);
+        }
+        for (u32 k = 0; k < 3; k++) args[1 + k] = tables[k];
+        TypeId rt = b == B_META_NAME_OF ? t->t_string : type_tuple(t, (TypeId[]){ i64t, t->t_bool }, 2);
+        IrValue r = emit(L, (IrInst){ .op = IR_CALL, .type = rt, .imm = ir_fn_for(L->c, L->m, hs, 0),
+                                      .list = ir_list(L->m, L->f, args, 4) });
+        if (b == B_META_NAME_OF) return r;
+        IrValue v = e_imm(L, IR_EXTRACT, i64t, r, 0, 0);
+        IrValue found = e_imm(L, IR_EXTRACT, t->t_bool, r, 0, 1);
+        IrValue e = e_op(L, IR_BITCAST, et, e_imm(L, IR_CONVERT, es->backing, v, 0, CONV_TRUNC), 0, 0);
+        IrValue parts[2] = { e, found };
+        return e_list(L, IR_MAKE, T, parts, 2, 0);
+    }
     case B_TAG_OF: {
         TypeId at = L->info[a[0]].type;
         bool by_ptr = tk(L, at) == TY_PTR;
@@ -2122,9 +2220,26 @@ static void lower_stmt(Lower *L, u32 n) {
     } break;
     case N_ASSIGN:    lower_assign(L, n); break;
     case N_EXPR_STMT: lv_natural(L, ast->a[n]); break;
-    case N_IF:        lower_if(L, n); break;
+    case N_IF:
+        if (ast->flags[n] & NF_COMPTIME) {   // only the side the checker picked
+            u32 side = L->info[n].ref;
+            if (side == 1) lower_block(L, ast->b[n]);
+            else if (side == 2) lower_stmt(L, ast->c[n]);
+            break;
+        }
+        lower_if(L, n);
+        break;
     case N_WHILE:     lower_loop(L, ast->a[n], UINT32_MAX, 0, ast->b[n], 0, 0); break;
-    case N_FOR:       lower_for(L, n); break;
+    case N_FOR:
+        if (ast->flags[n] & NF_COMPTIME) {   // one copy of the body per iteration (check_comptime_for)
+            NodeInfo *ni = &L->info[n];
+            if (!ni->ref2) break;
+            Unrolled *u = &L->c->unrolled[ni->ref2 - 1];
+            for (u32 k = 0; k < ni->ref && !terminated(L); k++) lower_block(L, u->bodies[k]);
+            break;
+        }
+        lower_for(L, n);
+        break;
     case N_FOREACH:   lower_foreach(L, n); break;
     case N_SWITCH:    lower_switch(L, n); break;
     case N_RETURN:    lower_return(L, n); break;

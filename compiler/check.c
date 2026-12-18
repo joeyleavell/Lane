@@ -101,6 +101,8 @@ typedef struct Field {
     u8     io;           // stage interface: FIO_* from @position, @depth, @target(n)
     u8     interp;       // FINTERP_*: @flat, @noperspective
     u8     target;       // @target(n)
+    u8     meta;         // has attributes that are metadata (@range(0, 1), @hidden): read with meta.attr
+    u32    attrs;        // the field's attribute list (0: none), in its struct's unit
 } Field;
 
 enum { FIO_NONE, FIO_POSITION, FIO_DEPTH, FIO_TARGET };
@@ -214,6 +216,7 @@ typedef struct Unit {
     Tokens      toks;
     Ast         ast;
     u8         *node_varying;  // uniformity inference results, one byte per node
+    u32         info_committed, varying_committed;   // nodes the two tables have pages for
     NodeInfo   *info;          // one per node, filled by checking
 } Unit;
 
@@ -278,7 +281,16 @@ typedef struct FnCtx {
     bool   loop_lanes_off[64];
     bool   loop_is_foreach[64];
     bool   changed;            // uniformity inference changed: check again
+    u32    unroll_floor;       // loop_depth outside the innermost comptime for: break/continue must be deeper
 } FnCtx;
+
+// The copies of one `comptime for` body, one per iteration, made once and
+// reused by every check of the function (and every generic instance).
+typedef struct Unrolled {
+    u32  mod, unit, node;
+    u32 *bodies;
+    u32  count, cap;
+} Unrolled;
 
 typedef struct Job {
     u32 sym;
@@ -311,6 +323,10 @@ typedef struct Checker {
     u32       diag_owner_count, diag_owner_cap;
     u32       next_body_id;
     u32       fmt_module;      // std.fmt (index + 1), loaded when a module declares an @fmt parameter
+    Unrolled *unrolled;        // comptime for bodies
+    u32       unrolled_count, unrolled_cap;
+    u64      *attr_values;     // meta.attr values that are not numbers: a float's bits, or where a string literal is
+    u32       attr_value_count, attr_value_cap;
 
     // Current context.
     u32       mod, unit;
@@ -335,9 +351,35 @@ static Module *cur_module(Checker *c) { return c->modules[c->mod]; }
 static Unit *cur_unit(Checker *c) { return &c->modules[c->mod]->units[c->unit]; }
 static Ast *cur_ast(Checker *c) { return &cur_unit(c)->ast; }
 
+// The per-node tables never move: `comptime for` adds nodes (copies of its
+// body) while checking, when callers may hold pointers into them. Each is a
+// reservation of address space with pages committed as nodes arrive (zeroed).
+#define NODE_TABLE_MAX (1u << 22)
+
+static void *node_table(void *base, u64 elem, u32 *committed, u32 n) {
+    if (!base) base = VirtualAlloc(NULL, elem * NODE_TABLE_MAX, MEM_RESERVE, PAGE_READWRITE);
+    if (!base || n >= NODE_TABLE_MAX) {
+        fprintf(stderr, "error: more than %u syntax nodes in one file\n", NODE_TABLE_MAX);
+        exit(2);
+    }
+    if (n >= *committed) {
+        u32 want = (n + 1 + 65535) & ~65535u;
+        if (want > NODE_TABLE_MAX) want = NODE_TABLE_MAX;
+        if (!VirtualAlloc(base, elem * want, MEM_COMMIT, PAGE_READWRITE)) {
+            fprintf(stderr, "error: out of memory for the checker's node tables\n");
+            exit(2);
+        }
+        *committed = want;
+    }
+    return base;
+}
+
 static NodeInfo *ninfo(Checker *c, u32 n) {
     Unit *u = cur_unit(c);
-    if (!u->info) u->info = arena_array(c->arena, NodeInfo, u->ast.count + 1);
+    if (!u->info || n >= u->info_committed) {
+        u32 need = n > u->ast.count ? n : u->ast.count;
+        u->info = node_table(u->info, sizeof(NodeInfo), &u->info_committed, need);
+    }
     return &u->info[n];
 }
 
@@ -409,6 +451,31 @@ static void drop_diags_of(Checker *c, u32 from, u32 owner) {
     u32 w = from;
     for (u32 i = from; i < d->count; i++) {
         if (c->diag_owner[i] == owner) {
+            if (d->items[i].severity == DIAG_ERROR) d->error_count--;
+            continue;
+        }
+        d->items[w] = d->items[i];
+        c->diag_owner[w] = c->diag_owner[i];
+        w++;
+    }
+    d->count = w;
+    c->diag_owner_count = w;
+}
+
+// Removes diagnostics from `mid` on that repeat one from `from`..`mid` (the
+// same code, place and message): what a comptime for's later copies of its
+// body report again.
+static void drop_repeated_diags(Checker *c, u32 from, u32 mid) {
+    sync_diag_owners(c);
+    Diags *d = c->diags;
+    u32 w = mid;
+    for (u32 i = mid; i < d->count; i++) {
+        bool seen = false;
+        for (u32 j = from; j < mid && !seen; j++) {
+            Diag *a = &d->items[i], *b = &d->items[j];
+            seen = a->code == b->code && a->file == b->file && a->offset == b->offset && strcmp(a->message, b->message) == 0;
+        }
+        if (seen) {
             if (d->items[i].severity == DIAG_ERROR) d->error_count--;
             continue;
         }

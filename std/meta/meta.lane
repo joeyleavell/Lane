@@ -1,0 +1,125 @@
+// std.meta: compile-time reflection (spec 11.1).
+//
+// A type's fields, variants and attributes are reached by a compile-time
+// index, and `comptime for` unrolls a body over them, so one generic function
+// can inspect, print or serialize any struct:
+//
+//     fn save(comptime T: type, out: *str.Builder, v: *const T)
+//     {
+//         comptime for (i in 0..meta.field_count(T))
+//         {
+//             comptime if (!meta.has_attr(T, i, "transient"))
+//             {
+//                 str.append(out, f"\"{meta.field_name(T, i)}\": ");
+//                 write_value(meta.field_type(T, i), out, meta.field(v, i));
+//             }
+//         }
+//     }
+//
+// Every query is a constant, a type, or a string known to the compiler.
+// name_of and from_name run at run time, over tables of an enum's names.
+
+// What kind of type a type is.
+pub enum Kind : u8
+{
+    int,
+    float,
+    bool,
+    vector,    // f32x3, u8x4
+    matrix,    // f32x4x4
+    array,     // [N]T
+    slice,     // []T, []const T
+    pointer,   // *T, *const T
+    struct_,
+    packed_,   // packed struct
+    enum_,
+    union_,    // a tagged union
+    tuple,
+    other,     // textures, samplers, functions, ...
+}
+
+// The kind of T: comptime if (meta.kind(T) == .float) { ... }
+@builtin("meta.kind") pub fn kind(comptime T: type) -> Kind;
+// T's name as written: "f32x3", "[]const u8", "Transform".
+@builtin("meta.type_name") pub fn type_name(comptime T: type) -> []const u8;
+// The element of a vector, array, slice or pointer, a matrix's column.
+@builtin("meta.elem_type") pub fn elem_type(comptime T: type) -> type;
+// A vector's components, an array's length, a matrix's columns.
+@builtin("meta.count") pub fn count(comptime T: type) -> u64;
+
+// Fields of a struct (packed and resources too) and variants of a tagged
+// union, in declaration order. A union's variants that carry nothing have the
+// type void.
+@builtin("meta.field_count") pub fn field_count(comptime T: type) -> u32;
+@builtin("meta.field_name") pub fn field_name(comptime T: type, comptime i: u32) -> []const u8;
+@builtin("meta.field_type") pub fn field_type(comptime T: type, comptime i: u32) -> type;
+@builtin("meta.field_offset") pub fn field_offset(comptime T: type, comptime i: u32) -> u64;
+// A pointer to field i of *p: *meta.field_type(T, i) (*const for a *const T).
+@builtin("meta.field") pub fn field(p: *const void, comptime i: u32) -> *void;
+
+// A field's attributes: any @name(args...) on it other than a stage's. The
+// arguments are compile-time constants, read as the type asked for:
+//     struct Light { @range(0.0, 10.0) @label("Intensity") power: f32, @hidden id: u32 }
+//     meta.has_attr(Light, 1, "hidden")               // true
+//     meta.attr(Light, 0, "range", 1, f32)            // 10.0
+//     meta.attr(Light, 0, "label", 0, []const u8)     // "Intensity"
+@builtin("meta.has_attr") pub fn has_attr(
+    comptime T: type,
+    comptime i: u32,
+    name: []const u8,
+) -> bool;
+@builtin("meta.attr") pub fn attr(
+    comptime T: type,
+    comptime i: u32,
+    name: []const u8,
+    comptime k: u32,
+    comptime R: type,
+) -> R;
+
+// An enum's members (a union's: its variants), in declaration order.
+@builtin("meta.variant_count") pub fn variant_count(comptime E: type) -> u32;
+@builtin("meta.variant_name") pub fn variant_name(comptime E: type, comptime i: u32) -> []const u8;
+@builtin("meta.variant") pub fn variant(comptime E: type, comptime i: u32) -> E;
+
+// At run time: an enum value's name ("" when it has none), and the member a
+// name gives.
+@builtin("meta.name_of") pub fn name_of(e: E) -> []const u8;
+@builtin("meta.from_name") pub fn from_name(comptime E: type, name: []const u8) -> (E, bool);
+
+// The lookups behind name_of and from_name: the compiler passes the enum's
+// names one after another, where each ends, and the values.
+pub fn name_in(v: i64, names: []const u8, ends: []const u32, values: []const i64) -> []const u8
+{
+    for (i in 0..len(values))
+    {
+        if (values[i] == v)
+        {
+            var start: u64 = 0;
+            if (i > 0) { start = u64(ends[i - 1]); }
+            return names[start..u64(ends[i])];
+        }
+    }
+    return "";
+}
+
+pub fn value_in(
+    name: []const u8,
+    names: []const u8,
+    ends: []const u32,
+    values: []const i64,
+) -> (i64, bool)
+{
+    var start: u64 = 0;
+    for (i in 0..len(values))
+    {
+        let end = u64(ends[i]);
+        if (end - start == len(name))
+        {
+            var same = true;
+            for (k in 0..len(name)) { if (names[start + k] != name[k]) { same = false; } }
+            if (same) { return (values[i], true); }
+        }
+        start = end;
+    }
+    return (0, false);
+}

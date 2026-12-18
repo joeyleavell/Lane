@@ -5,6 +5,7 @@ import std.io;
 import std.fmt;
 import std.str;
 import std.mem;
+import std.meta;
 
 var failures: i32 = 0;
 
@@ -211,10 +212,88 @@ fn phase3()
     );
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4: reflection, comptime for / comptime if, field attributes
+
+struct Light
+{
+    @range(0.0, 10.0) @label("Intensity") power: f32,
+    @hidden id: u32,
+    color: f32x3,
+    mode: Mode,
+    on: bool,
+    name: []const u8,
+}
+
+fn show(comptime T: type, p: *const T)
+{
+    let v = slice(p, 1)[0];
+    comptime if (meta.kind(T) == .float)
+    {
+        io.print(f"{v:.2}");
+    }
+    else if (meta.kind(T) == .enum_)
+    {
+        io.print(meta.name_of(v));
+    }
+    else if (meta.kind(T) == .slice)
+    {
+        io.print(f"'{v}'");
+    }
+    else if (meta.kind(T) == .vector)
+    {
+        comptime for (k in 0..meta.count(T)) { io.print(f"{v[k]:.1} "); }
+    }
+    else
+    {
+        io.print(f"{v}");
+    }
+}
+
+fn inspect(comptime T: type, v: *T)
+{
+    comptime for (i in 0..meta.field_count(T))
+    {
+        comptime if (!meta.has_attr(T, i, "hidden"))
+        {
+            io.print(
+                f"  {meta.field_name(T, i)} ({meta.type_name(meta.field_type(T, i))}, @{meta.field_offset(T, i)}) = ",
+            );
+            show(meta.field_type(T, i), meta.field(v, i));
+            comptime if (meta.has_attr(T, i, "range"))
+            {
+                let hi = meta.attr(T, i, "range", 1, f32);
+                let p = slice(meta.field(v, i), 1);
+                p[0] = min(p[0], hi);
+                io.print(f" (to {hi}: {meta.attr(T, i, "label", 0, []const u8)})");
+            }
+            io.print("\n");
+        }
+    }
+}
+
+fn phase4()
+{
+    var l = Light{
+        power = 12.5,
+        id = 3,
+        color = f32x3(1.0, 0.5, 0.25),
+        mode = .running,
+        on = true,
+        name = "key",
+    };
+    inspect(Light, &l);
+    check("attribute clamps", l.power == 10.0);
+    let (m, ok) = meta.from_name(Mode, "done");
+    check("meta.from_name", ok && m == .done && str.equal(meta.name_of(m), "done"));
+    check("variant_count", meta.variant_count(Mode) == 3 && meta.variant_count(Action) == 4);
+}
+
 pub fn main() -> i32
 {
     phase1();
     phase2();
     phase3();
+    phase4();
     return failures;
 }

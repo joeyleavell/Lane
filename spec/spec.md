@@ -177,6 +177,7 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - An enum has an explicit backing type, and every listed value must fit in it.
 - A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213. Padding fields named `_` in a packed struct may be left out.
 - A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
+- A field may carry attributes, `@range(0.0, 10.0) @hidden power: f32`: the stage attributes of §9.4, or metadata that reflection reads (§11.1).
 - A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 
 #### Tagged unions
@@ -702,6 +703,39 @@ extern spirv fn rotate_lanes(v: varying u32, d: uniform u32) -> varying u32
   Each distinct set of arguments is instantiated **once per program** and cached across builds. The body is type-checked per instance.
 - `static_assert(cond, "message");`
 - Each evaluation has a fuel limit (10 million IR instructions). A runaway evaluation is therefore an error (L0230), not a hang.
+- `comptime for (i in lo..hi) { ... }` (with an optional `step`) is unrolled: its bounds are compile-time constants (L0218), and the body is checked and compiled once per value of `i`, with `i` a constant in each copy. Types may therefore differ between iterations (`meta.field_type(T, i)`). It unrolls at most 4096 times (L0205). `break` and `continue` cannot leave it (L0227); a mistake that is the same in every copy is reported once.
+- `comptime if (cond) { ... } else { ... }` (and its `else if`s) takes a compile-time condition (L0218), and only the side it picks is checked and compiled, so that side may use what only some types have. A function returns on every path when the picked side does.
+
+### 11.1 Reflection (`std.meta`)
+
+```
+fn inspect(comptime T: type, gui: *ui.Context, v: *T) {
+    comptime for (i in 0..meta.field_count(T)) {
+        comptime if (meta.kind(meta.field_type(T, i)) == .float && !meta.has_attr(T, i, "hidden")) {
+            ui.slider(gui, meta.field_name(T, i), meta.field(v, i),
+                      meta.attr(T, i, "range", 0, f32), meta.attr(T, i, "range", 1, f32));
+        }
+    }
+}
+
+struct Light { @range(0.0, 10.0) @label("Intensity") power: f32, @hidden id: u32, color: f32x3 }
+pub const MODE_COUNT: u32 = meta.variant_count(Mode);
+```
+
+Generic code reads a type's shape at compile time. A field, variant or attribute argument is reached by a compile-time index (a `comptime for`'s variable, or a comptime parameter), so every query below is a constant, a type, or a string the compiler knows; an index out of range is L0205, and a type of the wrong kind L0200.
+
+| Builtin | Gives |
+|---|---|
+| `meta.kind(T)` | a `meta.Kind`: `int`, `float`, `bool`, `vector`, `matrix`, `array`, `slice`, `pointer`, `struct_`, `packed_`, `enum_`, `union_`, `tuple`, `other` |
+| `meta.type_name(T)` | its name as written (`"f32x3"`, `"[]const u8"`) |
+| `meta.elem_type(T)`, `meta.count(T)` | a vector's, array's, slice's or pointer's element type (a matrix's column); a vector's components, an array's length, a matrix's columns |
+| `meta.field_count(T)`, `field_name(T, i)`, `field_type(T, i)`, `field_offset(T, i)` | a struct's (also packed and resources) fields, or a tagged union's variants (a variant that carries nothing has the type `void`; packed fields have no byte offset) |
+| `meta.field(p, i)` | a pointer to field `i` of the struct `*p`: `*field_type(T, i)`, `*const` when `p` is |
+| `meta.has_attr(T, i, "name")`, `meta.attr(T, i, "name", k, R)` | whether field `i` has the attribute `@name`, and its argument `k` as an `R` (an integer, float, bool, enum or `[]const u8`): a compile-time constant computed where it is written; L0229 when the field has no such attribute |
+| `meta.variant_count(E)`, `variant_name(E, i)`, `variant(E, i)` | an enum's members in order (a union's variants), and an enum's member `i` as a value |
+| `meta.name_of(e)`, `meta.from_name(E, s)` | at run time: an enum value's name (`""` for a value with none), and `(E, bool)` for a name, through tables of the names in the program's constant data |
+
+**Field attributes.** A struct field (or union variant) takes any attributes, `@name` or `@name(args...)`. Those that are not the stage attributes of §9.4 are metadata: the compiler only keeps them for `meta.has_attr` and `meta.attr`, whose arguments are compile-time constants. On a stage's inputs and outputs only the stage attributes are allowed (L0231), which catches a misspelled `@flat`.
 
 ---
 
@@ -839,7 +873,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0224 | missing initializer |
   | L0225 | expression result unused |
   | L0226 | `break` in `foreach` |
-  | L0227 | `break`/`continue` outside a loop |
+  | L0227 | `break`/`continue` outside a loop, or leaving a `comptime for` |
   | L0228 | `static_assert` failed |
   | L0229 | compile-time evaluation failed (an `expect`, a bounds trap, a value that depends on `lane_count`) |
   | L0230 | compile-time evaluation ran out of fuel |
@@ -958,7 +992,8 @@ stmt_body     = block
               | const_decl
               | "if" "(" expr ")" block [ "else" ( if_stmt | block ) ]
               | "while" "(" expr ")" block
-              | "for" "(" IDENT "in" range [ "step" expr ] ")" block
+              | [ "comptime" ] "for" "(" IDENT "in" range [ "step" expr ] ")" block
+              | "comptime" "if" "(" expr ")" block [ "else" ( if_stmt | block ) ]
               | "foreach" "(" IDENT "in" range { "," IDENT "in" range } ")" block
               | "switch" "(" expr ")" "{" { case } "}"
               | "return" [ expr ] ";"

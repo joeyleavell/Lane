@@ -154,7 +154,7 @@ static bool is_stmt_keyword(TokenKind k) {
     case TOK_KW_LET: case TOK_KW_VAR: case TOK_KW_CONST: case TOK_KW_IF: case TOK_KW_FOR:
     case TOK_KW_FOREACH: case TOK_KW_WHILE: case TOK_KW_SWITCH: case TOK_KW_RETURN:
     case TOK_KW_BREAK: case TOK_KW_CONTINUE: case TOK_KW_DEFER: case TOK_KW_GROUP_SHARED:
-    case TOK_KW_FAST:
+    case TOK_KW_FAST: case TOK_KW_COMPTIME:
         return true;
     default:
         return false;
@@ -895,6 +895,21 @@ static u32 parse_stmt_inner(Parser *p) {
         advance(p);
         u32 s = parse_stmt(p);
         return node(p, N_DEFER, t, s, 0, 0);
+    }
+    case TOK_KW_COMPTIME: {
+        // comptime for: unrolled at compile time; comptime if: only the side its
+        // compile-time condition picks is checked and compiled.
+        advance(p);
+        if (peek(p) != TOK_KW_FOR && peek(p) != TOK_KW_IF) {
+            char buf[64];
+            parse_error(p, DIAG_PARSE_EXPECTED, "expected 'for' or 'if' after 'comptime', found %s",
+                        describe_current(p, buf, sizeof buf));
+            return error_node(p);
+        }
+        u32 s = peek(p) == TOK_KW_FOR ? parse_for(p) : parse_if(p);
+        for (u32 x = s; x && p->ast->kind[x] == N_IF; x = p->ast->c[x]) p->ast->flags[x] |= NF_COMPTIME;
+        if (p->ast->kind[s] == N_FOR) p->ast->flags[s] |= NF_COMPTIME;
+        return s;
     }
     case TOK_KW_FAST: {
         advance(p);

@@ -33,6 +33,7 @@ static void resolve_symbol(Checker *c, u32 sym);
 static void record_call(Checker *c, u32 callee);
 static u32 instantiate(Checker *c, u32 sym, u32 call, u32 args);
 static void check_fstring(Checker *c, u32 n);   // fstring.c
+static Val check_meta(Checker *c, u16 b, u32 n, u32 args, u32 decl_sym);   // meta.c
 
 static Val v_error(Checker *c) { return (Val){ .type = c->types.t_error }; }
 static bool v_err(Checker *c, Val v) { return ty_is_error(&c->types, v.type); }
@@ -77,7 +78,15 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(GPU_TEXTURE3D, "gpu.texture3d", BF_ATTR) X(GPU_SAMPLER, "gpu.sampler", BF_ATTR) \
     X(GPU_SPIRV, "gpu.spirv", BF_ATTR) X(GPU_KERNEL_INFO, "gpu.kernel_info", BF_ATTR) \
     X(GPU_PUSH_CONSTANTS, "gpu.push_constants", BF_ATTR) X(GPU_STAGE_INFO, "gpu.stage_info", BF_ATTR) \
-    X(GPU_CHECK_PIPELINE, "gpu.check_pipeline", BF_ATTR)
+    X(GPU_CHECK_PIPELINE, "gpu.check_pipeline", BF_ATTR) \
+    X(META_KIND, "meta.kind", BF_ATTR) X(META_TYPE_NAME, "meta.type_name", BF_ATTR) \
+    X(META_ELEM_TYPE, "meta.elem_type", BF_ATTR) X(META_COUNT, "meta.count", BF_ATTR) \
+    X(META_FIELD_COUNT, "meta.field_count", BF_ATTR) X(META_FIELD_NAME, "meta.field_name", BF_ATTR) \
+    X(META_FIELD_TYPE, "meta.field_type", BF_ATTR) X(META_FIELD_OFFSET, "meta.field_offset", BF_ATTR) \
+    X(META_FIELD, "meta.field", BF_ATTR) X(META_HAS_ATTR, "meta.has_attr", BF_ATTR) X(META_ATTR, "meta.attr", BF_ATTR) \
+    X(META_VARIANT_COUNT, "meta.variant_count", BF_ATTR) X(META_VARIANT_NAME, "meta.variant_name", BF_ATTR) \
+    X(META_VARIANT, "meta.variant", BF_ATTR) X(META_NAME_OF, "meta.name_of", BF_ATTR) \
+    X(META_FROM_NAME, "meta.from_name", BF_ATTR)
 
 enum {
     B_INVALID,
@@ -1557,6 +1566,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
     const char *name = builtin_info[b].name;
     (void)want;
 
+    if (b >= B_META_KIND && b <= B_META_FROM_NAME) return check_meta(c, b, n, args, decl_sym);
     switch (b) {
     case B_LEN: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);

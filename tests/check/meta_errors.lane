@@ -1,0 +1,30 @@
+// expect: L0218 L0227 L0218 L0200 L0205 L0229 L0200 L0200 L0200 L0231
+import std.meta;
+
+struct MeP { @range(0, 1) x: f32, y: u32 }
+union MeU { a, b: u32 }
+
+struct MeVaryings { @position clip: f32x4, @flta uv: f32x2 }
+
+pub vertex me_vs(view: f32x4x4) -> MeVaryings
+{
+    return MeVaryings{ clip = f32x4(0.0), uv = f32x2(0.0) };
+}
+
+fn me_errors(n: u32, p: MeP)
+{
+    comptime for (i in 0..n) {}                   // L0218: bounds not constant
+    for (j in 0..u32(3))
+    {
+        // L0227: break leaves the unrolled loop
+        comptime for (i in 0..u32(2)) { if (j == 1) { break; } }
+    }
+    comptime if (n > 2) {}                        // L0218
+    let a = meta.field_count(u32);                // L0200: not a struct
+    let b = meta.field_name(MeP, 5);              // L0205: out of range
+    let c = meta.attr(MeP, 1, "range", 0, f32);   // L0229: y has no @range
+    let name = "range";
+    let d = meta.has_attr(MeP, 0, name);          // L0200: the name is a literal
+    let e = meta.field(p, 0);                     // L0200: needs a pointer
+    let f = meta.variant(MeU, 0);                 // L0200: use MeU.Tag
+}

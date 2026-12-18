@@ -1,0 +1,213 @@
+// Compile-time reflection (std.meta), comptime for and comptime if, and field
+// attributes: one generic function over any struct.
+
+import std.meta;
+import std.str;
+import std.fmt;
+import std.mem;
+import std.cpu;
+
+enum MtShape : u8 { circle, square, triangle = 7 }
+
+struct MtLight
+{
+    @range(0.0, 10.0) @label("Intensity") power: f32,
+    @hidden id: u32,
+    color: f32x3,
+    shape: MtShape,
+    on: bool,
+    name: []const u8,
+    @range(-5, 5) level: i32,
+}
+
+struct MtTiny { a: u8, b: u64 }
+
+union MtCmd { none, set: MtLight, count: u32 }
+
+const MT_SHAPES: u32 = meta.variant_count(MtShape);   // no hand-kept KIND_COUNT
+
+// Appends a value of any type it knows as text.
+fn mt_value(comptime T: type, out: *str.Builder, p: *const T)
+{
+    let v = slice(p, 1)[0];
+    comptime if (meta.kind(T) == .float)
+    {
+        str.append(out, f"{v:.2}");
+    }
+    else if (meta.kind(T) == .int || meta.kind(T) == .bool)
+    {
+        str.append(out, f"{v}");
+    }
+    else if (meta.kind(T) == .enum_)
+    {
+        str.append(out, meta.name_of(v));
+    }
+    else if (meta.kind(T) == .slice)
+    {
+        str.append(out, f"\"{v}\"");
+    }
+    else if (meta.kind(T) == .vector)
+    {
+        comptime for (k in 0..meta.count(T))
+        {
+            comptime if (k > 0) { str.append(out, " "); }
+            str.append(out, f"{v[k]:.1}");
+        }
+    }
+    else
+    {
+        str.append(out, f"<{meta.type_name(T)}>");
+    }
+}
+
+// Every field that is not @hidden: name=value, one generic body for any struct.
+fn mt_dump(comptime T: type, out: *str.Builder, v: *const T)
+{
+    comptime for (i in 0..meta.field_count(T))
+    {
+        comptime if (!meta.has_attr(T, i, "hidden"))
+        {
+            str.append(out, f"{meta.field_name(T, i)}=");
+            mt_value(meta.field_type(T, i), out, meta.field(v, i));
+            str.append(out, ";");
+        }
+    }
+}
+
+// Clamps every field that has @range to it.
+fn mt_clamp(comptime T: type, v: *T)
+{
+    comptime for (i in 0..meta.field_count(T))
+    {
+        comptime if (meta.has_attr(T, i, "range"))
+        {
+            let p = slice(meta.field(v, i), 1);
+            let lo = meta.attr(T, i, "range", 0, meta.field_type(T, i));
+            let hi = meta.attr(T, i, "range", 1, meta.field_type(T, i));
+            p[0] = clamp(p[0], lo, hi);
+        }
+    }
+}
+
+fn mt_first_float(comptime T: type) -> u32
+{
+    comptime for (i in 0..meta.field_count(T))
+    {
+        comptime if (meta.kind(meta.field_type(T, i)) == .float) { return i; }
+    }
+    return 99;
+}
+
+fn mt_eq(a: []const u8, b: []const u8) -> bool { return str.equal(a, b); }
+
+test "types and fields at compile time"
+{
+    expect(meta.field_count(MtLight) == 7
+        && meta.field_count(MtTiny) == 2
+        && meta.field_count(MtCmd) == 3);
+    expect(meta.field_offset(MtLight, 2) == 8 && meta.field_offset(MtTiny, 1) == 8);
+    static_assert(meta.field_offset(MtLight, 6) == offset_of(MtLight, level), "offsets agree");
+    expect(mt_eq(meta.field_name(MtLight, 4), "on") && mt_eq(meta.field_name(MtCmd, 1), "set"));
+    expect(meta.kind(f32) == .float && meta.kind(u8) == .int && meta.kind(MtLight) == .struct_);
+    expect(meta.kind(MtCmd) == .union_
+        && meta.kind(MtShape) == .enum_
+        && meta.kind([]const u8) == .slice);
+    expect(meta.kind(meta.field_type(MtLight, 2)) == .vector && meta.count(f32x3) == 3);
+    expect(meta.kind(meta.elem_type([4]u16)) == .int && meta.count([4]u16) == 4);
+    expect(mt_eq(meta.type_name(meta.field_type(MtLight, 5)), "[]const u8"));
+    expect(size_of(meta.field_type(MtTiny, 1)) == 8);
+    expect(mt_first_float(MtLight) == 0 && mt_first_float(MtTiny) == 99);
+}
+
+test "enums: names and values"
+{
+    expect(MT_SHAPES == 3 && meta.variant_count(MtCmd) == 3);
+    expect(mt_eq(meta.variant_name(MtShape, 2), "triangle")
+        && meta.variant(MtShape, 2) == .triangle);
+    expect(mt_eq(meta.name_of(MtShape.square), "square")
+        && mt_eq(meta.name_of(bitcast(MtShape, u8(4))), ""));
+    let (t, ok) = meta.from_name(MtShape, "triangle");
+    let (_, missing) = meta.from_name(MtShape, "hexagon");
+    expect(t == .triangle && ok && !missing);
+    var names: [8]u8 = undefined;
+    var n: u64 = 0;
+    comptime for (i in 0..meta.variant_count(MtShape))
+    {
+        names[n] = meta.variant_name(MtShape, i)[0];
+        n += 1;
+    }
+    expect(n == 3 && names[0] == 'c' && names[1] == 's' && names[2] == 't');
+}
+
+test "one generic function over any struct"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var b = str.builder(&arena, 64);
+    let l = MtLight{
+        power = 2.5,
+        id = 9,
+        color = f32x3(1.0, 0.5, 0.25),
+        shape = .triangle,
+        on = true,
+        name = "key",
+        level = 3,
+    };
+    mt_dump(MtLight, &b, &l);
+    expect(
+        mt_eq(
+            str.text(&b),
+            "power=2.50;color=1.0 0.5 0.2;shape=triangle;on=true;name=\"key\";level=3;",
+        ),
+    );
+    str.clear(&b);
+    let t = MtTiny{ a = 4, b = 5 };
+    mt_dump(MtTiny, &b, &t);
+    expect(mt_eq(str.text(&b), "a=4;b=5;"));
+}
+
+test "field attributes"
+{
+    expect(meta.has_attr(MtLight, 1, "hidden") && !meta.has_attr(MtLight, 0, "hidden"));
+    expect(meta.attr(MtLight, 0, "range", 1, f32) == 10.0
+        && meta.attr(MtLight, 6, "range", 0, i32) == -5);
+    expect(mt_eq(meta.attr(MtLight, 0, "label", 0, []const u8), "Intensity"));
+    var l = MtLight{
+        power = 25.0,
+        id = 1,
+        color = f32x3(0.0),
+        shape = .circle,
+        on = false,
+        name = "",
+        level = -9,
+    };
+    mt_clamp(MtLight, &l);
+    expect(l.power == 10.0 && l.level == -5);
+}
+
+// comptime for and comptime if in SPMD code: unrolled over a vector's lanes.
+spmd fn mt_sum(v: varying f32x4) -> varying f32
+{
+    var s: f32 = 0.0;
+    comptime for (k in 0..meta.count(f32x4)) { s += v[k]; }
+    s += v[2] - v[2];
+    return s;
+}
+
+kernel mt_kernel(xs: []const f32x4, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = mt_sum(xs[i]); }
+}
+
+test "comptime for in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32x4, 20);
+    let out = mem.alloc(&arena, f32, 20);
+    for (i in 0..u32(20)) { xs[i] = f32x4(f32(i), 1.0, 2.0, 3.0); }
+    cpu.dispatch(&pool, mt_kernel, 20, xs, out);
+    expect(out[0] == 6.0 && out[19] == 25.0);
+}

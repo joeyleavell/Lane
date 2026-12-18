@@ -9,7 +9,9 @@ static void lower_global_init(Checker *c, struct IrModule *m, u32 sym);
 
 static u8 *unit_varying(Checker *c) {
     Unit *u = cur_unit(c);
-    if (!u->node_varying) u->node_varying = arena_array(c->arena, u8, u->ast.count + 1);
+    if (!u->node_varying || u->ast.count >= u->varying_committed) {   // grows with comptime for's copies (check.c)
+        u->node_varying = node_table(u->node_varying, 1, &u->varying_committed, u->ast.count);
+    }
     return u->node_varying;
 }
 
@@ -255,6 +257,7 @@ static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resourc
 // A field's stage-interface attributes: @position, @depth, @target(n), @flat, @noperspective.
 static void field_attrs(Checker *c, Field *f, u32 attrs) {
     Ast *ast = cur_ast(c);
+    f->attrs = attrs;
     for (u32 i = 0; i < ast_list_count(ast, attrs); i++) {
         u32 a = ast_list_items(ast, attrs)[i];
         Str name = node_str(c, a);
@@ -275,8 +278,7 @@ static void field_attrs(Checker *c, Field *f, u32 attrs) {
             if (f->interp) error_at(c, a, DIAG_STAGE_INTERFACE, "a field is @flat or @noperspective, not both");
             f->interp = str_eq(name, STR("flat")) ? FINTERP_FLAT : FINTERP_NOPERSPECTIVE;
         } else {
-            error_at(c, a, DIAG_STAGE_INTERFACE, "unknown field attribute '@%.*s'; fields take @position, @flat, "
-                     "@noperspective, @target(n) and @depth", (int)name.len, name.ptr);
+            f->meta = 1;   // metadata for reflection: meta.has_attr, meta.attr (spec 11.1)
             continue;
         }
         if (io != FIO_TARGET && nargs) error_at(c, a, DIAG_STAGE_INTERFACE, "@%.*s takes no arguments", (int)name.len, name.ptr);
@@ -298,6 +300,23 @@ static bool stage_value_type(Checker *c, TypeId ty) {
 }
 
 // A vertex stage's outputs, which are also its fragment stage's inputs.
+// A stage's inputs and outputs take only the stage attributes: anything else
+// there is most likely a misspelled one.
+static void stage_meta_attr(Checker *c, Field *f) {
+    Ast *ast = cur_ast(c);
+    for (u32 i = 0; i < ast_list_count(ast, f->attrs); i++) {
+        u32 a = ast_list_items(ast, f->attrs)[i];
+        Str name = node_str(c, a);
+        static const char *stage[] = { "position", "depth", "target", "flat", "noperspective" };
+        bool known = false;
+        for (u32 k = 0; k < ARRAY_COUNT(stage); k++) known |= str_eq(name, (Str){ stage[k], (i64)strlen(stage[k]) });
+        if (!known) {
+            error_at(c, a, DIAG_STAGE_INTERFACE, "unknown attribute '@%.*s' on a stage's field; they take @position, "
+                     "@flat, @noperspective, @target(n) and @depth", (int)name.len, name.ptr);
+        }
+    }
+}
+
 static void check_varyings(Checker *c, TypeId ty, u32 at, const char *what, bool fields) {
     Types *t = &c->types;
     char x[96], y[96];
@@ -312,6 +331,7 @@ static void check_varyings(Checker *c, TypeId ty, u32 at, const char *what, bool
     for (u32 i = 0; i < s->field_count; i++) {
         Field *f = &s->fields[i];
         if (f->io == FIO_POSITION) positions++;
+        if (f->meta) stage_meta_attr(c, f);
         if (!fields) continue;
         if (f->io == FIO_POSITION) {
             if (f->type != type_vector(t, t->t_f32, 4)) {
@@ -353,6 +373,7 @@ static void check_targets(Checker *c, TypeId ty, u32 at) {
     SavedCtx sv = ctx_enter(c, s->module, s->unit);
     for (u32 i = 0; i < s->field_count; i++) {
         Field *f = &s->fields[i];
+        if (f->meta) stage_meta_attr(c, f);
         if (f->io == FIO_DEPTH) {
             depths++;
             if (f->type != t->t_f32) error_at(c, f->node, DIAG_STAGE_INTERFACE, "the @depth field is f32, found %s", TN(c, f->type, x));
@@ -761,7 +782,18 @@ static bool always_returns(Checker *c, u32 n) {
         for (u32 i = 0; i < count; i++) if (always_returns(c, ast_list_items(ast, ast->a[n])[i])) return true;
         return false;
     }
-    case N_IF: return ast->c[n] && always_returns(c, ast->b[n]) && always_returns(c, ast->c[n]);
+    case N_IF:
+        if (ast->flags[n] & NF_COMPTIME) {   // the side that was compiled
+            u32 side = ninfo(c, n)->ref;
+            return side == 1 ? always_returns(c, ast->b[n]) : side == 2 && always_returns(c, ast->c[n]);
+        }
+        return ast->c[n] && always_returns(c, ast->b[n]) && always_returns(c, ast->c[n]);
+    case N_FOR: {
+        if (!(ast->flags[n] & NF_COMPTIME) || !ninfo(c, n)->ref2) return false;
+        Unrolled *u = &c->unrolled[ninfo(c, n)->ref2 - 1];
+        for (u32 k = 0; k < ninfo(c, n)->ref && k < u->count; k++) if (always_returns(c, u->bodies[k])) return true;
+        return false;
+    }
     case N_SWITCH: {
         u32 cases = ast->b[n];
         u32 count = ast_list_count(ast, cases);
@@ -974,6 +1006,109 @@ static void check_var_decl(Checker *c, u32 n, bool is_let) {
     declare_local(c, n, name, is_let ? LK_LET : LK_VAR, declared ? declared : init.type, init, qual, !is_let);
 }
 
+// The copies of a comptime for's body (an index into c->unrolled).
+static u32 unrolled_index(Checker *c, u32 n) {
+    for (u32 i = 0; i < c->unrolled_count; i++) {
+        Unrolled *u = &c->unrolled[i];
+        if (u->mod == c->mod && u->unit == c->unit && u->node == n) return i;
+    }
+    GROW(c, c->unrolled, c->unrolled_count, c->unrolled_cap);
+    c->unrolled[c->unrolled_count] = (Unrolled){ .mod = c->mod, .unit = c->unit, .node = n };
+    return c->unrolled_count++;
+}
+
+static u32 unrolled_body(Checker *c, u32 index, u32 k, u32 body) {
+    while (c->unrolled[index].count <= k) {
+        u32 copy = ast_clone(cur_ast(c), body);
+        Unrolled *u = &c->unrolled[index];
+        GROW(c, u->bodies, u->count, u->cap);
+        u->bodies[u->count++] = copy;
+    }
+    return c->unrolled[index].bodies[k];
+}
+
+enum { UNROLL_MAX = 4096 };
+
+// comptime for (i in lo..hi): the body once per value of i, each a copy of its
+// own checked with i a constant, so types may differ between iterations
+// (meta.field_type(T, i)).
+static void check_comptime_for(Checker *c, u32 n) {
+    Types *t = &c->types;
+    Ast *ast = cur_ast(c);
+    FnCtx *f = c->fn;
+    ninfo(c, n)->ref = ninfo(c, n)->ref2 = 0;
+    u32 range = ast->a[n];
+    Val lo = check_value(c, ast->a[range], 0);
+    Val hi = check_value(c, ast->b[range], 0);
+    TypeId ty = unify(c, &lo, &hi, range, false);
+    if (ty_is_error(t, ty)) return;
+    if (ty_is_untyped(t, ty)) ty = default_type(c, v_rvalue(ty, false), range).type;
+    if (!ty_is_int(t, ty)) { error_at(c, range, DIAG_TYPE_MISMATCH, "range bounds must be integers"); return; }
+    lo = comptime_value(c, coerce(c, lo, ty, ast->a[range]));
+    hi = comptime_value(c, coerce(c, hi, ty, ast->b[range]));
+    i64 step = 1;
+    if (ast->c[n]) {
+        Val sv = comptime_value(c, coerce(c, check_value(c, ast->c[n], ty), ty, ast->c[n]));
+        if (!v_err(c, sv) && (!(sv.flags & VF_CONST) || sv.cv.i <= 0)) {
+            error_at(c, ast->c[n], DIAG_NOT_CONST, "a comptime for's step is a positive compile-time constant");
+            return;
+        }
+        step = sv.cv.i;
+    }
+    if (v_err(c, lo) || v_err(c, hi)) return;
+    if (!(lo.flags & VF_CONST) || !(hi.flags & VF_CONST)) {
+        error_at(c, range, DIAG_NOT_CONST, "a comptime for's bounds must be compile-time constants, like "
+                 "0..meta.field_count(T)");
+        return;
+    }
+    i64 iters = hi.cv.i > lo.cv.i ? (hi.cv.i - lo.cv.i + step - 1) / step : 0;
+    if (iters > UNROLL_MAX) {
+        error_at(c, range, DIAG_OUT_OF_RANGE, "a comptime for unrolls at most %u iterations, this one %lld",
+                 UNROLL_MAX, (long long)iters);
+        return;
+    }
+    u32 index = unrolled_index(c, n);
+    u32 floor = f->unroll_floor;
+    f->unroll_floor = f->loop_depth;
+    u32 diags_from = c->diags->count;
+    for (i64 k = 0; k < iters; k++) {
+        u32 body = unrolled_body(c, index, (u32)k, ast->b[n]);
+        u32 mark = c->local_count;
+        Local l = { .name = node_str(c, n), .type = ty, .kind = LK_CONST,
+                    .value = (ConstVal){ .kind = CV_INT, .i = lo.cv.i + k * step } };
+        push_local(c, l, 0);
+        u32 diags_mid = c->diags->count;
+        check_block(c, body);
+        c->local_count = mark;
+        if (k) drop_repeated_diags(c, diags_from, diags_mid);   // a mistake that is the same in every copy: once
+    }
+    f->unroll_floor = floor;
+    ninfo(c, n)->ref = (u32)iters;
+    ninfo(c, n)->ref2 = index + 1;
+}
+
+// comptime if (cond): cond is a compile-time constant, and only the side it
+// picks is checked and compiled, so it may use what only that side's types
+// have. NodeInfo.ref: 1 then, 2 else, 0 neither.
+static void check_comptime_if(Checker *c, u32 n) {
+    Ast *ast = cur_ast(c);
+    Val cond = check_value(c, ast->a[n], c->types.t_bool);
+    cond = comptime_value(c, coerce(c, cond, c->types.t_bool, ast->a[n]));
+    ninfo(c, n)->ref = 0;
+    if (v_err(c, cond)) return;
+    if (!(cond.flags & VF_CONST)) {
+        error_at(c, ast->a[n], DIAG_NOT_CONST, "a comptime if's condition must be known at compile time");
+        return;
+    }
+    if (cond.cv.i) {
+        ninfo(c, n)->ref = 1;
+        check_block(c, ast->b[n]);
+    } else if (ast->c[n]) {
+        ninfo(c, n)->ref = 2;
+        check_stmt(c, ast->c[n]);
+    }
+}
+
 static void check_stmt(Checker *c, u32 n) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -1061,6 +1196,7 @@ static void check_stmt(Checker *c, u32 n) {
         }
     } break;
     case N_IF: {
+        if (ast->flags[n] & NF_COMPTIME) { check_comptime_if(c, n); break; }
         Val cond;
         check_condition(c, ast->a[n], &cond);
         if (cond.varying) f->vcf++;
@@ -1078,6 +1214,7 @@ static void check_stmt(Checker *c, u32 n) {
         if (cond.varying) f->vcf--;
     } break;
     case N_FOR: {
+        if (ast->flags[n] & NF_COMPTIME) { check_comptime_for(c, n); break; }
         bool varying;
         TypeId ty = check_range(c, ast->a[n], &varying);
         if (ast->c[n]) {
@@ -1157,6 +1294,11 @@ static void check_stmt(Checker *c, u32 n) {
         bool is_break = ast->kind[n] == N_BREAK;
         if (!f->loop_depth) {
             error_at(c, n, DIAG_NOT_IN_LOOP, "'%s' is only allowed inside a loop", is_break ? "break" : "continue");
+            break;
+        }
+        if (f->loop_depth <= f->unroll_floor) {
+            error_at(c, n, DIAG_NOT_IN_LOOP, "'%s' cannot leave a comptime for: it is unrolled at compile time, so "
+                     "skip an iteration with comptime if", is_break ? "break" : "continue");
             break;
         }
         u32 d = f->loop_depth - 1;
