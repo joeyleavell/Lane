@@ -1,0 +1,55 @@
+// Votes and ballots under varying control flow. On the GPU such a kernel
+// branches (its GPU copy) and asks for maximal reconvergence, so the
+// invocations running at a vote are exactly the lanes that are on; lane test
+// --gpu compares it with the interpreter bit for bit.
+
+import std.mem;
+import std.cpu;
+
+kernel votes(out: []u32, src: []const u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let v = src[i];
+        var r: u32 = 0;
+        if (v % 3 != 0)
+        {
+            if (any(v > 40)) { r += 1; }
+            if (all(v > 2)) { r += 2; }
+            if (none(v == 7)) { r += 4; }
+            r += popcount(ballot(v % 2 == 0)) * 8;
+            r += active_count() * 1000;
+            r += first_active() * 100000;
+            r += broadcast_first(v) * 10000000;
+        }
+        else
+        {
+            r = active_count();
+        }
+        // a varying loop whose lanes leave at different times, with a vote in it
+        var n = v % 9;
+        var k: u32 = 0;
+        while (n > 0)
+        {
+            if (any(n == 1)) { k += 1; }
+            n -= 1;
+        }
+        // after the branches: every lane on again
+        out[i] = r ^ (k << 20) ^ (active_count() << 26);
+    }
+}
+
+test "votes under varying control flow"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 150;
+    let src = mem.alloc(&arena, u32, 150);
+    var x: u32 = 12345;
+    for (i in 0..n) { x = x * 1103515245 + 12345; src[i] = (x >> 16) % 97; }
+    let out = mem.alloc(&arena, u32, 150);
+    cpu.dispatch(&pool, votes, n, out, src);
+    expect(out[0] != 0 || out[1] != 0);
+}

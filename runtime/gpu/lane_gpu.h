@@ -21,6 +21,7 @@ typedef struct LaneGpuInfo {
     uint32_t min_lanes, max_lanes;      // subgroup sizes a pipeline may require
     uint32_t max_push_constants;
     bool     denorm_flush_f32;          // DenormFlushToZero for f32 is supported
+    bool     maximal_reconvergence;     // VK_KHR_shader_maximal_reconvergence, enabled
     uint64_t heap_size;
 } LaneGpuInfo;
 

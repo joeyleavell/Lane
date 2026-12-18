@@ -55,10 +55,22 @@ static void init(void) {
         .bufferDeviceAddress = VK_TRUE, .scalarBlockLayout = VK_TRUE, .hostQueryReset = VK_TRUE };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 };
     f2.features.shaderInt64 = VK_TRUE;
+    // Maximal reconvergence where the GPU has it (Lane kernels that branch and vote ask for it).
+    const char *exts[1];
+    uint32_t next = 0;
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR mr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR };
+    VkPhysicalDeviceFeatures2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mr };
+    vkGetPhysicalDeviceFeatures2(physical, &q);
+    if (mr.shaderMaximalReconvergence) {
+        exts[next++] = VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
+        mr.pNext = f2.pNext;
+        f2.pNext = &mr;
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1,
         .pQueuePriorities = &prio };
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = next, .ppEnabledExtensionNames = exts };
     CHECK(vkCreateDevice(physical, &dci, NULL, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
     VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,

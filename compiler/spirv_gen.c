@@ -331,8 +331,8 @@ static u32 elem_ptr(SpvGen *G, IrValue addr, TypeId vty, u32 node) {
     u64 es = type_size(G->c, vty);
     if (es != 1 && es != 2 && es != 4 && es != 8) return 0;
     u32 mty = mt(G, vty, node);
-    u32 key = mty << 4 | (u32)es, at = 0;
-    while (at < G->pa_n && G->pa_key[at] != key) at++;
+    u32 at = 0;   // (keyed by the memory type: its size is the stride)
+    while (at < G->pa_n && G->pa_key[at] != mty) at++;
     if (at == G->pa_n) {
         if (at == ARRAY_COUNT(G->pa_key)) return 0;
         u32 rt = spv_id(G), st = spv_id(G);
@@ -341,7 +341,7 @@ static u32 elem_ptr(SpvGen *G, IrValue addr, TypeId vty, u32 node) {
         SPV(G, &G->globals, SpvOpTypeStruct, st, rt);
         SPV(G, &G->annot, SpvOpDecorate, st, SpvDecBlock);
         SPV(G, &G->annot, SpvOpMemberDecorate, st, 0, SpvDecOffset, 0);
-        G->pa_key[at] = key;
+        G->pa_key[at] = mty;
         G->pa_ptr[at] = spv_ptr(G, SpvStoragePhysical, st);
         G->pa_n++;
     }
@@ -1154,12 +1154,17 @@ typedef struct SpvResult {
 } SpvResult;
 
 // Generates a module holding one kernel or stage and the spmd fns it calls.
+// Whether the device keeps invocations maximally reconverged (VK_KHR_shader_maximal_reconvergence):
+// a runtime that finds it missing clears this, and kernels with votes stay masked.
+static bool spirv_maximal_reconvergence = true;
+
 // Whether a kernel can run its varying control flow as branches (its GPU copy, f->simt):
 // the invocations a branch leaves out do not run, so nothing in it, or in an spmd function
-// it calls, may read other lanes or need them running: no shuffles, reductions, votes,
-// ballots or barriers (a vote a varying loop makes for itself only decides that loop), and
-// no foreach (its gangs keep a mask of their own).
-static bool simt_ok(IrModule *m, u32 fi, u8 *seen) {
+// it calls, may read lanes that are off: no shuffles, reductions or prefix sums, no
+// barriers, and no foreach (its gangs keep a mask of their own). Votes and ballots count
+// the invocations running, which maximal reconvergence makes exactly the lanes that are on
+// (*votes: some are made, and the SPIR-V asks for it); without it they stay masked too.
+static bool simt_ok(IrModule *m, u32 fi, u8 *seen, bool *votes) {
     if (seen[fi]) return true;
     seen[fi] = 1;
     IrFunc *f = m->fns[fi];
@@ -1167,12 +1172,19 @@ static bool simt_ok(IrModule *m, u32 fi, u8 *seen) {
     for (u32 v = 1; v < f->inst_count; v++) {
         IrInst *in = &f->insts[v];
         switch (in->op) {
-        case IR_ANY: case IR_ALL: case IR_NONE: if (in->c) return false; break;   // (the user's: under a mask)
-        case IR_BALLOT: case IR_REDUCE: case IR_PREFIX_ADD: case IR_BROADCAST_FIRST: case IR_EXTRACT_LANE:
-        case IR_SHUFFLE: case IR_ROTATE: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: case IR_BARRIER: case IR_DEMOTE:
+        case IR_ANY: case IR_ALL: case IR_NONE:   // (one without a mask decides a varying loop for itself)
+            if (!in->c) break;
+            if (!spirv_maximal_reconvergence) return false;
+            *votes = true;
+            break;
+        case IR_BALLOT: case IR_BROADCAST_FIRST: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE:
+            if (!spirv_maximal_reconvergence) return false;
+            *votes = true;
+            break;
+        case IR_REDUCE: case IR_PREFIX_ADD: case IR_EXTRACT_LANE: case IR_SHUFFLE: case IR_ROTATE: case IR_BARRIER: case IR_DEMOTE:
             return false;
         case IR_CALL:
-            if (m->fns[in->imm]->kind == FK_SPMD && !simt_ok(m, in->imm, seen)) return false;
+            if (m->fns[in->imm]->kind == FK_SPMD && !simt_ok(m, in->imm, seen, votes)) return false;
             break;
         default: break;
         }
@@ -1195,7 +1207,8 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     G->kernel_fi = kernel_fi;
     if (k->kind == FK_KERNEL && k->simt && !getenv("LANE_GPU_MASKED")) {
         u8 *seen = arena_array(c->arena, u8, m->fn_count + 1);
-        if (simt_ok(m, kernel_fi, seen)) G->simt = k->simt;
+        bool votes = false;
+        if (simt_ok(m, kernel_fi, seen, &votes)) { G->simt = k->simt; G->reconverge = votes; }
     }
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
@@ -1265,6 +1278,7 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     spv_cap(G, SpvCapInt64);
     if (G->uses_f32) spv_cap(G, SpvCapDenormFlushToZero);
     for (u32 i = 0; i < G->cap_count; i++) SPV(G, &G->caps, SpvOpCapability, G->cap_list[i]);
+    if (G->reconverge) spv_string_op(G, &G->caps, 10, NULL, 0, "SPV_KHR_maximal_reconvergence", 29, NULL, 0);   // OpExtension
     SPV(G, &G->header, SpvOpMemoryModel, 5348, 1);   // PhysicalStorageBuffer64, GLSL450
     u32 model = k->kind == FK_VERTEX ? 0 : k->kind == FK_FRAGMENT ? 4 : 5;   // Vertex, Fragment, GLCompute
     u32 pre[2] = { model, entry };
@@ -1273,6 +1287,7 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     if (k->kind == FK_FRAGMENT) SPV(G, &G->header, SpvOpExecutionMode, entry, 7);         // OriginUpperLeft
     if (depth) SPV(G, &G->header, SpvOpExecutionMode, entry, 12);                         // DepthReplacing
     if (G->uses_f32) SPV(G, &G->header, SpvOpExecutionMode, entry, 4460, 32);   // DenormFlushToZero
+    if (G->reconverge) SPV(G, &G->header, SpvOpExecutionMode, entry, 6023);     // MaximallyReconvergesKHR
 
     SpvBuf all = {0};
     u32 head[5] = { 0x07230203, 0x00010600, 0, G->bound, 0 };   // SPIR-V 1.6, as Vulkan 1.3 accepts

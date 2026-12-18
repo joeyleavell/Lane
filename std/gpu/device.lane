@@ -427,6 +427,15 @@ fn missing(f: Features) -> []const u8
     return "";
 }
 
+// VK_KHR_shader_maximal_reconvergence's features: an extension, so not in std.vk (Vulkan 1.3
+// core). Lane kernels that branch on varying conditions and vote ask for it in their SPIR-V.
+struct MaximalReconvergenceFeatures
+{
+    sType: vk.VkStructureType = 1000434000,
+    pNext: *void,
+    shaderMaximalReconvergence: vk.VkBool32,
+}
+
 fn has_extension(physical: vk.VkPhysicalDevice, name: []const u8) -> bool
 {
     var exts: [512]vk.VkExtensionProperties = undefined;
@@ -627,7 +636,19 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         sampleRateShading = have.f10.sampleRateShading,
         ..
     };
-    let enable = vk.VkPhysicalDeviceFeatures2{ pNext = &e11, features = e10 };
+    var enable = vk.VkPhysicalDeviceFeatures2{ pNext = &e11, features = e10 };
+    // Maximal reconvergence, where the GPU has it.
+    var mr = MaximalReconvergenceFeatures{ .. };
+    if (has_extension(dev.physical, "VK_KHR_shader_maximal_reconvergence"))
+    {
+        var q = vk.VkPhysicalDeviceFeatures2{ pNext = &mr, .. };
+        vk.vkGetPhysicalDeviceFeatures2(dev.physical, &q);
+        if (mr.shaderMaximalReconvergence != 0)
+        {
+            mr.pNext = &e11;
+            enable.pNext = &mr;
+        }
+    }
     let priority: f32 = 1.0;
     let queue_info = vk.VkDeviceQueueCreateInfo{
         queueFamilyIndex = dev.family,
@@ -635,12 +656,23 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         pQueuePriorities = &priority,
         ..
     };
-    let device_exts: [1]*const u8 = ["VK_KHR_swapchain".ptr];
+    var device_exts: [2]*const u8 = undefined;
+    var ext_count: u32 = 0;
+    if (desc.swapchain)
+    {
+        device_exts[ext_count] = "VK_KHR_swapchain".ptr;
+        ext_count += 1;
+    }
+    if (mr.shaderMaximalReconvergence != 0)
+    {
+        device_exts[ext_count] = "VK_KHR_shader_maximal_reconvergence".ptr;
+        ext_count += 1;
+    }
     let device_info = vk.VkDeviceCreateInfo{
         pNext = &enable,
         queueCreateInfoCount = 1,
         pQueueCreateInfos = &queue_info,
-        enabledExtensionCount = select(desc.swapchain, u32(1), u32(0)),
+        enabledExtensionCount = ext_count,
         ppEnabledExtensionNames = &device_exts[0],
         ..
     };

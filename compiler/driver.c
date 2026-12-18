@@ -440,6 +440,7 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         char err[512];
         runner = calloc(1, sizeof *runner);
         runner->gpu = lane_gpu_create(256ull << 20, err, sizeof err);
+        if (runner->gpu) spirv_maximal_reconvergence = lane_gpu_info(runner->gpu)->maximal_reconvergence;
         if (!runner->gpu) { fprintf(stderr, "error: no GPU: %s\n", err); return 1; }
         const LaneGpuInfo *gi = lane_gpu_info(runner->gpu);
         // The lane counts this GPU can run: all of them unless --lanes picked some.
@@ -1068,8 +1069,9 @@ static int cmd_gpu(void) {
     LaneGpu *g = lane_gpu_create(16ull << 20, err, sizeof err);
     if (!g) { fprintf(stderr, "no GPU: %s\n", err); return 1; }
     const LaneGpuInfo *gi = lane_gpu_info(g);
-    printf("%s\n  lane counts %u to %u\n  push constants %u bytes\n  f32 denormal flush: %s\n", gi->device_name,
-           gi->min_lanes, gi->max_lanes, gi->max_push_constants, gi->denorm_flush_f32 ? "yes" : "no");
+    printf("%s\n  lane counts %u to %u\n  push constants %u bytes\n  f32 denormal flush: %s\n  maximal reconvergence: %s\n",
+           gi->device_name, gi->min_lanes, gi->max_lanes, gi->max_push_constants, gi->denorm_flush_f32 ? "yes" : "no",
+           gi->maximal_reconvergence ? "yes" : "no");
     lane_gpu_destroy(g);
     return 0;
 }

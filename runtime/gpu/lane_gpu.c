@@ -15,7 +15,8 @@
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties2) \
     X(vkGetPhysicalDeviceFormatProperties) \
     X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceQueueFamilyProperties) \
-    X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)
+    X(vkGetPhysicalDeviceMemoryProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) \
+    X(vkEnumerateDeviceExtensionProperties)
 
 #define LANE_VK_DEVICE_FNS(X) \
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) \
@@ -166,6 +167,29 @@ LaneGpu *lane_gpu_create(uint64_t heap_size, char *err, size_t err_size) {
     VkPhysicalDeviceVulkan11Features e11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &e12,
         .storageBuffer16BitAccess = VK_TRUE, .storagePushConstant16 = VK_TRUE };
     VkPhysicalDeviceFeatures2 enable = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &e11 };
+    // Maximal reconvergence, where the GPU has it: kernels that branch on varying conditions and
+    // vote ask for it (the invocations running together are then exactly the lanes that are on).
+    const char *exts[1];
+    uint32_t next = 0;
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR mr = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR };
+    {
+        VkExtensionProperties ext[512];
+        uint32_t ne = 512;
+        if (g->vkEnumerateDeviceExtensionProperties(g->physical, NULL, &ne, ext) >= 0) {
+            for (uint32_t i = 0; i < ne; i++) {
+                if (strcmp(ext[i].extensionName, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) continue;
+                VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mr };
+                g->vkGetPhysicalDeviceFeatures2(g->physical, &q);
+                if (mr.shaderMaximalReconvergence) {
+                    exts[next++] = VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
+                    mr.pNext = enable.pNext;
+                    enable.pNext = &mr;
+                    g->info.maximal_reconvergence = true;
+                }
+            }
+        }
+    }
     enable.features.shaderInt64 = VK_TRUE;
     enable.features.shaderInt16 = VK_TRUE;
     enable.features.shaderFloat64 = feats.features.shaderFloat64;
@@ -182,7 +206,7 @@ LaneGpu *lane_gpu_create(uint64_t heap_size, char *err, size_t err_size) {
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g->queue_family,
                                     .queueCount = 1, .pQueuePriorities = &priority };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &enable, .queueCreateInfoCount = 1,
-                               .pQueueCreateInfos = &qci };
+                               .pQueueCreateInfos = &qci, .enabledExtensionCount = next, .ppEnabledExtensionNames = exts };
     r = g->vkCreateDevice(g->physical, &dci, NULL, &g->device);
     if (r != VK_SUCCESS) { gpu_err(err, err_size, "vkCreateDevice failed (%s%d)", "", r); lane_gpu_destroy(g); return NULL; }
 #define X(name) g->name = (PFN_##name)g->vkGetDeviceProcAddr(g->device, #name);
