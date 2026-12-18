@@ -113,7 +113,11 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
     if (caps.maxImageCount != 0) { count = min(count, caps.maxImageCount); }
     count = min(count, u32(8));
     var usage = vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    let storage = (caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+    // Storage images when both the surface and the format allow it (sRGB formats do not).
+    var features = vk.VkFormatProperties{ .. };
+    vk.vkGetPhysicalDeviceFormatProperties(dev.physical, chosen.format, &features);
+    let storage = (caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_STORAGE_BIT) != 0
+        && (features.optimalTilingFeatures & vk.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
     if (storage) { usage |= vk.VK_IMAGE_USAGE_STORAGE_BIT; }
 
     var old_swapchain: vk.VkSwapchainKHR = vk.VK_NULL_HANDLE;

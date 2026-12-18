@@ -794,7 +794,9 @@ static u32 image_vec4(SpvGen *G, TexInfo ti) {
 // The image type and descriptor-array variable for a texture type.
 static u32 tex_var(SpvGen *G, TexInfo ti, u32 *image_type, u32 node) {
     if (ti.dim == TEX_CUBE && ti.storage) { spv_fail(G, node, "storage access to cube textures"); return 0; }
-    u32 key = (ti.storage ? 1u : 0u) | ti.dim << 1 | ti.kind << 4 | ti.comps << 6;
+    // A sampled image's type does not depend on its components (its format is
+    // Unknown), so tex2d<f32x2> and tex2d<f32x4> share one type and array.
+    u32 key = (ti.storage ? 1u : 0u) | ti.dim << 1 | ti.kind << 4 | (ti.storage ? ti.comps << 6 : 0u);
     for (u32 i = 0; i < G->tex_count; i++) {
         if (G->tex_keys[i] == key) { *image_type = G->tex_images[i]; return G->tex_vars[i]; }
     }

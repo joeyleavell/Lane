@@ -783,7 +783,7 @@ pub fn destroy_device(dev: *Device)
         {
             if (dev.swapchain_slots.live[i])
             {
-                vk.vkDestroySwapchainKHR(dev.device, dev.swapchains[i].swapchain, null);
+                retire(dev, trunc(u32, i));   // the swapchain and its images' views
             }
         }
         for (i in 1..len(dev.queries))

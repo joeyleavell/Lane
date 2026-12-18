@@ -33,3 +33,15 @@ kernel resample(src: tex2d<f32x2>, smp: sampler, dst: rwtex1d<f32x2>, n: u32) gr
         store(dst, i, sample_lod(src, smp, f32x2(u, 0.5), 0.0));
     }
 }
+
+// Two sampled textures whose texels differ only in their components share one
+// SPIR-V image type (a duplicate type is invalid SPIR-V).
+kernel blend_kinds(color: tex2d<f32x4>, folded: tex2d<f32x2>, out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let p = u32x2(i % 4, 0);
+        out[i] = load(color, p) + f32x4(load(folded, p), 0.0, 0.0);
+    }
+}
