@@ -1,0 +1,59 @@
+// Vector shifts by a constant (immediates) and u32 -> f32 of values known
+// below 2^31 (converted as i32): across every count, signed and narrow types,
+// and values with the top bit set (lane test --native compares bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel shifts(a: []u32, b: []i32, c: []u32, f: []f32, src: []const u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(a))
+    {
+        let p = src[i];
+        let s = bitcast(i32, p);
+        let n = trunc(u8, p);
+        let m = trunc(i16, p);
+        a[i] = (p >> 1) ^ (p >> 31) ^ (p << 1) ^ (p << 31) ^ (p >> 13);
+        b[i] = (s >> 1) ^ (s >> 31) ^ (s << 7) ^ (s >> 17);
+        c[i] = u32(n >> 3) + u32(n << 5) + u32(bitcast(u16, m >> 9)) + u32(bitcast(u16, m << 4));
+        f[i] = f32(p & 0x7FFFFFFF)
+            + f32(p >> 1)
+            + f32(p & 0xFF) * 0.5
+            + f32((p >> 8) & 0xFFFF)
+            + f32(p >> 31)
+            + f32(p);
+    }
+}
+
+test "shifts by constants and small conversions"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 99;
+    let src = mem.alloc(&arena, u32, 99);
+    var x: u32 = 0x9E3779B9;
+    for (i in 0..n) { x = x * 1664525 + 1013904223; src[i] = x; }
+    src[0] = 0xFFFFFFFF;
+    src[1] = 0x80000000;
+    src[2] = 0x7FFFFFFF;
+    src[3] = 0;
+    src[4] = 0xFFFFFF81;
+    let a = mem.alloc(&arena, u32, 99);
+    let b = mem.alloc(&arena, i32, 99);
+    let c = mem.alloc(&arena, u32, 99);
+    let f = mem.alloc(&arena, f32, 99);
+    cpu.dispatch(&pool, shifts, n, a, b, c, f, src);
+    expect(a[3] == 0 && b[3] == 0 && f[3] == 0.0);
+    expect(a[0] == ((0xFFFFFFFF >> 1) ^ 1 ^ 0xFFFFFFFE ^ 0x80000000 ^ (0xFFFFFFFF >> 13)));
+    expect(b[1]
+        == ((bitcast(i32, u32(0x80000000)) >> 1) ^ -1 ^ 0 ^ (bitcast(i32, u32(0x80000000)) >> 17)));
+    expect(f[2]
+        == f32(u32(0x7FFFFFFF))
+            + f32(u32(0x3FFFFFFF))
+            + 127.5
+            + 65535.0
+            + 0.0
+            + f32(u32(0x7FFFFFFF)));
+}

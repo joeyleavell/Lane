@@ -685,6 +685,13 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                 continue;
             }
             if (!opc) return n2_no(N, "this vector operation");
+            IrInst *sc = &N->f->insts[in->b];
+            if ((in->op == IR_SHL || in->op == IR_SHR) && sc->op == IR_CONST && !vy2(N, in->b) &&
+                leaves(N->G, vt2(N, in->b))->n == 1 && n2_const_bits(N, in->b) < l->bits) {   // by a constant: an immediate
+                u32 r = n2_vshift(N, a, in->op == IR_SHL ? 6 : l->sg ? 4 : 2, (u8)n2_const_bits(N, in->b));
+                d[k++] = wraps ? n2_ynorm(N, r, l) : r;
+                continue;
+            }
             u32 r = n2_y_op(N, map, pp, opc, false, a, b);
             d[k++] = wraps && !fl ? n2_ynorm(N, r, l) : r;
             continue;
@@ -1029,6 +1036,20 @@ static bool n2_compare(N2 *N, IrValue v, IrInst *in) {
 }
 
 // One leaf: the source's parts sp (one, or two qword halves) into d.
+// A 32-bit integer known below 2^31 (x & c, x >> c): it converts as an i32.
+static bool n2_below31(N2 *N, IrValue v) {
+    IrInst *x = &N->f->insts[v];
+    if (x->op == IR_AND)
+        for (u32 k = 0; k < 2; k++) {
+            IrValue c = k ? x->b : x->a;
+            if (N->f->insts[c].op == IR_CONST && n2_const_bits(N, c) <= 0x7FFFFFFFu) return true;
+        }
+    if (x->op == IR_SHR && N->f->insts[x->b].op == IR_CONST && n2_const_bits(N, x->b) >= 1 && n2_const_bits(N, x->b) < 32 &&
+        !leaves(N->G, x->type)->l[0].sg && leaves(N->G, x->type)->l[0].bits == 32)
+        return true;
+    return false;
+}
+
 static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32 *sp, NLeaf *s, NLeaf *t, u32 *d) {
     if (in->varying && !svary && (s->size == 8 || s->kind == LF_FLOAT)) return n2_no(N, "converting a uniform value to a varying one");
     // The source's lanes (4-byte leaves); a scalar source broadcast (hoisted when constant).
@@ -1174,7 +1195,7 @@ static bool n2_conv_leaf(N2 *N, IrInst *in, IrValue whole, bool svary, const u32
         return true;
     }
     if (t->kind == LF_FLOAT && s->kind == LF_INT && (s->bits <= 32 || s->sg)) {
-        bool small = s->bits < 32 || s->sg;   // fits i32 (or is i64, uniform below)
+        bool small = s->bits < 32 || s->sg || (s->bits == 32 && leaves(N->G, N->f->insts[in->a].type)->n == 1 && n2_below31(N, in->a));   // fits i32 (or is i64, uniform below)
         if (in->varying) {
             if (s->size == 8) return n2_no(N, "a 64-bit vector to float");
             u32 a = a4;
@@ -4823,6 +4844,15 @@ static void n2_fold_loads(N2 *N) {
             while (j < B->n && B->ins[j].op == M_NOP) j++;
             if (j == B->n) continue;
             MInst *op = &B->ins[j];
+            if (l->op == M_SLOAD && !l->w && op->op == M_VOP && op->aux == 1 && op->nu == 1 && op->u[0] == l->d && !op->has_m &&
+                op->map == VEX_0F38 && op->pp == VEX_66 && op->opc == 0x58 && !op->w) {   // vpbroadcastd ymm, [m]
+                op->has_m = 1;
+                op->m = l->m;
+                op->nu = 0;
+                memset(l, 0, sizeof *l);
+                l->op = M_NOP;
+                continue;
+            }
             if (!n2_foldable(op, l->op == M_SLOAD) || op->u[1] != l->d || op->u[0] == l->d || op->has_m) continue;
             if (l->op == M_SLOAD && (op->pp == VEX_F2) != (l->w != 0)) continue;   // ss: 4 bytes, sd: 8
             op->has_m = 1;
@@ -4943,6 +4973,41 @@ static void n2_dce_live(N2 *N) {
     }
 }
 
+// A test whether any lane of a mask is on, in a block the same test's way on
+// dominates (the block it jumps to when a lane is on, entered only from it):
+// a jump. A uniform access in a varying if tests the if's mask again.
+static void n2_known_any(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb, *rpo0;
+    n2_doms(N, &rpo0);
+    u32 *ndef = arena_array(A, u32, N->nvreg + 1);
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) ndef[ds[k]]++;
+    }
+    bool changed = false;
+    for (u32 b = 0; b < nb; b++) {
+        if (!N->b[b].n || N->idom[b] == UINT32_MAX) continue;
+        MInst *t = &N->b[b].ins[N->b[b].n - 1];
+        if (t->op != M_BRMASK || t->sub != 0 || t->nu != 1 || ndef[t->u[0]] != 1) continue;
+        for (u32 c = b, d = N->idom[b]; d != UINT32_MAX && d != c; c = d, d = N->idom[d]) {
+            if (!N->b[d].n) continue;
+            MInst *e = &N->b[d].ins[N->b[d].n - 1];
+            if (e->op == M_BRMASK && e->sub == 0 && e->nu == 1 && e->u[0] == t->u[0] && e->tgt[0] == c &&
+                e->tgt[1] != c && N->pcount[c + 1] - N->pcount[c] == 1) {
+                u32 on = t->tgt[0];
+                memset(t, 0, sizeof *t);
+                t->op = M_JMP; t->tgt[0] = on;
+                N->b[b].succ[0] = on; N->b[b].nsucc = 1;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) { u32 *rpo; n2_doms(N, &rpo); }
+}
+
 // Loop versioning: a loop whose way on tests i < n (i its counter, n not
 // changed in it) and whose uniform bounds checks test i + a against a length
 // (a, the length not changed in it either) where i < n holds, gets a copy
@@ -5020,7 +5085,8 @@ static void n2_version_loops(N2 *N) {
         for (u32 b = 0; b < nb0; b++) {
             if (!in[b] || !fact[b] || !N->b[b].n) continue;
             MInst *t = &N->b[b].ins[N->b[b].n - 1];
-            if (t->op != M_BOUNDS_FAST || t->w != 0 || t->aux2 || inl[t->u[1]]) continue;
+            // (under a mask too: in the copy no index is out of range, whichever lanes are on)
+            if (t->op != M_BOUNDS_FAST || t->w != 0 || inl[t->u[1]]) continue;
             bool clean = true;   // i and n not redefined in the block before it
             for (u32 i = 0; i + 1 < N->b[b].n && clean; i++) {
                 u32 ds[8];
@@ -5040,7 +5106,19 @@ static void n2_version_loops(N2 *N) {
             }
             cb[nc] = b; ca[nc] = a; ci[nc] = imm; cl[nc] = t->u[1]; nc++;
         }
-        if (!nc) continue;
+        // and tests whether a lane of a mask made outside is on (a uniform access in a
+        // varying if): the copy runs when one is, so in it they are jumps on
+        u32 *mb = arena_array(A, u32, nb0 + 1), *mm = arena_array(A, u32, nb0 + 1), nm = 0, nmask = 0;
+        for (u32 b = 0; b < nb0; b++) {
+            if (!in[b] || !N->b[b].n) continue;
+            MInst *t = &N->b[b].ins[N->b[b].n - 1];
+            if (t->op != M_BRMASK || t->sub != 0 || t->nu != 1 || inl[t->u[0]]) continue;
+            mb[nm++] = b;
+            bool seen = false;
+            for (u32 k = 0; k < nmask && !seen; k++) seen = mm[k] == t->u[0];
+            if (!seen) mm[nmask++] = t->u[0];
+        }
+        if (!nc && !nm) continue;
         u32 pre = UINT32_MAX, outside = 0;
         for (u32 q = N->pcount[h]; q < N->pcount[h + 1]; q++) if (!in[N->preds[q]]) { pre = N->preds[q]; outside++; }
         if (outside != 1 || N->b[pre].nsucc != 1 || !N->b[pre].n || N->b[pre].ins[N->b[pre].n - 1].op != M_JMP) continue;
@@ -5110,12 +5188,30 @@ static void n2_version_loops(N2 *N) {
             t->op = M_JMP; t->tgt[0] = cont;
             D->succ[0] = cont; D->nsucc = 1;
         }
+        for (u32 c = 0; c < nm; c++) {
+            MBlock *D = &N->b[map[mb[c]]];
+            MInst *t = &D->ins[D->n - 1];
+            u32 on = t->tgt[0];
+            memset(t, 0, sizeof *t);
+            t->op = M_JMP; t->tgt[0] = on;
+            D->succ[0] = on; D->nsucc = 1;
+        }
         // before the loop: n + a <= length for each (n + a not wrapped), the copy if all hold
         MBlock *P = &N->b[pre];
-        MInst *ins = arena_array(A, MInst, P->n + 6 * nc + 2);
+        MInst *ins = arena_array(A, MInst, P->n + 6 * nc + 2 * nmask + 2);
         u32 at = P->n - 1;
         memcpy(ins, P->ins, sizeof(MInst) * at);
         u32 all = 0;
+        for (u32 k = 0; k < nmask; k++) {   // a lane on: 0 or -1
+            u32 any = n2_vreg(N, RC_GP);
+            MInst *m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_MASKANY; m->d = any; m->u[0] = mm[k]; m->nu = 1; m->sub = 0;
+            if (!all) { all = any; continue; }
+            u32 t2 = n2_vreg(N, RC_GP);
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = any; m->nu = 2; m->sub = A_AND;
+            all = t2;
+        }
         for (u32 c = 0; c < nc; c++) {
             u32 sum = n, ok;
             if (ca[c] || ci[c]) {
@@ -6593,7 +6689,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         int d = P(i->d);
         if (i->has_m) {   // the second source from memory (a load folded in)
             XMem m = n2_mem(E, i->m);
-            int a = P(i->u[0]);
+            int a = i->aux ? 0 : P(i->u[0]);
             if (i->w) x_vop_wm(x, i->map, i->pp, true, i->opc, d, a, m);
             else x_vop_rrm(x, i->map, i->pp, i->opc, d, a, m);
             if (i->has_imm8) x_byte(x, i->imm8);
@@ -7888,6 +7984,7 @@ static bool nx_function(NGen *G, u32 fi) {
         return false;
     }
     n2_lvn(N);
+    n2_known_any(N);
     if (n2_thread(N)) n2_dce_live(N);   // (what threading left dead)
     n2_dump(N, "after threading");
     n2_hoist(N);

@@ -1445,6 +1445,28 @@ static void restore_mask_after(Lower *L, IrValue before) {
     mask_set(L, e_op(L, IR_AND, L->t->t_bool, before, e_op(L, IR_NOT, L->t->t_bool, ret, 0, 0), 0));
 }
 
+// Whether a statement may leave a loop early: a break, continue or return in
+// it (one inside a nested loop counts too: it is conservative).
+static bool may_exit(Lower *L, u32 n) {
+    Ast *ast = L->ast;
+    if (!n) return false;
+    switch (ast->kind[n]) {
+    case N_BREAK: case N_CONTINUE: case N_RETURN: return true;
+    case N_BLOCK: case N_IF: case N_WHILE: case N_FOR: case N_FOREACH: case N_SWITCH: case N_CASE: case N_ATTRS: break;
+    default: return false;   // expressions and declarations: no control flow
+    }
+    u32 slots[3] = { ast->a[n], ast->b[n], ast->c[n] };
+    for (u32 k = 0; k < 3; k++) {
+        if (node_slots[ast->kind[n]][k] == SLOT_NODE && may_exit(L, slots[k])) return true;
+        if (node_slots[ast->kind[n]][k] == SLOT_LIST && slots[k]) {
+            u32 c = ast_list_count(ast, slots[k]);
+            for (u32 i = 0; i < c; i++)
+                if (may_exit(L, ast_list_items(ast, slots[k])[i])) return true;
+        }
+    }
+    return false;
+}
+
 // Shared by while and for: the header evaluates `cond` (a callback through
 // the node), then branches on it, or on any(mask & cond) when it is varying.
 static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 body, u32 step_var_unused, IrValue step) {
@@ -1474,6 +1496,10 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     }
     ir_seal(L->m, L->f, body_b);
     begin(L, body_b);
+    // a uniform loop no lane leaves early: its lanes are those it was entered with, as one
+    // value (not a phi): what is declared outside and updated inside keeps its mask (no select)
+    bool same = L->spmd && !varying && !may_exit(L, body);
+    if (same) mask_set(L, before);
     if (varying) { mask_set(L, inside); L->vcf++; }
     if (L->spmd) write_var(L, L->v_cont, e_bool(L, false));
     loop_push(L, latch, exit);
@@ -1482,7 +1508,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     if (!terminated(L)) jump(L, latch);
     ir_seal(L->m, L->f, latch);
     begin(L, latch);
-    if (L->spmd) mask_set(L, e_op(L, IR_OR, L->t->t_bool, mask_now(L), read_var(L, L->v_cont), 0));
+    if (L->spmd && !same) mask_set(L, e_op(L, IR_OR, L->t->t_bool, mask_now(L), read_var(L, L->v_cont), 0));
     if (range_var != UINT32_MAX) {
         IrValue i = read_var(L, range_var);
         write_var(L, range_var, e_op(L, IR_ADD, vtype(L, i), i, step, 0));
@@ -1492,7 +1518,8 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     if (varying) L->vcf--;
     ir_seal(L->m, L->f, exit);
     begin(L, exit);
-    restore_mask_after(L, before);
+    if (same) mask_set(L, before);
+    else restore_mask_after(L, before);
 }
 
 static void lower_for(Lower *L, u32 n) {

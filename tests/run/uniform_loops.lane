@@ -1,0 +1,90 @@
+// Uniform loops in a varying if: no lane leaves them early, so they run under
+// the if's mask as it is (no per-iteration mask); what is declared in the if
+// needs no blend, what is declared before it keeps the lanes the if left off.
+// Their uniform loads and bounds checks under the mask: the loop is versioned
+// (lengths, a lane on), the original loop where a check could fail or no lane
+// is on (lane test --native compares bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel pull(
+    out: []f32,
+    kept: []f32,
+    px: []const f32,
+    m: []const f32,
+    w: []const f32,
+    lim: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    var before: f32 = 7.0;
+    if (i < len(out) && i % 3 != 1)
+    {
+        let x = px[i];
+        var acc: f32 = 0.0;
+        for (j in 0..len(px))
+        {
+            let d = px[j] - x;
+            acc += d * m[j];
+            before += m[j];
+        }
+        out[i] = acc;
+    }
+    if (i < len(kept)) { kept[i] = before; }
+    // no lane on (lim is 0): w is shorter than px, nothing is read and nothing fails
+    if (i < lim)
+    {
+        var s: f32 = 0.0;
+        for (j in 0..len(px)) { s += w[j]; }
+        out[i] = s;
+    }
+}
+
+// A uniform loop with a break: its lanes may change, the per-iteration mask stays.
+kernel until(out: []u32, src: []const u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        var n: u32 = 0;
+        for (j in 0..len(src))
+        {
+            if (src[j] > i) { break; }
+            n += 1;
+        }
+        out[i] = n;
+    }
+}
+
+test "uniform loops under a varying if"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 75;
+    let px = mem.alloc(&arena, f32, 75);
+    let m = mem.alloc(&arena, f32, 40);
+    for (i in 0..n) { px[i] = f32(i) * 0.25; }
+    for (i in 0..40) { m[i] = 1.0 + f32(i % 5); }
+    let out = mem.alloc(&arena, f32, 75);
+    let kept = mem.alloc(&arena, f32, 75);
+    let mm = mem.alloc(&arena, f32, 75);
+    for (i in 0..n) { mm[i] = 1.0 + f32(i % 5); }
+    cpu.dispatch(&pool, pull, n, out, kept, px, mm, m, 0);
+    expect(kept[1] == 7.0 && kept[0] != 7.0 && out[1] == 0.0);
+    let short = mem.alloc(&arena, f32, 1);
+    let px1 = mem.alloc(&arena, f32, 1);
+    px1[0] = 2.0;
+    short[0] = 3.0;
+    let o1 = mem.alloc(&arena, f32, 1);
+    let k1 = mem.alloc(&arena, f32, 1);
+    cpu.dispatch(&pool, pull, 1, o1, k1, px1, short, m, 0);
+    expect(o1[0] == 0.0 && k1[0] == 10.0);
+    let src = mem.alloc(&arena, u32, 30);
+    let k: u32 = 30;
+    for (j in 0..k) { src[j] = (j * 7) % 50; }
+    let cnt = mem.alloc(&arena, u32, 75);
+    cpu.dispatch(&pool, until, n, cnt, src);
+    expect(cnt[0] == 1 && cnt[74] == 30);
+}
