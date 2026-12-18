@@ -658,6 +658,85 @@ static int swizzle_index(char ch) {
     }
 }
 
+// Edit distance, for "did you mean": small strings only.
+static u32 name_distance(Str a, Str b) {
+    if (a.len > 31 || b.len > 31) return 99;
+    u32 row[32];
+    for (u32 j = 0; j <= (u32)b.len; j++) row[j] = j;
+    for (u32 i = 1; i <= (u32)a.len; i++) {
+        u32 diag = row[0];
+        row[0] = i;
+        for (u32 j = 1; j <= (u32)b.len; j++) {
+            u32 up = row[j];
+            u32 best = diag + (a.ptr[i - 1] != b.ptr[j - 1]);
+            if (up + 1 < best) best = up + 1;
+            if (row[j - 1] + 1 < best) best = row[j - 1] + 1;
+            row[j] = best;
+            diag = up;
+        }
+    }
+    return row[b.len];
+}
+
+// The value `name` of enum `type` (E.name, or .name where an E is expected).
+static Val enum_member(Checker *c, TypeId type, Str name, u32 n) {
+    Types *t = &c->types;
+    char x[96];
+    Symbol *s = c->syms[type_get(t, type)->decl];
+    resolve_symbol(c, type_get(t, type)->decl);
+    u32 best = 0, best_d = 3;
+    for (u32 i = 0; i < s->value_count; i++) {
+        if (str_eq(s->values[i].name, name)) {
+            Val v = v_rvalue(type, false);
+            v.flags |= VF_CONST;
+            v.cv = (ConstVal){ .kind = CV_INT, .i = s->values[i].value };
+            return v;
+        }
+        u32 d = name_distance(s->values[i].name, name);
+        if (d < best_d && d * 3 <= (u32)name.len) { best_d = d; best = i + 1; }   // close for its length
+    }
+    if (best) {
+        Str m = s->values[best - 1].name;
+        error_at(c, n, DIAG_NO_ENUM_MEMBER, "%s has no member '%.*s'; did you mean '%.*s'?", TN(c, type, x),
+                 (int)name.len, name.ptr, (int)m.len, m.ptr);
+    } else {
+        error_at(c, n, DIAG_NO_ENUM_MEMBER, "%s has no member '%.*s'", TN(c, type, x), (int)name.len, name.ptr);
+    }
+    return v_error(c);
+}
+
+// `.member`: an enum value whose enum is the type expected here.
+static Val check_enum_lit(Checker *c, u32 n, TypeId want) {
+    Types *t = &c->types;
+    char x[96];
+    Str name = node_str(c, n);
+    if (want && ty_is_error(t, want)) return v_error(c);
+    if (!want) {
+        error_at(c, n, DIAG_CANNOT_INFER, "cannot infer the type of '.%.*s' here; write the type: E.%.*s",
+                 (int)name.len, name.ptr, (int)name.len, name.ptr);
+        return v_error(c);
+    }
+    if (type_kind(t, want) != TY_ENUM) {
+        error_at(c, n, DIAG_CANNOT_INFER, "'.%.*s' is an enum value, but %s is expected here", (int)name.len, name.ptr,
+                 TN(c, want, x));
+        return v_error(c);
+    }
+    return enum_member(c, want, name, n);
+}
+
+// A literal whose type comes from where it goes: `{ ... }` or `.member`.
+static bool is_inferred_lit(Checker *c, u32 n) {
+    Ast *ast = cur_ast(c);
+    return n && (ast->kind[n] == N_ENUM_LIT || (ast->kind[n] == N_STRUCT_LIT && !ast->a[n]));
+}
+
+// Checks an expression whose value is not used because something around it is
+// already wrong (a bad callee, a wrong argument count): no expected type is
+// known, so a `{ ... }` or `.member` there is skipped rather than reported.
+static void check_recover(Checker *c, u32 n) {
+    if (!is_inferred_lit(c, n)) check_expr(c, n, 0);
+}
+
 static Val check_field(Checker *c, u32 n) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -686,20 +765,7 @@ static Val check_field(Checker *c, u32 n) {
     }
 
     if (base.flags & VF_TYPE) {
-        if (type_kind(t, base.type) == TY_ENUM) {
-            Symbol *s = c->syms[type_get(t, base.type)->decl];
-            resolve_symbol(c, type_get(t, base.type)->decl);
-            for (u32 i = 0; i < s->value_count; i++) {
-                if (str_eq(s->values[i].name, name)) {
-                    Val v = v_rvalue(base.type, false);
-                    v.flags |= VF_CONST;
-                    v.cv = (ConstVal){ .kind = CV_INT, .i = s->values[i].value };
-                    return v;
-                }
-            }
-            error_at(c, n, DIAG_NO_FIELD, "enum %s has no value '%.*s'", TN(c, base.type, x), (int)name.len, name.ptr);
-            return v_error(c);
-        }
+        if (type_kind(t, base.type) == TY_ENUM) return enum_member(c, base.type, name, n);
         error_at(c, n, DIAG_NO_FIELD, "type %s has no member '%.*s'", TN(c, base.type, x), (int)name.len, name.ptr);
         return v_error(c);
     }
@@ -971,16 +1037,34 @@ static Val check_part_select(Checker *c, u32 n) {
 // ---------------------------------------------------------------------------
 // Literals of aggregates
 
-static Val check_struct_lit(Checker *c, u32 n) {
+static Val check_struct_lit(Checker *c, u32 n, TypeId want) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
     char x[96];
-    Val tv = check_expr(c, ast->a[n], 0);
-    if (v_err(c, tv)) return tv;
-    TypeKind k = type_kind(t, tv.type);
-    if (!(tv.flags & VF_TYPE) || !(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
-        error_at(c, ast->a[n], DIAG_NOT_A_TYPE, "a struct literal needs a struct type before '{'");
-        return v_error(c);
+    Val tv;
+    TypeKind k;
+    if (ast->a[n]) {
+        tv = check_expr(c, ast->a[n], 0);
+        if (v_err(c, tv)) return tv;
+        k = type_kind(t, tv.type);
+        if (!(tv.flags & VF_TYPE) || !(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
+            error_at(c, ast->a[n], DIAG_NOT_A_TYPE, "a struct literal needs a struct type before '{'");
+            return v_error(c);
+        }
+    } else {
+        // { ... }: the struct type expected here.
+        if (want && ty_is_error(t, want)) return v_error(c);
+        k = want ? type_kind(t, want) : TY_NONE;
+        if (!(k == TY_STRUCT || k == TY_RESOURCES || k == TY_PACKED)) {
+            if (want) {
+                error_at(c, n, DIAG_CANNOT_INFER, "'{ ... }' is a struct literal, but %s is expected here; "
+                         "write the type: T{ ... }", TN(c, want, x));
+            } else {
+                error_at(c, n, DIAG_CANNOT_INFER, "cannot infer the type of '{ ... }' here; write the type: T{ ... }");
+            }
+            return v_error(c);
+        }
+        tv = v_rvalue(want, false);
     }
     u32 decl = type_get(t, tv.type)->decl;
     resolve_symbol(c, decl);
@@ -995,7 +1079,7 @@ static Val check_struct_lit(Checker *c, u32 n) {
         i64 f = find_field(s, fname);
         if (f < 0) {
             error_at(c, fi, DIAG_NO_FIELD, "%s has no field '%.*s'", TN(c, tv.type, x), (int)fname.len, fname.ptr);
-            check_expr(c, ast->a[fi], 0);
+            check_recover(c, ast->a[fi]);
             continue;
         }
         if (f < 256 && given[f]) {
@@ -1201,7 +1285,7 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
     if (count != s->sig.param_count) {
         error_at(c, n, DIAG_ARG_COUNT, "'%.*s' takes %u argument%s, found %u", (int)s->name.len, s->name.ptr,
                  s->sig.param_count, s->sig.param_count == 1 ? "" : "s", count);
-        for (u32 i = 0; i < count; i++) check_expr(c, items[i], 0);
+        for (u32 i = 0; i < count; i++) check_recover(c, items[i]);
         return v_error(c);
     }
 
@@ -1267,7 +1351,7 @@ static Val check_call(Checker *c, u32 n, TypeId want) {
     }
     if (v_err(c, f)) {
         u32 count = ast_list_count(ast, args);
-        for (u32 i = 0; i < count; i++) check_expr(c, ast_list_items(ast, args)[i], 0);
+        for (u32 i = 0; i < count; i++) check_recover(c, ast_list_items(ast, args)[i]);
         return f;
     }
     if (f.flags & VF_BUILTIN) {
@@ -2000,6 +2084,18 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
             Val b = check_value(c, ast->b[n], v_err(c, a) ? 0 : a.type);
             return check_binary_vals(c, op, a, b, n, want);
         }
+        if (!arith && is_inferred_lit(c, ast->b[n]) && !is_inferred_lit(c, ast->a[n])) {   // x == .member
+            Val a = check_value(c, ast->a[n], 0);
+            Val b = check_value(c, ast->b[n], v_err(c, a) ? 0 : a.type);
+            if (v_err(c, a)) return a;
+            return check_binary_vals(c, op, a, b, n, want);
+        }
+        if (!arith && is_inferred_lit(c, ast->a[n]) && !is_inferred_lit(c, ast->b[n])) {   // .member == x
+            Val b = check_value(c, ast->b[n], 0);
+            Val a = check_value(c, ast->a[n], v_err(c, b) ? 0 : b.type);
+            if (v_err(c, b)) return b;
+            return check_binary_vals(c, op, a, b, n, want);
+        }
         Val a = check_value(c, ast->a[n], arith ? want : 0);
         Val b = check_value(c, ast->b[n], arith && op != TOK_LSHIFT && op != TOK_RSHIFT ? want : 0);
         return check_binary_vals(c, op, a, b, n, want);
@@ -2055,7 +2151,8 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
     case N_SLICE:       return check_slice_expr(c, n);
     case N_PART_SELECT: return check_part_select(c, n);
     case N_FIELD:       return check_field(c, n);
-    case N_STRUCT_LIT:  return check_struct_lit(c, n);
+    case N_STRUCT_LIT:  return check_struct_lit(c, n, want);
+    case N_ENUM_LIT:    return check_enum_lit(c, n, want);
     case N_ARRAY_LIT:   return check_array_lit(c, n, want);
     case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
     case N_TYPE_GENERIC: case N_TYPE_SLICE: case N_TYPE_ARRAY: case N_TYPE_PTR: {   // a type argument

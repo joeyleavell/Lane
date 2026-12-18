@@ -80,7 +80,8 @@ typedef enum SlotKind {
     X(SLICE,         "slice",         NODE, NODE, NONE) /* a: base, b: range (either end may be absent) */ \
     X(PART_SELECT,   "part_select",   NODE, NODE, NODE) /* a: base, b: offset, c: width (x[o +: w]) */ \
     X(FIELD,         "field_access",  NODE, NONE, NONE) /* tok: field name, a: base */ \
-    X(STRUCT_LIT,    "struct_lit",    NODE, LIST, NONE) /* a: type name, b: field inits */ \
+    X(STRUCT_LIT,    "struct_lit",    NODE, LIST, NONE) /* a: type name (0: { ... }, typed by context), b: field inits */ \
+    X(ENUM_LIT,      "enum_lit",      NONE, NONE, NONE) /* tok: member name after '.' (.member, typed by context) */ \
     X(FIELD_INIT,    "field_init",    NODE, NONE, NONE) /* tok: name, a: value */ \
     X(ARRAY_LIT,     "array_lit",     LIST, NONE, NONE) /* a: elements */ \
     X(TUPLE_LIT,     "tuple_lit",     LIST, NONE, NONE) /* a: elements, at least two: (q, r) */ \

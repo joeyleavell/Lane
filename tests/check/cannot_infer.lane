@@ -1,0 +1,26 @@
+// A '{ ... }' or '.member' needs a struct or enum type expected where it goes (L0234).
+
+enum Layout : u8 { initial, general, discard }
+
+struct Barrier
+{
+    image: u32,
+    layout: Layout,
+}
+
+fn take(b: Barrier, n: u32) -> u32 { return b.image + n; }
+
+fn f() -> u32
+{
+    let a = .discard;                           // expect: L0234
+    let b = { image = 1, layout = .general };   // expect: L0234
+    let c: u32 = .discard;                      // expect: L0234
+    let d: u32 = { image = 1 };                 // expect: L0234
+    let e = [.general, .discard];               // expect: L0234
+    var g: Barrier = { image = 1, layout = .general };
+    g.image = { image = 2 };                    // expect: L0234
+
+    // Already wrong around it: one diagnostic, not one more for each literal.
+    take({ image = 1, layout = .general });   // expect: L0028
+    return g.image;
+}

@@ -1,0 +1,25 @@
+// Struct literals and enum values typed by context: spacing and line breaks.
+enum Layout : u8 { initial, general, discard, copy_dst }
+struct Access { read: u1 = 0, write: u1 = 0 }
+struct Barrier { image: u32, old_layout: Layout, new_layout: Layout, access: Access }
+
+fn take(b: Barrier, xs: []const Barrier) -> u32 { return b.image + trunc(u32, len(xs)); }
+
+fn f(l: Layout) -> Layout
+{
+    let b: Barrier = {
+        image = 1,
+        old_layout = .discard,
+        new_layout = .copy_dst,
+        access = { write = 1 },
+    };
+    var c: Barrier = { .. };
+    c.access = { read = 1, .. };
+    let n = take(
+        { image = 2, old_layout = .general, new_layout = .general, access = {} },
+        [b, c, { image = 3, old_layout = .initial, new_layout = .initial, access = {} }],
+    );
+    if (l == .general && .discard != l) { return .initial; }
+    switch (l) { case .initial, .general: { return .copy_dst; } default: {} }
+    return Layout.discard;
+}

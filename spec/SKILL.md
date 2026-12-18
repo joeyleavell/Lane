@@ -42,6 +42,13 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
 - Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();`.
+- Where the type is already known, leave it out: `{ x = 1, .. }` for a struct and `.member` for an enum value. It works for arguments, fields, array elements, assignments, typed `let`/`var`/`const`, `return`, comparisons and `case` values:
+  ```
+  gpu.barrier(dev, cmd, [], [{ image = img, dst_access = { copy_write = 1, .. }, old_layout = .discard, new_layout = .copy_dst, .. }]);
+  let b: Barrier = { image = 3, access = {}, .. };
+  if (layout == .discard) { return .general; }
+  ```
+  `let x = .discard;` has no type to infer from (L0234): write `gpu.Layout.discard`. Module members are always qualified (`gpu.barrier`); there is no `use`/import-all.
 - Constants can call functions: `const TABLE: [256]u32 = make_table();` runs `make_table` at compile time. So can array lengths, `bits` bounds, comptime arguments and `static_assert`. They cannot use parameters, locals or module variables.
 - Every local is initialized; `var buf: [64]u8 = undefined;` is the explicit opt-out. No shadowing: a name can be declared once per function.
 - Untyped literals with no context default to `i32` / `f32`: `let n = 5;` is `i32`. Write `let n: u32 = 5;` when you mean `u32`.
@@ -252,6 +259,8 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0213 | struct literal misses a field | name it, or end the literal with `..` (the rest are zero or their defaults) |
 | L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
 | L0221 | switch misses an enum value | add the `case` or a `default` |
+| L0234 | cannot infer the type of `{ ... }` / `.member` here | write the type: `T{ ... }`, `E.member`, or give the `let` a type |
+| L0235 | enum has no such member | check the spelling (the message suggests the closest member) |
 | L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
 | L0229 | compile-time evaluation failed | read the location inside the message: an `expect` or an index failed while computing the constant |

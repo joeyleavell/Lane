@@ -1,0 +1,17 @@
+// An enum value the enum does not have, written E.member or .member (L0235).
+
+enum Layout : u8 { initial, general, discard, copy_dst }
+
+struct Barrier
+{
+    old_layout: Layout,
+    new_layout: Layout,
+}
+
+fn f() -> Barrier
+{
+    let a: Layout = .discrad;                                                   // expect: L0235
+    let b = Layout.discrad;                                                     // expect: L0235
+    if (a == .copy_src) { return { old_layout = a, new_layout = .general }; }   // expect: L0235
+    return { old_layout = .initial, new_layout = .nope };                       // expect: L0235
+}

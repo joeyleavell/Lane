@@ -43,7 +43,8 @@ enum {
     FR_TYPE_OPEN,      // '[' of []T or [N]T
     FR_TYPE_CLOSE,     // its ']'
     FR_GENERIC,        // '<' of tex2d<T>
-    FR_STRUCT_LIT,     // '{' of T{ ... }
+    FR_STRUCT_LIT,     // '{' of T{ ... }, or of { ... } typed by context
+    FR_ENUM_DOT,       // '.' of .member, an enum value typed by context
     FR_CALL,           // '(' of a call, a parameter list or attribute arguments
     FR_TUPLE,          // '(' of a tuple value, a tuple type or let (a, b)
     FR_ARRAY,          // '[' of an array literal
@@ -201,6 +202,7 @@ static void fmt_set_roles(Fmt *f, Ast *ast, Tokens *parsed) {
         case N_TYPE_ARRAY:   f->role[t] = FR_TYPE_OPEN; break;
         case N_TYPE_GENERIC: f->role[t] = FR_GENERIC; break;
         case N_STRUCT_LIT:   f->role[t] = FR_STRUCT_LIT; break;
+        case N_ENUM_LIT:     if (t && fk(f, t - 1) == TOK_DOT) f->role[t - 1] = FR_ENUM_DOT; break;
         case N_CALL:         f->role[t] = FR_CALL; break;
         case N_TUPLE_LIT:
         case N_TYPE_TUPLE:   f->role[t] = FR_TUPLE; break;
@@ -268,7 +270,11 @@ static u32 fmt_space(Fmt *f, u32 a, u32 b) {
 
     if (ka == TOK_LBRACE) return kb == TOK_RBRACE ? 0 : 1;
     if (kb == TOK_RBRACE) return 1;
-    if (kb == TOK_LBRACE) return rb == FR_STRUCT_LIT ? 0 : 1;
+    if (kb == TOK_LBRACE) {
+        if (rb != FR_STRUCT_LIT) return 1;
+        if (ka == TOK_IDENT) return 0;                                   // T{ ... }
+        return ka == TOK_LPAREN || ka == TOK_LBRACKET || ra == FR_UNARY ? 0 : 1;   // f({ ... }), x = { ... }
+    }
     if (ka == TOK_RBRACE) {
         return kb == TOK_COMMA || kb == TOK_SEMI || kb == TOK_RPAREN || kb == TOK_RBRACKET ||
                kb == TOK_DOT || kb == TOK_LBRACKET ? 0 : 1;
@@ -277,6 +283,7 @@ static u32 fmt_space(Fmt *f, u32 a, u32 b) {
     if (ka == TOK_COMMA || ka == TOK_SEMI) return kb == TOK_RPAREN || kb == TOK_RBRACKET ? 0 : 1;
     if (ka == TOK_LPAREN || ka == TOK_LBRACKET) return 0;
     if (kb == TOK_RPAREN || kb == TOK_RBRACKET) return 0;
+    if (rb == FR_ENUM_DOT) return ka == TOK_LPAREN || ka == TOK_LBRACKET || ra == FR_UNARY ? 0 : 1;   // x = .member
     if (ka == TOK_DOT || kb == TOK_DOT) return 0;
     if (ka == TOK_AT) return 0;
     if (ra == FR_UNARY) return ka == TOK_AMP && kb == TOK_AMP ? 1 : 0;   // & &x, not &&x

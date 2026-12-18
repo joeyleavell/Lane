@@ -68,6 +68,8 @@ enum {
     DIAG_STAGE_INTERFACE     = 231,   // vertex/fragment inputs, outputs and their attributes
     DIAG_STAGE_ONLY          = 232,   // vertex_id, discard, ddx ... outside the stage they belong to
     DIAG_NOT_IN_STAGE        = 233,   // lane_count, cross-lane operations, foreach ... in a stage
+    DIAG_CANNOT_INFER        = 234,   // { ... } or .member where no struct or enum type is expected
+    DIAG_NO_ENUM_MEMBER      = 235,   // E.member or .member that E does not have
 
     DIAG_NEEDS_GATHER        = 301,
     DIAG_SPMD_RECURSION      = 302,

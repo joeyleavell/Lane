@@ -417,6 +417,18 @@ static u32 parse_primary(Parser *p) {
     }
     case TOK_STAR:   // *T: there is no prefix * in expressions, so this is a pointer type
         return parse_type(p);
+    case TOK_LBRACE:
+        // `{ name = value, .. }`: a struct literal whose type comes from where it
+        // goes (an argument, a field, `let x: T =`, a return). A statement that
+        // starts with '{' is a block (parse_stmt sees it first), and every other
+        // '{' follows a type name or a parenthesized header, so here it is a literal.
+        return parse_struct_literal(p, 0);
+    case TOK_DOT: {
+        // `.member`: an enum value whose enum comes from where it goes.
+        advance(p);
+        u32 name = expect_ident(p, "after '.' (an enum value is written '.member' where its type is known)");
+        return node(p, N_ENUM_LIT, name, 0, 0, 0);
+    }
     default: {
         char buf[64];
         const char *found = describe_current(p, buf, sizeof buf);

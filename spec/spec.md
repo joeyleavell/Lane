@@ -178,6 +178,38 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
 - A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 
+#### Literals typed by context
+
+Where the type a value must have is already known, a struct literal can leave out its type name and an enum value its enum, as C++'s `f({ .image = img })` does:
+
+```
+// instead of gpu.ImageBarrier{ ..., old_layout = gpu.Layout.discard, ... } and gpu.ImageRegion{ .. }
+gpu.barrier(dev, cmd, [], [
+    {
+        image = img,
+        dst_stages = { copy = 1, .. },
+        dst_access = { copy_write = 1, .. },
+        old_layout = .discard,
+        new_layout = .copy_dst,
+        ..
+    },
+]);
+gpu.copy_buffer_to_image(dev, cmd, gpu.range(staging, 0, len(texels)), img, { .. });
+let s = gpu.sampler(.linear, .clamp);
+
+let b: Barrier = { image = 3, old_layout = .general, new_layout = .general, access = {} };
+if (layout == .discard) { return .initial; }
+switch (layout) { case .initial, .general: { ... } default: { ... } }
+```
+
+- `{ name = value, .. }` is a struct literal of the struct (or packed struct, or resources) type expected where it stands. It follows every rule of `T{ ... }`: each field named once, the others given defaults or left to `..`.
+- `.member` is the value `member` of the enum expected where it stands.
+- The expected type comes from: a function's parameter (also of `std` builtins such as `gpu.sampler(.linear, .clamp)`); a field in a struct literal; the element of an array literal whose element type is known (from where the array goes, or from an earlier element: `[Layout.general, .discard]`); the target of an assignment; `let`, `var` and `const` with a declared type; a field's default; `return` (and each element of a returned tuple); the other side of `==`, `!=`, `<`, `<=`, `>` and `>=`; and the value of a `switch`, for its `case` values.
+- Anywhere else (`let x = .discard;`, `[.a, .b]` with no element type, an operand of `+`) the type cannot be inferred: L0234, "cannot infer the type of '.discard' here; write the type". It is also L0234 when the expected type is not a struct or an enum (`let n: u32 = .discard;`).
+- An enum value the enum does not have is L0235, whether written `E.member` or `.member`: "Layout has no member 'discrad'; did you mean 'discard'?".
+- Each literal has exactly one meaning, fixed by the type checker. Names are never imported into scope: functions, types and constants from another module are always written `module.name` (`gpu.barrier`, `gpu.Layout`), so a reader and `grep` find the same thing the compiler does. Only a literal's own type name is left out, and only where the type is checked.
+- Why a bare `{` and not Zig's `.{`: in Lane's grammar a `{` in an expression can only be a literal. A statement that begins with `{` is a block (a struct literal there would be an unused value anyway), and every other block follows a keyword and a parenthesized header (`if (c) {`, `for (...) {`) or a declaration, so the parser never has to guess.
+
 ### 4.4 Imports and modules
 
 - A **module is a directory**. Every `.lane` file in it shares one namespace. File order does not matter.
@@ -262,6 +294,7 @@ From lowest to highest. Binary operators are left-associative, except comparison
 | 9 | `* / % *\|` |
 | unary | `- ! ~ &` (address-of) |
 | postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, struct literal `T{ … }` |
+| primary | names, literals, `( … )`, array literal `[ … ]`, and the literals typed by context `{ … }` and `.member` (§4.3) |
 
 Unlike C, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`.
 
@@ -725,7 +758,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0209 | conversion not allowed with `T(x)` |
   | L0210 | bad kernel attributes (`grid`, `group`) or kernel signature |
   | L0211 | assignment to a `let`, parameter or loop variable |
-  | L0212 | no such field, enum value or swizzle |
+  | L0212 | no such field or swizzle |
   | L0213 | struct literal misses or repeats a field |
   | L0214 | not assignable, or `&` of a non-variable |
   | L0215 | `bitcast` between different widths |
@@ -746,6 +779,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0231 | a stage's inputs or outputs break the interface rules (§9.4) |
   | L0232 | a stage's built-in, `discard` or a derivative outside the stage it belongs to |
   | L0233 | `lane_count`, `foreach` or a lane-order cross-lane operation in a stage |
+  | L0234 | `{ … }` or `.member` where no struct or enum type is expected: write the type (§4.3) |
+  | L0235 | the enum has no such member (`E.member` or `.member`) |
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
@@ -868,12 +903,15 @@ unary         = ( "-" | "!" | "~" | "&" ) unary | postfix ;
 postfix       = primary { "(" [ expr_list ] ")"
                         | "[" index "]"
                         | "." IDENT
-                        | "{" [ field_init { "," field_init } [ "," ] ] [ ".." ] "}" } ;  (* only after a name_path *)
+                        | struct_body } ;                   (* struct_body only after a name_path *)
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;
 primary       = IDENT | INT | FLOAT | STRING | "true" | "false" | "undefined" | "null"
               | texture_type                       (* tex2d<T> and the like: a type argument *)
               | "(" expr ")" | "(" expr "," expr { "," expr } ")"
-              | "[" [ expr_list ] "]" ;
+              | "[" [ expr_list ] "]"
+              | struct_body                        (* { ... }: typed by context, §4.3 *)
+              | "." IDENT ;                        (* .member: an enum value typed by context *)
+struct_body   = "{" [ field_init { "," field_init } [ "," ] ] [ ".." ] "}" ;
 expr_list     = expr { "," expr } [ "," ] ;
 ```

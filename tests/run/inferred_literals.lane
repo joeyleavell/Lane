@@ -1,0 +1,171 @@
+// Struct literals `{ ... }` and enum values `.member` whose type is the one
+// expected where they go: an argument, a field, an array element, an
+// assignment, `let x: T =`, a return, a comparison or a switch case.
+
+import std.mem;
+import std.cpu;
+
+enum InfLayout : u8 { initial, general, discard, copy_dst }
+
+struct InfAccess { read: u1 = 0, write: u1 = 0 }
+
+packed struct InfFlags : u8
+{
+    kind: u3,
+    hot: u1,
+    _: u4,
+}
+
+struct InfBarrier
+{
+    image: u32,
+    old_layout: InfLayout,
+    new_layout: InfLayout,
+    access: InfAccess,
+    count: u32 = 7,
+}
+
+struct InfPair
+{
+    xs: [2]InfAccess,
+    flags: InfFlags,
+    layout: InfLayout = .discard,
+}
+
+const INF_K: InfLayout = .copy_dst;
+const INF_DEFAULT_PAIR: InfPair = { xs = [{}, { write = 1 }], flags = { kind = 5, hot = 1 } };
+var inf_g: InfBarrier = { image = 4, old_layout = .general, new_layout = .general, access = {} };
+
+fn inf_code(l: InfLayout) -> u32 { return u32(bitcast(u8, l)); }
+
+fn inf_describe(b: InfBarrier) -> u32
+{
+    return b.image * 1000
+        + inf_code(b.old_layout) * 100
+        + inf_code(b.new_layout) * 10
+        + u32(b.access.write)
+        + b.count;
+}
+
+fn inf_total(bs: []const InfBarrier) -> u32
+{
+    var s: u32 = 0;
+    for (i in 0..len(bs)) { s += inf_describe(bs[i]); }
+    return s;
+}
+
+fn inf_pick(x: bool) -> InfLayout
+{
+    if (x) { return .discard; }
+    return .general;
+}
+
+fn inf_make() -> InfBarrier
+{
+    return { image = 2, old_layout = .discard, new_layout = .copy_dst, access = { write = 1 }, .. };
+}
+
+fn inf_pair() -> (InfLayout, InfBarrier)
+{
+    return (.general, { image = 9, old_layout = .general, new_layout = .general, access = {} });
+}
+
+spmd fn inf_lane_value(i: varying u32) -> varying f32
+{
+    let b: varying InfBarrier = {
+        image = i,
+        old_layout = .general,
+        new_layout = .discard,
+        access = {},
+    };
+    if (b.new_layout == .discard) { return f32(b.image); }
+    return 0.0;
+}
+
+kernel inf_fill(out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = inf_lane_value(i); }
+}
+
+test "a struct literal takes the parameter's type"
+{
+    expect(inf_describe(
+        { image = 1, old_layout = .discard, new_layout = .copy_dst, access = { write = 1 }, .. },
+    )
+        == 1238);
+    expect(inf_total(
+        [
+            {
+                image = 1,
+                old_layout = .discard,
+                new_layout = .copy_dst,
+                access = { write = 1 },
+                ..
+            },
+            inf_make(),
+        ],
+    )
+        == 1238 + 2238);
+    expect(inf_total([]) == 0);
+}
+
+test "let, var, assignment and return"
+{
+    let b: InfBarrier = {
+        image = 3,
+        old_layout = .general,
+        new_layout = .general,
+        access = { .. },
+    };
+    expect(inf_describe(b) == 3117);
+    var arr: [2]InfBarrier = [
+        inf_make(),
+        { image = 0, old_layout = .general, new_layout = .general, access = {}, count = 0 },
+    ];
+    arr[1].access = { read = 1, write = 1 };
+    expect(inf_describe(arr[1]) == 111);
+    arr[0] = { image = 5, old_layout = .initial, new_layout = .initial, access = {} };
+    expect(inf_describe(arr[0]) == 5007);
+    let (p, q) = inf_pair();
+    expect(p == .general && q.image == 9);
+}
+
+test "enum values: comparisons, switch cases, constants and defaults"
+{
+    var l: InfLayout = .initial;
+    expect(l == .initial);
+    l = .copy_dst;
+    expect(.copy_dst == l);
+    expect(l != .discard);
+    expect(inf_pick(true) == .discard && inf_pick(false) == InfLayout.general);
+    switch (l)
+    {
+        case .initial, .general: { l = .initial; }
+        case .copy_dst: { l = .general; }
+        default: { l = .discard; }
+    }
+    expect(l == InfLayout.general);
+    expect(INF_K == .copy_dst);
+    expect(inf_g.old_layout == .general && inf_describe(inf_g) == 4117);
+}
+
+test "nested arrays, packed structs and defaults"
+{
+    expect(INF_DEFAULT_PAIR.layout == .discard);
+    expect(INF_DEFAULT_PAIR.xs[1].write == 1 && INF_DEFAULT_PAIR.xs[0].write == 0);
+    expect(INF_DEFAULT_PAIR.flags.kind == 5 && INF_DEFAULT_PAIR.flags.hot == 1);
+    var pr: InfPair = { xs = [{ read = 1 }, {}], flags = { kind = 2, hot = 0 }, layout = .general };
+    pr.flags = { kind = 7, hot = 1 };
+    expect(pr.flags.kind == 7 && pr.xs[0].read == 1 && pr.layout == .general);
+}
+
+test "a std type from another module, and varying literals in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, f32, 64);
+    cpu.dispatch(&pool, inf_fill, 64, out);
+    expect(out[0] == 0.0 && out[5] == 5.0 && out[63] == 63.0);
+}
