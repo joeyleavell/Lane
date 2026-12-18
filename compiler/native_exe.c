@@ -888,7 +888,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     cb_u32(&types.b, 4);   // CV_SIGNATURE_C13
     cv_debug(G, &types, obj_path, sym_text, &dbg, &drel_dbg, &ndrel_dbg);
     CoffSection secs[7] = {
-        { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60500020u, 0, 0 },    // code, execute, read, align 16
+        { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60700020u, 0, 0 },    // code, execute, read, align 64 (loops are)
         { ".data", data, data_total, drel, ndrel, 0xC0500040u, 0, 0 },                // data, read, write, align 16
         { ".rdata", (const u8 *)G->strings, G->strings_n, NULL, 0, 0x40500040u, 0, 0 },   // data, read, align 16
         { ".xdata", xdata, xdata_size, NULL, 0, 0x40300040u, 0, 0 },                     // data, read, align 4

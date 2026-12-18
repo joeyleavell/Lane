@@ -694,6 +694,30 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
         if (fl) {
             u8 opc = in->op == IR_ADD ? 0x58 : in->op == IR_SUB ? 0x5C : in->op == IR_MUL ? 0x59 : in->op == IR_DIV ? 0x5E : 0;
             if (!opc) return n2_no(N, "this float operation");
+            IrInst *ca = &N->f->insts[in->a], *cb = &N->f->insts[in->b];
+            if (ca->op == IR_CONST && cb->op == IR_CONST && leaves(N->G, in->type)->n == 1) {
+                // both constants: the result, made here, when every value is a finite normal
+                // number (then no rounding mode, flush to zero or NaN rule can make it differ)
+                bool dbl = l->bits == 64, ok;
+                u64 bits = 0;
+                if (dbl) {
+                    double x, y, r;
+                    u64 xb = N->f->consts[ca->imm], yb = N->f->consts[cb->imm];
+                    memcpy(&x, &xb, 8); memcpy(&y, &yb, 8);
+                    r = in->op == IR_ADD ? x + y : in->op == IR_SUB ? x - y : in->op == IR_MUL ? x * y : x / y;
+                    ok = isnormal(x) && isnormal(y) && isnormal(r);
+                    memcpy(&bits, &r, 8);
+                } else {
+                    float x, y, r;
+                    u32 xb = (u32)N->f->consts[ca->imm], yb = (u32)N->f->consts[cb->imm], rb;
+                    memcpy(&x, &xb, 4); memcpy(&y, &yb, 4);
+                    r = in->op == IR_ADD ? x + y : in->op == IR_SUB ? x - y : in->op == IR_MUL ? x * y : x / y;
+                    ok = isnormal(x) && isnormal(y) && isnormal(r);
+                    memcpy(&rb, &r, 4);
+                    bits = rb;
+                }
+                if (ok) { d[k++] = dbl ? n2_y_const64(N, bits) : n2_y_const(N, (u32)bits, false); continue; }
+            }
             d[k++] = n2_y_op(N, VEX_0F, l->bits == 64 ? VEX_F2 : VEX_F3, opc, false, a, b);   // vaddsd, vaddss and the like
             continue;
         }
@@ -755,6 +779,18 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
               : in->op == IR_XOR ? A_XOR : 0xFF;
         if (op == 0xFF || (bo && (op == A_ADD || op == A_SUB))) return n2_no(N, "this integer operation");
         u32 r = n2_vreg(N, RC_GP);
+        IrInst *cb = &N->f->insts[in->b];
+        if (!bo && cb->op == IR_CONST && leaves(N->G, vt2(N, in->b))->n == 1) {   // x op constant: an immediate
+            NLeaf *bl2 = lf2(N, in->b, 0);
+            u64 raw = N->f->consts[cb->imm];
+            i64 cv = bl2->bits == 64 ? (i64)raw : bl2->sg ? (i64)((i64)(raw << (64 - bl2->bits)) >> (64 - bl2->bits)) : (i64)(raw & ((1ull << bl2->bits) - 1));
+            if (cv >= INT32_MIN && cv <= INT32_MAX) {
+                MInst *i = n2_emit(N, M_ALUI);
+                i->d = r; i->u[0] = a; i->nu = 1; i->sub = op; i->imm = cv;
+                d[k++] = n2_gp_norm(N, r, l);
+                continue;
+            }
+        }
         MInst *i = n2_emit(N, M_ALU);
         i->d = r; i->u[0] = a; i->u[1] = b; i->nu = 2; i->sub = op;
         d[k++] = bo ? r : n2_gp_norm(N, r, l);
@@ -3940,7 +3976,8 @@ static u32 n2_loop_list(N2 *N, u32 **heads, u8 ***bodies) {
 // it holds, each is an unmasked load at base + (a + offset) * 4, with no index
 // to make and no check of its own but the guard's test; else (cold) the load's
 // own index, bounds check and load, as before.
-typedef struct N2Unit { u32 p, c, ci, root, base, lenc, len; i32 off; u32 node; } N2Unit;   // ci: the load's index in c
+typedef struct N2Unit { u32 p, c, ci, ci2, root, base, lenc, len; i32 off; u32 node; u8 scalar, scale; } N2Unit;
+// ci: the load's index in c (scalar: the lea's; ci2 the load's)
 
 static void n2_group_checks(N2 *N) {
     Arena *A = N->G->arena;
@@ -3958,13 +3995,38 @@ static void n2_group_checks(N2 *N) {
         MBlock *P = &N->b[b];
         if (!P->n || N->idom[b] == UINT32_MAX) continue;
         MInst *bf = &P->ins[P->n - 1];
-        if (bf->op != M_BOUNDS_FAST || bf->w != 3 || bf->imm8 != 32 || bf->sub) continue;
+        if (bf->op != M_BOUNDS_FAST) continue;
         u32 c = bf->tgt[1];
         MBlock *C = &N->b[c];
         u32 c0 = 0;
         while (c0 < C->n && C->ins[c0].op == M_NOP) c0++;
         if (c0 == C->n) continue;
         MInst *cl = &C->ins[c0];
+        if (bf->w == 0 && !bf->aux2 && cl->op == M_LEA && cl->m.index == bf->u[0] && cl->m.disp == 0) {
+            // a uniform index: lea base + i * size, then a scalar load through it
+            u32 c1 = c0 + 1;
+            while (c1 < C->n && C->ins[c1].op == M_NOP) c1++;
+            if (c1 == C->n) continue;
+            MInst *ld = &C->ins[c1];
+            if ((ld->op != M_SLOAD && ld->op != M_LOAD) || !ld->has_m || ld->m.base != cl->d || ld->m.index) continue;
+            u32 uses = 0;   // the address is the load's only
+            for (u32 bb = 0; bb < nb0; bb++) for (u32 ii = 0; ii < N->b[bb].n; ii++) {
+                u32 us[8];
+                u32 nus = n2_uses(&N->b[bb].ins[ii], us);
+                for (u32 k = 0; k < nus; k++) uses += us[k] == cl->d;
+            }
+            if (uses != 1) continue;
+            u32 idx = bf->u[0], root = idx;
+            i32 off = 0;
+            MInst *ai = ndef[idx] == 1 ? def[idx] : NULL;
+            if (ai && ai->op == M_ALUI && (ai->sub == A_ADD || ai->sub == A_SUB) && ai->imm >= -(1 << 20) && ai->imm <= (1 << 20)) {
+                root = ai->u[0];
+                off = (i32)(ai->sub == A_ADD ? ai->imm : -ai->imm);
+            }
+            u[nu++] = (N2Unit){ b, c, c0, c1, root, cl->m.base, bf->u[1], bf->u[1], off, bf->node, 1, cl->m.scale };
+            continue;
+        }
+        if (bf->w != 3 || bf->imm8 != 32 || bf->sub) continue;
         if (cl->op != M_CLOAD || cl->pp != 1 || cl->u[1] != bf->u[0] || (u32)cl->imm != bf->u[1] || cl->w || cl->sub || cl->aux != 32 || cl->imm8 == 8) continue;
         u32 idx = bf->u[0], root = idx;
         i32 off = 0;
@@ -3976,7 +4038,7 @@ static void n2_group_checks(N2 *N) {
                 off = (i32)(ai->sub == A_ADD ? ai->imm : -ai->imm);
             }
         }
-        u[nu++] = (N2Unit){ b, c, c0, root, cl->u[0], cl->u[cl->nu - 1], bf->u[1], off, bf->node };
+        u[nu++] = (N2Unit){ b, c, c0, 0, root, cl->u[0], cl->u[cl->nu - 1], bf->u[1], off, bf->node, 0, 4 };
     }
     u8 *used = arena_array(A, u8, nu + 1);
     u32 *grp = arena_array(A, u32, nu + 1);
@@ -3985,7 +4047,8 @@ static void n2_group_checks(N2 *N) {
         // the group's first: its check dominates the others'
         u32 ng = 0, lead = UINT32_MAX;
         for (u32 x = a; x < nu; x++) {
-            if (used[x] || u[x].root != u[a].root || u[x].base != u[a].base || u[x].lenc != u[a].lenc || u[x].len != u[a].len) continue;
+            if (used[x] || u[x].root != u[a].root || u[x].base != u[a].base || u[x].lenc != u[a].lenc || u[x].len != u[a].len ||
+                u[x].scalar != u[a].scalar || u[x].scale != u[a].scale) continue;
             grp[ng++] = x;
         }
         if (ng < 2) continue;
@@ -4010,13 +4073,15 @@ static void n2_group_checks(N2 *N) {
             MInst *gi = &ins[P->n - 1];
             memset(gi, 0, sizeof *gi);
             gi->op = M_GUARD; gi->d = gv; gi->u[0] = u[lead].root; gi->u[1] = u[lead].lenc; gi->nu = 2;
-            gi->imm = omin; gi->aux = (u32)(omax + (i32)NL - 1); gi->node = u[lead].node;
+            gi->imm = omin; gi->aux = (u32)(omax + (u[lead].scalar ? 0 : (i32)NL - 1)); gi->node = u[lead].node;
+            gi->sub = u[lead].scalar;   // a 64-bit index: root + min must not be negative either way
             ins[P->n] = P->ins[P->n - 1];
             P->ins = ins; P->n++; P->cap = P->n;
         }
         for (u32 g = 0; g < ng; g++) {
             N2Unit *t = &u[grp[g]];
             MInst bf = N->b[t->p].ins[N->b[t->p].n - 1], cl = N->b[t->c].ins[t->ci];   // (arrays may have moved)
+            MInst sl = t->scalar ? N->b[t->c].ins[t->ci2] : cl;
             u32 cold = bf.tgt[0];
             u32 f = n2_block(N), q = n2_block(N), q2 = n2_block(N);
             // hot: the guard's test, the load at base + (root + off) * 4
@@ -4026,18 +4091,27 @@ static void n2_group_checks(N2 *N) {
             N->b[t->p].succ[0] = f; N->b[t->p].succ[1] = q; N->b[t->p].nsucc = 2;
             MInst *fi = arena_array(A, MInst, 2);
             memset(fi, 0, sizeof(MInst) * 2);
-            fi[0].op = M_VLOAD; fi[0].d = cl.d; fi[0].has_m = 1; fi[0].m = (MMem){ t->base, t->root, 4, t->off * 4 }; fi[0].node = cl.node;
+            if (t->scalar) {   // the load itself, at base + (root + off) * size
+                fi[0] = sl;
+                fi[0].m = (MMem){ t->base, t->root, t->scale, t->off * (i32)t->scale + sl.m.disp };
+            } else {
+                fi[0].op = M_VLOAD; fi[0].d = cl.d; fi[0].has_m = 1; fi[0].m = (MMem){ t->base, t->root, 4, t->off * 4 }; fi[0].node = cl.node;
+            }
             fi[1].op = M_JMP; fi[1].tgt[0] = t->c;
             N->b[f].ins = fi; N->b[f].n = N->b[f].cap = 2; N->b[f].succ[0] = t->c; N->b[f].nsucc = 1;
             MInst *ci = &N->b[t->c].ins[t->ci];   // (in C: the load moves out)
             memset(ci, 0, sizeof *ci);
             ci->op = M_NOP;
+            if (t->scalar) { ci = &N->b[t->c].ins[t->ci2]; memset(ci, 0, sizeof *ci); ci->op = M_NOP; }
             // cold: the index, the check and the load as they were
             u32 idx = bf.u[0], idx2 = t->root;
             MInst *qi = arena_array(A, MInst, 3);
             memset(qi, 0, sizeof(MInst) * 3);
             u32 nq = 0;
-            if (t->off) {
+            if (t->off && t->scalar) {
+                idx2 = n2_vreg(N, RC_GP);
+                qi[nq].op = M_ALUI; qi[nq].d = idx2; qi[nq].u[0] = t->root; qi[nq].nu = 1; qi[nq].sub = A_ADD; qi[nq].imm = t->off; nq++;
+            } else if (t->off) {
                 u32 sum = n2_vreg(N, RC_GP);
                 idx2 = n2_vreg(N, RC_GP);
                 qi[nq].op = M_ALUI; qi[nq].d = sum; qi[nq].u[0] = t->root; qi[nq].nu = 1; qi[nq].sub = A_ADD; qi[nq].imm = t->off; nq++;
@@ -4046,11 +4120,16 @@ static void n2_group_checks(N2 *N) {
             qi[nq] = bf; qi[nq].u[0] = idx2; qi[nq].tgt[1] = q2; nq++;
             N->b[q].ins = qi; N->b[q].n = N->b[q].cap = nq; N->b[q].cold = 1;
             N->b[q].succ[0] = q2; N->b[q].succ[1] = cold; N->b[q].nsucc = 2;
-            MInst *q2i = arena_array(A, MInst, 2);
-            memset(q2i, 0, sizeof(MInst) * 2);
-            q2i[0] = cl; q2i[0].u[1] = idx2;
-            q2i[1].op = M_JMP; q2i[1].tgt[0] = t->c;
-            N->b[q2].ins = q2i; N->b[q2].n = N->b[q2].cap = 2; N->b[q2].cold = 1; N->b[q2].succ[0] = t->c; N->b[q2].nsucc = 1;
+            MInst *q2i = arena_array(A, MInst, 3);
+            memset(q2i, 0, sizeof(MInst) * 3);
+            u32 n2q = 0;
+            if (t->scalar) {   // the lea (a new address) and the load
+                u32 a2 = n2_vreg(N, RC_GP);
+                q2i[n2q] = cl; q2i[n2q].m.index = idx2; q2i[n2q].d = a2; n2q++;
+                q2i[n2q] = sl; q2i[n2q].m.base = a2; n2q++;
+            } else { q2i[n2q] = cl; q2i[n2q].u[1] = idx2; n2q++; }
+            q2i[n2q].op = M_JMP; q2i[n2q].tgt[0] = t->c; n2q++;
+            N->b[q2].ins = q2i; N->b[q2].n = N->b[q2].cap = n2q; N->b[q2].cold = 1; N->b[q2].succ[0] = t->c; N->b[q2].nsucc = 1;
             // the exact check returns to the cold load
             MBlock *B0 = &N->b[cold];
             for (u32 i = 0; i < B0->n; i++) {
@@ -4388,6 +4467,81 @@ static void n2_fold_lea(N2 *N) {
             l->op = M_NOP;
         }
     }
+}
+
+// Jump threading over a block that only branches on v (a && b and a || b
+// lower to a bool set on each way in, then tested): a block that sets v by a
+// compare and jumps there branches itself; a block that branched on v already
+// goes where the test would send it. The compares are then right before
+// their branches (cmp; jcc). Blocks left with no way in are emptied.
+static void n2_thread(N2 *N) {
+    u32 nb = N->nb, nv = N->nvreg;
+    bool any = false;
+    // t = compare; v = t (t used only there): the compare makes v itself
+    u32 *nuse = arena_array(N->G->arena, u32, nv + 1);
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 us[8];
+        u32 nu = n2_uses(&N->b[b].ins[i], us);
+        for (u32 k = 0; k < nu; k++) nuse[us[k]]++;
+    }
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i + 1 < N->b[b].n; i++) {
+        MInst *c = &N->b[b].ins[i], *m = &N->b[b].ins[i + 1];
+        if (c->op == M_SETCC && m->op == M_MOV && m->u[0] == c->d && nuse[c->d] == 1 && m->d != c->u[0] && m->d != c->u[1]) {
+            c->d = m->d;
+            memset(m, 0, sizeof *m);
+            m->op = M_NOP;
+        }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 j = 0; j < nb; j++) {
+            MBlock *J = &N->b[j];
+            u32 k0 = 0;
+            while (k0 < J->n && J->ins[k0].op == M_NOP) k0++;
+            if (k0 + 1 != J->n || J->ins[k0].op != M_BR || J->nsucc != 2 || j == N->entry_b) continue;
+            MInst jb = J->ins[k0];
+            u32 v = jb.u[0];
+            for (u32 p = 0; p < nb; p++) {
+                MBlock *P = &N->b[p];
+                if (p == j || !P->n) continue;
+                MInst *t = &P->ins[P->n - 1];
+                if (t->op == M_JMP && t->tgt[0] == j && P->n >= 2 && P->ins[P->n - 2].op == M_SETCC && P->ins[P->n - 2].d == v) {
+                    *t = jb;   // the compare's own branch
+                    P->succ[0] = jb.tgt[0]; P->succ[1] = jb.tgt[1]; P->nsucc = 2;
+                    changed = true;
+                } else if (t->op == M_JMP && t->tgt[0] == j && P->n >= 2 && P->ins[P->n - 2].op == M_MOVI && P->ins[P->n - 2].d == v) {
+                    t->tgt[0] = jb.tgt[P->ins[P->n - 2].imm ? 0 : 1];   // v is a constant on this way
+                    P->succ[0] = t->tgt[0]; P->nsucc = 1;
+                    changed = true;
+                } else if (t->op == M_BR && t->u[0] == v && (t->tgt[0] == j || t->tgt[1] == j) && t->tgt[0] != t->tgt[1]) {
+                    for (u32 k = 0; k < 2; k++) if (t->tgt[k] == j) t->tgt[k] = jb.tgt[k];   // v is known on this way
+                    P->succ[0] = t->tgt[0]; P->succ[1] = t->tgt[1]; P->nsucc = 2;
+                    changed = true;
+                }
+            }
+        }
+        any |= changed;
+    }
+    if (!any) return;
+    // what no longer has a way in: emptied (its uses would keep values alive)
+    u8 *reach = arena_array(N->G->arena, u8, nb + 1);
+    u32 *stk = arena_array(N->G->arena, u32, nb + 1), sp = 0;
+    reach[N->entry_b] = 1;
+    stk[sp++] = N->entry_b;
+    while (sp) {
+        u32 b = stk[--sp];
+        for (u32 k = 0; k < N->b[b].nsucc; k++) {
+            u32 c = N->b[b].succ[k];
+            if (c < nb && !reach[c]) { reach[c] = 1; stk[sp++] = c; }
+        }
+    }
+    for (u32 b = 0; b < nb; b++) {   // (NOPs: debug info knows instructions by their place)
+        if (reach[b] || (N->kernel && b == N->latch)) continue;
+        for (u32 i = 0; i < N->b[b].n; i++) { memset(&N->b[b].ins[i], 0, sizeof(MInst)); N->b[b].ins[i].op = M_NOP; }
+        N->b[b].nsucc = 0;
+    }
+    u32 *rpo;
+    n2_doms(N, &rpo);
 }
 
 // Kernels: what the gang loop computes, in a block every gang runs (one that
@@ -5413,7 +5567,8 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         int d = P(i->d), a = P(i->u[0]);
         if (d != a) x_mov_rr(x, d, a);
         if (i->imm == -1 && i->sub == A_XOR) x_not(x, d);
-        else if (i->imm) x_alu_imm(x, i->sub, d, (i32)i->imm);
+        else if (i->imm == 0 && i->sub == A_AND) x_alu_rr(x, ALU_XOR, d, d);
+        else if (i->imm || i->sub == A_AND) x_alu_imm(x, i->sub, d, (i32)i->imm);   // (+0, -0, |0, ^0: nothing)
         break;
     }
     case M_IMUL: {
@@ -5504,7 +5659,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_alu_imm(x, ALU_ADD, RCX, (i32)i->aux);
         x_alu_rr(x, ALU_CMP, RCX, lc);
         x_op_reg(x, true, 0x1B, RCX, RCX, 0);   // sbb rcx, rcx: -1 if below
-        if (i->imm < 0) {
+        if (i->imm < 0 || i->sub) {
             x_lea(x, d, xm(r, (i32)i->imm));
             x_shift_imm(x, SH_SAR, d, 63);
             x_not(x, d);
@@ -6983,6 +7138,7 @@ static bool nx_function(NGen *G, u32 fi) {
         return false;
     }
     n2_lvn(N);
+    n2_thread(N);
     n2_hoist(N);
     n2_group_checks(N);
     n2_step_div(N);
@@ -7020,6 +7176,7 @@ static bool nx_function(NGen *G, u32 fi) {
     X86 *x = &G->x;
     G->f = f;
     G->fi = fi;
+    while (x->n % 64) x_byte(x, 0xCC);   // functions 64-byte aligned (their loops are aligned from it)
     x_place(x, native_fn_label(G, fi));
     u32 fn_start = x->n;
     u32 line_first = G->line_count;
@@ -7088,8 +7245,18 @@ static bool nx_function(NGen *G, u32 fi) {
     N->mb_first = arena_array(G->arena, u32, N->nb + 1);
     N->mi_end = arena_array(G->arena, u32, total + 1);
     for (u32 b = 0; b < N->nb; b++) N->mb_first[b] = UINT32_MAX;
+    // loop tops (a block later in the layout branches back to it): 64-byte aligned (Zen 3: scalar sum 10.2 -> 9.0 ms; 32: less)
+    u32 *lay_at = arena_array(G->arena, u32, N->nb + 1);
+    u8 *loop_top = arena_array(G->arena, u8, N->nb + 1);
+    for (u32 oi = 0; oi < N->norder; oi++) lay_at[N->order[oi]] = oi;
+    for (u32 oi = 0; oi < N->norder; oi++) {
+        MBlock *B = &N->b[N->order[oi]];
+        if (B->cold) continue;
+        for (u32 k = 0; k < B->nsucc; k++) if (B->succ[k] < N->nb && lay_at[B->succ[k]] <= oi && !N->b[B->succ[k]].cold) loop_top[B->succ[k]] = 1;
+    }
     for (u32 oi = 0; oi < N->norder; oi++) {
         u32 b = N->order[oi];
+        if (loop_top[b]) x_align_nops(x, 64);
         x_place(x, N->b[b].label);
         memset(E.held, 0, sizeof E.held);   // other code jumps here
         memset(E.held_y, 0, sizeof E.held_y);

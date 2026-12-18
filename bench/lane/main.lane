@@ -141,6 +141,9 @@ pub fn main() -> i32 {
             if (str.equal(k, "blur")) { cpu.dispatch(&one, blur, BW * BW, blurred, image, BW, BW); }
             if (str.equal(k, "saxpy-scalar")) { saxpy_scalar(out, xs, ys, 2.5); }
             if (str.equal(k, "mandelbrot-scalar")) { mandelbrot_scalar(counts, MW, MW); }
+            if (str.equal(k, "blur-scalar")) { blur_scalar(blurred, image, BW, BW); }
+            if (str.equal(k, "sum-scalar")) { sum_scalar(partials, xs); }
+            if (str.equal(k, "gather-scalar")) { gather_scalar(out, idx, table); }
             if (str.equal(k, "raytrace")) { cpu.dispatch(&one, shade, RW * RH, colors, spheres, scene, view); }
         }
         return 0;

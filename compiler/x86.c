@@ -105,9 +105,29 @@ static bool x_ends_with_jmp(X86 *x, u32 label) {
 }
 
 static void x_jmp(X86 *x, u32 label);
+// What leaves the hot path (the cold code, and the jump over it if dropped)
+// is a multiple of 64 bytes (int3 after the cold code's jump back): the hot
+// code keeps its offsets mod 64, so alignment made while emitting holds.
 static void x_cold_end(X86 *x, u32 start, u32 done) {
     x_jmp(x, done);
+    bool dropped = x->piece_count && !x->pieces[x->piece_count - 1].cold && x->pieces[x->piece_count - 1].end == start;
+    while ((x->n - start + (dropped ? 5 : 0)) % 64) x_byte(x, 0xCC);
     x_piece(x, start, x->n, true);
+}
+
+// NOPs (the long forms) up to a multiple of `to` bytes.
+static void x_align_nops(X86 *x, u32 to) {
+    static const u8 nops[9][9] = {
+        { 0x90 }, { 0x66, 0x90 }, { 0x0F, 0x1F, 0x00 }, { 0x0F, 0x1F, 0x40, 0x00 }, { 0x0F, 0x1F, 0x44, 0x00, 0x00 },
+        { 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 }, { 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00 },
+        { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 }, { 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 },
+    };
+    u32 pad = (to - x->n % to) % to;
+    while (pad) {
+        u32 k = pad > 9 ? 9 : pad;
+        for (u32 j = 0; j < k; j++) x_byte(x, nops[k - 1][j]);
+        pad -= k;
+    }
 }
 
 // Where code at offset p (of the function x_relayout last laid out) went.
