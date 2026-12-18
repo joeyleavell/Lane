@@ -29,7 +29,7 @@ struct Config
 
 fn default_config() -> Config
 {
-    return Config{ name = "fast", sizes = [64, 256] };
+    return { name = "fast", sizes = [64, 256] };
 }
 
 const CONFIG = default_config();

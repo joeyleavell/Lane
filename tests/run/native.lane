@@ -102,7 +102,7 @@ kernel use_globals(xs: []f64, ys: []f32x3) grid(1) group(64)
 test "f64 arithmetic, math and conversions"
 {
     var arena = mem.arena_reserve(1 << 20);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let n: u32 = 300;
     let xs = mem.alloc(&arena, f64, n);
     let ys = mem.alloc(&arena, f64, n);
@@ -122,7 +122,7 @@ test "f64 arithmetic, math and conversions"
 test "f64 vectors and reductions"
 {
     var arena = mem.arena_reserve(1 << 20);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let n: u32 = 100;
     let ps = mem.alloc(&arena, f64x3, n);
     let out = mem.alloc(&arena, f64x3, n);
@@ -141,7 +141,7 @@ test "f64 vectors and reductions"
 test "module variables and constants in kernels"
 {
     var arena = mem.arena_reserve(1 << 20);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let n: u32 = 70;
     let xs = mem.alloc(&arena, f64, n);
     let ys = mem.alloc(&arena, f32x3, n);
@@ -205,7 +205,7 @@ kernel permute(
 test "gathers and scatters"
 {
     var arena = mem.arena_reserve(1 << 20);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let n: u32 = 203;
     let perm = mem.alloc(&arena, u32, n);
     let src = mem.alloc(&arena, u32, n);
@@ -226,7 +226,7 @@ test "gathers and scatters"
         fs[i] = f32(mix(i + 1) % 1000) * 0.25;
         wide[i] = u64(mix(i + 2)) << 20;
         dbl[i] = f64(mix(i + 3)) * 1e-3;
-        items[i] = Item{
+        items[i] = {
             weight = f32(i) * 0.5,
             id = i * 3,
             big = u64(mix(i)) * 977,

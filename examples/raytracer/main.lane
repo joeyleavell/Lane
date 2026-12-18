@@ -42,12 +42,12 @@ pub fn main() -> i32
     var args = all;
     if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu"))
     {
-        mode = Mode.gpu;
+        mode = .gpu;
         args = all[0..len(all) - 1];
     }
     if (len(all) > 0 && str.equal(all[len(all) - 1], "--gpu-check"))
     {
-        mode = Mode.check;
+        mode = .check;
         args = all[0..len(all) - 1];
     }
     if (len(args) != 2 && len(args) != 5) { return usage(); }
@@ -58,12 +58,12 @@ pub fn main() -> i32
         let (h, ok_h) = parse_count(args[3]);
         let (s, ok_s) = parse_count(args[4]);
         if (!ok_w || !ok_h || !ok_s) { return usage(); }
-        view = View{ width = w, height = h, samples = s };
+        view = { width = w, height = h, samples = s };
     }
 
     let (text, err) = fs.read_file(&arena, args[0]);
     var msg = str.builder(&arena, 256);
-    if (err != fs.Error.ok)
+    if (err != .ok)
     {
         str.append(&msg, "cannot read ");
         str.append(&msg, args[0]);
@@ -89,9 +89,9 @@ pub fn main() -> i32
     let count = u64(view.width) * u64(view.height);
     let colors = mem.alloc(&arena, f32x4, count);
     let pixels = mem.alloc(&arena, u32, count);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let t0 = time.now_ns();
-    if (mode == Mode.cpu)
+    if (mode == .cpu)
     {
         cpu.dispatch(&pool, shade, view.width * view.height, colors, spheres, scene, view);
     }
@@ -105,7 +105,7 @@ pub fn main() -> i32
         str.append_fixed(&msg, times.render_ms, 1);
         str.append(&msg, " ms\n");
     }
-    if (mode == Mode.check)
+    if (mode == .check)
     {
         // The same image on the CPU: the GPU must match it within rounding.
         let cpu_colors = mem.alloc(&arena, f32x4, count);
@@ -149,7 +149,7 @@ pub fn main() -> i32
         str.append_byte(&ppm, trunc(u8, p >> 16));
     }
     let werr = fs.write_file(args[1], str.text(&ppm));
-    if (werr != fs.Error.ok)
+    if (werr != .ok)
     {
         str.append(&msg, "cannot write ");
         str.append(&msg, args[1]);

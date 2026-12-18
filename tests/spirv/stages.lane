@@ -22,7 +22,7 @@ pub vertex vs(positions: []const f32x3, tex: tex2d<f32x4>, smp: sampler) -> Vary
 {
     let p = gather(positions, vertex_id);
     let vertex = instance_id + draw_id;   // `vertex` is still a name outside a declaration
-    return Varyings{ clip = f32x4(p, 1.0), uv = p.xy, screen = p.xy, material = vertex };
+    return { clip = f32x4(p, 1.0), uv = p.xy, screen = p.xy, material = vertex };
 }
 
 spmd fn soft(x: varying f32) -> varying f32 { return x / max(fwidth(x), 0.001); }
@@ -40,7 +40,7 @@ pub fragment fs(
     // any() works in stages: no lane count involved
     if (any(c.x > 0.9)) { shade = shade * soft(input.uv.x); }
     let side = select(front_facing, u32(1), u32(2));
-    return Targets{
+    return {
         color = shade + f32x4(ddx(input.screen.x), ddy(input.screen.y), frag_coord.z, 0.0),
         ids = u32x2(input.material, side + sample_id),
         depth = frag_coord.z,

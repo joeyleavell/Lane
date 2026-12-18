@@ -89,9 +89,9 @@ kernel bit_ops(words: []u32, out: []u32) grid(1) group(64)
         var r: u32 = bitcast(u32, p) + x + joined;
         switch (k)
         {
-            case Kind.a: { r += 1; }
-            case Kind.b, Kind.c: { r += 2; }
-            case Kind.d: { r += 3; }
+            case .a: { r += 1; }
+            case .b, .c: { r += 2; }
+            case .d: { r += 3; }
         }
         out[i] = r;
     }

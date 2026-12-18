@@ -458,7 +458,7 @@ pub kernel particles(out: []Particle, ps: []const Particle, dt: f32) grid(1) gro
             pos = f32x3(pos.x, -pos.y, pos.z);
             vel = f32x3(vel.x, -vel.y * 0.9, vel.z);
         }
-        out[i] = Particle{ pos = pos, vel = vel };
+        out[i] = { pos = pos, vel = vel };
     }
 }
 
@@ -473,7 +473,7 @@ pub kernel fill_particles(out: []Particle) grid(1) group(64)
             (unit(i, 11) - 0.5) * 4.0,
             (unit(i, 12) - 0.5) * 4.0,
         );
-        out[i] = Particle{ pos = pos, vel = vel };
+        out[i] = { pos = pos, vel = vel };
     }
 }
 

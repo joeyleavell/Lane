@@ -162,7 +162,7 @@ pub fn particles_scalar(out: []Particle, ps: []const Particle, dt: f32)
             pos = f32x3(pos.x, -pos.y, pos.z);
             vel = f32x3(vel.x, -vel.y * 0.9, vel.z);
         }
-        out[i] = Particle{ pos = pos, vel = vel };
+        out[i] = { pos = pos, vel = vel };
     }
 }
 

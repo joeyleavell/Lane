@@ -28,7 +28,7 @@ test "masked contiguous loads"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let n: u32 = 100;
     let src = mem.alloc(&arena, f32, 100);
     for (i in 0..n) { src[i] = 5000.0; if (i % 3 == 0) { src[i] = 1.0; } }

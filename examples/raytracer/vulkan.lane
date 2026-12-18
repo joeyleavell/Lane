@@ -123,7 +123,7 @@ pub fn render_gpu(
     };
     let want = vk.VkPhysicalDeviceFeatures2{
         pNext = &want12,
-        features = vk.VkPhysicalDeviceFeatures{ shaderInt64 = vk.VK_TRUE, .. },
+        features = { shaderInt64 = vk.VK_TRUE, .. },
     };
     let priority: f32 = 1.0;
     let queue_info = vk.VkDeviceQueueCreateInfo{
@@ -245,7 +245,7 @@ pub fn render_gpu(
         ..
     };
     let pipeline_info = vk.VkComputePipelineCreateInfo{
-        stage = vk.VkPipelineShaderStageCreateInfo{
+        stage = {
             pNext = &subgroup,
             flags = vk.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
             stage = vk.VK_SHADER_STAGE_COMPUTE_BIT,
@@ -306,8 +306,8 @@ pub fn render_gpu(
     for (i in 0..len(spheres)) { gpu_spheres[i] = spheres[i]; }
     var push = gpu.push_constants(
         shade,
-        gpu.Buffer{ address = base + colors_at, size = len(colors) * size_of(f32x4) },
-        gpu.Buffer{ address = base, size = sphere_bytes },
+        { address = base + colors_at, size = len(colors) * size_of(f32x4) },
+        { address = base, size = sphere_bytes },
         scene,
         view,
     );

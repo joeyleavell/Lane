@@ -23,7 +23,7 @@ pub struct Builder
 // An empty builder with room for `capacity` bytes; it grows (in the arena) when needed.
 pub fn builder(a: *mem.Arena, capacity: u64) -> Builder
 {
-    return Builder{ arena = a, buf = mem.alloc(a, u8, max(capacity, 16)), len = 0 };
+    return { arena = a, buf = mem.alloc(a, u8, max(capacity, 16)), len = 0 };
 }
 
 // The text so far: a view, valid until the builder grows or is cleared.

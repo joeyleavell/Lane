@@ -36,7 +36,7 @@ test "store and load in fn code"
 test "a 2-D dispatch writes every texel"
 {
     var arena = mem.arena_reserve(1 << 16);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let img = gpu.texture2d(f32x4, 20, 13);
     cpu.dispatch(&pool, gradient, u32x2(20, 13), img, u32x2(20, 13));
     expect(load(img, u32x2(19, 12)).x == 19.0 && load(img, u32x2(19, 12)).y == 12.0);
@@ -46,12 +46,12 @@ test "a 2-D dispatch writes every texel"
 test "sampling"
 {
     var arena = mem.arena_reserve(1 << 16);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let img = gpu.texture2d(f32x4, 16, 16);
     let out = gpu.texture2d(f32x4, 16, 16);
     cpu.dispatch(&pool, gradient, u32x2(16, 16), img, u32x2(16, 16));
-    let nearest = gpu.sampler(gpu.Filter.nearest, gpu.Wrap.clamp);
-    let linear = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+    let nearest = gpu.sampler(.nearest, .clamp);
+    let linear = gpu.sampler(.linear, .clamp);
     // At texel centres both filters give the texel itself.
     cpu.dispatch(&pool, blur, u32x2(16, 16), img, nearest, out, u32x2(16, 16));
     expect(load(out, u32x2(5, 7)).x == 5.0 && load(out, u32x2(5, 7)).y == 7.0);
@@ -66,9 +66,9 @@ test "linear filtering between texels"
     store(t, 1, 10.0);
     store(t, 2, 20.0);
     store(t, 3, 30.0);
-    let linear = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+    let linear = gpu.sampler(.linear, .clamp);
     expect(sample_lod(t, linear, 0.25, 0.0) == 5.0);   // halfway between texels 0 and 1
     expect(sample_lod(t, linear, 1.0, 0.0) == 30.0);   // clamped at the edge
-    let wrap = gpu.sampler(gpu.Filter.linear, gpu.Wrap.repeat);
+    let wrap = gpu.sampler(.linear, .repeat);
     expect(sample_lod(t, wrap, 0.0, 0.0) == 15.0);     // halfway between texels 3 and 0
 }

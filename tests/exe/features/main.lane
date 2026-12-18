@@ -13,7 +13,7 @@ struct Point
 }
 
 var counter: u32 = 40;
-var origin: Point = Point{ x = 1.5, y = -2.25, tag = 7 };
+var origin: Point = { x = 1.5, y = -2.25, tag = 7 };
 const PRIMES: []const u32 = [2, 3, 5, 7, 11, 13];
 const GREETING = "hello from lane";
 
@@ -98,7 +98,7 @@ pub fn main() -> i32
 
     var arena = mem.arena_reserve(1 << 24);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 3 });
+    var pool = cpu.create_pool(&arena, { threads = 3 });
     let xs = mem.alloc(&arena, u32, 1000);
     cpu.dispatch(&pool, squares, 1000, xs, counter);
     var s: u64 = 0;

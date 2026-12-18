@@ -38,11 +38,11 @@ pub fn describe(e: Error) -> []const u8
 {
     switch (e)
     {
-        case Error.ok: { return "ok"; }
-        case Error.not_found: { return "not found"; }
-        case Error.access_denied: { return "access denied"; }
-        case Error.is_directory: { return "is a directory"; }
-        case Error.too_large: { return "too large for the arena"; }
+        case .ok: { return "ok"; }
+        case .not_found: { return "not found"; }
+        case .access_denied: { return "access denied"; }
+        case .is_directory: { return "is a directory"; }
+        case .too_large: { return "too large for the arena"; }
         default: { return "failed"; }
     }
 }

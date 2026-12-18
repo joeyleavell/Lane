@@ -36,7 +36,7 @@ pub kernel blur_wrap(out: []f32, src: []const f32, w: u32, h: u32) grid(1) group
 test "a 3x3 blur whose edge lanes wrap"
 {
     var arena = mem.arena_reserve(1 << 24);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let w: u32 = 64;
     let src = mem.alloc(&arena, f32, 64 * 64);
     for (i in 0..64 * 64) { src[i] = f32(i % 7); }

@@ -28,16 +28,16 @@ pub fn describe(e: Error) -> []const u8
 {
     switch (e)
     {
-        case Error.ok: { return "ok"; }
-        case Error.no_vulkan: { return "no Vulkan 1.3 driver"; }
-        case Error.no_gpu: { return "no suitable GPU"; }
-        case Error.out_of_memory: { return "out of memory"; }
-        case Error.out_of_handles: { return "out of handles"; }
-        case Error.invalid_handle: { return "invalid handle"; }
-        case Error.invalid_argument: { return "invalid argument"; }
-        case Error.timeout: { return "timeout"; }
-        case Error.out_of_date: { return "swapchain out of date"; }
-        case Error.device_lost: { return "device lost"; }
+        case .ok: { return "ok"; }
+        case .no_vulkan: { return "no Vulkan 1.3 driver"; }
+        case .no_gpu: { return "no suitable GPU"; }
+        case .out_of_memory: { return "out of memory"; }
+        case .out_of_handles: { return "out of handles"; }
+        case .invalid_handle: { return "invalid handle"; }
+        case .invalid_argument: { return "invalid argument"; }
+        case .timeout: { return "timeout"; }
+        case .out_of_date: { return "swapchain out of date"; }
+        case .device_lost: { return "device lost"; }
         default: { return "failed"; }
     }
 }
@@ -115,7 +115,7 @@ pub struct BufferDesc
 {
     size: u64,
     usage: BufferUsage,
-    memory: Memory = Memory.device,
+    memory: Memory = .device,
     name: []const u8,   // for debugging tools; empty is fine
 }
 
@@ -185,7 +185,7 @@ pub struct ImageDesc
     width: u32,
     height: u32 = 1,
     depth: u32 = 1,
-    kind: ImageKind = ImageKind.d2,
+    kind: ImageKind = .d2,
     mips: u32 = 1,
     layers: u32 = 1,
     samples: u32 = 1,
@@ -221,18 +221,18 @@ pub enum Compare : u8
 
 pub struct SamplerDesc
 {
-    mag: Filter = Filter.linear,
-    min: Filter = Filter.linear,
-    mip: Filter = Filter.linear,
-    wrap_u: Wrap = Wrap.repeat,
-    wrap_v: Wrap = Wrap.repeat,
-    wrap_w: Wrap = Wrap.repeat,
+    mag: Filter = .linear,
+    min: Filter = .linear,
+    mip: Filter = .linear,
+    wrap_u: Wrap = .repeat,
+    wrap_v: Wrap = .repeat,
+    wrap_w: Wrap = .repeat,
     anisotropy: f32 = 0.0,   // 0: off
     min_lod: f32 = 0.0,
     max_lod: f32 = 1000.0,
     lod_bias: f32 = 0.0,
     compare: bool = false,   // a comparison (shadow) sampler
-    compare_op: Compare = Compare.less,
+    compare_op: Compare = .less,
 }
 
 // ---------------------------------------------------------------------------
@@ -276,12 +276,12 @@ pub struct ColorTarget
 {
     format: Format,
     blend: bool = false,
-    src_color: BlendFactor = BlendFactor.src_alpha,
-    dst_color: BlendFactor = BlendFactor.one_minus_src_alpha,
-    color_op: BlendOp = BlendOp.add,
-    src_alpha: BlendFactor = BlendFactor.one,
-    dst_alpha: BlendFactor = BlendFactor.one_minus_src_alpha,
-    alpha_op: BlendOp = BlendOp.add,
+    src_color: BlendFactor = .src_alpha,
+    dst_color: BlendFactor = .one_minus_src_alpha,
+    color_op: BlendOp = .add,
+    src_alpha: BlendFactor = .one,
+    dst_alpha: BlendFactor = .one_minus_src_alpha,
+    alpha_op: BlendOp = .add,
     write: u4 = 15,   // r, g, b, a from bit 0
 }
 
@@ -291,16 +291,16 @@ pub struct GraphicsDesc
     vs: StageCode,
     fs: StageCode,
     colors: []const ColorTarget,
-    topology: Topology = Topology.triangle_list,
-    polygon: Polygon = Polygon.fill,
-    cull: Cull = Cull.back,
-    front_face: FrontFace = FrontFace.ccw,
-    depth_format: Format = Format.none,         // none: no depth target
+    topology: Topology = .triangle_list,
+    polygon: Polygon = .fill,
+    cull: Cull = .back,
+    front_face: FrontFace = .ccw,
+    depth_format: Format = .none,        // none: no depth target
     depth_test: bool = false,
     depth_write: bool = false,
-    depth_compare: Compare = Compare.greater,   // reverse-Z
+    depth_compare: Compare = .greater,   // reverse-Z
     depth_clamp: bool = false,
-    depth_bias: f32 = 0.0,                      // constant and slope factors
+    depth_bias: f32 = 0.0,               // constant and slope factors
     depth_slope: f32 = 0.0,
     samples: u32 = 1,
     alpha_to_coverage: bool = false,
@@ -324,8 +324,8 @@ pub enum Store : u8 { store, dont_care }
 pub struct Attachment
 {
     image: Image,             // none: no attachment (for Rendering.depth)
-    load: Load = Load.clear,
-    store: Store = Store.store,
+    load: Load = .clear,
+    store: Store = .store,
     clear: f32x4,
     clear_uint: u32x4,        // for integer formats
     clear_depth: f32 = 0.0,   // reverse-Z: 0 is far
@@ -451,7 +451,7 @@ pub struct SwapchainDesc
     surface: Surface,
     width: u32,
     height: u32,
-    format: Format = Format.bgra8_srgb,
+    format: Format = .bgra8_srgb,
     images: u32 = 3,
     low_latency: bool = true,   // mailbox when the surface offers it, otherwise FIFO
     old: Swapchain,             // retired once the new one exists, or none

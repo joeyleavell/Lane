@@ -39,14 +39,7 @@ test "defaults and zeros"
 test "pointers"
 {
     let x: u32 = 9;
-    let j = Info{
-        count = 1,
-        next = &x,
-        inner = Inner{ a = 2, .. },
-        name = "hey".ptr,
-        kind = 1,
-        ..
-    };
+    let j = Info{ count = 1, next = &x, inner = { a = 2, .. }, name = "hey".ptr, kind = 1, .. };
     expect(j.next != null && j.kind == 1 && j.inner.a == 2);
     expect(first_byte(j.name) == 'h');
     let s: []const u8 = "hello";

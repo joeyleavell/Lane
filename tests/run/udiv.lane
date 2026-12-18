@@ -25,7 +25,7 @@ test "u32 division at the edges"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let n: u32 = 256;
     let a = mem.alloc(&arena, u32, 256);
     let b = mem.alloc(&arena, u32, 256);
@@ -53,7 +53,7 @@ test "u16 division by a uniform"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let a = mem.alloc(&arena, u16, 100);
     for (i in 0..100) { a[i] = trunc(u16, i * 655); }
     let q = mem.alloc(&arena, u16, 100);

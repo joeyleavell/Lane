@@ -54,11 +54,11 @@ test "concat"
 
 test "packed structs"
 {
-    let i = Instr{ op = Op.mul, dst = 3, src = 9, imm = 31 };
+    let i = Instr{ op = .mul, dst = 3, src = 9, imm = 31 };
     let raw = bitcast(u16, i);
     expect(raw == 5 | (3 << 3) | (9 << 7) | (31 << 11));
     let back = bitcast(Instr, raw);
-    expect(back.op == Op.mul && back.dst == 3 && back.src == 9 && back.imm == 31);
+    expect(back.op == .mul && back.dst == 3 && back.src == 9 && back.imm == 31);
     var f = Flags{ alive = true, kind = 6, team = 15 };
     expect(bitcast(u8, f) == 0xFD);
     f.alive = false;
@@ -69,13 +69,13 @@ test "packed structs"
 test "enums"
 {
     expect(bitcast(u3, Op.div) == 6);
-    expect(bitcast(Op, u3(1)) == Op.sub);
+    expect(bitcast(Op, u3(1)) == .sub);
     var r: u32 = 0;
     switch (bitcast(Op, u3(5)))
     {
-        case Op.add: { r = 1; }
-        case Op.sub, Op.div: { r = 2; }
-        case Op.mul: { r = 3; }
+        case .add: { r = 1; }
+        case .sub, .div: { r = 2; }
+        case .mul: { r = 3; }
     }
     expect(r == 3);
 }

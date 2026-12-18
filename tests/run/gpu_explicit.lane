@@ -39,7 +39,7 @@ test "push constants"
 {
     let out = gpu.Buffer{ address = 0x10000, size = 256 };
     let x = gpu.Buffer{ address = 0x20000, size = 128 };
-    var p = gpu.push_constants(axpy, out, x, Params{ scale = 2.0, count = 9 }, 0.5);
+    var p = gpu.push_constants(axpy, out, x, { scale = 2.0, count = 9 }, 0.5);
     expect(len(p) == 44);
     let b = p[..];
     expect(u64_at(b, 0) == 0x10000 && u64_at(b, 8) == 64);   // 256 bytes of f32

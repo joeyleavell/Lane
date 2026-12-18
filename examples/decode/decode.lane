@@ -65,13 +65,9 @@ pub kernel decode(words: []const u32, out: []Decoded) grid(1) group(64)
 
         // Compute every immediate, then pick one per lane: no real branches.
         let op = bitcast(Opcode, r.opcode);   // u7 -> enum Opcode : u7
-        let imm = select(
-            op == Opcode.store,
-            imm_s(w),
-            select(op == Opcode.branch, imm_b(w), imm_i(w)),
-        );
+        let imm = select(op == .store, imm_s(w), select(op == .branch, imm_b(w), imm_i(w)));
 
-        out[i] = Decoded{
+        out[i] = {
             opcode = r.opcode,   // u7 -> u8 widens implicitly
             rd = r.rd,
             rs1 = r.rs1,
@@ -85,7 +81,7 @@ test "decode a few instructions"
 {
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let words = mem.alloc(&arena, u32, 4);
     let out = mem.alloc(&arena, Decoded, 4);
     words[0] = 0xFFF00093;   // addi x1, x0, -1

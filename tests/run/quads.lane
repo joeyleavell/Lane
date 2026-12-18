@@ -21,7 +21,7 @@ test "f32x4 and i32x4 elements"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let n: u32 = 101;
     let xs = mem.alloc(&arena, f32x4, 101);
     let ys = mem.alloc(&arena, i32x4, 101);

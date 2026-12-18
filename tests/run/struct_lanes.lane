@@ -26,7 +26,7 @@ kernel step2(out: []Two, xs: []const Two) grid(1) group(64)
     if (i < len(out))
     {
         let t = xs[i];
-        out[i] = Two{ a = t.a + f32(t.b), b = t.b * 3 + i };
+        out[i] = { a = t.a + f32(t.b), b = t.b * 3 + i };
     }
 }
 
@@ -38,7 +38,7 @@ kernel step6(out: []Six, xs: []const Six, dt: f32) grid(1) group(64)
         let q = xs[i];
         var v = q.v;
         if (i % 3 == 0) { v = v * 0.5; }   // a masked part
-        out[i] = Six{ p = q.p + v * dt, v = v };
+        out[i] = { p = q.p + v * dt, v = v };
     }
 }
 
@@ -48,7 +48,7 @@ kernel step8(out: []Eight, xs: []const Eight) grid(1) group(64)
     if (i < len(out) && i % 5 != 1)   // some lanes off: their elements stay
     {
         let e = xs[i];
-        out[i] = Eight{ a = e.a * 2.0, b = e.b - 7, c = e.c + f32x3(1.0) };
+        out[i] = { a = e.a * 2.0, b = e.b - 7, c = e.c + f32x3(1.0) };
     }
 }
 
@@ -56,7 +56,7 @@ test "arrays of small structs"
 {
     var arena = mem.arena_reserve(1 << 22);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let n: u32 = 203;
     let a3 = mem.alloc(&arena, f32x3, 203);
     let b3 = mem.alloc(&arena, f32x3, 203);
@@ -70,9 +70,9 @@ test "arrays of small structs"
     {
         let f = f32(i);
         a3[i] = f32x3(f, f * 0.25, -f);
-        a2[i] = Two{ a = f * 1.5, b = i * 7 };
-        a6[i] = Six{ p = f32x3(f, f + 1.0, f + 2.0), v = f32x3(0.5, -f, f * 0.125) };
-        a8[i] = Eight{ a = f32x4(f, 2.0, 3.0, -f), b = 5 - bitcast(i32, i), c = f32x3(f, f, 1.0) };
+        a2[i] = { a = f * 1.5, b = i * 7 };
+        a6[i] = { p = f32x3(f, f + 1.0, f + 2.0), v = f32x3(0.5, -f, f * 0.125) };
+        a8[i] = { a = f32x4(f, 2.0, 3.0, -f), b = 5 - bitcast(i32, i), c = f32x3(f, f, 1.0) };
     }
     cpu.dispatch(&pool, step3, n, b3, a3);
     cpu.dispatch(&pool, step2, n, b2, a2);

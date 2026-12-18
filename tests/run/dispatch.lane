@@ -25,7 +25,7 @@ test "dispatch over an arena buffer"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let xs = mem.alloc(&arena, u32, 100);
     for (i in 0..u32(100)) { xs[i] = i; }
     cpu.dispatch(&pool, double_it, 100, xs);
@@ -36,7 +36,7 @@ test "workgroups narrower than the gang are masked"
 {
     var arena = mem.arena_reserve(1 << 16);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let xs = mem.alloc(&arena, u32, 10);
     let sums = mem.alloc(&arena, u32, 3);
     for (i in 0..u32(10)) { xs[i] = i + 1; }

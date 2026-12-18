@@ -42,7 +42,7 @@ fn allocate(
                 ..
             };
             last = vk.vkAllocateMemory(dev.device, &info, null, memory);
-            if (last == vk.VK_SUCCESS) { return Error.ok; }
+            if (last == vk.VK_SUCCESS) { return .ok; }
         }
     }
     return vk_fail(dev, last, "vkAllocateMemory");
@@ -54,14 +54,11 @@ fn allocate(
 pub fn create_buffer(dev: *Device, desc: BufferDesc) -> (Buffer, Error)
 {
     var b = Buffer{ address = 0, size = desc.size };
-    if (desc.size == 0) { return (b, fail(dev, Error.invalid_argument, "create_buffer: size 0")); }
+    if (desc.size == 0) { return (b, fail(dev, .invalid_argument, "create_buffer: size 0")); }
     let (index, got) = take(&dev.buffer_slots);
     if (!got)
     {
-        return (
-            b,
-            fail(dev, Error.out_of_handles, "create_buffer: DeviceDesc.max_buffers reached"),
-        );
+        return (b, fail(dev, .out_of_handles, "create_buffer: DeviceDesc.max_buffers reached"),);
     }
     var s = BufferSlot{
         buffer = vk.VK_NULL_HANDLE,
@@ -98,24 +95,24 @@ pub fn create_buffer(dev: *Device, desc: BufferDesc) -> (Buffer, Error)
     var e = Error.ok;
     switch (desc.memory)
     {
-        case Memory.device: { e = allocate(dev, needs, [local], true, &s.memory); }
-        case Memory.upload:
+        case .device: { e = allocate(dev, needs, [local], true, &s.memory); }
+        case .upload:
         {
             e = allocate(dev, needs, [visible | local, visible], true, &s.memory);
         }
-        case Memory.readback:
+        case .readback:
         {
             e = allocate(dev, needs, [visible | cached, visible], true, &s.memory);
         }
     }
-    if (e != Error.ok)
+    if (e != .ok)
     {
         vk.vkDestroyBuffer(dev.device, s.buffer, null);
         give(&dev.buffer_slots, index);
         return (b, e);
     }
     let rb = vk.vkBindBufferMemory(dev.device, s.buffer, s.memory, 0);
-    if (rb == vk.VK_SUCCESS && desc.memory != Memory.device)
+    if (rb == vk.VK_SUCCESS && desc.memory != .device)
     {
         var mapped: *void = null;
         let rm = vk.vkMapMemory(dev.device, s.memory, 0, vk.VK_WHOLE_SIZE, 0, &mapped);
@@ -140,7 +137,7 @@ pub fn create_buffer(dev: *Device, desc: BufferDesc) -> (Buffer, Error)
     dev.buffers[index] = s;
     b.address = s.address;
     b.handle = handle_of(&dev.buffer_slots, index);
-    return (b, Error.ok);
+    return (b, .ok);
 }
 
 fn free_buffer(dev: *Device, index: u32)
@@ -154,10 +151,10 @@ fn free_buffer(dev: *Device, index: u32)
 pub fn destroy_buffer(dev: *Device, b: Buffer) -> Error
 {
     let (index, ok) = index_of(&dev.buffer_slots, b.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_buffer: not a live buffer"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_buffer: not a live buffer"); }
     free_buffer(dev, index);
     give(&dev.buffer_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 // `size` bytes of `b` from `offset`: a range for push constants, copies,
@@ -165,7 +162,7 @@ pub fn destroy_buffer(dev: *Device, b: Buffer) -> Error
 pub fn range(b: Buffer, offset: u64, size: u64) -> Buffer
 {
     expect(offset <= b.size && size <= b.size - offset);
-    return Buffer{ address = b.address + offset, size = size, handle = b.handle };
+    return { address = b.address + offset, size = size, handle = b.handle };
 }
 
 // The host's view of an upload or readback buffer's range (empty for device memory).
@@ -207,7 +204,7 @@ fn image_slot(dev: *Device, img: Image) -> (*ImageSlot, bool)
 
 fn aspect_of(f: Format) -> u32
 {
-    if (f == Format.d32_float_s8_uint)
+    if (f == .d32_float_s8_uint)
     {
         return vk.VK_IMAGE_ASPECT_DEPTH_BIT | vk.VK_IMAGE_ASPECT_STENCIL_BIT;
     }
@@ -233,7 +230,7 @@ fn register_image(dev: *Device, index: u32, sampled: bool, storage: bool)
     var n: u32 = 0;
     if (sampled)
     {
-        writes[n] = vk.VkWriteDescriptorSet{
+        writes[n] = {
             dstSet = dev.set,
             dstBinding = 0,
             dstArrayElement = index,
@@ -246,7 +243,7 @@ fn register_image(dev: *Device, index: u32, sampled: bool, storage: bool)
     }
     if (storage)
     {
-        writes[n] = vk.VkWriteDescriptorSet{
+        writes[n] = {
             dstSet = dev.set,
             dstBinding = 1,
             dstArrayElement = index,
@@ -264,12 +261,12 @@ fn view_type(kind: ImageKind, layers: u32) -> vk.VkImageViewType
 {
     switch (kind)
     {
-        case ImageKind.d1:
+        case .d1:
         {
             return select(layers > 1, vk.VK_IMAGE_VIEW_TYPE_1D_ARRAY, vk.VK_IMAGE_VIEW_TYPE_1D);
         }
-        case ImageKind.d3: { return vk.VK_IMAGE_VIEW_TYPE_3D; }
-        case ImageKind.cube:
+        case .d3: { return vk.VK_IMAGE_VIEW_TYPE_3D; }
+        case .cube:
         {
             return select(layers > 6, vk.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vk.VK_IMAGE_VIEW_TYPE_CUBE);
         }
@@ -285,24 +282,18 @@ fn view_type(kind: ImageKind, layers: u32) -> vk.VkImageViewType
 pub fn create_image(dev: *Device, desc: ImageDesc) -> (Image, Error)
 {
     var img = Image{ handle = 0 };
-    if (desc.format == Format.none || desc.width == 0)
+    if (desc.format == .none || desc.width == 0)
     {
-        return (img, fail(dev, Error.invalid_argument, "create_image: no format or width 0"));
+        return (img, fail(dev, .invalid_argument, "create_image: no format or width 0"));
     }
-    if (desc.kind == ImageKind.cube && desc.layers % 6 != 0)
+    if (desc.kind == .cube && desc.layers % 6 != 0)
     {
-        return (
-            img,
-            fail(dev, Error.invalid_argument, "create_image: a cube needs layers in sixes"),
-        );
+        return (img, fail(dev, .invalid_argument, "create_image: a cube needs layers in sixes"),);
     }
     let (index, got) = take(&dev.image_slots);
     if (!got)
     {
-        return (
-            img,
-            fail(dev, Error.out_of_handles, "create_image: DeviceDesc.max_images reached"),
-        );
+        return (img, fail(dev, .out_of_handles, "create_image: DeviceDesc.max_images reached"),);
     }
     var s = ImageSlot{
         image = vk.VK_NULL_HANDLE,
@@ -325,15 +316,15 @@ pub fn create_image(dev: *Device, desc: ImageDesc) -> (Image, Error)
     if (desc.usage.depth_target == 1) { usage |= vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; }
     if (desc.usage.transient == 1) { usage |= vk.VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT; }
     let image_type = select(
-        desc.kind == ImageKind.d1,
+        desc.kind == .d1,
         vk.VK_IMAGE_TYPE_1D,
-        select(desc.kind == ImageKind.d3, vk.VK_IMAGE_TYPE_3D, vk.VK_IMAGE_TYPE_2D),
+        select(desc.kind == .d3, vk.VK_IMAGE_TYPE_3D, vk.VK_IMAGE_TYPE_2D),
     );
     let info = vk.VkImageCreateInfo{
-        flags = select(desc.kind == ImageKind.cube, vk.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, u32(0)),
+        flags = select(desc.kind == .cube, vk.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, u32(0)),
         imageType = image_type,
         format = vk_format(desc.format),
-        extent = vk.VkExtent3D{ width = s.width, height = s.height, depth = s.depth },
+        extent = { width = s.width, height = s.height, depth = s.depth },
         mipLevels = s.mips,
         arrayLayers = s.layers,
         samples = max(desc.samples, 1),
@@ -361,7 +352,7 @@ pub fn create_image(dev: *Device, desc: ImageDesc) -> (Image, Error)
     {
         e = allocate(dev, needs, [vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT], false, &s.memory);
     }
-    if (e != Error.ok)
+    if (e != .ok)
     {
         vk.vkDestroyImage(dev.device, s.image, null);
         give(&dev.image_slots, index);
@@ -385,7 +376,7 @@ pub fn create_image(dev: *Device, desc: ImageDesc) -> (Image, Error)
         image = s.image,
         viewType = view_type(desc.kind, s.layers),
         format = vk_format(desc.format),
-        subresourceRange = vk.VkImageSubresourceRange{
+        subresourceRange = {
             aspectMask = view_aspect,
             baseMipLevel = 0,
             levelCount = s.mips,
@@ -404,7 +395,7 @@ pub fn create_image(dev: *Device, desc: ImageDesc) -> (Image, Error)
     }
     register_image(dev, index, desc.usage.sampled == 1, desc.usage.storage == 1);
     img.handle = handle_of(&dev.image_slots, index);
-    return (img, Error.ok);
+    return (img, .ok);
 }
 
 fn free_image(dev: *Device, index: u32)
@@ -426,13 +417,13 @@ pub fn destroy_image(dev: *Device, img: Image) -> Error
     {
         return fail(
             dev,
-            Error.invalid_handle,
+            .invalid_handle,
             "destroy_image: not a live image (swapchain images go with their swapchain)",
         );
     }
     free_image(dev, index);
     give(&dev.image_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 // The image's index in the bindless arrays: what a kernel or stage takes as a
@@ -452,7 +443,7 @@ pub fn image_size(dev: *Device, img: Image) -> u32x3
 pub fn image_format(dev: *Device, img: Image) -> Format
 {
     let (s, ok) = image_slot(dev, img);
-    if (!ok) { return Format.none; }
+    if (!ok) { return .none; }
     return s.format;
 }
 
@@ -461,15 +452,15 @@ pub fn image_format(dev: *Device, img: Image) -> Format
 
 fn vk_filter(f: Filter) -> vk.VkFilter
 {
-    return select(f == Filter.linear, vk.VK_FILTER_LINEAR, vk.VK_FILTER_NEAREST);
+    return select(f == .linear, vk.VK_FILTER_LINEAR, vk.VK_FILTER_NEAREST);
 }
 
 fn vk_wrap(w: Wrap) -> vk.VkSamplerAddressMode
 {
     switch (w)
     {
-        case Wrap.clamp: { return vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; }
-        case Wrap.mirror: { return vk.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; }
+        case .clamp: { return vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; }
+        case .mirror: { return vk.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; }
         default: { return vk.VK_SAMPLER_ADDRESS_MODE_REPEAT; }
     }
 }
@@ -482,14 +473,14 @@ pub fn create_sampler(dev: *Device, desc: SamplerDesc) -> (Sampler, Error)
     {
         return (
             smp,
-            fail(dev, Error.out_of_handles, "create_sampler: DeviceDesc.max_samplers reached"),
+            fail(dev, .out_of_handles, "create_sampler: DeviceDesc.max_samplers reached"),
         );
     }
     let info = vk.VkSamplerCreateInfo{
         magFilter = vk_filter(desc.mag),
         minFilter = vk_filter(desc.min),
         mipmapMode = select(
-            desc.mip == Filter.linear,
+            desc.mip == .linear,
             vk.VK_SAMPLER_MIPMAP_MODE_LINEAR,
             vk.VK_SAMPLER_MIPMAP_MODE_NEAREST,
         ),
@@ -527,16 +518,16 @@ pub fn create_sampler(dev: *Device, desc: SamplerDesc) -> (Sampler, Error)
     };
     vk.vkUpdateDescriptorSets(dev.device, 1, &write, 0, null);
     smp.handle = handle_of(&dev.sampler_slots, index);
-    return (smp, Error.ok);
+    return (smp, .ok);
 }
 
 pub fn destroy_sampler(dev: *Device, smp: Sampler) -> Error
 {
     let (index, ok) = index_of(&dev.sampler_slots, smp.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_sampler: not a live sampler"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_sampler: not a live sampler"); }
     vk.vkDestroySampler(dev.device, dev.samplers[index], null);
     give(&dev.sampler_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 // The sampler's index in the bindless array: `bitcast(sampler, gpu.sampler_index(s))`.
@@ -553,7 +544,7 @@ fn shader_module(dev: *Device, code: []const u32, module: *vk.VkShaderModule) ->
     let info = vk.VkShaderModuleCreateInfo{ codeSize = len(code) * 4, pCode = code.ptr, .. };
     let r = vk.vkCreateShaderModule(dev.device, &info, null, module);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkCreateShaderModule"); }
-    return Error.ok;
+    return .ok;
 }
 
 fn store_pipeline(
@@ -566,13 +557,10 @@ fn store_pipeline(
     if (!got)
     {
         vk.vkDestroyPipeline(dev.device, pipeline, null);
-        return (
-            Pipeline{ handle = 0 },
-            fail(dev, Error.out_of_handles, "DeviceDesc.max_pipelines reached"),
-        );
+        return ({ handle = 0 }, fail(dev, .out_of_handles, "DeviceDesc.max_pipelines reached"),);
     }
-    dev.pipelines[index] = PipelineSlot{ pipeline = pipeline, point = point };
-    return (Pipeline{ handle = handle_of(&dev.pipeline_slots, index) }, Error.ok);
+    dev.pipelines[index] = { pipeline = pipeline, point = point };
+    return ({ handle = handle_of(&dev.pipeline_slots, index) }, .ok);
 }
 
 // A kernel's pipeline: `gpu.ComputeDesc{ code = gpu.spirv(k), info = gpu.kernel_info(k), .. }`.
@@ -582,24 +570,20 @@ pub fn create_compute_pipeline(dev: *Device, desc: ComputeDesc) -> (Pipeline, Er
     if (desc.info.push_size > PUSH_BYTES)
     {
         return (
-            Pipeline{ handle = 0 },
-            fail(
-                dev,
-                Error.invalid_argument,
-                "kernel parameters exceed 128 bytes of push constants",
-            ),
+            { handle = 0 },
+            fail(dev, .invalid_argument, "kernel parameters exceed 128 bytes of push constants"),
         );
     }
     var module: vk.VkShaderModule = vk.VK_NULL_HANDLE;
     let e = shader_module(dev, desc.code, &module);
-    if (e != Error.ok) { return (Pipeline{ handle = 0 }, e); }
+    if (e != .ok) { return ({ handle = 0 }, e); }
     defer vk.vkDestroyShaderModule(dev.device, module, null);
     let subgroup = vk.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{
         requiredSubgroupSize = desc.info.lanes,
         ..
     };
     let info = vk.VkComputePipelineCreateInfo{
-        stage = vk.VkPipelineShaderStageCreateInfo{
+        stage = {
             pNext = select(desc.info.lanes != 0, ptr_cast(void, &subgroup), null),
             flags = select(
                 desc.info.lanes != 0,
@@ -618,7 +602,7 @@ pub fn create_compute_pipeline(dev: *Device, desc: ComputeDesc) -> (Pipeline, Er
     let r = vk.vkCreateComputePipelines(dev.device, vk.VK_NULL_HANDLE, 1, &info, null, &pipeline);
     if (r != vk.VK_SUCCESS)
     {
-        return (Pipeline{ handle = 0 }, vk_fail(dev, r, "vkCreateComputePipelines"));
+        return ({ handle = 0 }, vk_fail(dev, r, "vkCreateComputePipelines"));
     }
     return store_pipeline(dev, pipeline, vk.VK_PIPELINE_BIND_POINT_COMPUTE);
 }
@@ -636,35 +620,21 @@ pub fn create_graphics_pipeline(dev: *Device, desc: GraphicsDesc) -> (Pipeline, 
     {
         return (
             none,
-            fail(
-                dev,
-                Error.invalid_argument,
-                "create_graphics_pipeline: more than 8 color targets",
-            ),
+            fail(dev, .invalid_argument, "create_graphics_pipeline: more than 8 color targets"),
         );
     }
     var vs: vk.VkShaderModule = vk.VK_NULL_HANDLE;
     var fs: vk.VkShaderModule = vk.VK_NULL_HANDLE;
     let ev = shader_module(dev, desc.vs.code, &vs);
-    if (ev != Error.ok) { return (none, ev); }
+    if (ev != .ok) { return (none, ev); }
     defer vk.vkDestroyShaderModule(dev.device, vs, null);
     let ef = shader_module(dev, desc.fs.code, &fs);
-    if (ef != Error.ok) { return (none, ef); }
+    if (ef != .ok) { return (none, ef); }
     defer vk.vkDestroyShaderModule(dev.device, fs, null);
 
     let stages: [2]vk.VkPipelineShaderStageCreateInfo = [
-        vk.VkPipelineShaderStageCreateInfo{
-            stage = vk.VK_SHADER_STAGE_VERTEX_BIT,
-            module = vs,
-            pName = desc.vs.entry.ptr,
-            ..
-        },
-        vk.VkPipelineShaderStageCreateInfo{
-            stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT,
-            module = fs,
-            pName = desc.fs.entry.ptr,
-            ..
-        },
+        { stage = vk.VK_SHADER_STAGE_VERTEX_BIT, module = vs, pName = desc.vs.entry.ptr, .. },
+        { stage = vk.VK_SHADER_STAGE_FRAGMENT_BIT, module = fs, pName = desc.fs.entry.ptr, .. },
     ];
     let vertex_input = vk.VkPipelineVertexInputStateCreateInfo{ .. };
     let topologies: [5]vk.VkPrimitiveTopology = [
@@ -688,13 +658,13 @@ pub fn create_graphics_pipeline(dev: *Device, desc: GraphicsDesc) -> (Pipeline, 
     let raster = vk.VkPipelineRasterizationStateCreateInfo{
         depthClampEnable = select(desc.depth_clamp, vk.VK_TRUE, vk.VK_FALSE),
         polygonMode = select(
-            desc.polygon == Polygon.line,
+            desc.polygon == .line,
             vk.VK_POLYGON_MODE_LINE,
             vk.VK_POLYGON_MODE_FILL,
         ),
         cullMode = culls[bitcast(u8, desc.cull)],
         frontFace = select(
-            desc.front_face == FrontFace.cw,
+            desc.front_face == .cw,
             vk.VK_FRONT_FACE_CLOCKWISE,
             vk.VK_FRONT_FACE_COUNTER_CLOCKWISE,
         ),
@@ -721,7 +691,7 @@ pub fn create_graphics_pipeline(dev: *Device, desc: GraphicsDesc) -> (Pipeline, 
     {
         let c = desc.colors[i];
         formats[i] = vk_format(c.format);
-        blends[i] = vk.VkPipelineColorBlendAttachmentState{
+        blends[i] = {
             blendEnable = select(c.blend, vk.VK_TRUE, vk.VK_FALSE),
             srcColorBlendFactor = vk_blend(c.src_color),
             dstColorBlendFactor = vk_blend(c.dst_color),
@@ -753,7 +723,7 @@ pub fn create_graphics_pipeline(dev: *Device, desc: GraphicsDesc) -> (Pipeline, 
         pColorAttachmentFormats = &formats[0],
         depthAttachmentFormat = depth_format,
         stencilAttachmentFormat = select(
-            desc.depth_format == Format.d32_float_s8_uint,
+            desc.depth_format == .d32_float_s8_uint,
             depth_format,
             vk.VK_FORMAT_UNDEFINED,
         ),
@@ -784,8 +754,8 @@ pub fn create_graphics_pipeline(dev: *Device, desc: GraphicsDesc) -> (Pipeline, 
 pub fn destroy_pipeline(dev: *Device, p: Pipeline) -> Error
 {
     let (index, ok) = index_of(&dev.pipeline_slots, p.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_pipeline: not a live pipeline"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_pipeline: not a live pipeline"); }
     vk.vkDestroyPipeline(dev.device, dev.pipelines[index].pipeline, null);
     give(&dev.pipeline_slots, index);
-    return Error.ok;
+    return .ok;
 }

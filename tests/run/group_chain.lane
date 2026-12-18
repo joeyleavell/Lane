@@ -34,7 +34,7 @@ test "workgroups run in one call"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let out = mem.alloc(&arena, u32, 300);
     let n: u32 = 300;
     cpu.dispatch(&pool, ids64, n, out);

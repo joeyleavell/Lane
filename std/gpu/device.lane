@@ -18,7 +18,7 @@ struct Slots
 
 fn slots(arena: *mem.Arena, cap: u32) -> Slots
 {
-    return Slots{
+    return {
         generation = mem.alloc(arena, u8, u64(cap) + 1),
         live = mem.alloc(arena, bool, u64(cap) + 1),
         next_free = mem.alloc(arena, u32, u64(cap) + 1),
@@ -229,11 +229,11 @@ fn vk_fail(dev: *Device, r: vk.VkResult, call: []const u8) -> Error
     say(dev, ")");
     if (r == vk.VK_ERROR_OUT_OF_HOST_MEMORY || r == vk.VK_ERROR_OUT_OF_DEVICE_MEMORY)
     {
-        return Error.out_of_memory;
+        return .out_of_memory;
     }
-    if (r == vk.VK_ERROR_DEVICE_LOST) { return Error.device_lost; }
-    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return Error.out_of_date; }
-    return Error.failed;
+    if (r == vk.VK_ERROR_DEVICE_LOST) { return .device_lost; }
+    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return .out_of_date; }
+    return .failed;
 }
 
 // ---------------------------------------------------------------------------
@@ -289,14 +289,14 @@ fn format_of(v: vk.VkFormat) -> Format
     {
         if (VK_FORMATS[i] == v) { return bitcast(Format, trunc(u8, i)); }
     }
-    return Format.none;
+    return .none;
 }
 
 pub fn format_bytes(f: Format) -> u32 { return FORMAT_BYTES[bitcast(u8, f)]; }
 
 pub fn is_depth(f: Format) -> bool
 {
-    return f == Format.d16_unorm || f == Format.d32_float || f == Format.d32_float_s8_uint;
+    return f == .d16_unorm || f == .d32_float || f == .d32_float_s8_uint;
 }
 
 pub fn is_compressed(f: Format) -> bool
@@ -308,12 +308,12 @@ fn vk_layout(l: Layout) -> vk.VkImageLayout
 {
     switch (l)
     {
-        case Layout.discard: { return vk.VK_IMAGE_LAYOUT_UNDEFINED; }
-        case Layout.general: { return vk.VK_IMAGE_LAYOUT_GENERAL; }
-        case Layout.read: { return vk.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL; }
-        case Layout.target: { return vk.VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL; }
-        case Layout.copy_src: { return vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; }
-        case Layout.copy_dst: { return vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; }
+        case .discard: { return vk.VK_IMAGE_LAYOUT_UNDEFINED; }
+        case .general: { return vk.VK_IMAGE_LAYOUT_GENERAL; }
+        case .read: { return vk.VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL; }
+        case .target: { return vk.VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL; }
+        case .copy_src: { return vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; }
+        case .copy_dst: { return vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; }
         default: { return vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; }
     }
 }
@@ -379,7 +379,7 @@ fn features_of(physical: vk.VkPhysicalDevice) -> Features
     var f11 = vk.VkPhysicalDeviceVulkan11Features{ pNext = &f12, .. };
     var all = vk.VkPhysicalDeviceFeatures2{ pNext = &f11, .. };
     vk.vkGetPhysicalDeviceFeatures2(physical, &all);
-    return Features{ f10 = all.features, f11 = f11, f12 = f12, f13 = f13 };
+    return { f10 = all.features, f11 = f11, f12 = f12, f13 = f13 };
 }
 
 // The first feature Lane code or this API needs that `f` lacks, or "".
@@ -471,7 +471,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     let ri = vk.vkCreateInstance(&instance_info, null, &dev.instance);
     if (ri == vk.VK_ERROR_INCOMPATIBLE_DRIVER)
     {
-        return (dev, fail(dev, Error.no_vulkan, "no Vulkan 1.3 driver"));
+        return (dev, fail(dev, .no_vulkan, "no Vulkan 1.3 driver"));
     }
     if (ri != vk.VK_SUCCESS) { return (dev, vk_fail(dev, ri, "vkCreateInstance")); }
 
@@ -507,7 +507,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         say(dev, "no GPU has what Lane needs (missing: ");
         say(dev, lacking);
         say(dev, ")");
-        return (dev, Error.no_gpu);
+        return (dev, .no_gpu);
     }
     dev.physical = gpus[best];
     vk.vkGetPhysicalDeviceMemoryProperties(dev.physical, &dev.memory);
@@ -524,7 +524,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         dev.name[name_len] = trunc(u8, bitcast(u32, i32(p.deviceName[name_len])));
         name_len += 1;
     }
-    dev.props = Properties{
+    dev.props = {
         name = dev.name[0..name_len],
         vendor = p.vendorID,
         device_id = p.deviceID,
@@ -567,7 +567,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     }
     if (dev.family == 0xFFFFFFFF)
     {
-        return (dev, fail(dev, Error.no_gpu, "no queue family does both graphics and compute"));
+        return (dev, fail(dev, .no_gpu, "no queue family does both graphics and compute"));
     }
 
     // The device, with what Lane code needs and what is optional but present.
@@ -653,21 +653,21 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     // buffers that use the set are still pending.
     let all_stages = vk.VK_SHADER_STAGE_ALL;
     let bindings: [3]vk.VkDescriptorSetLayoutBinding = [
-        vk.VkDescriptorSetLayoutBinding{
+        {
             binding = 0,
             descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
             descriptorCount = desc.max_images + 1,
             stageFlags = all_stages,
             ..
         },
-        vk.VkDescriptorSetLayoutBinding{
+        {
             binding = 1,
             descriptorType = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             descriptorCount = desc.max_images + 1,
             stageFlags = all_stages,
             ..
         },
-        vk.VkDescriptorSetLayoutBinding{
+        {
             binding = 2,
             descriptorType = vk.VK_DESCRIPTOR_TYPE_SAMPLER,
             descriptorCount = desc.max_samplers + 1,
@@ -700,18 +700,9 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     let rl = vk.vkCreateDescriptorSetLayout(dev.device, &set_layout_info, null, &dev.set_layout);
     if (rl != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rl, "vkCreateDescriptorSetLayout")); }
     let pool_sizes: [3]vk.VkDescriptorPoolSize = [
-        vk.VkDescriptorPoolSize{
-            type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            descriptorCount = desc.max_images + 1,
-        },
-        vk.VkDescriptorPoolSize{
-            type_ = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            descriptorCount = desc.max_images + 1,
-        },
-        vk.VkDescriptorPoolSize{
-            type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLER,
-            descriptorCount = desc.max_samplers + 1,
-        },
+        { type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorCount = desc.max_images + 1 },
+        { type_ = vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount = desc.max_images + 1 },
+        { type_ = vk.VK_DESCRIPTOR_TYPE_SAMPLER, descriptorCount = desc.max_samplers + 1 },
     ];
     let set_pool_info = vk.VkDescriptorPoolCreateInfo{
         flags = vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
@@ -770,7 +761,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     dev.surfaces = mem.alloc(arena, vk.VkSurfaceKHR, 9);
     dev.swapchain_slots = slots(arena, 8);
     dev.swapchains = mem.alloc(arena, SwapchainSlot, 9);
-    return (dev, Error.ok);
+    return (dev, .ok);
 }
 
 // Waits for the GPU, then destroys everything the device still holds.
@@ -850,5 +841,5 @@ pub fn wait_idle(dev: *Device) -> Error
 {
     let r = vk.vkDeviceWaitIdle(dev.device);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkDeviceWaitIdle"); }
-    return Error.ok;
+    return .ok;
 }

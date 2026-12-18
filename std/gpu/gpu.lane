@@ -57,7 +57,7 @@ pub fn groups(count: u32, group_size: u32) -> u32x3
 pub enum Filter : u8 { nearest, linear }
 pub enum Wrap : u8 { repeat, clamp, mirror }
 
-// gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp)
+// gpu.sampler(.linear, .clamp): a gpu.Filter and a gpu.Wrap
 @builtin("gpu.sampler") pub fn sampler();
 
 // ---------------------------------------------------------------------------

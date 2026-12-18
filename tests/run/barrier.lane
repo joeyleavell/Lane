@@ -45,7 +45,7 @@ test "gangs meet at barriers"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 2 });
+    var pool = cpu.create_pool(&arena, { threads = 2 });
     let n: u32 = 200;   // the last workgroup partly full
     let xs = mem.alloc(&arena, u32, 200);
     for (i in 0..n) { xs[i] = i * 7 + 3; }

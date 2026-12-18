@@ -20,7 +20,7 @@ kernel scattered(xs: []u32) grid(1) group(64)
 pub fn main() -> i32
 {
     var arena = mem.arena_reserve(1 << 24);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let xs = mem.alloc(&arena, u32, 1 << 20);
     io.print("dispatching\n");
     cpu.dispatch(&pool, scattered, 1 << 20, xs);

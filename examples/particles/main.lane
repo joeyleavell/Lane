@@ -31,11 +31,11 @@ fn start_state(ps: []Particle)
     for (i in 0..len(ps))
     {
         let f = f32(i % 4096);
-        ps[i] = Particle{
+        ps[i] = {
             pos = f32x3(f * 0.01 - 20.0, 49.0 - f32(i / 4096) * 0.5, 0.0),
             life = 3.0,
             vel = f32x3(1.0, 30.0, -2.0),
-            flags = Flags{ alive = u1(i % 3 != 0), kind = 1, team = 2 },
+            flags = { alive = u1(i % 3 != 0), kind = 1, team = 2 },
             _pad = [0, 0, 0],
         };
     }
@@ -43,7 +43,7 @@ fn start_state(ps: []Particle)
 
 fn sim_params(step: u32) -> SimParams
 {
-    return SimParams{
+    return {
         gravity = f32x3(0.0, -9.75, 0.0),
         drag = 0.125,
         bounds = f32x3(50.0, 50.0, 50.0),
@@ -55,16 +55,16 @@ fn sim_params(step: u32) -> SimParams
 fn submit(g: *Gpu, cmd: gpu.CommandBuffer) -> bool
 {
     g.submitted += 1;
-    let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = g.timeline, value = g.submitted }];
-    if (gpu.submit(g.dev, cmd, [], signal[..]) != gpu.Error.ok) { return false; }
-    return gpu.wait(g.dev, g.timeline, g.submitted, 10000000000) == gpu.Error.ok;
+    let signal: [1]gpu.Signal = [{ semaphore = g.timeline, value = g.submitted }];
+    if (gpu.submit(g.dev, cmd, [], signal[..]) != .ok) { return false; }
+    return gpu.wait(g.dev, g.timeline, g.submitted, 10000000000) == .ok;
 }
 
 fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
 {
-    let (dev, e) = gpu.create_device(arena, gpu.DeviceDesc{ .. });
+    let (dev, e) = gpu.create_device(arena, { .. });
     var g = Gpu{ dev = dev, submitted = 0, .. };
-    if (e != gpu.Error.ok)
+    if (e != .ok)
     {
         io.print("GPU: ");
         io.print(gpu.describe(e));
@@ -76,33 +76,19 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     let bytes = u64(COUNT) * size_of(Particle);
     let (particles, e1) = gpu.create_buffer(
         dev,
-        gpu.BufferDesc{
-            size = bytes,
-            usage = gpu.BufferUsage{ storage = 1, copy_src = 1, copy_dst = 1, .. },
-            ..
-        },
+        { size = bytes, usage = { storage = 1, copy_src = 1, copy_dst = 1, .. }, .. },
     );
     let (params, e2) = gpu.create_buffer(
         dev,
-        gpu.BufferDesc{
-            size = 256,
-            usage = gpu.BufferUsage{ storage = 1, .. },
-            memory = gpu.Memory.upload,
-            ..
-        },
+        { size = 256, usage = { storage = 1, .. }, memory = .upload, .. },
     );
     let (readback, e3) = gpu.create_buffer(
         dev,
-        gpu.BufferDesc{
-            size = bytes,
-            usage = gpu.BufferUsage{ copy_src = 1, copy_dst = 1, .. },
-            memory = gpu.Memory.readback,
-            ..
-        },
+        { size = bytes, usage = { copy_src = 1, copy_dst = 1, .. }, memory = .readback, .. },
     );
     let (pipeline, e4) = gpu.create_compute_pipeline(
         dev,
-        gpu.ComputeDesc{ code = gpu.spirv(update), info = gpu.kernel_info(update), .. },
+        { code = gpu.spirv(update), info = gpu.kernel_info(update), .. },
     );
     let (step, e5) = gpu.create_command_buffer(dev);
     let (fetch, e6) = gpu.create_command_buffer(dev);
@@ -113,13 +99,7 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     g.step = step;
     g.fetch = fetch;
     g.timeline = timeline;
-    if (e1 != gpu.Error.ok
-        || e2 != gpu.Error.ok
-        || e3 != gpu.Error.ok
-        || e4 != gpu.Error.ok
-        || e5 != gpu.Error.ok
-        || e6 != gpu.Error.ok
-        || e7 != gpu.Error.ok)
+    if (e1 != .ok || e2 != .ok || e3 != .ok || e4 != .ok || e5 != .ok || e6 != .ok || e7 != .ok)
     {
         io.print("GPU setup: ");
         io.print(gpu.message(dev));
@@ -130,7 +110,7 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     // The starting state goes up through the readback buffer (host-visible, copyable).
     let staged = gpu.values(dev, readback, Particle);
     for (i in 0..len(start)) { staged[i] = start[i]; }
-    gpu.begin(dev, fetch, gpu.Record.once);
+    gpu.begin(dev, fetch, .once);
     gpu.copy_buffer(dev, fetch, readback, particles);
     gpu.end(dev, fetch);
     if (!submit(&g, fetch)) { return (g, false); }
@@ -138,16 +118,16 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     let compute = gpu.Stages{ compute_shader = 1, .. };
     let copy = gpu.Stages{ copy = 1, .. };
     // A step: after the previous step's (or the upload's) writes, run the kernel. Recorded once.
-    gpu.begin(dev, step, gpu.Record.reusable);
+    gpu.begin(dev, step, .reusable);
     gpu.barrier(
         dev,
         step,
         [
-            gpu.MemoryBarrier{
-                src_stages = gpu.Stages{ compute_shader = 1, copy = 1, .. },
-                src_access = gpu.Access{ storage_write = 1, copy_write = 1, .. },
+            {
+                src_stages = { compute_shader = 1, copy = 1, .. },
+                src_access = { storage_write = 1, copy_write = 1, .. },
                 dst_stages = compute,
-                dst_access = gpu.Access{ storage_read = 1, storage_write = 1, .. },
+                dst_access = { storage_read = 1, storage_write = 1, .. },
             },
         ],
         [],
@@ -159,16 +139,16 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
     gpu.end(dev, step);
 
     // Fetch: the particles back to the host. Recorded once.
-    gpu.begin(dev, fetch, gpu.Record.reusable);
+    gpu.begin(dev, fetch, .reusable);
     gpu.barrier(
         dev,
         fetch,
         [
-            gpu.MemoryBarrier{
+            {
                 src_stages = compute,
-                src_access = gpu.Access{ storage_write = 1, .. },
+                src_access = { storage_write = 1, .. },
                 dst_stages = copy,
-                dst_access = gpu.Access{ copy_read = 1, .. },
+                dst_access = { copy_read = 1, .. },
             },
         ],
         [],
@@ -178,11 +158,11 @@ fn setup_gpu(arena: *mem.Arena, start: []const Particle) -> (Gpu, bool)
         dev,
         fetch,
         [
-            gpu.MemoryBarrier{
+            {
                 src_stages = copy,
-                src_access = gpu.Access{ copy_write = 1, .. },
-                dst_stages = gpu.Stages{ host = 1, .. },
-                dst_access = gpu.Access{ host_read = 1, .. },
+                src_access = { copy_write = 1, .. },
+                dst_stages = { host = 1, .. },
+                dst_access = { host_read = 1, .. },
             },
         ],
         [],
@@ -204,7 +184,7 @@ pub fn main() -> i32
     if (!has_gpu) { io.print("no GPU: the CPU alone runs the simulation\n"); }
 
     // The CPU's copy and its parameters.
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let ps = mem.alloc(&arena, Particle, COUNT);
     for (i in 0..COUNT) { ps[i] = start[i]; }
     let params = mem.alloc(&arena, SimParams, 1);
@@ -268,11 +248,11 @@ test "a simulation step keeps particles inside the bounds"
 {
     var arena = mem.arena_reserve(1 << 22);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let n: u32 = 4096;
     let ps = mem.alloc(&arena, Particle, n);
     let params = mem.alloc(&arena, SimParams, 1);
-    params[0] = SimParams{
+    params[0] = {
         gravity = f32x3(0.0, -9.8, 0.0),
         drag = 0.1,
         bounds = f32x3(50.0, 50.0, 50.0),
@@ -282,11 +262,11 @@ test "a simulation step keeps particles inside the bounds"
     for (i in 0..n)
     {
         let f = f32(i);
-        ps[i] = Particle{
+        ps[i] = {
             pos = f32x3(f * 0.01 - 20.0, 49.9, 0.0),
             life = 1.0,
             vel = f32x3(1.0, 30.0, -2.0),
-            flags = Flags{ alive = u1(i % 3 != 0), kind = 1, team = 2 },
+            flags = { alive = u1(i % 3 != 0), kind = 1, team = 2 },
             _pad = [0, 0, 0],
         };
     }

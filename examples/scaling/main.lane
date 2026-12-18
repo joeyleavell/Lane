@@ -67,7 +67,7 @@ pub fn main() -> i32
     for (k in 0..u32(6))
     {
         let t = counts[k];
-        var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = t });
+        var pool = cpu.create_pool(&arena, { threads = t });
         cpu.dispatch(&pool, tiny, 4096, small);
         var t0 = time.now_ns();
         for (r in 0..u32(3)) { cpu.dispatch(&pool, mandel, w * w, img, w, w); }

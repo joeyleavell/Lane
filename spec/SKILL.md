@@ -151,20 +151,20 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 Vulkan's model with Lane's types (spec §9.3). The device has what Lane needs; every pipeline shares one layout (bindless set 0 + 128 bytes of push constants), so there are no descriptor sets.
 
 ```lane
-let (dev, e) = gpu.create_device(&arena, gpu.DeviceDesc{ .. });            // e != gpu.Error.ok: gpu.message(dev) says why
-let (buf, _) = gpu.create_buffer(dev, gpu.BufferDesc{ size = n * 4, usage = gpu.BufferUsage{ storage = 1, copy_src = 1, .. }, .. });
-let (k, _) = gpu.create_compute_pipeline(dev, gpu.ComputeDesc{ code = gpu.spirv(fill), info = gpu.kernel_info(fill), .. });
+let (dev, e) = gpu.create_device(&arena, { .. });            // e != .ok: gpu.message(dev) says why
+let (buf, _) = gpu.create_buffer(dev, { size = n * 4, usage = { storage = 1, copy_src = 1, .. }, .. });
+let (k, _) = gpu.create_compute_pipeline(dev, { code = gpu.spirv(fill), info = gpu.kernel_info(fill), .. });
 let (cmd, _) = gpu.create_command_buffer(dev);
 let (timeline, _) = gpu.create_timeline(dev, 0);
-gpu.begin(dev, cmd, gpu.Record.once);
+gpu.begin(dev, cmd, .once);
 gpu.bind_pipeline(dev, cmd, k);
 var pc = gpu.push_constants(fill, gpu.range(buf, 0, n * 4), u32(3));     // a gpu.Buffer per slice/pointer parameter
 gpu.push(dev, cmd, pc[..]);
 gpu.dispatch(dev, cmd, (n + 63) / 64, 1, 1);
-gpu.barrier(dev, cmd, [gpu.MemoryBarrier{ src_stages = gpu.Stages{ compute_shader = 1, .. }, src_access = gpu.Access{ storage_write = 1, .. },
-                                          dst_stages = gpu.Stages{ copy = 1, .. }, dst_access = gpu.Access{ copy_read = 1, .. } }], []);
+gpu.barrier(dev, cmd, [{ src_stages = { compute_shader = 1, .. }, src_access = { storage_write = 1, .. },
+                         dst_stages = { copy = 1, .. }, dst_access = { copy_read = 1, .. } }], []);
 gpu.end(dev, cmd);
-let signal: [1]gpu.Signal = [gpu.Signal{ semaphore = timeline, value = 1 }];
+let signal: [1]gpu.Signal = [{ semaphore = timeline, value = 1 }];
 gpu.submit(dev, cmd, [], signal[..]);
 gpu.wait(dev, timeline, 1, 1000000000);
 ```
@@ -217,7 +217,7 @@ let r = vk.vkCreateBuffer(device, &info, null, &buffer);     // null: any pointe
 
 ```lane
 let img = gpu.texture2d(f32x4, w, h);                       // rwtex2d<f32x4>; converts to tex2d<f32x4>
-let smp = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+let smp = gpu.sampler(.linear, .clamp);
 store(img, p, v); let t = load(img, p);                     // integer coordinates; out of range: 0 / dropped
 let c = sample_lod(img, smp, uv, 0.0);                      // float textures, normalized uv
 ```

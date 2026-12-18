@@ -449,7 +449,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
 
 ```
 let img  = gpu.texture2d(f32x4, 640, 480);              // rwtex2d<f32x4>, zeroed
-let smp  = gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp);
+let smp  = gpu.sampler(.linear, .clamp);              // gpu.Filter, gpu.Wrap
 store(img, u32x2(3, 4), f32x4(1.0));                    // write one texel
 let t    = load(img, u32x2(3, 4));                      // read one texel
 let c    = sample_lod(img, smp, f32x2(0.5, 0.5), 0.0);  // filtered read, normalized coordinates

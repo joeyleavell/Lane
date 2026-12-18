@@ -30,7 +30,7 @@ test "shifts by constants and small conversions"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    var pool = cpu.create_pool(&arena, { threads = 1 });
     let n: u32 = 99;
     let src = mem.alloc(&arena, u32, 99);
     var x: u32 = 0x9E3779B9;

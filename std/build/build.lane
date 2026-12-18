@@ -38,11 +38,11 @@ pub struct Project
 // A native executable: host code plus every kernel for each CPU target.
 pub fn exe(name: []const u8, root: []const u8) -> Output
 {
-    return Output{ kind = OutputKind.exe, name = name, root = root };
+    return { kind = .exe, name = name, root = root };
 }
 
 // SPIR-V for every kernel in `root`, with reflection data.
 pub fn spirv(name: []const u8, root: []const u8) -> Output
 {
-    return Output{ kind = OutputKind.spirv, name = name, root = root };
+    return { kind = .spirv, name = name, root = root };
 }

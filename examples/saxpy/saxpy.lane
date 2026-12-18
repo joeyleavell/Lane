@@ -37,7 +37,7 @@ test "the kernel matches the spmd fn"
 {
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let xs = mem.alloc(&arena, f32, 1000);
     let ys = mem.alloc(&arena, f32, 1000);
     let zs = mem.alloc(&arena, f32, 1000);

@@ -12,7 +12,7 @@ pub fn create_surface_win32(dev: *Device, hinstance: *void, hwnd: *void) -> (Sur
             none,
             fail(
                 dev,
-                Error.invalid_argument,
+                .invalid_argument,
                 "create_surface: the device was made without DeviceDesc.swapchain",
             ),
         );
@@ -20,7 +20,7 @@ pub fn create_surface_win32(dev: *Device, hinstance: *void, hwnd: *void) -> (Sur
     let (index, got) = take(&dev.surface_slots);
     if (!got)
     {
-        return (none, fail(dev, Error.out_of_handles, "create_surface: 8 surfaces at most"));
+        return (none, fail(dev, .out_of_handles, "create_surface: 8 surfaces at most"));
     }
     let info = vk.VkWin32SurfaceCreateInfoKHR{ hinstance = hinstance, hwnd = hwnd, .. };
     let r = vk.vkCreateWin32SurfaceKHR(dev.instance, &info, null, &dev.surfaces[index]);
@@ -42,20 +42,20 @@ pub fn create_surface_win32(dev: *Device, hinstance: *void, hwnd: *void) -> (Sur
         give(&dev.surface_slots, index);
         return (
             none,
-            fail(dev, Error.failed, "create_surface: the queue cannot present to this window"),
+            fail(dev, .failed, "create_surface: the queue cannot present to this window"),
         );
     }
-    return (Surface{ handle = handle_of(&dev.surface_slots, index) }, Error.ok);
+    return ({ handle = handle_of(&dev.surface_slots, index) }, .ok);
 }
 
 // Destroy the surface's swapchains first.
 pub fn destroy_surface(dev: *Device, s: Surface) -> Error
 {
     let (index, ok) = index_of(&dev.surface_slots, s.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_surface: not a live surface"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_surface: not a live surface"); }
     vk.vkDestroySurfaceKHR(dev.instance, dev.surfaces[index], null);
     give(&dev.surface_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 // A swapchain. Its images are color targets and copy destinations (and
@@ -67,7 +67,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
     let (surface_index, sok) = index_of(&dev.surface_slots, desc.surface.handle);
     if (!sok)
     {
-        return (none, fail(dev, Error.invalid_handle, "create_swapchain: not a live surface"));
+        return (none, fail(dev, .invalid_handle, "create_swapchain: not a live surface"));
     }
     let surface = dev.surfaces[surface_index];
     var caps = vk.VkSurfaceCapabilitiesKHR{ .. };
@@ -83,7 +83,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
     vk.vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical, surface, &format_count, &formats[0]);
     if (format_count == 0)
     {
-        return (none, fail(dev, Error.failed, "create_swapchain: the surface offers no format"));
+        return (none, fail(dev, .failed, "create_swapchain: the surface offers no format"));
     }
     var chosen = formats[0];
     for (i in 0..format_count)
@@ -129,7 +129,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
         minImageCount = count,
         imageFormat = chosen.format,
         imageColorSpace = chosen.colorSpace,
-        imageExtent = vk.VkExtent2D{ width = width, height = height },
+        imageExtent = { width = width, height = height },
         imageArrayLayers = 1,
         imageUsage = usage,
         imageSharingMode = vk.VK_SHARING_MODE_EXCLUSIVE,
@@ -143,7 +143,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
     let (index, got) = take(&dev.swapchain_slots);
     if (!got)
     {
-        return (none, fail(dev, Error.out_of_handles, "create_swapchain: 8 swapchains at most"));
+        return (none, fail(dev, .out_of_handles, "create_swapchain: 8 swapchains at most"));
     }
     var sc = SwapchainSlot{
         swapchain = vk.VK_NULL_HANDLE,
@@ -176,7 +176,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
             retire(dev, index);
             return (
                 none,
-                fail(dev, Error.out_of_handles, "create_swapchain: DeviceDesc.max_images reached"),
+                fail(dev, .out_of_handles, "create_swapchain: DeviceDesc.max_images reached"),
             );
         }
         var view: vk.VkImageView = vk.VK_NULL_HANDLE;
@@ -184,7 +184,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
             image = images[i],
             viewType = vk.VK_IMAGE_VIEW_TYPE_2D,
             format = chosen.format,
-            subresourceRange = vk.VkImageSubresourceRange{
+            subresourceRange = {
                 aspectMask = vk.VK_IMAGE_ASPECT_COLOR_BIT,
                 baseMipLevel = 0,
                 levelCount = 1,
@@ -194,7 +194,7 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
             ..
         };
         vk.vkCreateImageView(dev.device, &view_info, null, &view);
-        dev.images[slot] = ImageSlot{
+        dev.images[slot] = {
             image = images[i],
             view = view,
             memory = vk.VK_NULL_HANDLE,
@@ -207,10 +207,10 @@ pub fn create_swapchain(dev: *Device, desc: SwapchainDesc) -> (Swapchain, Error)
             layers = 1,
         };
         register_image(dev, slot, false, storage);
-        sc.images[i] = Image{ handle = handle_of(&dev.image_slots, slot) };
+        sc.images[i] = { handle = handle_of(&dev.image_slots, slot) };
     }
     dev.swapchains[index] = sc;
-    return (Swapchain{ handle = handle_of(&dev.swapchain_slots, index) }, Error.ok);
+    return ({ handle = handle_of(&dev.swapchain_slots, index) }, .ok);
 }
 
 // Destroys a swapchain and its images' views.
@@ -234,9 +234,9 @@ fn retire(dev: *Device, index: u32)
 pub fn destroy_swapchain(dev: *Device, s: Swapchain) -> Error
 {
     let (index, ok) = index_of(&dev.swapchain_slots, s.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_swapchain: not a live swapchain"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_swapchain: not a live swapchain"); }
     retire(dev, index);
-    return Error.ok;
+    return .ok;
 }
 
 fn swapchain_slot(dev: *Device, s: Swapchain) -> *SwapchainSlot
@@ -277,11 +277,11 @@ pub fn acquire(dev: *Device, s: Swapchain, acquired: Semaphore) -> (u32, Acquire
         vk.VK_NULL_HANDLE,
         &image,
     );
-    if (r == vk.VK_SUCCESS) { return (image, Acquire.ok); }
-    if (r == vk.VK_SUBOPTIMAL_KHR) { return (image, Acquire.suboptimal); }
-    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return (0, Acquire.out_of_date); }
+    if (r == vk.VK_SUCCESS) { return (image, .ok); }
+    if (r == vk.VK_SUBOPTIMAL_KHR) { return (image, .suboptimal); }
+    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return (0, .out_of_date); }
     vk_fail(dev, r, "vkAcquireNextImageKHR");
-    return (0, Acquire.failed);
+    return (0, .failed);
 }
 
 // Presents `image` (in Layout.present) once `rendered` (a binary semaphore) is signaled.
@@ -298,9 +298,9 @@ pub fn present(dev: *Device, s: Swapchain, image: u32, rendered: Semaphore) -> A
         ..
     };
     let r = vk.vkQueuePresentKHR(dev.queue, &info);
-    if (r == vk.VK_SUCCESS) { return Acquire.ok; }
-    if (r == vk.VK_SUBOPTIMAL_KHR) { return Acquire.suboptimal; }
-    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return Acquire.out_of_date; }
+    if (r == vk.VK_SUCCESS) { return .ok; }
+    if (r == vk.VK_SUBOPTIMAL_KHR) { return .suboptimal; }
+    if (r == vk.VK_ERROR_OUT_OF_DATE_KHR) { return .out_of_date; }
     vk_fail(dev, r, "vkQueuePresentKHR");
-    return Acquire.failed;
+    return .failed;
 }

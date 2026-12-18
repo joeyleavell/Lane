@@ -85,7 +85,7 @@ pub fn main() -> i32
 {
     var arena = mem.arena_reserve(1 << 26);
     defer mem.arena_release(&arena);
-    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var pool = cpu.create_pool(&arena, { threads = 0 });
     let xs = mem.alloc(&arena, f32, N);
     let blocks = N / GROUP;
     let sums = mem.alloc(&arena, f64, blocks);

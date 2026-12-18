@@ -106,7 +106,7 @@ fn sum_particles(xs: []const Particle) -> f64
 
 fn clear_particles(xs: []Particle)
 {
-    for (i in 0..len(xs)) { xs[i] = Particle{ pos = f32x3(0.0), vel = f32x3(0.0) }; }
+    for (i in 0..len(xs)) { xs[i] = { pos = f32x3(0.0), vel = f32x3(0.0) }; }
 }
 
 fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera
@@ -115,7 +115,7 @@ fn camera_from(eye: f32x3, target: f32x3, fov_degrees: f32) -> Camera
     let right = normalize(cross(f32x3(0.0, 1.0, 0.0), forward));
     let up = cross(forward, right);
     let half = fov_degrees * 0.5 * 3.14159265 / 180.0;
-    return Camera{
+    return {
         eye = eye,
         forward = forward,
         right = right,
@@ -128,8 +128,8 @@ pub fn main() -> i32
 {
     var arena = mem.arena_reserve(u64(1) << 33);
     defer mem.arena_release(&arena);
-    var one = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
-    var all = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 0 });
+    var one = cpu.create_pool(&arena, { threads = 1 });
+    var all = cpu.create_pool(&arena, { threads = 0 });
 
     // Inputs, the same as bench/common.h makes them.
     let xs = mem.alloc(&arena, f32, u64(N));
@@ -174,25 +174,25 @@ pub fn main() -> i32
     let args = os.args(&arena);
     // ray tracer (the spheres.scene of examples/raytracer)
     let spheres = mem.alloc(&arena, Sphere, 4);
-    spheres[0] = Sphere{
+    spheres[0] = {
         center = f32x3(0.0, 0.8, 0.0),
         radius = 0.8,
         color = f32x3(0.85, 0.2, 0.15),
         reflect = 0.3,
     };
-    spheres[1] = Sphere{
+    spheres[1] = {
         center = f32x3(-1.7, 0.55, 0.6),
         radius = 0.55,
         color = f32x3(0.95, 0.95, 0.95),
         reflect = 0.9,
     };
-    spheres[2] = Sphere{
+    spheres[2] = {
         center = f32x3(1.6, 0.45, -0.3),
         radius = 0.45,
         color = f32x3(0.2, 0.6, 0.9),
         reflect = 0.05,
     };
-    spheres[3] = Sphere{
+    spheres[3] = {
         center = f32x3(0.7, 0.2, -1.4),
         radius = 0.2,
         color = f32x3(0.95, 0.8, 0.2),
@@ -253,7 +253,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "saxpy", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -262,7 +262,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "saxpy", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -273,7 +273,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "saxpy", sum_f32(out), &s);
 
     // sum
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(partials);
     var check: f64 = 0.0;
     for (r in 0..WARMUP + REPS)
@@ -284,7 +284,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "sum", check, &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(partials);
     for (r in 0..WARMUP + REPS)
     {
@@ -294,7 +294,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "sum", check, &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(partials);
     for (r in 0..WARMUP + REPS)
     {
@@ -306,7 +306,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "sum", check, &s);
 
     // Mandelbrot
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(counts);
     for (r in 0..WARMUP + REPS)
     {
@@ -315,7 +315,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "mandelbrot", sum_u32(counts), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(counts);
     for (r in 0..WARMUP + REPS)
     {
@@ -324,7 +324,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "mandelbrot", sum_u32(counts), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(counts);
     for (r in 0..WARMUP + REPS)
     {
@@ -335,7 +335,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "mandelbrot", sum_u32(counts), &s);
 
     // gather
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -344,7 +344,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "gather", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -353,7 +353,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "gather", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -364,7 +364,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "gather", sum_f32(out), &s);
 
     // blur
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(blurred);
     for (r in 0..WARMUP + REPS)
     {
@@ -373,7 +373,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "blur", sum_f32(blurred), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(blurred);
     for (r in 0..WARMUP + REPS)
     {
@@ -382,7 +382,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "blur", sum_f32(blurred), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(blurred);
     for (r in 0..WARMUP + REPS)
     {
@@ -392,7 +392,7 @@ pub fn main() -> i32
     }
     report(&arena, "lane-simd-mt", "blur", sum_f32(blurred), &s);
 
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32x4(colors);
     for (r in 0..WARMUP + REPS)
     {
@@ -401,7 +401,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "raytrace", sum_f32x4(colors), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32x4(colors);
     for (r in 0..WARMUP + REPS)
     {
@@ -411,7 +411,7 @@ pub fn main() -> i32
     }
     report(&arena, "lane-simd-mt", "raytrace", sum_f32x4(colors), &s);
     // matmul
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(mc);
     for (r in 0..WARMUP + REPS)
     {
@@ -420,7 +420,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "matmul", sum_f32(mc), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(mc);
     for (r in 0..WARMUP + REPS)
     {
@@ -429,7 +429,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "matmul", sum_f32(mc), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(mc);
     for (r in 0..WARMUP + REPS)
     {
@@ -440,7 +440,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "matmul", sum_f32(mc), &s);
 
     // n-body
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(bacc);
     for (r in 0..WARMUP + REPS)
     {
@@ -449,7 +449,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "nbody", sum_f32(bacc), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(bacc);
     for (r in 0..WARMUP + REPS)
     {
@@ -458,7 +458,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "nbody", sum_f32(bacc), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(bacc);
     for (r in 0..WARMUP + REPS)
     {
@@ -469,11 +469,11 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "nbody", sum_f32(bacc), &s);
 
     // Collatz
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(steps);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); collatz_scalar(steps); add(&s, r, t0); }
     report(&arena, "lane-scalar", "collatz", sum_u32(steps), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(steps);
     for (r in 0..WARMUP + REPS)
     {
@@ -482,7 +482,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "collatz", sum_u32(steps), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_u32(steps);
     for (r in 0..WARMUP + REPS)
     {
@@ -493,7 +493,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "collatz", sum_u32(steps), &s);
 
     // grayscale
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -502,7 +502,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "grayscale", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -511,7 +511,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "grayscale", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -522,7 +522,7 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "grayscale", sum_f32(out), &s);
 
     // particles
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_particles(pout);
     for (r in 0..WARMUP + REPS)
     {
@@ -531,7 +531,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-scalar", "particles", sum_particles(pout), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_particles(pout);
     for (r in 0..WARMUP + REPS)
     {
@@ -540,7 +540,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "particles", sum_particles(pout), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_particles(pout);
     for (r in 0..WARMUP + REPS)
     {
@@ -551,11 +551,11 @@ pub fn main() -> i32
     report(&arena, "lane-simd-mt", "particles", sum_particles(pout), &s);
 
     // Horner
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS) { let t0 = time.now_ns(); horner_scalar(out, xs); add(&s, r, t0); }
     report(&arena, "lane-scalar", "horner", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {
@@ -564,7 +564,7 @@ pub fn main() -> i32
         add(&s, r, t0);
     }
     report(&arena, "lane-simd-1t", "horner", sum_f32(out), &s);
-    s = Samples{ n = 0, .. };
+    s = { n = 0, .. };
     clear_f32(out);
     for (r in 0..WARMUP + REPS)
     {

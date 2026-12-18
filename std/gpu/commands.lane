@@ -15,8 +15,8 @@ pub fn create_command_buffer(dev: *Device) -> (CommandBuffer, Error)
     if (!got)
     {
         return (
-            CommandBuffer{ handle = 0 },
-            fail(dev, Error.out_of_handles, "DeviceDesc.max_command_buffers reached"),
+            { handle = 0 },
+            fail(dev, .out_of_handles, "DeviceDesc.max_command_buffers reached"),
         );
     }
     let info = vk.VkCommandBufferAllocateInfo{
@@ -29,9 +29,9 @@ pub fn create_command_buffer(dev: *Device) -> (CommandBuffer, Error)
     if (r != vk.VK_SUCCESS)
     {
         give(&dev.cmd_slots, index);
-        return (CommandBuffer{ handle = 0 }, vk_fail(dev, r, "vkAllocateCommandBuffers"));
+        return ({ handle = 0 }, vk_fail(dev, r, "vkAllocateCommandBuffers"));
     }
-    return (CommandBuffer{ handle = handle_of(&dev.cmd_slots, index) }, Error.ok);
+    return ({ handle = handle_of(&dev.cmd_slots, index) }, .ok);
 }
 
 pub fn destroy_command_buffer(dev: *Device, cmd: CommandBuffer) -> Error
@@ -39,11 +39,11 @@ pub fn destroy_command_buffer(dev: *Device, cmd: CommandBuffer) -> Error
     let (index, ok) = index_of(&dev.cmd_slots, cmd.handle);
     if (!ok)
     {
-        return fail(dev, Error.invalid_handle, "destroy_command_buffer: not a live command buffer");
+        return fail(dev, .invalid_handle, "destroy_command_buffer: not a live command buffer");
     }
     vk.vkFreeCommandBuffers(dev.device, dev.cmd_pool, 1, &dev.cmds[index]);
     give(&dev.cmd_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 fn cb(dev: *Device, cmd: CommandBuffer) -> vk.VkCommandBuffer
@@ -59,7 +59,7 @@ pub fn begin(dev: *Device, cmd: CommandBuffer, use: Record) -> Error
 {
     let c = cb(dev, cmd);
     let info = vk.VkCommandBufferBeginInfo{
-        flags = select(use == Record.once, vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, u32(0)),
+        flags = select(use == .once, vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, u32(0)),
         ..
     };
     let r = vk.vkBeginCommandBuffer(c, &info);
@@ -84,14 +84,14 @@ pub fn begin(dev: *Device, cmd: CommandBuffer, use: Record) -> Error
         0,
         null,
     );
-    return Error.ok;
+    return .ok;
 }
 
 pub fn end(dev: *Device, cmd: CommandBuffer) -> Error
 {
     let r = vk.vkEndCommandBuffer(cb(dev, cmd));
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkEndCommandBuffer"); }
-    return Error.ok;
+    return .ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -136,8 +136,8 @@ pub fn set_viewport(dev: *Device, cmd: CommandBuffer, v: Viewport)
 pub fn set_scissor(dev: *Device, cmd: CommandBuffer, x: i32, y: i32, width: u32, height: u32)
 {
     let rect = vk.VkRect2D{
-        offset = vk.VkOffset2D{ x = x, y = y },
-        extent = vk.VkExtent2D{ width = width, height = height },
+        offset = { x = x, y = y },
+        extent = { width = width, height = height },
     };
     vk.vkCmdSetScissor(cb(dev, cmd), 0, 1, &rect);
 }
@@ -150,7 +150,7 @@ pub fn bind_index_buffer(dev: *Device, cmd: CommandBuffer, indices: Buffer, t: I
         cb(dev, cmd),
         buffer,
         offset,
-        select(t == IndexType.uint16, vk.VK_INDEX_TYPE_UINT16, vk.VK_INDEX_TYPE_UINT32),
+        select(t == .uint16, vk.VK_INDEX_TYPE_UINT16, vk.VK_INDEX_TYPE_UINT32),
     );
 }
 
@@ -165,16 +165,16 @@ fn attachment(dev: *Device, a: Attachment, layout: vk.VkImageLayout) -> vk.VkRen
         imageView = s.view,
         imageLayout = layout,
         loadOp = select(
-            a.load == Load.load,
+            a.load == .load,
             vk.VK_ATTACHMENT_LOAD_OP_LOAD,
             select(
-                a.load == Load.clear,
+                a.load == .clear,
                 vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
                 vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
             ),
         ),
         storeOp = select(
-            a.store == Store.store,
+            a.store == .store,
             vk.VK_ATTACHMENT_STORE_OP_STORE,
             vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
         ),
@@ -202,11 +202,11 @@ pub fn begin_rendering(dev: *Device, cmd: CommandBuffer, r: Rendering)
         colors[i] = attachment(dev, a, vk.VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         let (s, _) = image_slot(dev, a.image);
         let f = s.format;
-        if (f == Format.r8_uint
-            || f == Format.r16_uint
-            || f == Format.r32_uint
-            || f == Format.rg32_uint
-            || f == Format.rgba32_uint)
+        if (f == .r8_uint
+            || f == .r16_uint
+            || f == .r32_uint
+            || f == .rg32_uint
+            || f == .rgba32_uint)
         {
             colors[i].clearValue.color.float32 = [
                 bitcast(f32, a.clear_uint.x),
@@ -235,7 +235,7 @@ pub fn begin_rendering(dev: *Device, cmd: CommandBuffer, r: Rendering)
             0.0,
         ];
         let (s, _) = image_slot(dev, r.depth.image);
-        has_stencil = s.format == Format.d32_float_s8_uint;
+        has_stencil = s.format == .d32_float_s8_uint;
         stencil = depth;
     }
     var depth_ptr: *const vk.VkRenderingAttachmentInfo = null;
@@ -243,9 +243,9 @@ pub fn begin_rendering(dev: *Device, cmd: CommandBuffer, r: Rendering)
     if (has_depth) { depth_ptr = &depth; }
     if (has_stencil) { stencil_ptr = &stencil; }
     let info = vk.VkRenderingInfo{
-        renderArea = vk.VkRect2D{
-            offset = vk.VkOffset2D{ x = r.x, y = r.y },
-            extent = vk.VkExtent2D{ width = r.width, height = r.height },
+        renderArea = {
+            offset = { x = r.x, y = r.y },
+            extent = { width = r.width, height = r.height },
         },
         layerCount = 1,
         colorAttachmentCount = trunc(u32, len(r.colors)),
@@ -383,11 +383,11 @@ fn image_copy(s: *ImageSlot, at: u64, region: ImageRegion) -> vk.VkBufferImageCo
     let w = select(region.width == 0, max(s.width >> region.mip, 1), region.width);
     let h = select(region.width == 0, max(s.height >> region.mip, 1), region.height);
     let d = select(region.width == 0, max(s.depth >> region.mip, 1), max(region.depth, 1));
-    return vk.VkBufferImageCopy{
+    return {
         bufferOffset = at,
         bufferRowLength = region.row_texels,
         bufferImageHeight = 0,
-        imageSubresource = vk.VkImageSubresourceLayers{
+        imageSubresource = {
             aspectMask = select(
                 is_depth(s.format),
                 vk.VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -397,12 +397,12 @@ fn image_copy(s: *ImageSlot, at: u64, region: ImageRegion) -> vk.VkBufferImageCo
             baseArrayLayer = region.layer,
             layerCount = max(region.layers, 1),
         },
-        imageOffset = vk.VkOffset3D{
+        imageOffset = {
             x = bitcast(i32, region.x),
             y = bitcast(i32, region.y),
             z = bitcast(i32, region.z),
         },
-        imageExtent = vk.VkExtent3D{ width = w, height = h, depth = d },
+        imageExtent = { width = w, height = h, depth = d },
     };
 }
 
@@ -468,7 +468,7 @@ pub fn barrier(
     for (i in 0..len(memory))
     {
         let m = memory[i];
-        mb[i] = vk.VkMemoryBarrier2{
+        mb[i] = {
             srcStageMask = vk_stages(m.src_stages),
             srcAccessMask = vk_access(m.src_access),
             dstStageMask = vk_stages(m.dst_stages),
@@ -481,7 +481,7 @@ pub fn barrier(
         let b = images[i];
         let (s, ok) = image_slot(dev, b.image);
         expect(ok);
-        ib[i] = vk.VkImageMemoryBarrier2{
+        ib[i] = {
             srcStageMask = vk_stages(b.src_stages),
             srcAccessMask = vk_access(b.src_access),
             dstStageMask = vk_stages(b.dst_stages),
@@ -491,7 +491,7 @@ pub fn barrier(
             srcQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             dstQueueFamilyIndex = vk.VK_QUEUE_FAMILY_IGNORED,
             image = s.image,
-            subresourceRange = vk.VkImageSubresourceRange{
+            subresourceRange = {
                 aspectMask = s.aspect,
                 baseMipLevel = b.base_mip,
                 levelCount = select(b.mips == 0, vk.VK_REMAINING_MIP_LEVELS, b.mips),
@@ -519,10 +519,7 @@ fn make_semaphore(dev: *Device, timeline: bool, initial: u64) -> (Semaphore, Err
     let (index, got) = take(&dev.semaphore_slots);
     if (!got)
     {
-        return (
-            Semaphore{ handle = 0 },
-            fail(dev, Error.out_of_handles, "DeviceDesc.max_semaphores reached"),
-        );
+        return ({ handle = 0 }, fail(dev, .out_of_handles, "DeviceDesc.max_semaphores reached"),);
     }
     let type_info = vk.VkSemaphoreTypeCreateInfo{
         semaphoreType = vk.VK_SEMAPHORE_TYPE_TIMELINE,
@@ -537,9 +534,9 @@ fn make_semaphore(dev: *Device, timeline: bool, initial: u64) -> (Semaphore, Err
     if (r != vk.VK_SUCCESS)
     {
         give(&dev.semaphore_slots, index);
-        return (Semaphore{ handle = 0 }, vk_fail(dev, r, "vkCreateSemaphore"));
+        return ({ handle = 0 }, vk_fail(dev, r, "vkCreateSemaphore"));
     }
-    return (Semaphore{ handle = handle_of(&dev.semaphore_slots, index) }, Error.ok);
+    return ({ handle = handle_of(&dev.semaphore_slots, index) }, .ok);
 }
 
 // A semaphore holding a counter that only grows: submits signal values, the
@@ -555,10 +552,10 @@ pub fn create_binary(dev: *Device) -> (Semaphore, Error) { return make_semaphore
 pub fn destroy_semaphore(dev: *Device, s: Semaphore) -> Error
 {
     let (index, ok) = index_of(&dev.semaphore_slots, s.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_semaphore: not a live semaphore"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_semaphore: not a live semaphore"); }
     vk.vkDestroySemaphore(dev.device, dev.semaphores[index], null);
     give(&dev.semaphore_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 fn vk_semaphore(dev: *Device, s: Semaphore) -> vk.VkSemaphore
@@ -581,7 +578,7 @@ pub fn submit(
     var s: [8]vk.VkSemaphoreSubmitInfo = undefined;
     for (i in 0..len(waits))
     {
-        w[i] = vk.VkSemaphoreSubmitInfo{
+        w[i] = {
             semaphore = vk_semaphore(dev, waits[i].semaphore),
             value = waits[i].value,
             stageMask = vk_stages(waits[i].stages),
@@ -590,7 +587,7 @@ pub fn submit(
     }
     for (i in 0..len(signals))
     {
-        s[i] = vk.VkSemaphoreSubmitInfo{
+        s[i] = {
             semaphore = vk_semaphore(dev, signals[i].semaphore),
             value = signals[i].value,
             stageMask = vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -609,7 +606,7 @@ pub fn submit(
     };
     let r = vk.vkQueueSubmit2(dev.queue, 1, &info, vk.VK_NULL_HANDLE);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkQueueSubmit2"); }
-    return Error.ok;
+    return .ok;
 }
 
 // Waits on the host until timeline `s` reaches `value`, at most `timeout_ns`.
@@ -623,9 +620,9 @@ pub fn wait(dev: *Device, s: Semaphore, value: u64, timeout_ns: u64) -> Error
         ..
     };
     let r = vk.vkWaitSemaphores(dev.device, &info, timeout_ns);
-    if (r == vk.VK_TIMEOUT) { return Error.timeout; }
+    if (r == vk.VK_TIMEOUT) { return .timeout; }
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkWaitSemaphores"); }
-    return Error.ok;
+    return .ok;
 }
 
 // The timeline's current value.
@@ -642,7 +639,7 @@ pub fn signal(dev: *Device, s: Semaphore, v: u64) -> Error
     let info = vk.VkSemaphoreSignalInfo{ semaphore = vk_semaphore(dev, s), value = v, .. };
     let r = vk.vkSignalSemaphore(dev.device, &info);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkSignalSemaphore"); }
-    return Error.ok;
+    return .ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -653,10 +650,7 @@ pub fn create_timestamps(dev: *Device, count: u32) -> (Timestamps, Error)
     let (index, got) = take(&dev.query_slots);
     if (!got)
     {
-        return (
-            Timestamps{ handle = 0 },
-            fail(dev, Error.out_of_handles, "DeviceDesc.max_timestamps reached"),
-        );
+        return ({ handle = 0 }, fail(dev, .out_of_handles, "DeviceDesc.max_timestamps reached"),);
     }
     let info = vk.VkQueryPoolCreateInfo{
         queryType = vk.VK_QUERY_TYPE_TIMESTAMP,
@@ -668,19 +662,19 @@ pub fn create_timestamps(dev: *Device, count: u32) -> (Timestamps, Error)
     if (r != vk.VK_SUCCESS)
     {
         give(&dev.query_slots, index);
-        return (Timestamps{ handle = 0 }, vk_fail(dev, r, "vkCreateQueryPool"));
+        return ({ handle = 0 }, vk_fail(dev, r, "vkCreateQueryPool"));
     }
     vk.vkResetQueryPool(dev.device, dev.queries[index].pool, 0, count);
-    return (Timestamps{ handle = handle_of(&dev.query_slots, index) }, Error.ok);
+    return ({ handle = handle_of(&dev.query_slots, index) }, .ok);
 }
 
 pub fn destroy_timestamps(dev: *Device, t: Timestamps) -> Error
 {
     let (index, ok) = index_of(&dev.query_slots, t.handle);
-    if (!ok) { return fail(dev, Error.invalid_handle, "destroy_timestamps: not a live pool"); }
+    if (!ok) { return fail(dev, .invalid_handle, "destroy_timestamps: not a live pool"); }
     vk.vkDestroyQueryPool(dev.device, dev.queries[index].pool, null);
     give(&dev.query_slots, index);
-    return Error.ok;
+    return .ok;
 }
 
 fn query_pool(dev: *Device, t: Timestamps) -> QuerySlot
