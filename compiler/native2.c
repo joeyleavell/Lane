@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_GUARD, M_LDIVS, M_STEPQR,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -3729,7 +3729,7 @@ static bool n2_pure(MInst *i) {
     case M_MASKANY: case M_U2F: case M_ZEXTQ: case M_CLOAD: case M_GATHER: case M_CVTI2F: case M_VMINMAX: case M_VF2I:
     case M_MINMAXI: case M_ABSI: case M_VSHIFTI: case M_PACKQ: case M_HI128: case M_JOIN128: case M_VADDRS: case M_VSHIFTQ:
     case M_GLOBAL: case M_BITS: case M_CVTT2SI: case M_SHIFTV: case M_U64F: case M_BITCNT: case M_F2I64: case M_DIVS:
-    case M_LDIV: case M_GUARD:
+    case M_LDIV:
         return true;
     default:
         return false;
@@ -4176,19 +4176,31 @@ static void n2_group_checks(N2 *N) {
             if (!g || u[grp[g]].off > omax) omax = u[grp[g]].off;
             used[grp[g]] = 1;
         }
-        // the guard, before the first check
+        // the guard, before the first check: every load reads in [t, t + span], t = root + min(offset, 0);
+        // t below max(bound, span) - span (unsigned) holds them all (a t that wrapped below 0 is huge).
+        // The limit does not change in a loop (code motion takes it out): in it, lea; cmp; jb.
         u32 gv = n2_vreg(N, RC_GP);
         {
+            i32 adj = omin < 0 ? omin : 0;
+            i64 span = (i64)omax - adj + (u[lead].scalar ? 0 : (i64)NL - 1);
+            MInst g[6];
+            memset(g, 0, sizeof g);
+            u32 ng2 = 0, tv = u[lead].root, sv = n2_vreg(N, RC_GP), mx = n2_vreg(N, RC_GP), lim = n2_vreg(N, RC_GP);
+            if (adj) {
+                tv = n2_vreg(N, RC_GP);
+                g[ng2].op = M_ALUI; g[ng2].d = tv; g[ng2].u[0] = u[lead].root; g[ng2].nu = 1; g[ng2].sub = A_ADD; g[ng2].imm = adj; ng2++;
+            }
+            g[ng2].op = M_MOVI; g[ng2].d = sv; g[ng2].imm = span; ng2++;
+            g[ng2].op = M_MINMAXI; g[ng2].d = mx; g[ng2].u[0] = u[lead].lenc; g[ng2].u[1] = sv; g[ng2].nu = 2; g[ng2].sub = 1; ng2++;   // unsigned max
+            g[ng2].op = M_ALUI; g[ng2].d = lim; g[ng2].u[0] = mx; g[ng2].nu = 1; g[ng2].sub = A_SUB; g[ng2].imm = span; ng2++;
+            g[ng2].op = M_SETCC; g[ng2].d = gv; g[ng2].u[0] = tv; g[ng2].u[1] = lim; g[ng2].nu = 2; g[ng2].sub = CC_B; ng2++;
+            for (u32 k = 0; k < ng2; k++) g[k].node = u[lead].node;
             MBlock *P = &N->b[u[lead].p];
-            MInst *ins = arena_array(A, MInst, P->n + 1);
+            MInst *ins = arena_array(A, MInst, P->n + ng2);
             memcpy(ins, P->ins, sizeof(MInst) * (P->n - 1));
-            MInst *gi = &ins[P->n - 1];
-            memset(gi, 0, sizeof *gi);
-            gi->op = M_GUARD; gi->d = gv; gi->u[0] = u[lead].root; gi->u[1] = u[lead].lenc; gi->nu = 2;
-            gi->imm = omin; gi->aux = (u32)(omax + (u[lead].scalar ? 0 : (i32)NL - 1)); gi->node = u[lead].node;
-            gi->sub = u[lead].scalar;   // a 64-bit index: root + min must not be negative either way
-            ins[P->n] = P->ins[P->n - 1];
-            P->ins = ins; P->n++; P->cap = P->n;
+            memcpy(ins + P->n - 1, g, sizeof(MInst) * ng2);
+            ins[P->n - 1 + ng2] = P->ins[P->n - 1];
+            P->ins = ins; P->n += ng2; P->cap = P->n;
         }
         for (u32 g = 0; g < ng; g++) {
             N2Unit *t = &u[grp[g]];
@@ -4408,10 +4420,14 @@ static void n2_licm(N2 *N) {
         for (bool changed = true; changed;) {
             changed = false;
             for (u32 b = 0; b < nb; b++) {
-                if (!in[b] || !every[b]) continue;
+                if (!in[b]) continue;
                 for (u32 i = 0; i < N->b[b].n; i++) {
                     MInst *mi = &N->b[b].ins[i];
                     if (!n2_lvn_ok(mi) || ndef[mi->d] != 1 || mi->op == M_LANEIDS || mi->d2) continue;
+                    // from blocks some iterations skip: only what costs a cycle and cannot trap (speculated, as clang does)
+                    bool cheap = mi->op == M_MOVI || mi->op == M_ALU || mi->op == M_ALUI || mi->op == M_MINMAXI || mi->op == M_SHIFTI ||
+                                 mi->op == M_NORM || mi->op == M_LEA || mi->op == M_MOV;
+                    if (!every[b] && !cheap) continue;
                     u32 us[8];
                     u32 nu = n2_uses(mi, us);
                     bool ok = true;
@@ -5191,7 +5207,7 @@ static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
     case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
-    case M_GUARD: case M_LDIVS:
+    case M_LDIVS:
         return true;
     default:
         return false;
@@ -5894,6 +5910,13 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         immv = N->remat[i->u[1]]->imm;
         skip = i->u[1];
     }
+    // a spilled second operand of a compare or an ALU operation: read from its slot (cmp r, [slot])
+    u32 memv = 0;
+    if (!imm && (i->op == M_ALU || i->op == M_SETCC) && i->nu == 2 && i->u[1] != VR_RSP && N->phys[i->u[1]] < 0 && !N->remat[i->u[1]] &&
+        i->u[1] != i->u[0] && (i->op == M_SETCC || i->sub == A_ADD || i->sub == A_SUB || i->sub == A_AND || i->sub == A_OR || i->sub == A_XOR)) {
+        memv = i->u[1];
+        skip = memv;
+    }
     for (u32 k = 0; k < nu; k++) if (N->phys[us[k]] < 0 && us[k] != VR_RSP && us[k] != E->fold && us[k] != skip) n2_spilled(E, us[k], true);
     if (!n2_early(i)) { E->next_gp = 0; E->next_y = 0; }   // operands are read before results are written
     for (u32 k = 0; k < nd; k++) if (N->phys[ds[k]] < 0) n2_spilled(E, ds[k], false);
@@ -5902,6 +5925,12 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     case M_MOV: if (P(i->d) != P(i->u[0])) x_mov_rr(x, P(i->d), P(i->u[0])); break;
     case M_MOVI: x_mov_imm64(x, P(i->d), (u64)i->imm); break;
     case M_ALU: {
+        if (memv) {   // op d, [slot]  (opcodes 03 0B 23 2B 33: the r, r/m forms)
+            int d = P(i->d), a = P(i->u[0]);
+            if (d != a) x_mov_rr(x, d, a);
+            x_op_mem(x, true, (u32)(i->sub * 8 + 3), d, n2_slot(E, memv), 0);
+            break;
+        }
         if (imm) {
             int d = P(i->d), a = P(i->u[0]);
             if (d != a) x_mov_rr(x, d, a);
@@ -5923,6 +5952,10 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_ALUI: {
         int d = P(i->d), a = P(i->u[0]);
+        if (d != a && (i->sub == A_ADD || i->sub == A_SUB) && i->imm > INT32_MIN) {   // d = a + imm: one lea
+            x_lea(x, d, xm(a, (i32)(i->sub == A_ADD ? i->imm : -i->imm)));
+            break;
+        }
         if (d != a) x_mov_rr(x, d, a);
         if (i->imm == -1 && i->sub == A_XOR) x_not(x, d);
         else if (i->imm == 0 && i->sub == A_AND) x_alu_rr(x, ALU_XOR, d, d);
@@ -5971,7 +6004,8 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         break;
     }
     case M_SETCC: {
-        if (imm) x_alu_imm(x, ALU_CMP, P(i->u[0]), (i32)immv);
+        if (memv) x_op_mem(x, true, 0x3B, P(i->u[0]), n2_slot(E, memv), 0);   // cmp r, [slot]
+        else if (imm) x_alu_imm(x, ALU_CMP, P(i->u[0]), (i32)immv);
         else x_alu_rr(x, ALU_CMP, P(i->u[0]), P(i->u[1]));
         if (E->next && E->next->op == M_BR && E->next->u[0] == i->d && E->nuse[i->d] == E->nbr[i->d] && N->phys[i->d] >= 0) {
             E->br = E->next;   // the branch after it, its only use: on the flags (cmp; jcc)
@@ -6008,21 +6042,6 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         else if (i->aux == 2) x_mov_store16(x, m, P(i->u[0]));
         else if (i->aux == 1) x_mov_store8(x, m, P(i->u[0]));
         else x_mov_store32(x, m, P(i->u[0]));
-        break;
-    }
-    case M_GUARD: {
-        // -1 when root + imm >= 0 and root + aux below the bound (root: a u32, zero-extended), else 0
-        int d = P(i->d), r = P(i->u[0]), lc = P(i->u[1]);
-        x_mov_rr(x, RCX, r);
-        x_alu_imm(x, ALU_ADD, RCX, (i32)i->aux);
-        x_alu_rr(x, ALU_CMP, RCX, lc);
-        x_op_reg(x, true, 0x1B, RCX, RCX, 0);   // sbb rcx, rcx: -1 if below
-        if (i->imm < 0 || i->sub) {
-            x_lea(x, d, xm(r, (i32)i->imm));
-            x_shift_imm(x, SH_SAR, d, 63);
-            x_not(x, d);
-            x_alu_rr(x, ALU_AND, d, RCX);
-        } else x_mov_rr(x, d, RCX);
         break;
     }
     case M_STEPQR: {
@@ -7511,6 +7530,7 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_group_checks(N);
     n2_step_div(N);
     n2_licm(N);
+    n2_lvn(N);   // again: what code motion moved side by side (blur's guards' limits are one)
     n2_bounds_facts(N);
     n2_reassoc(N);
     n2_dce(N);
