@@ -149,12 +149,7 @@ static u32 ng_line_of(NGen *G, u32 node) {
     return lo + 1;
 }
 
-// Records that code from here on comes from `node`'s line.
-static void ng_mark_line(NGen *G, u32 node) {
-    if (!node || !G->obj) return;
-    u32 line = ng_line_of(G, node);
-    if (line == G->last_line) return;
-    G->last_line = line;
+static void ng_add_line(NGen *G, u32 at, u32 line) {
     if (G->line_count == G->line_cap) {
         u32 cap = G->line_cap ? G->line_cap * 2 : 1024;
         NLine *l = arena_array(G->arena, NLine, cap);
@@ -162,7 +157,16 @@ static void ng_mark_line(NGen *G, u32 node) {
         G->lines = l;
         G->line_cap = cap;
     }
-    G->lines[G->line_count++] = (NLine){ G->x.n, line };
+    G->lines[G->line_count++] = (NLine){ at, line };
+}
+
+// Records that code from here on comes from `node`'s line.
+static void ng_mark_line(NGen *G, u32 node) {
+    if (!node || !G->obj) return;
+    u32 line = ng_line_of(G, node);
+    if (line == G->last_line) return;
+    G->last_line = line;
+    ng_add_line(G, G->x.n, line);
 }
 
 // The data blocks of an object file.

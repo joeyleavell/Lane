@@ -30,6 +30,11 @@ typedef struct X86 {
     u32       label_count, label_cap;
     X86Fixup *fixups;
     u32       fixup_count, fixup_cap;
+    // Cold code (slow paths), moved after the function's own by x_relayout,
+    // and the jumps over it, dropped: in emission order, apart.
+    struct X86Piece { u32 start, end; bool cold; } *pieces;
+    u32       piece_count, piece_cap;
+    u32       hot_end;     // after x_relayout: where the cold code starts
 } X86;
 
 static void x_byte(X86 *x, u8 b) {
@@ -71,6 +76,91 @@ static void x_rel32(X86 *x, u32 label) {
     x->fixups[x->fixup_count++] = (X86Fixup){ x->n, label };
     x_u32(x, 0);
 }
+
+static void x_piece(X86 *x, u32 start, u32 end, bool cold) {
+    if (x->piece_count == x->piece_cap) {
+        u32 cap = x->piece_cap ? x->piece_cap * 2 : 64;
+        struct X86Piece *p = arena_array(x->arena, struct X86Piece, cap);
+        if (x->piece_count) memcpy(p, x->pieces, sizeof *p * x->piece_count);
+        x->pieces = p;
+        x->piece_cap = cap;
+    }
+    x->pieces[x->piece_count++] = (struct X86Piece){ start, end, cold };
+}
+
+// Cold code from here to x_cold_end, which ends it with a jump to `done`
+// (placed right after). The fast path's jump to `done` just before is dropped
+// when the cold code moves out from between them.
+static u32 x_cold_begin(X86 *x, u32 done) {
+    if (x->fixup_count && x->n >= 5 && x->fixups[x->fixup_count - 1].at + 4 == x->n &&
+        x->fixups[x->fixup_count - 1].label == done && x->code[x->n - 5] == 0xE9)
+        x_piece(x, x->n - 5, x->n, false);
+    return x->n;
+}
+
+static void x_jmp(X86 *x, u32 label);
+static void x_cold_end(X86 *x, u32 start, u32 done) {
+    x_jmp(x, done);
+    x_piece(x, start, x->n, true);
+}
+
+// Where code at offset p (of the function x_relayout last laid out) went.
+static u32 x_map(X86 *x, u32 p) {
+    u32 removed = 0, cold_at = x->hot_end;
+    for (u32 k = 0; k < x->piece_count; k++) {
+        struct X86Piece *q = &x->pieces[k];
+        if (p >= q->start && p < q->end) return q->cold ? cold_at + (p - q->start) : p - removed;
+        if (q->end <= p) removed += q->end - q->start;
+        if (q->cold) cold_at += q->end - q->start;
+    }
+    return p - removed;
+}
+
+// The function's code from `from`: cold pieces after the rest, dropped jumps
+// gone; labels, rel32s and relocations follow. x_map maps other offsets until
+// the next call; pieces are cleared by x_relayout_done.
+static void x_relayout(X86 *x, u32 from) {
+    u32 total = 0, dropped = 0;
+    for (u32 k = 0; k < x->piece_count; k++) {
+        total += x->pieces[k].end - x->pieces[k].start;
+        if (!x->pieces[k].cold) dropped += x->pieces[k].end - x->pieces[k].start;
+    }
+    u32 n = x->n;
+    x->hot_end = n - total;
+    if (!x->piece_count) return;
+    u8 *old = arena_array(x->arena, u8, n - from);
+    memcpy(old, x->code + from, n - from);
+    u32 at = from, cold_at = x->hot_end, prev = from;
+    for (u32 k = 0; k <= x->piece_count; k++) {
+        u32 s = k < x->piece_count ? x->pieces[k].start : n;
+        memcpy(x->code + at, old + (prev - from), s - prev);
+        at += s - prev;
+        if (k == x->piece_count) break;
+        struct X86Piece *q = &x->pieces[k];
+        if (q->cold) { memcpy(x->code + cold_at, old + (q->start - from), q->end - q->start); cold_at += q->end - q->start; }
+        prev = q->end;
+    }
+    for (u32 l = 0; l < x->label_count; l++)
+        if (x->labels[l] != UINT32_MAX && x->labels[l] >= from && x->labels[l] < n) x->labels[l] = x_map(x, x->labels[l]);
+    u32 kept = 0;
+    for (u32 f = 0; f < x->fixup_count; f++) {
+        X86Fixup fx = x->fixups[f];
+        if (fx.at >= from && fx.at < n) {
+            bool gone = false;
+            for (u32 k = 0; k < x->piece_count && !gone; k++)
+                gone = !x->pieces[k].cold && fx.at >= x->pieces[k].start && fx.at < x->pieces[k].end;
+            if (gone) continue;
+            fx.at = x_map(x, fx.at);
+        }
+        x->fixups[kept++] = fx;
+    }
+    x->fixup_count = kept;
+    for (u32 r = 0; r < x->reloc_count; r++)
+        if (x->relocs[r].at >= from && x->relocs[r].at < n) x->relocs[r].at = x_map(x, x->relocs[r].at);
+    x->n = n - dropped;
+}
+
+static void x_relayout_done(X86 *x) { x->piece_count = 0; }
 
 // Resolves every rel32. Returns false if a label was never placed.
 static bool x_finish(X86 *x) {
@@ -208,6 +298,12 @@ static void x_alu_imm(X86 *x, int op, int r, i32 imm) {   // r64, imm32 (sign-ex
     x_byte(x, 0x81);
     x_modrm_reg(x, op, r);
     x_u32(x, (u32)imm);
+}
+static void x_alu_imm32(X86 *x, int op, int r, u32 imm) {   // r32, imm32
+    x_rex(x, false, 0, -1, r, false);
+    x_byte(x, 0x81);
+    x_modrm_reg(x, op, r);
+    x_u32(x, imm);
 }
 static void x_cmp_mem32_imm(X86 *x, XMem m, i32 imm) {    // cmp dword [m], imm32
     x_rex(x, false, 0, m.index, m.base, false);

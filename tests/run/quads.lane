@@ -1,0 +1,34 @@
+// Contiguous f32x4 and i32x4 elements: whole gangs move them with four vector
+// moves and a transpose, the last partial gang lane by lane (lane test
+// --native compares native code with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+kernel quads(out: []f32x4, ints: []i32x4, xs: []const f32x4, ys: []const i32x4) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let v = xs[i];
+        out[i] = f32x4(v.w, v.z * 2.0, v.y + 1.0, v.x - v.w);
+        let n = ys[i];
+        ints[i] = i32x4(n.y, n.x + bitcast(i32, i), n.w * 3, n.z);
+    }
+}
+
+test "f32x4 and i32x4 elements" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 101;
+    let xs = mem.alloc(&arena, f32x4, 101);
+    let ys = mem.alloc(&arena, i32x4, 101);
+    for (i in 0..n) {
+        xs[i] = f32x4(f32(i), f32(i) * 0.5, -f32(i), 7.0);
+        let s = bitcast(i32, i);
+        ys[i] = i32x4(s, -s, s * s, 5);
+    }
+    let out = mem.alloc(&arena, f32x4, 101);
+    let ints = mem.alloc(&arena, i32x4, 101);
+    cpu.dispatch(&pool, quads, n, out, ints, xs, ys);
+    expect(out[100].x == 7.0 && out[100].w == 93.0 && ints[100].y == 200);
+}

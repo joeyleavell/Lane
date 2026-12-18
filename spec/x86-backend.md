@@ -100,6 +100,18 @@ are written before every operand is read.
   thing each; this order was most of the gap to clang.
 - **Loop rotation.** A loop's back edge jumping to a small header gets a copy
   of the header: one branch an iteration.
+- **Division of linear indices.** `i / w` and `i % w` with `i` linear and `w`
+  a uniform u32: lane 0's quotient by one 64-bit multiply (M = 2^64 / w
+  rounded up, made once per workgroup; exact for 32-bit operands, after
+  Lemire, Kaser and Kurz), the other lanes from it by a compare. A divisor
+  below 8 or of 2^31 and up, or indices wrapping past 2^32, go lane by lane.
+- **`f32x4` elements.** Contiguous 16-byte elements of four 4-byte leaves move
+  as four 32-byte loads or stores and a transpose (`vperm2f128`,
+  `vunpcklps`/`vunpckhps`, `vshufps`) when every lane is on.
+- **Slow paths out of line.** The lane-by-lane, partial-gang and wrapping
+  paths of contiguous accesses, divisions and transposes are moved after the
+  function's code (`x_cold_begin`/`x_cold_end`, `x_relayout`); the fast path
+  runs straight through with no taken jump. Line records follow the code.
 - **Gang-loop hoisting.** In kernels, what blocks every gang runs compute from
   values made before the gang loop is made once per workgroup.
 - **Spills cost little.** A vector instruction reads a spilled source from
@@ -159,8 +171,11 @@ are written before every operand is read.
 5. In progress. Done: live ranges with holes and copy coalescing, value
    numbering over the dominator tree, gang-loop hoisting, inlining, lane 0
    indices, folded spill loads, one gather, jump threading, reassociation,
-   loop rotation (blur 8.7x -> 5.3x of AVX2 C, the ray tracer 1.33x ->
-   0.94x: faster than C, Mandelbrot 1.52x -> 1.27x). What is left in
-   Mandelbrot: its `n < 256` is a vector compare where C has a scalar
-   counter, and each gang's exact u32 `i / w` (two vdivpd). Next as well:
-   `f32x4` elements by shuffles instead of lane by lane, interval splitting.
+   loop rotation, division of linear indices by a multiply, `f32x4` elements
+   by transposes, slow paths out of line (Mandelbrot 1.52x -> 1.24x of AVX2
+   C, the ray tracer 1.33x -> 0.9x: faster than C; blur 13.2 -> 8.9 ms).
+   What is left in Mandelbrot: `n < 256` is a vector compare where C has a
+   scalar counter. Blur (7.5x of a C that runs at memory speed) pays for
+   bounds and wrap checks on each of its nine loads, a mask check each, and
+   the running sum spilled; next: one check for loads sharing an index and
+   mask, interval splitting.

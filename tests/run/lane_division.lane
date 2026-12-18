@@ -1,0 +1,37 @@
+// Linear indices (lane k is lane 0's + k) divided by a uniform u32: lane 0's
+// quotient by a multiply, the others from it. Divisors below 8 (more than one
+// multiple in a gang), of 2^31 and up, 0, and indices wrapping past 2^32 take
+// the lane-by-lane path (lane test --native compares with the interpreter).
+
+import std.mem;
+import std.cpu;
+
+kernel divide(quo: []u32, rem: []u32, w: u32, base: u32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(quo)) {
+        let j = i + base;
+        quo[i] = j / w + (i / 32) * 7;
+        rem[i] = j % w + i % 32;
+    }
+}
+
+test "linear indices by uniform divisors" {
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 150;
+    let quo = mem.alloc(&arena, u32, 150);
+    let rem = mem.alloc(&arena, u32, 150);
+    cpu.dispatch(&pool, divide, n, quo, rem, 9, 0);
+    expect(quo[149] == 16 + 4 * 7 && rem[149] == 5 + 21);
+    cpu.dispatch(&pool, divide, n, quo, rem, 0, 5);
+    expect(quo[10] == 0 + 0 && rem[10] == 15 + 10);
+    cpu.dispatch(&pool, divide, n, quo, rem, 1, 0);
+    cpu.dispatch(&pool, divide, n, quo, rem, 3, 1);
+    cpu.dispatch(&pool, divide, n, quo, rem, 7, 0);
+    cpu.dispatch(&pool, divide, n, quo, rem, 8, 0);
+    cpu.dispatch(&pool, divide, n, quo, rem, 0x80000005, 0x7FFFFFF0);
+    cpu.dispatch(&pool, divide, n, quo, rem, 0xFFFFFFFF, 0xFFFFFF80);
+    cpu.dispatch(&pool, divide, n, quo, rem, 1000, 0xFFFFFFC3);
+    expect(rem[0] == (0xFFFFFFC3 % 1000));
+}

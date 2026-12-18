@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -158,6 +158,7 @@ static void n2_lay_after(N2 *N, u32 b, u32 after) {
 static void n2_jump(N2 *N, u32 to);
 static u32 n2_y_const64(N2 *N, u64 bits);
 static void n2_u2d(N2 *N, u32 y, u32 out[2]);
+static u32 n2_lane0_of(N2 *N, IrValue x);
 static u32 n2_iminmax(N2 *N, u32 a, u32 b, bool is_max, bool sg);
 static void n2_call_lanes(N2 *N, bool varying, bool dbl, u32 args[][2], u32 nargs, const void *fn, u32 out[2]);
 static void n2_leaf_regs(N2 *N, IrValue o, u32 idx, bool varying, u32 out[2]);
@@ -635,6 +636,32 @@ static bool n2_binary(N2 *N, IrValue v, IrInst *in) {
                 // divisor (a parameter, a constant) is converted once, in the entry block.
                 IrInst *bi = &N->f->insts[in->b];
                 bool hoist_b = !vy2(N, in->b) && (bi->op == IR_CONST || (N->kernel && bi->op == IR_PARAM)) && N->entry_ok;
+                u32 l0 = vy2(N, in->a) && l->bits == 32 ? n2_lane0_of(N, in->a) : 0;
+                if (l0 && hoist_b) {
+                    // A linear index (lanes lane0 + k) by a uniform divisor: lane 0's quotient by
+                    // a multiply (M = 2^64 / d, rounded up, made once), the rest from it.
+                    u32 saved = N->cur;
+                    N->cur = N->entry_b;
+                    u32 dv;
+                    if (bi->op == IR_CONST) dv = n2_gp_imm(N, (i64)(u32)n2_const_bits(N, in->b));
+                    else dv = n2_parts(N, in->b)[bl];
+                    u32 m = n2_vreg(N, RC_GP), all = n2_gp_imm(N, -1);
+                    MInst *mi = n2_emit(N, M_DIVU);   // (2^64 - 1) / d + 1 (d of 0 or 1: unused)
+                    mi->d = m; mi->u[0] = all; mi->u[1] = dv; mi->nu = 2; mi->w = 1;
+                    u32 m1 = n2_vreg(N, RC_GP);
+                    mi = n2_emit(N, M_ALUI);
+                    mi->d = m1; mi->u[0] = m; mi->nu = 1; mi->sub = A_ADD; mi->imm = 1;
+                    u32 ids = n2_vreg(N, RC_Y);
+                    n2_emit(N, M_LANEIDS)->d = ids;
+                    N->cur = saved;
+                    u32 r = n2_vreg(N, RC_Y);
+                    MInst *i = n2_emit(N, M_LDIV);
+                    i->d = r; i->u[0] = l0; i->u[1] = dv; i->u[2] = m1; i->u[3] = ids; i->nu = 4;
+                    i->sub = in->op == IR_REM;
+                    i->t[0] = n2_vreg(N, RC_Y); i->t[1] = n2_vreg(N, RC_Y); i->nt = 2;
+                    d[k++] = r;
+                    continue;
+                }
                 u32 fa[2], fb[2], bz;
                 n2_u2d(N, a, fa);
                 u32 saved = N->cur;
@@ -2799,6 +2826,16 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             i->imm8 = (u8)ls->n;
             i->imm = (i64)(uintptr_t)offs;
             i->node = in->node;
+            // Contiguous elements of four 4-byte leaves (f32x4, i32x4): four moves and a transpose.
+            bool quad = in->flags == ACC_CONTIGUOUS && ls->n == 4 && i->aux == 16 && !i->w;
+            for (u32 li = 0; li < ls->n && quad; li++)
+                quad = ls->l[li].size == 4 && ls->l[li].mem_size == 4 && ls->l[li].mem_off == 4 * li && ls->l[li].kind != LF_BOOL;
+            if (quad) {
+                i->pp = 1;
+                if (N->lane0[ea->b]) { i->u[1] = N->lane0[ea->b]; i->l0 = 1; }
+                for (u32 t = 0; t < 4; t++) i->t[t] = n2_vreg(N, RC_Y);
+                i->nt = 4;
+            }
             if (load) {
                 u32 *d = n2_parts_new(N, v, n2_nparts(N, vt, true));
                 u32 at = 0, k = 0;
@@ -4095,7 +4132,7 @@ static void n2_dce(N2 *N) {
 static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC: case M_CMOV:
-    case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI:
+    case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
         return true;
     default:
         return false;
@@ -4616,6 +4653,113 @@ static void n2_x_f2i64(X86 *x, int d, int a, int t, bool sg) {
     x_place(x, done);
 }
 
+// AoS rows of 16-byte elements (e0 e1 | e2 e3 | e4 e5 | e6 e7) in a0..a3 to
+// four vectors of 8 lanes (x, y, z, w) in o[0..3]; s0..s2 scratch.
+static void n2_x_aos_to_soa(X86 *x, int a0, int a1, int a2, int a3, int s0, int s1, int s2, int o[4]) {
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, s0, a0, a2); x_byte(x, 0x20);   // e0 | e4
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, s1, a0, a2); x_byte(x, 0x31);   // e1 | e5
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, s2, a1, a3); x_byte(x, 0x20);   // e2 | e6
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, a0, a1, a3); x_byte(x, 0x31);   // e3 | e7
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, a1, s0, s1);                       // x0 x1 y0 y1 | x4 x5 y4 y5
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, a2, s0, s1);                       // z0 z1 w0 w1 | ...
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, a3, s2, a0);                       // x2 x3 y2 y3 | ...
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, s0, s2, a0);                       // z2 z3 w2 w3 | ...
+    x_vshufps(x, s1, a1, a3, 0x44);   // x
+    x_vshufps(x, s2, a1, a3, 0xEE);   // y
+    x_vshufps(x, a0, a2, s0, 0x44);   // z
+    x_vshufps(x, a1, a2, s0, 0xEE);   // w
+    o[0] = s1; o[1] = s2; o[2] = a0; o[3] = a1;
+}
+
+// Four vectors (x, y, z, w) in a0..a3 to AoS rows (e0 e1 | e2 e3 | e4 e5 | e6 e7) in o[0..3].
+static void n2_x_soa_to_aos(X86 *x, int a0, int a1, int a2, int a3, int s0, int s1, int s2, int o[4]) {
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, s0, a0, a1);   // x0 y0 x1 y1 | x4 y4 x5 y5
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, s1, a0, a1);   // x2 y2 x3 y3 | ...
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, s2, a2, a3);   // z0 w0 z1 w1 | ...
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, a0, a2, a3);   // z2 w2 z3 w3 | ...
+    x_vshufps(x, a1, s0, s2, 0x44);   // e0 | e4
+    x_vshufps(x, a2, s0, s2, 0xEE);   // e1 | e5
+    x_vshufps(x, a3, s1, a0, 0x44);   // e2 | e6
+    x_vshufps(x, s0, s1, a0, 0xEE);   // e3 | e7
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, s1, a1, a2); x_byte(x, 0x20);   // e0 e1
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, s2, a1, a2); x_byte(x, 0x31);   // e4 e5
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, a0, a3, s0); x_byte(x, 0x20);   // e2 e3
+    x_vop_rrr(x, VEX_0F3A, VEX_66, 0x06, a1, a3, s0); x_byte(x, 0x31);   // e6 e7
+    o[0] = s1; o[1] = a0; o[2] = s2; o[3] = a1;
+}
+
+// M_AOS for contiguous 16-byte elements of four 4-byte leaves: when every
+// lane is on and lane 0's index + 7 does not wrap, four 32-byte moves and a
+// transpose; else each active lane's 16 bytes through the scratch area (lane
+// k's index is lane 0's + k), and the same transpose. The leaves' lanes are
+// in the element area (aos_area + 32 per leaf), as for M_AOS.
+static void n2_x_quad(N2Emit *E, MInst *i) {
+    N2 *N = E->N;
+    X86 *x = &N->G->x;
+    int base = n2_r(E, i->u[0]), idx = n2_r(E, i->u[1]);
+    int mask = i->aux2 ? n2_r(E, i->u[2]) : -1;
+    int a0 = n2_r(E, i->t[0]), a1 = n2_r(E, i->t[1]), a2 = n2_r(E, i->t[2]), a3 = n2_r(E, i->t[3]);
+    int s0 = 13, s1 = 14, s2 = 15;   // spill registers this instruction does not need (two operands at most are vectors)
+    bool load = i->opc != 0;
+    i32 area = (i32)N->aos_area, rows = F_SCRATCH + 128;
+    u32 slow = x_label(x), done = x_label(x);
+    if (i->l0) x_mov_rr(x, RAX, idx);
+    else { x_vmovd_rx(x, RAX, idx); if (i->sub) { x_shift_imm(x, SH_SHL, RAX, 32); x_shift_imm(x, SH_SAR, RAX, 32); } }
+    x_mov_store64(x, xm(RSP, F_SCRATCH + 120), RAX);
+    if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
+    if (!i->sub) {   // a u32 index: lanes past 2^32 - 1 wrap
+        x_mov_imm64(x, RCX, 0xFFFFFFF8u);
+        x_alu_rr(x, ALU_CMP, RAX, RCX);
+        x_jcc(x, CC_A, slow);
+    }
+    if (mask >= 0) {
+        x_vmovmskps(x, RCX, mask);
+        x_alu_imm(x, ALU_CMP, RCX, 0xFF);
+        x_jcc(x, CC_NE, slow);
+    }
+    x_mov_rr(x, RCX, RAX);
+    x_shift_imm(x, SH_SHL, RCX, 4);
+    int o[4];
+    if (load) {
+        for (int r = 0; r < 4; r++) x_vmovdqu_load(x, r == 0 ? a0 : r == 1 ? a1 : r == 2 ? a2 : a3, xmis(base, RCX, 1, 32 * r));
+        n2_x_aos_to_soa(x, a0, a1, a2, a3, s0, s1, s2, o);
+        for (int l = 0; l < 4; l++) x_vmovdqu_store(x, xm(RSP, area + 32 * l), o[l]);
+    } else {
+        x_vmovdqu_load(x, a0, xm(RSP, area)); x_vmovdqu_load(x, a1, xm(RSP, area + 32));
+        x_vmovdqu_load(x, a2, xm(RSP, area + 64)); x_vmovdqu_load(x, a3, xm(RSP, area + 96));
+        n2_x_soa_to_aos(x, a0, a1, a2, a3, s0, s1, s2, o);
+        for (int r = 0; r < 4; r++) x_vmovdqu_store(x, xmis(base, RCX, 1, 32 * r), o[r]);
+    }
+    x_jmp(x, done);
+    u32 cs = x_cold_begin(x, done);
+    x_place(x, slow);
+    if (!load) {   // the rows first, in the scratch area
+        x_vmovdqu_load(x, a0, xm(RSP, area)); x_vmovdqu_load(x, a1, xm(RSP, area + 32));
+        x_vmovdqu_load(x, a2, xm(RSP, area + 64)); x_vmovdqu_load(x, a3, xm(RSP, area + 96));
+        n2_x_soa_to_aos(x, a0, a1, a2, a3, s0, s1, s2, o);
+        for (int r = 0; r < 4; r++) x_vmovdqu_store(x, xm(RSP, rows + 32 * r), o[r]);
+    }
+    for (u32 k = 0; k < NL; k++) {
+        u32 skip = x_label(x);
+        if (mask >= 0) { x_cmp_mem32_imm(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
+        x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + 120));
+        x_alu_imm(x, ALU_ADD, RAX, (i32)k);
+        x_shift_imm(x, SH_SHL, RAX, 32);   // lane k's 32-bit index, wrapped as lane 0's type does
+        x_shift_imm(x, i->sub ? SH_SAR : SH_SHR, RAX, 32);
+        x_shift_imm(x, SH_SHL, RAX, 4);
+        if (load) { x_movdqu_load128(x, s0, xmis(base, RAX, 1, 0)); x_movdqu_store128(x, xm(RSP, rows + 16 * (i32)k), s0); }
+        else { x_movdqu_load128(x, s0, xm(RSP, rows + 16 * (i32)k)); x_movdqu_store128(x, xmis(base, RAX, 1, 0), s0); }
+        x_place(x, skip);
+    }
+    if (load) {
+        for (int r = 0; r < 4; r++) x_vmovdqu_load(x, r == 0 ? a0 : r == 1 ? a1 : r == 2 ? a2 : a3, xm(RSP, rows + 32 * r));
+        n2_x_aos_to_soa(x, a0, a1, a2, a3, s0, s1, s2, o);
+        for (int l = 0; l < 4; l++) x_vmovdqu_store(x, xm(RSP, area + 32 * l), o[l]);
+    }
+    x_cold_end(x, cs, done);
+    x_place(x, done);
+}
+
 static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     N2 *N = E->N;
     NGen *G = N->G;
@@ -4704,6 +4848,11 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_NORM: {
         int d = P(i->d), a = P(i->u[0]);
+        if (i->imm8 == 32) {   // to 32 bits: one move
+            if (i->sub) x_op_reg(x, true, 0x63, d, a, 0);   // movsxd
+            else x_op_reg(x, false, 0x89, a, d, 0);         // mov r32, r32 (zero-extends)
+            break;
+        }
         if (d != a) x_mov_rr(x, d, a);
         x_shift_imm(x, SH_SHL, d, i->imm8);
         x_shift_imm(x, i->sub ? SH_SAR : SH_SHR, d, i->imm8);
@@ -4757,6 +4906,71 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         else if (i->aux == 2) x_mov_store16(x, m, P(i->u[0]));
         else if (i->aux == 1) x_mov_store8(x, m, P(i->u[0]));
         else x_mov_store32(x, m, P(i->u[0]));
+        break;
+    }
+    case M_LDIV: {
+        // u32 (lane0 + k) / d or % d, k = 0..7: lane 0's by a multiply (Lemire, Kaser
+        // and Kurz: exact for 32-bit operands with M = (2^64 - 1) / d + 1), the lanes
+        // past a multiple of d corrected. When d < 8 (more than one multiple) or is
+        // 2^31 or more, or the lanes wrap, each lane by div.
+        int l0 = P(i->u[0]), dv = P(i->u[1]), m = P(i->u[2]), ids = P(i->u[3]), out = P(i->d);
+        int t0 = P(i->t[0]), t1 = P(i->t[1]);
+        u32 slow = x_label(x), done = x_label(x);
+        x_mov_rr(x, RCX, dv);
+        x_alu_imm(x, ALU_SUB, RCX, 8);
+        x_alu_imm(x, ALU_CMP, RCX, 0x7FFFFFE8);
+        x_jcc(x, CC_A, slow);
+        x_mov_imm64(x, RCX, 0xFFFFFFF8u);
+        x_alu_rr(x, ALU_CMP, l0, RCX);
+        x_jcc(x, CC_A, slow);
+        x_vmovd_xr(x, t0, dv);
+        x_vpbroadcastd_rr(x, t0, t0);   // d in every lane
+        x_mov_store64(x, xm(RSP, F_SCRATCH), dv);
+        x_mov_rr(x, RCX, l0);
+        if (m != RAX) x_mov_rr(x, RAX, m);
+        x_f7(x, 4, RCX);   // mul: rdx = lane 0's quotient
+        x_mov_rr(x, RAX, RDX);
+        x_op_mem(x, true, 0x0FAF, RAX, xm(RSP, F_SCRATCH), 0);   // imul
+        x_alu_rr(x, ALU_SUB, RCX, RAX);   // lane 0's remainder
+        x_vmovd_xr(x, t1, RCX);
+        x_vpbroadcastd_rr(x, t1, t1);
+        x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, t1, t1, ids);   // remainders before correcting (below 2^31)
+        if (i->sub) {
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, out, t0, t1);    // d > r
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, out, out, t0);   // d where r >= d
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, out, t1, out);
+        } else {
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, t1, t0, t1);     // d > r: -1
+            x_alu_imm(x, ALU_ADD, RDX, 1);
+            x_vmovd_xr(x, out, RDX);
+            x_vpbroadcastd_rr(x, out, out);
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, out, out, t1);   // q + 1, less one where r < d
+        }
+        x_jmp(x, done);
+        u32 cs = x_cold_begin(x, done);
+        x_place(x, slow);
+        x_mov_store64(x, xm(RSP, F_SCRATCH + 32), l0);
+        x_mov_rr(x, RCX, dv);
+        for (u32 k = 0; k < NL; k++) {
+            u32 zero = x_label(x), next = x_label(x);
+            x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + 32));
+            x_alu_imm(x, ALU_ADD, RAX, (i32)k);
+            x_shift_imm(x, SH_SHL, RAX, 32);
+            x_shift_imm(x, SH_SHR, RAX, 32);
+            x_test_rr(x, RCX, RCX);
+            x_jcc(x, CC_E, zero);
+            x_alu_rr(x, ALU_XOR, RDX, RDX);
+            x_f7(x, 6, RCX);   // div
+            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), i->sub ? RDX : RAX);
+            x_jmp(x, next);
+            x_place(x, zero);   // a / 0 is 0, a % 0 is a
+            if (!i->sub) x_alu_rr(x, ALU_XOR, RAX, RAX);
+            x_mov_store32(x, xm(RSP, F_SCRATCH + (i32)(4 * k)), RAX);
+            x_place(x, next);
+        }
+        x_vmovdqu_load(x, out, xm(RSP, F_SCRATCH));
+        x_cold_end(x, cs, done);
+        x_place(x, done);
         break;
     }
     case M_DIVU: {
@@ -4957,8 +5171,10 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         bool wrap = !i->sub && i->aux < 64;
         if (wrap) {
-            x_mov_imm64(x, RCX, ((1ull << i->aux) - 1) - (NL - 1));
-            x_alu_rr(x, ALU_CMP, RAX, RCX);
+            u64 lim = ((1ull << i->aux) - 1) - (NL - 1);
+            if (lim <= 0x7FFFFFFF) x_alu_imm(x, ALU_CMP, RAX, (i32)lim);
+            else if (i->aux == 32) x_alu_imm32(x, ALU_CMP, RAX, (u32)lim);   // the index is zero-extended
+            else { x_mov_imm64(x, RCX, lim); x_alu_rr(x, ALU_CMP, RAX, RCX); }
             x_jcc(x, CC_A, slow);
         }
         XMem m = xmis(base, RAX, (u8)es, 0), m_hi = xmis(base, RAX, (u8)es, 32);
@@ -4970,6 +5186,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         if (load) { x_vmovdqu_load(x, d, m); if (es == 8) x_vmovdqu_load(x, d_hi, m_hi); }
         else { x_vmovdqu_store(x, m, val); if (es == 8) x_vmovdqu_store(x, m_hi, val_hi); }
         x_jmp(x, done);
+        u32 cs = x_cold_begin(x, done);   // partial gangs and the wrapping case, after the function
         x_place(x, masked);
         if (mask >= 0) {
             if (es == 4) {
@@ -5015,6 +5232,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             }
             if (load) { x_vmovdqu_load(x, d, xm(RSP, F_SCRATCH + 64)); if (es == 8) x_vmovdqu_load(x, d_hi, xm(RSP, F_SCRATCH + 96)); }
         }
+        x_cold_end(x, cs, done);
         x_place(x, done);
         break;
     }
@@ -5128,6 +5346,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_alu_imm(x, ALU_ADD, RAX, NL - 1);
             if (i->imm8 == 64) x_jcc(x, CC_B, cold);
             x_alu_rr(x, ALU_CMP, RAX, len);
+            if (i->tgt[1] == next_block) { x_jcc(x, CC_AE, cold); break; }
             x_jcc(x, CC_B, cont);
             x_jmp(x, cold);
             break;
@@ -5233,6 +5452,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         break;
     }
     case M_AOS: {
+        if (i->pp == 1) { n2_x_quad(E, i); break; }   // contiguous f32x4 and the like
         // Each active lane's element (at base + index * stride, or at the lane's
         // own address): leaves between it and the element area (aos_area +
         // the leaves before * lanes), which the code around fills or reads.
@@ -6132,6 +6352,27 @@ static bool nx_function(NGen *G, u32 fi) {
         if (G->func_count) memcpy(nf, G->funcs, sizeof(NFunc) * G->func_count);
         G->funcs = nf;
         G->func_cap = cap;
+    }
+    // Slow paths after the function's own code; the offsets recorded so far follow.
+    u32 *cold_line = x->piece_count ? arena_array(G->arena, u32, x->piece_count) : NULL;
+    for (u32 k = 0; k < x->piece_count; k++) {   // each piece of cold code: the line it was emitted under
+        cold_line[k] = 0;
+        for (u32 j = line_first; j < G->line_count; j++) if (G->lines[j].offset <= x->pieces[k].start) cold_line[k] = G->lines[j].line;
+    }
+    x_relayout(x, fn_start);
+    if (x->piece_count) {
+        for (u32 k = 0; k < gi; k++) N->mi_end[k] = x_map(x, N->mi_end[k]);
+        for (u32 k = line_first; k < G->line_count; k++) G->lines[k].offset = x_map(x, G->lines[k].offset);
+        for (u32 k = 0; k < x->piece_count; k++)
+            if (x->pieces[k].cold && cold_line[k]) ng_add_line(G, x_map(x, x->pieces[k].start), cold_line[k]);
+        // in code order again
+        for (u32 a = line_first + 1; a < G->line_count; a++) {
+            NLine t = G->lines[a];
+            u32 b = a;
+            while (b > line_first && G->lines[b - 1].offset > t.offset) { G->lines[b] = G->lines[b - 1]; b--; }
+            G->lines[b] = t;
+        }
+        x_relayout_done(x);
     }
     u32 xmms = 0;
     if (N->entry) for (int r = 6; r < 16; r++) if (xmm_saved >> r & 1) xmms |= 1u << r;
