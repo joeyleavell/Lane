@@ -56,8 +56,16 @@ static void init(void) {
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12 };
     f2.features.shaderInt64 = VK_TRUE;
     // Maximal reconvergence where the GPU has it (Lane kernels that branch and vote ask for it).
-    const char *exts[1];
+    const char *exts[2];
     uint32_t next = 0;
+    // HARNESS_STATS=1: the driver's statistics for each pipeline (instructions, registers).
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, .pipelineExecutableInfo = VK_TRUE };
+    if (getenv("HARNESS_STATS")) {
+        exts[next++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+        pe.pNext = f2.pNext;
+        f2.pNext = &pe;
+    }
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR mr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR };
     VkPhysicalDeviceFeatures2 q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &mr };
     vkGetPhysicalDeviceFeatures2(physical, &q);
@@ -147,7 +155,42 @@ static Pipe pipe_new(const char *dir, const char *name, const char *entry, uint3
         .stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &sub,
                    .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = p.module, .pName = entry } };
+    if (getenv("HARNESS_STATS")) cpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR | VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, NULL, &p.pipeline));
+    if (getenv("HARNESS_STATS")) {
+        PFN_vkGetPipelineExecutableStatisticsKHR stats =
+            (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(device, "vkGetPipelineExecutableStatisticsKHR");
+        VkPipelineExecutableInfoKHR ei = { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR, .pipeline = p.pipeline, .executableIndex = 0 };
+        VkPipelineExecutableStatisticKHR st[32];
+        uint32_t n = 32;
+        for (uint32_t i = 0; i < n; i++) st[i] = (VkPipelineExecutableStatisticKHR){ VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR };
+        if (stats && stats(device, &ei, &n, st) >= 0) {
+            fprintf(stderr, "S %s %s", dir, name);
+            for (uint32_t i = 0; i < n; i++) {
+                if (st[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) fprintf(stderr, " | %s=%llu", st[i].name, (unsigned long long)st[i].value.u64);
+                else if (st[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) fprintf(stderr, " | %s=%lld", st[i].name, (long long)st[i].value.i64);
+            }
+            fprintf(stderr, "\n");
+        }
+        // and the driver's code for it, in HARNESS_STATS's folder: <name>.<lane|glsl>.<representation>.txt
+        PFN_vkGetPipelineExecutableInternalRepresentationsKHR reps =
+            (PFN_vkGetPipelineExecutableInternalRepresentationsKHR)vkGetDeviceProcAddr(device, "vkGetPipelineExecutableInternalRepresentationsKHR");
+        VkPipelineExecutableInternalRepresentationKHR ir[8];
+        uint32_t nr = 8;
+        for (uint32_t i = 0; i < nr; i++) ir[i] = (VkPipelineExecutableInternalRepresentationKHR){ VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR };
+        if (reps && reps(device, &ei, &nr, ir) >= 0) {
+            for (uint32_t i = 0; i < nr; i++) ir[i].pData = malloc(ir[i].dataSize + 1);
+            if (reps(device, &ei, &nr, ir) >= 0) {
+                for (uint32_t i = 0; i < nr; i++) {
+                    char out[1400];
+                    snprintf(out, sizeof out, "%s\\%s.%s.%u.txt", getenv("HARNESS_STATS"), name, strstr(dir, "glsl") ? "glsl" : "lane", i);
+                    FILE *o = fopen(out, "wb");
+                    if (o) { fwrite(ir[i].pData, 1, ir[i].dataSize, o); fclose(o); }
+                    fprintf(stderr, "R %s: %s (%u bytes)\n", out, ir[i].name, (unsigned)ir[i].dataSize);
+                }
+            }
+        }
+    }
     return p;
 }
 
