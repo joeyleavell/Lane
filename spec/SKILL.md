@@ -141,7 +141,7 @@ kernel update(res: Sim, dt: f32) grid(1) group(64) { … }
 
 ## GPU library (std.gpu)
 
-Vulkan's model with Lane's types (spec �9.3). The device has what Lane needs; every pipeline shares one layout (bindless set 0 + 128 bytes of push constants), so there are no descriptor sets.
+Vulkan's model with Lane's types (spec §9.3). The device has what Lane needs; every pipeline shares one layout (bindless set 0 + 128 bytes of push constants), so there are no descriptor sets.
 
 ```lane
 let (dev, e) = gpu.create_device(&arena, gpu.DeviceDesc{ .. });            // e != gpu.Error.ok: gpu.message(dev) says why
