@@ -3086,6 +3086,15 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (!vy2(N, ea->b) || il->kind != LF_INT) return n2_no(N, "this gather index");
             u64 es = type_size(N->G->c, type_get(N->G->t, ea->type)->elem);
             if (es != 4) return n2_no(N, "a gather of this element size");
+            // a slice's element: the length - 1 (shared with the bounds check's, hoisted with it),
+            // so the choice of a 32-bit gather is one compare (every active index is below the length)
+            IrInst *gsp = &f->insts[ea->a];
+            u32 glm1 = 0;
+            if (gsp->op == IR_SLICE_PTR && il->size == 4 && !il->sg) {
+                glm1 = n2_vreg(N, RC_GP);
+                MInst *m = n2_emit(N, M_ALUI);
+                m->d = glm1; m->u[0] = n2_parts(N, gsp->a)[1]; m->nu = 1; m->sub = A_SUB; m->imm = 1;
+            }
             MInst *i = n2_emit(N, M_GATHER);
             i->u[0] = n2_parts(N, ea->a)[0];
             i->u[1] = n2_parts(N, ea->b)[0];
@@ -3093,6 +3102,7 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (il->size == 8) { i->u[2] = n2_parts(N, ea->b)[1]; i->nu = 3; i->w = 1; }
             i->sub = il->sg;
             if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
+            if (glm1) { i->u[i->nu++] = glm1; i->pp = 3; }   // (last)
             i->d = n2_vreg(N, RC_Y);
             for (u32 t = 0; t < 3; t++) i->t[t] = n2_vreg(N, RC_Y);
             i->nt = 3;
@@ -3254,6 +3264,20 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     }
     case IR_BOUNDS: {
         if (in->c && n2_mask_proves(N, in->c, in->a, in->b, 0)) return true;
+        // A varying 4-byte index checked lane by lane: what depends on the length alone made first,
+        // as values (len - 1, and it broadcast), so a loop hoists them: two registers.
+        u32 pre[2] = { 0, 0 };
+        {
+            NLeaf *pl = lf2(N, in->a, 0);
+            bool lin = (in->flags & 1) && N->lane0[in->a];
+            if (vy2(N, in->a) && pl->size == 4 && !lin && !vy2(N, in->b) && n2_leaf_ok(pl)) {
+                u32 len = n2_parts(N, in->b)[0];
+                pre[0] = n2_vreg(N, RC_GP);
+                MInst *m = n2_emit(N, M_ALUI);
+                m->d = pre[0]; m->u[0] = len; m->nu = 1; m->sub = A_SUB; m->imm = 1;
+                pre[1] = n2_y_bcast(N, pre[0], false);
+            }
+        }
         // The fast checks here; the per-lane report in a cold block.
         u32 cold = n2_block(N), cont = n2_block(N);
         N->b[cold].cold = 1;
@@ -3289,6 +3313,10 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         if (in->c) {
             if (vy2(N, in->c)) { i->u[i->nu++] = n2_parts(N, in->c)[0]; i->aux2 = 1; }
             else { i->u[i->nu++] = n2_parts(N, in->c)[0]; i->aux2 = 2; }   // a uniform mask
+        }
+        if (pre[0] && i->w == 1) {   // (last: len - 1, and it broadcast)
+            i->u[i->nu++] = pre[0]; i->u[i->nu++] = pre[1];
+            i->pp = 2;
         }
         MInst fast = *i;
         N->cur = cold;
@@ -7374,7 +7402,10 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             // One vpgatherdd when every active lane's index is below 2^31 (its indices are signed):
             // always for i32 indices; for u32 when no active lane has the top bit (else 64-bit indices, below).
             if (mask >= 0) x_vmov_yy(x, t1, mask); else x_vop_rrr(x, VEX_0F, VEX_66, 0x76, t1, t1, t1);
-            if (!i->sub) {
+            if (!i->sub && i->pp == 3) {   // a slice below 2^31 elements: its checked indices are too
+                x_alu_imm(x, ALU_CMP, P(i->u[i->nu - 1]), 0x7FFFFFFE);
+                x_jcc(x, CC_A, slow);
+            } else if (!i->sub) {
                 x_vop_rrr(x, VEX_0F, VEX_66, 0xDB, t0, idx, t1);
                 x_vmovmskps(x, RAX, t0);
                 x_test_rr(x, RAX, RAX);
@@ -7480,6 +7511,28 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             if (i->w == 2) x_jcc(x, CC_B, cold);
             x_alu_rr(x, ALU_CMP, RAX, len);
             x_jcc(x, CC_B, cont);
+        }
+        if (i->w == 1 && i->pp == 2) {
+            // As below, with what depends on the length alone made before (hoisted from loops):
+            // len - 1 above 2^31 - 2 (a length of 0 or past 2^31 - 1) takes the exact check.
+            // In range: idx <= len - 1 unsigned, max(idx, lim) == lim (no sign-bit constant).
+            int t0 = P(i->t[0]), lm1 = P(i->u[i->nu - 2]), lim = P(i->u[i->nu - 1]);
+            x_alu_imm(x, ALU_CMP, lm1, 0x7FFFFFFE);
+            x_jcc(x, CC_A, cold);
+            x_vop_rrr(x, VEX_0F38, VEX_66, 0x3F, t0, idx, lim);   // vpmaxud
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x76, t0, t0, lim);      // vpcmpeqd: in range
+            if (mask >= 0) {
+                x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, t0, t0, mask);  // vpandn: active and out of range
+                x_vmovmskps(x, RAX, t0);
+                x_test_rr(x, RAX, RAX);
+                x_jcc(x, CC_NE, cold);
+            } else {
+                x_vmovmskps(x, RAX, t0);
+                x_alu_imm(x, ALU_CMP, RAX, 0xFF);
+                x_jcc(x, CC_NE, cold);
+            }
+            if (i->tgt[1] != next_block) x_jmp(x, cont);
+            break;
         }
         if (i->w == 1) {
             // Every active lane at once: unsigned idx > len - 1 (lengths below 2^31).

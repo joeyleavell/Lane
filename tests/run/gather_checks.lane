@@ -1,0 +1,40 @@
+// Gathers' bounds checks with what depends on the length alone made before
+// (hoisted from loops), and the 32-bit gather chosen from the length: masked
+// lanes may hold any index (here 2^32 - 1), active ones are checked. lane test
+// --native compares bit for bit.
+
+import std.mem;
+import std.cpu;
+
+kernel pick(out: []u32, table: []const u32, src: []const u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        var acc: u32 = 0;
+        let reps: u32 = 4;
+        for (k in 0..reps)
+        {
+            let raw = src[i] + k * 7;
+            let idx = select(i % 3 == 0, 0xFFFFFFFF, raw % trunc(u32, len(table)));
+            if (i % 3 != 0) { acc += gather(table, idx) * (k + 1); }
+        }
+        out[i] = acc;
+    }
+}
+
+test "gathers with hoisted checks"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 90;
+    let table = mem.alloc(&arena, u32, 37);
+    let tn: u32 = 37;
+    for (k in 0..tn) { table[k] = k * 1000 + 3; }
+    let src = mem.alloc(&arena, u32, 90);
+    for (k in 0..n) { src[k] = k * 2654435761; }
+    let out = mem.alloc(&arena, u32, 90);
+    cpu.dispatch(&pool, pick, n, out, table, src);
+    expect(out[0] == 0 && out[3] == 0 && out[1] != 0);
+}
