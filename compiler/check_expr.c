@@ -40,17 +40,20 @@ static Val v_rvalue(TypeId t, bool varying) { return (Val){ .type = t, .varying 
 // ---------------------------------------------------------------------------
 // Builtins
 
-enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4 };
+// BF_CROSS: works across the gang, so it needs a fixed gang size (not in stages).
+// BF_FRAGMENT: needs a fragment's 2x2 quad (fragment stages and the spmd fns they call).
+enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 };
 
 #define LANE_BUILTINS(X) \
     X(LEN, "len", 0) X(SELECT, "select", 0) \
-    X(ANY, "any", BF_SPMD) X(ALL, "all", BF_SPMD) X(NONE, "none", BF_SPMD) X(BALLOT, "ballot", BF_SPMD) \
-    X(REDUCE_ADD, "reduce_add", BF_SPMD) X(REDUCE_MIN, "reduce_min", BF_SPMD) \
-    X(REDUCE_MAX, "reduce_max", BF_SPMD) X(REDUCE_AND, "reduce_and", BF_SPMD) \
-    X(REDUCE_OR, "reduce_or", BF_SPMD) X(PREFIX_ADD, "prefix_add", BF_SPMD) \
-    X(BROADCAST_FIRST, "broadcast_first", BF_SPMD) X(EXTRACT, "extract", BF_SPMD) \
-    X(SHUFFLE, "shuffle", BF_SPMD) X(ROTATE, "rotate", BF_SPMD) \
-    X(ACTIVE_COUNT, "active_count", BF_SPMD) X(FIRST_ACTIVE, "first_active", BF_SPMD) \
+    X(ANY, "any", BF_SPMD) X(ALL, "all", BF_SPMD) X(NONE, "none", BF_SPMD) \
+    X(BALLOT, "ballot", BF_SPMD | BF_CROSS) \
+    X(REDUCE_ADD, "reduce_add", BF_SPMD | BF_CROSS) X(REDUCE_MIN, "reduce_min", BF_SPMD | BF_CROSS) \
+    X(REDUCE_MAX, "reduce_max", BF_SPMD | BF_CROSS) X(REDUCE_AND, "reduce_and", BF_SPMD | BF_CROSS) \
+    X(REDUCE_OR, "reduce_or", BF_SPMD | BF_CROSS) X(PREFIX_ADD, "prefix_add", BF_SPMD | BF_CROSS) \
+    X(BROADCAST_FIRST, "broadcast_first", BF_SPMD | BF_CROSS) X(EXTRACT, "extract", BF_SPMD | BF_CROSS) \
+    X(SHUFFLE, "shuffle", BF_SPMD | BF_CROSS) X(ROTATE, "rotate", BF_SPMD | BF_CROSS) \
+    X(ACTIVE_COUNT, "active_count", BF_SPMD | BF_CROSS) X(FIRST_ACTIVE, "first_active", BF_SPMD | BF_CROSS) \
     X(GATHER, "gather", BF_SPMD) X(SCATTER, "scatter", BF_SPMD) \
     X(POPCOUNT, "popcount", 0) X(CLZ, "clz", 0) X(CTZ, "ctz", 0) X(BIT_REVERSE, "bit_reverse", 0) \
     X(BYTE_SWAP, "byte_swap", 0) X(ROTL, "rotl", 0) X(ROTR, "rotr", 0) \
@@ -63,13 +66,16 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4 };
     X(EXPECT, "expect", 0) X(STATIC_ASSERT, "static_assert", 0) \
     X(GROUP_BARRIER, "group_barrier", BF_KERNEL) \
     X(SAMPLE_LOD, "sample_lod", 0) X(LOAD, "load", 0) X(STORE, "store", 0) \
+    X(SAMPLE, "sample", BF_SPMD | BF_FRAGMENT) X(DDX, "ddx", BF_SPMD | BF_FRAGMENT) \
+    X(DDY, "ddy", BF_SPMD | BF_FRAGMENT) X(FWIDTH, "fwidth", BF_SPMD | BF_FRAGMENT) \
     X(CPU_DISPATCH, "cpu.dispatch", BF_ATTR) X(GPU_RUN, "gpu.run", BF_ATTR) \
     X(GPU_COMPUTE_PASS, "gpu.compute_pass", BF_ATTR) X(GPU_READS, "gpu.reads", BF_ATTR) \
     X(GPU_WRITES, "gpu.writes", BF_ATTR) \
     X(GPU_TEXTURE1D, "gpu.texture1d", BF_ATTR) X(GPU_TEXTURE2D, "gpu.texture2d", BF_ATTR) \
     X(GPU_TEXTURE3D, "gpu.texture3d", BF_ATTR) X(GPU_SAMPLER, "gpu.sampler", BF_ATTR) \
     X(GPU_SPIRV, "gpu.spirv", BF_ATTR) X(GPU_KERNEL_INFO, "gpu.kernel_info", BF_ATTR) \
-    X(GPU_PUSH_CONSTANTS, "gpu.push_constants", BF_ATTR)
+    X(GPU_PUSH_CONSTANTS, "gpu.push_constants", BF_ATTR) X(GPU_STAGE_INFO, "gpu.stage_info", BF_ATTR) \
+    X(GPU_CHECK_PIPELINE, "gpu.check_pipeline", BF_ATTR)
 
 enum {
     B_INVALID,
@@ -575,6 +581,28 @@ static Val check_ident(Checker *c, u32 n) {
     if (b) { Val v = v_rvalue(t->t_void, false); v.flags |= VF_BUILTIN; v.ref = b; return v; }
 
     ni->kind = NK_BUILTIN_VALUE;
+    if ((str_eq(name, STR("lane_count")) || str_eq(name, STR("lane_id"))) && in_stage(c)) {
+        error_at(c, n, DIAG_NOT_IN_STAGE, "'%.*s' is not available in a stage: its gang size is not fixed",
+                 (int)name.len, name.ptr);
+        return v_error(c);
+    }
+    static const struct { const char *name; u8 kind, bv; } stage_values[] = {
+        { "vertex_id", FK_VERTEX, BV_VERTEX_ID }, { "instance_id", FK_VERTEX, BV_INSTANCE_ID },
+        { "draw_id", FK_VERTEX, BV_DRAW_ID }, { "frag_coord", FK_FRAGMENT, BV_FRAG_COORD },
+        { "front_facing", FK_FRAGMENT, BV_FRONT_FACING }, { "sample_id", FK_FRAGMENT, BV_SAMPLE_ID },
+    };
+    for (u32 i = 0; i < ARRAY_COUNT(stage_values); i++) {
+        if (!str_eq(name, (Str){ stage_values[i].name, (i64)strlen(stage_values[i].name) })) continue;
+        if (!c->fn || c->fn->kind != stage_values[i].kind) {
+            error_at(c, n, DIAG_STAGE_ONLY, "'%.*s' is only available in a %s stage; pass it to the spmd fns that need it",
+                     (int)name.len, name.ptr, stage_values[i].kind == FK_VERTEX ? "vertex" : "fragment");
+            return v_error(c);
+        }
+        ni->ref = stage_values[i].bv;
+        TypeId ty = stage_values[i].bv == BV_FRAG_COORD ? type_vector(t, t->t_f32, 4)
+                  : stage_values[i].bv == BV_FRONT_FACING ? t->t_bool : t->t_u32;
+        return v_rvalue(ty, true);
+    }
     if (str_eq(name, STR("lane_count"))) {
         if (!spmd_only(c, n, "lane_count")) return v_error(c);
         ni->ref = BV_LANE_COUNT;
@@ -1165,6 +1193,11 @@ static Val check_user_call(Checker *c, u32 sym, u32 n, u32 args) {
                  (int)s->name.len, s->name.ptr);
         return v_error(c);
     }
+    if (fk_stage(s->fn_kind)) {
+        error_at(c, n, DIAG_NOT_CALLABLE, "stage '%.*s' cannot be called; it runs in a graphics pipeline (gpu.spirv, "
+                 "gpu.create_graphics_pipeline)", (int)s->name.len, s->name.ptr);
+        return v_error(c);
+    }
     if (count != s->sig.param_count) {
         error_at(c, n, DIAG_ARG_COUNT, "'%.*s' takes %u argument%s, found %u", (int)s->name.len, s->name.ptr,
                  s->sig.param_count, s->sig.param_count == 1 ? "" : "s", count);
@@ -1240,6 +1273,16 @@ static Val check_call(Checker *c, u32 n, TypeId want) {
     if (f.flags & VF_BUILTIN) {
         if (builtin_info[f.ref].flags & BF_SPMD && !spmd_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
         if (builtin_info[f.ref].flags & BF_KERNEL && !kernel_only(c, callee, builtin_info[f.ref].name)) return v_error(c);
+        if (builtin_info[f.ref].flags & BF_CROSS && in_stage(c)) {
+            error_at(c, callee, DIAG_NOT_IN_STAGE, "'%s' works across the gang, and a stage's gang size is not fixed",
+                     builtin_info[f.ref].name);
+            return v_error(c);
+        }
+        if (builtin_info[f.ref].flags & BF_FRAGMENT && c->fn && c->fn->kind != FK_SPMD && c->fn->kind != FK_FRAGMENT) {
+            error_at(c, callee, DIAG_STAGE_ONLY, "'%s' needs a fragment's neighbors: it is only available in fragment "
+                     "stages and the spmd fns they call", builtin_info[f.ref].name);
+            return v_error(c);
+        }
         ninfo(c, n)->kind = NK_CALL_BUILTIN;
         ninfo(c, n)->ref = f.ref;
         ninfo(c, n)->ref2 = 0;
@@ -1638,8 +1681,20 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
     case B_GROUP_BARRIER:
         if (!arg_count(c, n, count, 0, 0, name)) return v_error(c);
         return v_rvalue(t->t_void, false);
-    case B_SAMPLE_LOD: case B_LOAD: case B_STORE: {
-        u32 need = b == B_SAMPLE_LOD ? 4 : b == B_LOAD ? 2 : 3;
+    case B_DDX: case B_DDY: case B_FWIDTH: {
+        // The difference to the neighbor in the 2x2 quad (fwidth: |ddx| + |ddy|).
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val v = check_value(c, a[0], want);
+        if (v_err(c, v)) return v_error(c);
+        if (ty_is_untyped(t, v.type)) v = default_type(c, v, a[0]);
+        if (!ty_is_float_like(t, v.type) || type_kind(t, v.type) == TY_MATRIX || ty_bits(t, ty_scalar(t, v.type)) != 32) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes f32 or a vector of f32, found %s", name, TN(c, v.type, x));
+            return v_error(c);
+        }
+        return v_rvalue(v.type, true);
+    }
+    case B_SAMPLE_LOD: case B_SAMPLE: case B_LOAD: case B_STORE: {
+        u32 need = b == B_SAMPLE_LOD ? 4 : b == B_SAMPLE ? 3 : b == B_LOAD ? 2 : 3;
         if (!arg_count(c, n, count, need, need, name)) return v_error(c);
         Val tex = check_value(c, a[0], 0);
         if (v_err(c, tex)) return v_error(c);
@@ -1650,7 +1705,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         const Type tt = *type_get(t, tex.type);
         u32 dims = tt.bits == TEX_CUBE ? 3 : tt.bits;
         bool varying = tex.varying;
-        if (b == B_SAMPLE_LOD) {
+        if (b == B_SAMPLE_LOD || b == B_SAMPLE) {
             if (tt.flags & TF_RW) coerce(c, tex, type_texture(t, tt.bits, false, tt.elem), a[0]);   // rwtex -> tex
             if (type_kind(t, ty_scalar(t, tt.elem)) != TY_FLOAT) {
                 error_at(c, a[0], DIAG_TYPE_MISMATCH, "only float textures can be sampled (filtering mixes texels); use load for %s",
@@ -1661,9 +1716,11 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
             TypeId coord = dims == 1 ? t->t_f32 : type_vector(t, t->t_f32, dims);
             Val uv = check_value(c, a[2], coord);
             coerce(c, uv, coord, a[2]);
+            varying |= uv.varying || s.varying;
+            if (b == B_SAMPLE) return v_rvalue(tt.elem, true);    // the level comes from the quad: per lane
             Val lod = check_value(c, a[3], t->t_f32);
             coerce(c, lod, t->t_f32, a[3]);
-            varying |= uv.varying || lod.varying || s.varying;
+            varying |= lod.varying;
             return v_rvalue(tt.elem, varying);
         }
         if (b == B_STORE && !(tt.flags & TF_RW)) {
@@ -1719,23 +1776,27 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         Val k = check_expr(c, a[0], 0);
         if (v_err(c, k)) return v_error(c);
-        if (!(k.flags & VF_FN) || c->syms[k.ref]->fn_kind != FK_KERNEL) {
-            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes a kernel", name);
+        bool entry = (k.flags & VF_FN) && fk_entry(c->syms[k.ref]->fn_kind);
+        if (!entry || (b == B_GPU_KERNEL_INFO && c->syms[k.ref]->fn_kind != FK_KERNEL)) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, b == B_GPU_KERNEL_INFO ? "%s takes a kernel (gpu.stage_info takes a stage)"
+                     : "%s takes a kernel or a stage", name);
             return v_error(c);
         }
         Symbol *ks = c->syms[k.ref];
         resolve_symbol(c, k.ref);
         if (b == B_GPU_SPIRV) return v_rvalue(type_slice(t, t->t_u32, true), false);
         if (b == B_GPU_KERNEL_INFO) return v_rvalue(std_type(c, decl_sym, "KernelInfo"), false);
-        if (count - 1 != ks->sig.param_count) {
-            error_at(c, n, DIAG_ARG_COUNT, "kernel '%.*s' takes %u argument%s, found %u", (int)ks->name.len, ks->name.ptr,
-                     ks->sig.param_count, ks->sig.param_count == 1 ? "" : "s", count - 1);
+        // A fragment stage's last parameter is its inputs, not a push constant.
+        u32 pushed = ks->sig.param_count - (ks->fn_kind == FK_FRAGMENT && ks->sig.param_count ? 1 : 0);
+        if (count - 1 != pushed) {
+            error_at(c, n, DIAG_ARG_COUNT, "'%.*s' takes %u push-constant argument%s, found %u", (int)ks->name.len, ks->name.ptr,
+                     pushed, pushed == 1 ? "" : "s", count - 1);
             return v_error(c);
         }
         TypeId buffer = std_type(c, decl_sym, "Buffer");
         u64 off = 0;
         bool bad = false;
-        for (u32 i = 0; i < ks->sig.param_count; i++) {
+        for (u32 i = 0; i < pushed; i++) {
             Param *p = &ks->sig.params[i];
             u64 size, align;
             type_layout(c, p->type, &size, &align);
@@ -1762,6 +1823,49 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         if (bad) return v_error(c);
         return v_rvalue(type_array(t, t->t_u8, (off + 3) & ~3ull), false);   // Vulkan pushes multiples of 4 bytes
+    }
+    case B_GPU_STAGE_INFO: {
+        // gpu.stage_info(stage): its entry point and push-constant size.
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val k = check_expr(c, a[0], 0);
+        if (v_err(c, k)) return v_error(c);
+        if (!(k.flags & VF_FN) || !fk_stage(c->syms[k.ref]->fn_kind)) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes a vertex or fragment stage", name);
+            return v_error(c);
+        }
+        resolve_symbol(c, k.ref);
+        return v_rvalue(std_type(c, decl_sym, "StageInfo"), false);
+    }
+    case B_GPU_CHECK_PIPELINE: {
+        // gpu.check_pipeline(vs, fs): the two link. Checked here; nothing runs.
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val vs = check_expr(c, a[0], 0), fs = check_expr(c, a[1], 0);
+        if (v_err(c, vs) || v_err(c, fs)) return v_error(c);
+        if (!(vs.flags & VF_FN) || c->syms[vs.ref]->fn_kind != FK_VERTEX) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s takes a vertex stage first", name);
+            return v_error(c);
+        }
+        if (!(fs.flags & VF_FN) || c->syms[fs.ref]->fn_kind != FK_FRAGMENT) {
+            error_at(c, a[1], DIAG_TYPE_MISMATCH, "%s takes a fragment stage second", name);
+            return v_error(c);
+        }
+        resolve_symbol(c, vs.ref);
+        resolve_symbol(c, fs.ref);
+        Symbol *v = c->syms[vs.ref], *f = c->syms[fs.ref];
+        if (!f->sig.param_count) return v_rvalue(t->t_void, false);   // reported at the stage
+        if (v->sig.ret != f->sig.params[f->sig.param_count - 1].type) {
+            error_at(c, n, DIAG_STAGE_INTERFACE, "'%.*s' outputs %s, but '%.*s' takes %s", (int)v->name.len, v->name.ptr,
+                     TN(c, v->sig.ret, x), (int)f->name.len, f->name.ptr,
+                     TN(c, f->sig.params[f->sig.param_count - 1].type, y));
+        }
+        bool same = v->sig.param_count == f->sig.param_count - 1;
+        for (u32 i = 0; same && i < v->sig.param_count; i++) same = v->sig.params[i].type == f->sig.params[i].type;
+        if (!same) {
+            error_at(c, n, DIAG_STAGE_INTERFACE, "'%.*s' and '%.*s' share one push-constant block, so they take the same "
+                     "parameters (the fragment stage's inputs come after them)", (int)v->name.len, v->name.ptr,
+                     (int)f->name.len, f->name.ptr);
+        }
+        return v_rvalue(t->t_void, false);
     }
     case B_GPU_COMPUTE_PASS: {
         // gpu.compute_pass(graph, "name", kernel, accesses...)

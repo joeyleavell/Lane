@@ -1368,6 +1368,9 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
             case IR_NOP: case IR_UNDEF: case IR_PHI: case IR_BARRIER:
                 if (in->op == IR_BARRIER) gang_yield();   // the other gangs catch up (a no-op for one gang)
                 break;
+            case IR_STAGE_IN: case IR_DEMOTE:
+                interp_fail_at(I, f, in->node, "vertex and fragment stages run only on the GPU");
+                break;
             case IR_CONST:
                 for (u32 k = 0; k < nl; k++) memcpy(out + (u64)size * k, &f->consts[in->imm], size);
                 break;

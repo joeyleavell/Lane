@@ -27,6 +27,9 @@ static void push_bindings(Checker *c, const Binding *b, u32 nb) {
 
 static u32 unwrap_attrs(Ast *ast, u32 n) { return ast->kind[n] == N_ATTRS ? ast->b[n] : n; }
 
+static void check_varyings(Checker *c, TypeId ty, u32 at, const char *what, bool fields);
+static void check_targets(Checker *c, TypeId ty, u32 at);
+
 // Resolves a function's parameters and return type. With bindings, this is
 // the signature of one generic instance.
 static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig *out) {
@@ -59,11 +62,14 @@ static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig 
             p->varying = q == 2;
         } else if (q == 2) {
             error_at(c, pn, DIAG_VARYING_OUTSIDE, "%s parameters are always uniform; 'varying' needs an 'spmd fn'",
-                     s->fn_kind == FK_KERNEL ? "kernel" : "fn");
+                     s->fn_kind == FK_KERNEL ? "kernel" : s->fn_kind == FK_VERTEX ? "vertex stage"
+                     : s->fn_kind == FK_FRAGMENT ? "fragment stage" : "fn");
         }
-        if (s->fn_kind == FK_KERNEL && type_kind(&c->types, p->type) == TY_TYPE) {
-            error_at(c, pn, DIAG_BAD_KERNEL_ATTR, "kernels cannot take type parameters");
+        if (fk_entry(s->fn_kind) && type_kind(&c->types, p->type) == TY_TYPE) {
+            error_at(c, pn, DIAG_BAD_KERNEL_ATTR, "kernels and stages cannot take type parameters");
         }
+        // A fragment stage's last parameter is its inputs: the vertex stage's outputs, per lane.
+        if (s->fn_kind == FK_FRAGMENT && i + 1 == count) p->varying = true;
     }
     out->ret = 0;
     if (fe.ret) {
@@ -71,11 +77,26 @@ static void resolve_fn_sig(Checker *c, u32 sym, const Binding *b, u32 nb, FnSig 
         out->ret = resolve_type_q(c, fe.ret, &q);
         if (s->fn_kind == FK_SPMD && !q) {
             error_at(c, fe.ret, DIAG_MISSING_QUALIFIER, "the return type of an spmd fn must say 'uniform' or 'varying'");
+        } else if (fk_stage(s->fn_kind)) {
+            if (q) error_at(c, fe.ret, DIAG_NESTED_QUALIFIER, "a stage's outputs are per lane already; drop the qualifier");
+            q = 2;
         } else if (s->fn_kind != FK_SPMD && q == 2) {
             error_at(c, fe.ret, DIAG_VARYING_OUTSIDE, "a fn returns a uniform value; 'varying' needs an 'spmd fn'");
         }
         if (s->fn_kind == FK_KERNEL) error_at(c, fe.ret, DIAG_BAD_KERNEL_ATTR, "kernels return nothing; write results to a buffer");
         out->ret_varying = q == 2;
+    }
+    if (s->fn_kind == FK_VERTEX) {
+        if (!out->ret) error_at(c, s->node, DIAG_STAGE_INTERFACE, "a vertex stage returns its outputs: a struct with a @position field");
+        else check_varyings(c, out->ret, fe.ret, "a vertex stage's output", true);
+    } else if (s->fn_kind == FK_FRAGMENT) {
+        if (!count) {
+            error_at(c, s->node, DIAG_STAGE_INTERFACE, "a fragment stage's last parameter is its inputs, the vertex stage's outputs");
+        } else {
+            check_varyings(c, out->params[count - 1].type, out->params[count - 1].node, "a fragment stage's input", false);
+        }
+        if (!out->ret) error_at(c, s->node, DIAG_STAGE_INTERFACE, "a fragment stage returns its outputs: a struct of @target(n) fields");
+        else check_targets(c, out->ret, fe.ret);
     }
     ctx_leave(c, saved);
 }
@@ -230,6 +251,126 @@ static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resourc
     f->has_def = true;
 }
 
+// A field's stage-interface attributes: @position, @depth, @target(n), @flat, @noperspective.
+static void field_attrs(Checker *c, Field *f, u32 attrs) {
+    Ast *ast = cur_ast(c);
+    for (u32 i = 0; i < ast_list_count(ast, attrs); i++) {
+        u32 a = ast_list_items(ast, attrs)[i];
+        Str name = node_str(c, a);
+        u32 args = ast->a[a];
+        u32 nargs = ast_list_count(ast, args);
+        u8 io = FIO_NONE;
+        if (str_eq(name, STR("position"))) io = FIO_POSITION;
+        else if (str_eq(name, STR("depth"))) io = FIO_DEPTH;
+        else if (str_eq(name, STR("target"))) {
+            io = FIO_TARGET;
+            Val v = nargs == 1 ? comptime_value(c, check_value(c, ast_list_items(ast, args)[0], 0)) : v_error(c);
+            if (!(v.flags & VF_CONST) || v.cv.kind != CV_INT || v.cv.i < 0 || v.cv.i > 7) {
+                error_at(c, a, DIAG_STAGE_INTERFACE, "@target takes a constant from 0 to 7: @target(0)");
+            } else {
+                f->target = (u8)v.cv.i;
+            }
+        } else if (str_eq(name, STR("flat")) || str_eq(name, STR("noperspective"))) {
+            if (f->interp) error_at(c, a, DIAG_STAGE_INTERFACE, "a field is @flat or @noperspective, not both");
+            f->interp = str_eq(name, STR("flat")) ? FINTERP_FLAT : FINTERP_NOPERSPECTIVE;
+        } else {
+            error_at(c, a, DIAG_STAGE_INTERFACE, "unknown field attribute '@%.*s'; fields take @position, @flat, "
+                     "@noperspective, @target(n) and @depth", (int)name.len, name.ptr);
+            continue;
+        }
+        if (io != FIO_TARGET && nargs) error_at(c, a, DIAG_STAGE_INTERFACE, "@%.*s takes no arguments", (int)name.len, name.ptr);
+        if (io) {
+            if (f->io) error_at(c, a, DIAG_STAGE_INTERFACE, "a field has one of @position, @depth and @target(n)");
+            f->io = io;
+        }
+    }
+}
+
+// What may cross between stages: 32-bit floats and integers, alone or in vectors of 2 to 4.
+static bool stage_value_type(Checker *c, TypeId ty) {
+    Types *t = &c->types;
+    TypeKind k = type_kind(t, ty);
+    if (k == TY_VECTOR && (type_get(t, ty)->count < 2 || type_get(t, ty)->count > 4)) return false;
+    if (k != TY_VECTOR && k != TY_FLOAT && k != TY_INT) return false;
+    TypeId sc = ty_scalar(t, ty);
+    return (ty_is_float(t, sc) || ty_is_int(t, sc)) && ty_bits(t, sc) == 32;
+}
+
+// A vertex stage's outputs, which are also its fragment stage's inputs.
+static void check_varyings(Checker *c, TypeId ty, u32 at, const char *what, bool fields) {
+    Types *t = &c->types;
+    char x[96], y[96];
+    if (type_kind(t, ty) != TY_STRUCT) {
+        error_at(c, at, DIAG_STAGE_INTERFACE, "%s is a struct with one @position f32x4 field, found %s", what, TN(c, ty, x));
+        return;
+    }
+    Symbol *s = c->syms[type_get(t, ty)->decl];
+    resolve_symbol(c, type_get(t, ty)->decl);
+    u32 positions = 0;
+    SavedCtx sv = ctx_enter(c, s->module, s->unit);   // field errors point into the struct's own file
+    for (u32 i = 0; i < s->field_count; i++) {
+        Field *f = &s->fields[i];
+        if (f->io == FIO_POSITION) positions++;
+        if (!fields) continue;
+        if (f->io == FIO_POSITION) {
+            if (f->type != type_vector(t, t->t_f32, 4)) {
+                error_at(c, f->node, DIAG_STAGE_INTERFACE, "the @position field is f32x4, found %s", TN(c, f->type, x));
+            }
+            continue;
+        }
+        if (f->io != FIO_NONE) {
+            error_at(c, f->node, DIAG_STAGE_INTERFACE, "@target and @depth belong on a fragment stage's outputs, not on %s",
+                     TN(c, ty, y));
+            continue;
+        }
+        if (!stage_value_type(c, f->type)) {
+            error_at(c, f->node, DIAG_STAGE_INTERFACE, "'%.*s' cannot pass between stages: fields are 32-bit floats or "
+                     "integers, alone or in vectors of 2 to 4, found %s", (int)f->name.len, f->name.ptr, TN(c, f->type, x));
+        } else if (ty_is_int(t, ty_scalar(t, f->type)) && f->interp != FINTERP_FLAT) {
+            error_at(c, f->node, DIAG_STAGE_INTERFACE, "'%.*s' is an integer, so it is not interpolated: mark it @flat",
+                     (int)f->name.len, f->name.ptr);
+        }
+    }
+    ctx_leave(c, sv);
+    if (positions != 1) {
+        error_at(c, at, DIAG_STAGE_INTERFACE, "%s needs exactly one @position f32x4 field, found %u", what, positions);
+    }
+}
+
+// A fragment stage's outputs: @target(n) colors and at most one @depth.
+static void check_targets(Checker *c, TypeId ty, u32 at) {
+    Types *t = &c->types;
+    char x[96];
+    if (type_kind(t, ty) != TY_STRUCT) {
+        error_at(c, at, DIAG_STAGE_INTERFACE, "a fragment stage returns a struct of @target(n) fields (and @depth), found %s",
+                 TN(c, ty, x));
+        return;
+    }
+    Symbol *s = c->syms[type_get(t, ty)->decl];
+    resolve_symbol(c, type_get(t, ty)->decl);
+    u32 seen = 0, depths = 0;
+    SavedCtx sv = ctx_enter(c, s->module, s->unit);
+    for (u32 i = 0; i < s->field_count; i++) {
+        Field *f = &s->fields[i];
+        if (f->io == FIO_DEPTH) {
+            depths++;
+            if (f->type != t->t_f32) error_at(c, f->node, DIAG_STAGE_INTERFACE, "the @depth field is f32, found %s", TN(c, f->type, x));
+        } else if (f->io == FIO_TARGET) {
+            if (seen & (1u << f->target)) error_at(c, f->node, DIAG_STAGE_INTERFACE, "@target(%u) is written twice", f->target);
+            seen |= 1u << f->target;
+            if (!stage_value_type(c, f->type)) {
+                error_at(c, f->node, DIAG_STAGE_INTERFACE, "a color target is f32, u32 or i32, alone or in a vector of 2 "
+                         "to 4, found %s", TN(c, f->type, x));
+            }
+        } else {
+            error_at(c, f->node, DIAG_STAGE_INTERFACE, "'%.*s' needs @target(n) or @depth: a fragment stage's outputs go to "
+                     "its pipeline's targets", (int)f->name.len, f->name.ptr);
+        }
+    }
+    ctx_leave(c, sv);
+    if (depths > 1) error_at(c, at, DIAG_STAGE_INTERFACE, "a fragment stage writes at most one @depth");
+}
+
 static void resolve_fields(Checker *c, Symbol *s, u32 list, bool resources) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -238,9 +379,11 @@ static void resolve_fields(Checker *c, Symbol *s, u32 list, bool resources) {
     s->fields = arena_array(c->arena, Field, count + 1);
     s->field_count = 0;
     for (u32 i = 0; i < count; i++) {
-        u32 fn = unwrap_attrs(ast, ast_list_items(ast, list)[i]);
+        u32 item = ast_list_items(ast, list)[i];
+        u32 fn = unwrap_attrs(ast, item);
         Field *f = &s->fields[s->field_count];
         f->name = node_str(c, fn);
+        if (ast->kind[item] == N_ATTRS) field_attrs(c, f, ast->a[item]);
         f->node = fn;
         f->type = resolve_type(c, ast->a[fn]);
         // A struct held by value must be complete first (this finds A { b: B } B { a: A }).
@@ -786,6 +929,9 @@ static void check_stmt(Checker *c, u32 n) {
     case N_FOREACH: {
         if (!in_spmd(c)) {
             error_at(c, n, DIAG_VARYING_OUTSIDE, "foreach is only available in SPMD code; use for in a fn");
+        } else if (in_stage(c)) {
+            error_at(c, n, DIAG_NOT_IN_STAGE, "foreach splits work across a gang, and a stage's gang size is not fixed; "
+                     "use for");
         }
         u32 mark = c->local_count;
         u32 dims = ast->a[n];
@@ -833,6 +979,12 @@ static void check_stmt(Checker *c, u32 n) {
         }
         if (in_vcf(c)) f->lanes_off = true;
     } break;
+    case N_DISCARD:
+        if (!c->fn || c->fn->kind != FK_FRAGMENT) {
+            error_at(c, n, DIAG_STAGE_ONLY, "discard is only available in a fragment stage");
+        }
+        if (in_vcf(c)) f->lanes_off = true;
+        break;
     case N_BREAK: case N_CONTINUE: {
         bool is_break = ast->kind[n] == N_BREAK;
         if (!f->loop_depth) {

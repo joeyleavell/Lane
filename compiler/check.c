@@ -65,6 +65,9 @@ enum {
     DIAG_STATIC_ASSERT       = 228,
     DIAG_COMPTIME_FAILED     = 229,
     DIAG_COMPTIME_FUEL       = 230,
+    DIAG_STAGE_INTERFACE     = 231,   // vertex/fragment inputs, outputs and their attributes
+    DIAG_STAGE_ONLY          = 232,   // vertex_id, discard, ddx ... outside the stage they belong to
+    DIAG_NOT_IN_STAGE        = 233,   // lane_count, cross-lane operations, foreach ... in a stage
 
     DIAG_NEEDS_GATHER        = 301,
     DIAG_SPMD_RECURSION      = 302,
@@ -89,7 +92,13 @@ typedef struct Field {
     u64    offset;       // structs: byte offset (scalar block layout)
     bool   has_def;      // declared with a default: name: T = value
     u64    def_bits;     // the default's bits (a scalar or null)
+    u8     io;           // stage interface: FIO_* from @position, @depth, @target(n)
+    u8     interp;       // FINTERP_*: @flat, @noperspective
+    u8     target;       // @target(n)
 } Field;
+
+enum { FIO_NONE, FIO_POSITION, FIO_DEPTH, FIO_TARGET };
+enum { FINTERP_SMOOTH, FINTERP_FLAT, FINTERP_NOPERSPECTIVE };
 
 typedef struct EnumValue {
     Str name;
@@ -113,7 +122,11 @@ typedef struct FnSig {
 } FnSig;
 
 typedef enum SymKind { SYM_CONST, SYM_GLOBAL, SYM_FN, SYM_TYPE, SYM_IMPORT, SYM_TEST } SymKind;
-enum { FK_FN, FK_SPMD, FK_KERNEL };
+enum { FK_FN, FK_SPMD, FK_KERNEL, FK_VERTEX, FK_FRAGMENT };
+
+// Kernels and stages: entry points the GPU starts, never called by Lane code.
+static bool fk_entry(u8 k) { return k == FK_KERNEL || k == FK_VERTEX || k == FK_FRAGMENT; }
+static bool fk_stage(u8 k) { return k == FK_VERTEX || k == FK_FRAGMENT; }
 enum { RES_NONE, RES_ACTIVE, RES_DONE };
 
 typedef struct Symbol {
@@ -182,7 +195,8 @@ enum {
     NK_SLICE_PTR,      // s.ptr
 };
 
-enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID };
+enum { BV_LANE_ID = 1, BV_LANE_COUNT, BV_GLOBAL_ID, BV_LOCAL_ID, BV_GROUP_ID, BV_GROUP_COUNT, BV_SUBGROUP_ID,
+       BV_VERTEX_ID, BV_INSTANCE_ID, BV_DRAW_ID, BV_FRAG_COORD, BV_FRONT_FACING, BV_SAMPLE_ID };
 
 typedef struct Unit {
     const char *path;
@@ -346,6 +360,7 @@ static void ctx_leave(Checker *c, SavedCtx s) {
 
 static bool in_spmd(Checker *c) { return c->fn && c->fn->kind != FK_FN; }
 static bool in_kernel(Checker *c) { return c->fn && c->fn->kind == FK_KERNEL; }
+static bool in_stage(Checker *c) { return c->fn && fk_stage(c->fn->kind); }
 static bool in_vcf(Checker *c) {
     if (!c->fn) return false;
     FnCtx *f = c->fn;
@@ -729,7 +744,8 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
     }
     if (sk == SYM_FN) {
         u16 f = ast->flags[decl];
-        sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & (NF_SPMD | NF_EXTERN_SPIRV)) ? FK_SPMD : FK_FN;
+        sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & NF_VERTEX) ? FK_VERTEX : (f & NF_FRAGMENT) ? FK_FRAGMENT
+                     : (f & (NF_SPMD | NF_EXTERN_SPIRV)) ? FK_SPMD : FK_FN;
         sym->is_extern = (f & (NF_EXTERN_C | NF_EXTERN_SPIRV)) != 0;
         u32 b = attr_list_find(c, attrs, "builtin");
         if (b) {

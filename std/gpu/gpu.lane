@@ -70,15 +70,31 @@ pub struct KernelInfo {
     lanes:     u32,          // the project's gpu_lane_count: the requiredSubgroupSize
 }
 
-// gpu.spirv(kernel) -> []const u32: the kernel compiled for the project's
-// gpu_lane_count, built into the program (pCode for vkCreateShaderModule).
+// gpu.spirv(kernel or stage) -> []const u32: the SPIR-V, built into the program
+// (pCode for vkCreateShaderModule). Kernels are compiled for the project's
+// gpu_lane_count; stages for whatever subgroup size the GPU picks.
 @builtin("gpu.spirv") pub fn spirv();
 
 // gpu.kernel_info(kernel) -> gpu.KernelInfo
 @builtin("gpu.kernel_info") pub fn kernel_info();
 
-// gpu.push_constants(kernel, args...) -> [push_size]u8: the arguments packed
-// as the kernel reads them (checked against its parameters). Slices and
+// gpu.push_constants(kernel or stage, args...) -> [push_size]u8: the arguments
+// packed as the kernel or stage reads them (checked against its parameters; a
+// fragment stage's last parameter, its inputs, is not one of them). Slices and
 // pointers take a gpu.Buffer; other parameters must hold no slices or
 // pointers. Record it with vkCmdPushConstants.
 @builtin("gpu.push_constants") pub fn push_constants();
+
+// A vertex or fragment stage's entry point and push constants.
+pub struct StageInfo {
+    name:      []const u8,   // the SPIR-V entry point (name.ptr is a C string)
+    push_size: u32,          // bytes of push constants: the stage's parameters (a fragment stage's inputs excluded)
+}
+
+// gpu.stage_info(stage) -> gpu.StageInfo
+@builtin("gpu.stage_info") pub fn stage_info();
+
+// gpu.check_pipeline(vs, fs): a compile-time check that a vertex and a
+// fragment stage make a pipeline: the vertex stage's outputs are the fragment
+// stage's inputs, and both take the same push-constant parameters.
+@builtin("gpu.check_pipeline") pub fn check_pipeline();

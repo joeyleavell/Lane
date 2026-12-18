@@ -406,6 +406,20 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         u32 texel = texel_from_vec4(G, ti, v4);
         return op3(G, SpvOpSelect, vt(G, ti.texel, node), inside, texel, spv_const_of(G, ti.texel, 0));
     }
+    case B_DDX: case B_DDY: case B_FWIDTH: {
+        if (G->stage != FK_FRAGMENT) {
+            spv_fail(G, node, "%s outside a fragment stage (it needs a fragment's neighbors)", builtin_info[in->imm].name);
+            return 0;
+        }
+        u16 o = in->imm == B_DDX ? 207 : in->imm == B_DDY ? 208 : 209;   // OpDPdx, OpDPdy, OpFwidth
+        return op1(G, o, vt(G, in->type, node), val(G, args[0]));
+    }
+    case B_SAMPLE:
+        if (G->stage != FK_FRAGMENT) {
+            spv_fail(G, node, "sample outside a fragment stage (its level of detail comes from neighbors); use sample_lod");
+            return 0;
+        }
+        // fall through
     case B_SAMPLE_LOD: {
         TypeId tt = f->insts[args[0]].type;
         TexInfo ti = tex_info(G, tt, false);
@@ -420,12 +434,115 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         u32 si = op2(G, SpvOpSampledImage, sampled_image_type(G, img_type), img, smp);
         if (varying) SPV(G, &G->annot, SpvOpDecorate, si, SpvDecNonUniform);
         u32 v4 = spv_id(G);
-        SPV(G, &G->code, SpvOpImageSampleExplicitLod, image_vec4(G, ti), v4, si, val(G, args[2]), 2, val(G, args[3]));
+        if (in->imm == B_SAMPLE) SPV(G, &G->code, 87, image_vec4(G, ti), v4, si, val(G, args[2]));   // OpImageSampleImplicitLod
+        else SPV(G, &G->code, SpvOpImageSampleExplicitLod, image_vec4(G, ti), v4, si, val(G, args[2]), 2, val(G, args[3]));
         return texel_from_vec4(G, ti, v4);
     }
     default:
         spv_fail(G, node, "%s in GPU code", builtin_info[in->imm].name);
         return 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stages: their inputs and outputs are Input and Output variables, one per
+// field of the struct the stage takes (fragment) or returns.
+
+enum { SpvStorageOutput = 3, SpvDecLocation = 30, SpvDecFlat = 14, SpvDecNoPerspective = 13 };
+
+// Code that depends on a fixed gang size cannot run in a stage, whose
+// subgroup size the GPU picks.
+static bool stage_refuses(SpvGen *G, u32 node, const char *what) {
+    if (G->stage != FK_VERTEX && G->stage != FK_FRAGMENT) return false;
+    spv_fail(G, node, "%s in code a vertex or fragment stage runs (a stage's gang size is not fixed)", what);
+    return true;
+}
+
+static u32 io_var(SpvGen *G, u32 storage, u32 ty, Str name) {
+    u32 id = spv_id(G);
+    SPV(G, &G->globals, SpvOpVariable, spv_ptr(G, storage, ty), id, storage);
+    spv_name(G, id, name);
+    G->interface[G->interface_count++] = id;
+    return id;
+}
+
+static void decorate_interp(SpvGen *G, u32 id, Field *fd) {
+    if (fd->interp == FINTERP_FLAT) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecFlat);
+    if (fd->interp == FINTERP_NOPERSPECTIVE) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecNoPerspective);
+}
+
+// The entry's Input and Output variables. Locations count the struct's fields
+// in order, skipping @position, so a vertex stage's outputs meet its fragment
+// stage's inputs. Returns whether a fragment stage writes depth.
+static bool stage_interface(SpvGen *G, IrFunc *k) {
+    Types *t = G->t;
+    bool depth = false;
+    G->output_type = k->ret;
+    Symbol *os = G->c->syms[type_get(t, k->ret)->decl];
+    if (os->field_count > 32) { spv_fail(G, 0, "stage outputs with more than 32 fields"); return false; }
+    u32 loc = 0;
+    for (u32 i = 0; i < os->field_count; i++) {
+        Field *fd = &os->fields[i];
+        u32 ty = vt(G, fd->type, 0);
+        u32 id = io_var(G, SpvStorageOutput, ty, fd->name);
+        if (fd->io == FIO_POSITION) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecBuiltIn, 0);         // Position
+        else if (fd->io == FIO_DEPTH) { SPV(G, &G->annot, SpvOpDecorate, id, SpvDecBuiltIn, 22); depth = true; }   // FragDepth
+        else if (fd->io == FIO_TARGET) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecLocation, (u32)fd->target);
+        else {
+            SPV(G, &G->annot, SpvOpDecorate, id, SpvDecLocation, loc++);
+            decorate_interp(G, id, fd);
+        }
+        G->outputs[i] = (SpvIo){ id, ty };
+    }
+    if (k->kind == FK_FRAGMENT) {
+        G->input_param = k->param_count - 1;
+        G->input_type = k->param_types[k->param_count - 1];
+        Symbol *is = G->c->syms[type_get(t, G->input_type)->decl];
+        if (is->field_count > 32) { spv_fail(G, 0, "stage inputs with more than 32 fields"); return false; }
+        loc = 0;
+        for (u32 i = 0; i < is->field_count; i++) {
+            Field *fd = &is->fields[i];
+            if (fd->io == FIO_POSITION) {            // the fragment's own position: FragCoord
+                G->inputs[i] = (SpvIo){ builtin_var(G, BV_SPV_FRAG_COORD), builtin_type(G, BV_SPV_FRAG_COORD) };
+                continue;
+            }
+            u32 ty = vt(G, fd->type, 0);
+            u32 id = io_var(G, SpvStorageInput, ty, fd->name);
+            SPV(G, &G->annot, SpvOpDecorate, id, SpvDecLocation, loc++);
+            decorate_interp(G, id, fd);
+            G->inputs[i] = (SpvIo){ id, ty };
+        }
+    }
+    return depth;
+}
+
+// A fragment stage's inputs, as one value of its input struct.
+static u32 load_inputs(SpvGen *G, u32 node) {
+    Symbol *is = G->c->syms[type_get(G->t, G->input_type)->decl];
+    u32 words[2 + 32] = { vt(G, G->input_type, node), spv_id(G) };
+    for (u32 i = 0; i < is->field_count; i++) words[2 + i] = op1(G, SpvOpLoad, G->inputs[i].type, G->inputs[i].var);
+    spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + is->field_count);
+    return words[1];
+}
+
+// A stage's return: each field of the value to its Output variable.
+static void store_outputs(SpvGen *G, u32 value) {
+    Symbol *os = G->c->syms[type_get(G->t, G->output_type)->decl];
+    for (u32 i = 0; i < os->field_count; i++) {
+        u32 x = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, G->outputs[i].type, x, value, i);
+        SPV(G, &G->code, SpvOpStore, G->outputs[i].var, x);
+    }
+}
+
+static SpvBuiltinVar stage_builtin(u32 bv) {
+    switch (bv) {
+    case BV_VERTEX_ID:    return BV_SPV_VERTEX_INDEX;
+    case BV_INSTANCE_ID:  return BV_SPV_INSTANCE_INDEX;
+    case BV_DRAW_ID:      return BV_SPV_DRAW_INDEX;
+    case BV_FRAG_COORD:   return BV_SPV_FRAG_COORD;
+    case BV_FRONT_FACING: return BV_SPV_FRONT_FACING;
+    default:              return BV_SPV_SAMPLE_ID;
     }
 }
 
@@ -447,16 +564,30 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return id;
     }
     case IR_PARAM: {
+        if (G->stage == FK_FRAGMENT && in->imm == G->input_param) return load_inputs(G, node);
         u32 mty = mt(G, in->type, node);
         u32 p = op2(G, SpvOpAccessChain, spv_ptr(G, SpvStoragePushConstant, mty), G->push_var, spv_const_u32(G, in->imm));
         note_narrow_access(G, in->type, true);
         return from_mem(G, in->type, op1(G, SpvOpLoad, mty, p));
     }
     case IR_ENTRY_MASK:
-        if (f->kind == FK_KERNEL) { G->known_true[v] = 1; return spv_const_bool(G, true); }
+        if (fk_entry(f->kind)) { G->known_true[v] = 1; return spv_const_bool(G, true); }
         return G->mask_param;
-    case IR_LANE_ID:      return load_builtin(G, BV_SPV_LANE_ID);
-    case IR_LANE_COUNT:   return spv_const_u32(G, G->lanes);
+    case IR_LANE_ID:      if (stage_refuses(G, node, "lane_id")) return 0; return load_builtin(G, BV_SPV_LANE_ID);
+    case IR_LANE_COUNT:   if (stage_refuses(G, node, "lane_count")) return 0; return spv_const_u32(G, G->lanes);
+    case IR_STAGE_IN:     return load_builtin(G, stage_builtin(in->imm));
+    case IR_DEMOTE: {
+        // The lanes in the mask become helpers: they keep running for their
+        // neighbors' derivatives, and write nothing.
+        if (G->stage != FK_FRAGMENT) { spv_fail(G, node, "discard outside a fragment stage"); return 0; }
+        spv_cap(G, 5379);                                   // DemoteToHelperInvocation
+        if (!needs_guard(G, in->a)) { SPV0(G, &G->code, 5380); return 0; }   // OpDemoteToHelperInvocation
+        u32 after;
+        begin_guard(G, val(G, in->a), &after);
+        SPV0(G, &G->code, 5380);
+        end_guard(G, after);
+        return 0;
+    }
     case IR_GLOBAL_ID:    return load_builtin(G, BV_SPV_GLOBAL_ID);
     case IR_LOCAL_ID:     return load_builtin(G, BV_SPV_LOCAL_ID);
     case IR_GROUP_ID:     return load_builtin(G, BV_SPV_GROUP_ID);
@@ -692,8 +823,10 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return in->op == IR_NONE ? op1(G, SpvOpLogicalNot, bt, id) : id;
     }
     case IR_BALLOT:
+        if (stage_refuses(G, node, "ballot")) return 0;
         return ballot_u64(G, op2(G, SpvOpLogicalAnd, spv_bool(G), val(G, in->a), mask_or_true(G, in->c)));
     case IR_REDUCE: {
+        if (stage_refuses(G, node, "a reduction")) return 0;
         // A butterfly: after the step with distance s, every lane holds the
         // combination of its aligned block of 2s lanes, the lower half on the
         // left, which is the interpreter's tree.
@@ -709,6 +842,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return x;
     }
     case IR_PREFIX_ADD: {
+        if (stage_refuses(G, node, "prefix_add")) return 0;
         u32 x = op3(G, SpvOpSelect, ty, mask_or_true(G, in->c), val(G, in->a), identity(G, RED_ADD, in->type));
         if (!is_float_t(G, in->type)) {
             spv_cap(G, SpvCapGroupNonUniformArithmetic);
@@ -727,6 +861,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return acc;
     }
     case IR_BROADCAST_FIRST: {
+        if (stage_refuses(G, node, "broadcast_first")) return 0;
         u32 b = ballot_raw(G, mask_or_true(G, in->c));
         u32 first = spv_id(G);
         SPV(G, &G->code, SpvOpGroupNonUniformBallotFindLSB, spv_int(G, 32), first, spv_const_u32(G, SpvScopeSubgroup), b);
@@ -737,6 +872,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return shuffle(G, in->type, val(G, in->a), lane, false);
     }
     case IR_EXTRACT_LANE: case IR_SHUFFLE: case IR_ROTATE: {
+        if (stage_refuses(G, node, "a shuffle")) return 0;
         u32 idx = val(G, in->b);
         if (int_t(G, f->insts[in->b].type).cbits != 32) idx = op1(G, SpvOpUConvert, spv_int(G, 32), idx);
         if (in->op == IR_ROTATE) idx = op2(G, SpvOpIAdd, spv_int(G, 32), load_builtin(G, BV_SPV_LANE_ID), idx);
@@ -744,6 +880,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return shuffle(G, in->type, val(G, in->a), idx, false);
     }
     case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {
+        if (stage_refuses(G, node, "active_count or first_active")) return 0;
         u32 b = ballot_raw(G, mask_or_true(G, in->c));
         u32 id = spv_id(G);
         if (in->op == IR_ACTIVE_COUNT) {
@@ -758,7 +895,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
     }
     case IR_CALL: {
         IrFunc *g = G->m->fns[in->imm];
-        if (g->kind == FK_KERNEL) { spv_fail(G, node, "calling a kernel"); return 0; }
+        if (fk_entry(g->kind)) { spv_fail(G, node, "calling a kernel or a stage"); return 0; }
         u32 *items = ir_list_items(f, in->list);
         u32 n = ir_list_count(f, in->list);
         u32 words[70] = { ty ? ty : spv_void(G), spv_id(G), fn_id_for(G, in->imm) };
@@ -834,7 +971,7 @@ static void gen_function(SpvGen *G, u32 fi) {
     G->last_labels = arena_array(G->arena, u32, f->block_count + 1);
     G->emitted = arena_array(G->arena, u8, f->block_count + 1);
     G->patch_count = 0;
-    bool kernel = f->kind == FK_KERNEL;
+    bool kernel = fk_entry(f->kind);     // an entry point: no parameters, returns nothing
     if (!f->built || f->broken) { spv_fail(G, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr); return; }
 
     u32 ret = (kernel || !f->ret || f->ret == G->t->t_void) ? spv_void(G) : vt(G, f->ret, 0);
@@ -935,7 +1072,10 @@ static void gen_function(SpvGen *G, u32 fi) {
                 break;
             case IR_RETURN:
                 if (in->a && !kernel) SPV(G, &G->code, SpvOpReturnValue, val(G, in->a));
-                else SPV0(G, &G->code, SpvOpReturn);
+                else {
+                    if (in->a && fk_stage(f->kind)) store_outputs(G, val(G, in->a));
+                    SPV0(G, &G->code, SpvOpReturn);
+                }
                 break;
             case IR_UNREACHABLE:
                 SPV0(G, &G->code, SpvOpUnreachable);
@@ -971,7 +1111,7 @@ typedef struct SpvResult {
     u32      push_size;
 } SpvResult;
 
-// Generates a module holding one kernel and the spmd fns it calls.
+// Generates a module holding one kernel or stage and the spmd fns it calls.
 static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvResult *out) {
     SpvGen *G = arena_item(c->arena, SpvGen);
     G->c = c;
@@ -986,10 +1126,12 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     memset(out, 0, sizeof *out);
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
+    G->stage = k->kind;
+    bool stage = fk_stage(k->kind);
 
     // A gang is a run of consecutive x positions, so the workgroup's x size
     // must be whole gangs (Vulkan requires it for full subgroups too).
-    if (k->group[0] % lanes) {
+    if (!stage && k->group[0] % lanes) {
         Unit *u = &c->modules[k->module]->units[k->unit];
         u32 tok = u->ast.token[ks->node];
         diag_emit(c->diags, DIAG_ERROR, 602, u->file, u->toks.offset[tok], u->toks.length[tok],
@@ -1002,9 +1144,11 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     spv_string_op(G, &G->imports, SpvOpExtInstImport, &G->glsl, 1, "GLSL.std.450", 12, NULL, 0);
 
     // Kernel parameters: one push-constant block in scalar layout, the CPU's.
+    // (A fragment stage's last parameter is its inputs, not a push constant.)
+    u32 pushed = k->param_count - (k->kind == FK_FRAGMENT && k->param_count ? 1 : 0);
     u32 members[32];
     u32 off = 0;
-    for (u32 i = 0; i < k->param_count && i < 32; i++) {
+    for (u32 i = 0; i < pushed && i < 32; i++) {
         u64 size, align;
         type_layout(c, k->param_types[i], &size, &align);
         off = (u32)((off + align - 1) & ~(align - 1));
@@ -1012,15 +1156,15 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
         out->params[i] = (SpvParam){ ks->sig.params[i].name, k->param_types[i], off, (u32)size };
         off += (u32)size;
     }
-    out->param_count = k->param_count;
+    out->param_count = pushed;
     out->push_size = off;
-    if (!G->failed && k->param_count) {
+    if (!G->failed && pushed) {
         G->push_struct = spv_id(G);
         u32 words[34] = { G->push_struct };
-        memcpy(&words[1], members, sizeof(u32) * k->param_count);
-        spv_emitv(G, &G->globals, SpvOpTypeStruct, words, 1 + k->param_count);
+        memcpy(&words[1], members, sizeof(u32) * pushed);
+        spv_emitv(G, &G->globals, SpvOpTypeStruct, words, 1 + pushed);
         SPV(G, &G->annot, SpvOpDecorate, G->push_struct, SpvDecBlock);
-        for (u32 i = 0; i < k->param_count; i++) {
+        for (u32 i = 0; i < pushed; i++) {
             SPV(G, &G->annot, SpvOpMemberDecorate, G->push_struct, i, SpvDecOffset, out->params[i].offset);
             u32 pre[2] = { G->push_struct, i };
             spv_string_op(G, &G->names, SpvOpMemberName, pre, 2, out->params[i].name.ptr, (u32)out->params[i].name.len, NULL, 0);
@@ -1031,6 +1175,7 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
         G->interface[G->interface_count++] = G->push_var;
     }
 
+    bool depth = stage && !G->failed ? stage_interface(G, k) : false;
     u32 entry = fn_id_for(G, kernel_fi);
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
         IrFunc *f = m->fns[G->queue[q]];
@@ -1048,9 +1193,12 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     if (G->uses_f32) spv_cap(G, SpvCapDenormFlushToZero);
     for (u32 i = 0; i < G->cap_count; i++) SPV(G, &G->caps, SpvOpCapability, G->cap_list[i]);
     SPV(G, &G->header, SpvOpMemoryModel, 5348, 1);   // PhysicalStorageBuffer64, GLSL450
-    u32 pre[2] = { 5, entry };                        // GLCompute
+    u32 model = k->kind == FK_VERTEX ? 0 : k->kind == FK_FRAGMENT ? 4 : 5;   // Vertex, Fragment, GLCompute
+    u32 pre[2] = { model, entry };
     spv_string_op(G, &G->header, SpvOpEntryPoint, pre, 2, k->name.ptr, (u32)k->name.len, G->interface, G->interface_count);
-    SPV(G, &G->header, SpvOpExecutionMode, entry, 17, k->group[0], k->group[1], k->group[2]);   // LocalSize
+    if (!stage) SPV(G, &G->header, SpvOpExecutionMode, entry, 17, k->group[0], k->group[1], k->group[2]);   // LocalSize
+    if (k->kind == FK_FRAGMENT) SPV(G, &G->header, SpvOpExecutionMode, entry, 7);         // OriginUpperLeft
+    if (depth) SPV(G, &G->header, SpvOpExecutionMode, entry, 12);                         // DepthReplacing
     if (G->uses_f32) SPV(G, &G->header, SpvOpExecutionMode, entry, 4460, 32);   // DenormFlushToZero
 
     SpvBuf all = {0};

@@ -60,6 +60,7 @@ typedef enum SlotKind {
     X(CASE,          "case",          LIST, NODE, NONE) /* a: values (empty = default), b: body */ \
     X(RETURN,        "return",        NODE, NONE, NONE) \
     X(BREAK,         "break",         NONE, NONE, NONE) \
+    X(DISCARD,       "discard",       NONE, NONE, NONE) /* fragment stages: the current lanes write nothing */ \
     X(CONTINUE,      "continue",      NONE, NONE, NONE) \
     X(DEFER,         "defer",         NODE, NONE, NONE) \
     X(EXPR_STMT,     "expr_stmt",     NODE, NONE, NONE) \
@@ -120,11 +121,13 @@ typedef enum NodeFlags {
     NF_EXTERN_C     = 1 << 10,
     NF_EXTERN_SPIRV = 1 << 11,
     NF_REST         = 1 << 12,  // struct literal ending in '..': the rest take their defaults, or zero
+    NF_VERTEX       = 1 << 13,  // a vertex stage
+    NF_FRAGMENT     = 1 << 14,  // a fragment stage
 } NodeFlags;
 
 static const char *node_flag_names[] = {
     "pub", "spmd", "kernel", "const", "comptime", "uniform", "varying",
-    "group_shared", "fast", "default", "extern_c", "extern_spirv", "rest",
+    "group_shared", "fast", "default", "extern_c", "extern_spirv", "rest", "vertex", "fragment",
 };
 
 // Function records are too wide for three slots, so they live in extra.

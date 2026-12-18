@@ -34,6 +34,8 @@ typedef u32 IrValue;   // instruction index; 0 = none
     X(GROUP_ID,        "group_id",        "")    \
     X(GROUP_COUNT,     "group_count",     "")    \
     X(SUBGROUP_ID,     "subgroup_id",     "")    \
+    X(STAGE_IN,        "stage_in",        "i")   /* a stage's built-in input: BV_VERTEX_ID ... */ \
+    X(DEMOTE,          "demote",          "a")   /* fragment: the lanes in mask `a` become helpers (discard) */ \
     X(ADD,             "add",             "ab")  \
     X(SUB,             "sub",             "ab")  \
     X(MUL,             "mul",             "ab")  \

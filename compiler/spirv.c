@@ -73,7 +73,14 @@ typedef struct SpvBuf {
 } SpvBuf;
 
 typedef enum { BV_SPV_GLOBAL_ID, BV_SPV_LOCAL_ID, BV_SPV_GROUP_ID, BV_SPV_GROUP_COUNT, BV_SPV_SUBGROUP_ID,
-               BV_SPV_LANE_ID, BV_SPV_COUNT } SpvBuiltinVar;
+               BV_SPV_LANE_ID, BV_SPV_VERTEX_INDEX, BV_SPV_INSTANCE_INDEX, BV_SPV_DRAW_INDEX, BV_SPV_FRAG_COORD,
+               BV_SPV_FRONT_FACING, BV_SPV_SAMPLE_ID, BV_SPV_COUNT } SpvBuiltinVar;
+
+// A stage's interface: Input and Output variables, one per struct field.
+typedef struct SpvIo {
+    u32 var;          // the variable (0: none)
+    u32 type;         // its value type
+} SpvIo;
 
 typedef struct SpvGen {
     Checker  *c;
@@ -94,6 +101,10 @@ typedef struct SpvGen {
     u32       glsl;
     u32       builtins[BV_SPV_COUNT];
     u32       interface[64], interface_count;
+    u8        stage;                  // the entry's FK_* (FK_KERNEL, FK_VERTEX, FK_FRAGMENT)
+    u32       input_param;            // fragment: the IR_PARAM index of the inputs
+    TypeId    input_type, output_type;
+    SpvIo     inputs[32], outputs[32];   // per field of input_type / output_type
     u32       push_var, push_struct;
     u32       shared_offsets[32], shared_vars[32], shared_count;
     u32       tex_keys[32], tex_images[32], tex_vars[32], tex_count;   // descriptor arrays, by (binding, dim, kind, comps)
@@ -586,26 +597,32 @@ static void end_guard(SpvGen *G, u32 after) {
 
 static bool needs_guard(SpvGen *G, IrValue mask) { return mask && !G->known_true[mask]; }
 
+static u32 builtin_type(SpvGen *G, SpvBuiltinVar which) {
+    if (which <= BV_SPV_GROUP_COUNT) return vt(G, G->t->t_u32x3, 0);
+    if (which == BV_SPV_FRAG_COORD) return vt(G, type_vector(G->t, G->t->t_f32, 4), 0);
+    if (which == BV_SPV_FRONT_FACING) return spv_bool(G);
+    return spv_int(G, 32);
+}
+
 static u32 builtin_var(SpvGen *G, SpvBuiltinVar which) {
     if (G->builtins[which]) return G->builtins[which];
-    static const u32 builtin_ids[] = { 28, 27, 26, 24, 40, 41 };
-    bool vec = which <= BV_SPV_GROUP_COUNT;
-    u32 u32t = spv_int(G, 32);
-    u32 ty = u32t;
-    if (vec) ty = vt(G, G->t->t_u32x3, 0);
+    // GlobalInvocationId, LocalInvocationId, WorkgroupId, NumWorkgroups, SubgroupId, SubgroupLocalInvocationId,
+    // VertexIndex, InstanceIndex, DrawIndex, FragCoord, FrontFacing, SampleId
+    static const u32 builtin_ids[] = { 28, 27, 26, 24, 40, 41, 42, 43, 4426, 15, 17, 18 };
+    u32 ty = builtin_type(G, which);
     u32 id = spv_id(G);
     SPV(G, &G->globals, SpvOpVariable, spv_ptr(G, SpvStorageInput, ty), id, SpvStorageInput);
     SPV(G, &G->annot, SpvOpDecorate, id, SpvDecBuiltIn, builtin_ids[which]);
-    if (which >= BV_SPV_SUBGROUP_ID) spv_cap(G, SpvCapGroupNonUniform);
+    if (which == BV_SPV_SUBGROUP_ID || which == BV_SPV_LANE_ID) spv_cap(G, SpvCapGroupNonUniform);
+    if (which == BV_SPV_DRAW_INDEX) spv_cap(G, 4427);        // DrawParameters
+    if (which == BV_SPV_SAMPLE_ID) spv_cap(G, 35);           // SampleRateShading
     G->builtins[which] = id;
     G->interface[G->interface_count++] = id;
     return id;
 }
 
 static u32 load_builtin(SpvGen *G, SpvBuiltinVar which) {
-    bool vec = which <= BV_SPV_GROUP_COUNT;
-    u32 ty = vec ? vt(G, G->t->t_u32x3, 0) : spv_int(G, 32);
-    return op1(G, SpvOpLoad, ty, builtin_var(G, which));
+    return op1(G, SpvOpLoad, builtin_type(G, which), builtin_var(G, which));
 }
 
 static u32 fn_id_for(SpvGen *G, u32 fi) {

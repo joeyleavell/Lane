@@ -1,0 +1,8 @@
+import std.build;
+
+pub const project = build.Project{
+    name = "gpu_stages",
+    outputs = [build.exe("gpu_stages", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

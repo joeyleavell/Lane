@@ -606,7 +606,7 @@ static void make_dirs(const char *path) {
     CreateDirectoryA(buf, NULL);
 }
 
-// Writes <out_dir>\<kernel>.spv and its reflection <kernel>.json.
+// Writes <out_dir>\<kernel>.spv and its reflection <kernel>.json (also for stages).
 static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, const char *out_dir) {
     IrFunc *f = ir->fns[fi];
     SpvResult r;
@@ -621,10 +621,16 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
     fp = fopen(path, "wb");
     if (!fp) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
     char tn[128];
-    fprintf(fp, "{\n  \"kernel\": \"%.*s\",\n  \"entry_point\": \"%.*s\",\n  \"lane_count\": %u,\n"
-                "  \"workgroup_size\": [%u, %u, %u],\n  \"push_constants\": {\n    \"size\": %u,\n    \"params\": [",
-            (int)f->name.len, f->name.ptr, (int)f->name.len, f->name.ptr, lanes, f->group[0], f->group[1], f->group[2],
-            r.push_size);
+    bool stage = fk_stage(f->kind);
+    if (stage) {
+        fprintf(fp, "{\n  \"stage\": \"%s\",\n  \"entry_point\": \"%.*s\",\n  \"push_constants\": {\n    \"size\": %u,\n"
+                    "    \"params\": [", f->kind == FK_VERTEX ? "vertex" : "fragment", (int)f->name.len, f->name.ptr, r.push_size);
+    } else {
+        fprintf(fp, "{\n  \"kernel\": \"%.*s\",\n  \"entry_point\": \"%.*s\",\n  \"lane_count\": %u,\n"
+                    "  \"workgroup_size\": [%u, %u, %u],\n  \"push_constants\": {\n    \"size\": %u,\n    \"params\": [",
+                (int)f->name.len, f->name.ptr, (int)f->name.len, f->name.ptr, lanes, f->group[0], f->group[1], f->group[2],
+                r.push_size);
+    }
     for (u32 p = 0; p < r.param_count; p++) {
         fprintf(fp, "%s\n      {\"name\": \"%.*s\", \"type\": \"%s\", \"offset\": %u, \"size\": %u}", p ? "," : "",
                 (int)r.params[p].name.len, r.params[p].name.ptr, TN(c, r.params[p].type, tn), r.params[p].offset,
@@ -632,8 +638,13 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
     }
     fprintf(fp, "\n    ]\n  }\n}\n");
     fclose(fp);
-    printf("  %-24.*s %6u bytes  workgroup %ux%ux%u  push constants %u bytes\n", (int)f->name.len, f->name.ptr,
-           r.count * 4, f->group[0], f->group[1], f->group[2], r.push_size);
+    if (stage) {
+        printf("  %-24.*s %6u bytes  %s stage  push constants %u bytes\n", (int)f->name.len, f->name.ptr, r.count * 4,
+               f->kind == FK_VERTEX ? "vertex" : "fragment", r.push_size);
+    } else {
+        printf("  %-24.*s %6u bytes  workgroup %ux%ux%u  push constants %u bytes\n", (int)f->name.len, f->name.ptr,
+               r.count * 4, f->group[0], f->group[1], f->group[2], r.push_size);
+    }
     return true;
 }
 
@@ -830,7 +841,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         u64 ts = time_now_ns();
         for (u32 fi = 0; fi < oir.fn_count; fi++) {
             IrFunc *f = oir.fns[fi];
-            if (!f->built || f->broken || f->kind != FK_KERNEL) continue;
+            if (!f->built || f->broken || !fk_entry(f->kind)) continue;
             if (_stricmp(oc.modules[f->module]->key, full) != 0) continue;
             if (write_kernel_spirv(&oc, &oir, fi, lane_count, out_dir)) written++;
             else failed++;
@@ -951,7 +962,7 @@ static int cmd_spirv(Arena *arena, int argc, char **argv) {
     u32 written = 0, failed = 0;
     for (u32 i = 0; i < ir.fn_count; i++) {
         IrFunc *f = ir.fns[i];
-        if (!f->built || f->broken || f->kind != FK_KERNEL || !c.modules[f->module]->root) continue;
+        if (!f->built || f->broken || !fk_entry(f->kind) || !c.modules[f->module]->root) continue;
         u32 errors_before = diags.error_count;
         if (!write_kernel_spirv(&c, &ir, i, lanes, out_dir)) {
             failed++;
@@ -961,7 +972,7 @@ static int cmd_spirv(Arena *arena, int argc, char **argv) {
         written++;
     }
     if (diags.count) diags_print(&diags, false);
-    printf("%u kernel(s) written to %s", written, out_dir);
+    printf("%u kernel(s) and stage(s) written to %s", written, out_dir);
     if (failed) printf(", %u failed", failed);
     printf("\n");
     return failed ? 1 : 0;

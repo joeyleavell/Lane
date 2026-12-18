@@ -797,6 +797,9 @@ static IrValue lower_builtin_value(Lower *L, u32 n) {
         [BV_GLOBAL_ID] = IR_GLOBAL_ID, [BV_LOCAL_ID] = IR_LOCAL_ID, [BV_GROUP_ID] = IR_GROUP_ID,
         [BV_GROUP_COUNT] = IR_GROUP_COUNT, [BV_SUBGROUP_ID] = IR_SUBGROUP_ID };
     NodeInfo *ni = &L->info[n];
+    if (ni->ref >= BV_VERTEX_ID) {   // a stage's built-in input, per lane
+        return emit(L, (IrInst){ .op = IR_STAGE_IN, .type = ni->type, .imm = ni->ref, .varying = 1 });
+    }
     IrOp op = ops[ni->ref];
     bool varying = op == IR_LANE_ID || op == IR_GLOBAL_ID || op == IR_LOCAL_ID;
     return emit(L, (IrInst){ .op = (u8)op, .type = ni->type, .varying = varying });
@@ -1159,7 +1162,31 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     case B_EXPECT:
         return emit(L, (IrInst){ .op = IR_EXPECT, .a = lv_to(L, a[0], t->t_bool), .c = mask, .node = n });
     case B_STATIC_ASSERT:
+    case B_GPU_CHECK_PIPELINE:   // checked; nothing runs
         return 0;
+    case B_GPU_STAGE_INFO: {
+        NodeInfo *si = &L->info[a[0]];
+        if (si->kind != NK_SYMBOL) { lower_fail(L, "gpu.stage_info of a stage value"); return 0; }
+        Symbol *ss = L->c->syms[si->ref];
+        Symbol *info = L->c->syms[type_get(L->t, T)->decl];
+        u32 pushed = ss->sig.param_count - (ss->fn_kind == FK_FRAGMENT && ss->sig.param_count ? 1 : 0);
+        u64 push = 0;
+        for (u32 i = 0; i < pushed; i++) {
+            u64 size, align;
+            type_layout(L->c, ss->sig.params[i].type, &size, &align);
+            push = ((push + align - 1) & ~(align - 1)) + size;
+        }
+        push = (push + 3) & ~3ull;
+        IrValue members[8];
+        if (info->field_count > 8) { lower_fail(L, "this gpu.StageInfo"); return 0; }
+        for (u32 i = 0; i < info->field_count; i++) {
+            Field *fd = &info->fields[i];
+            if (str_eq(fd->name, STR("name"))) members[i] = e_text(L, ss->name.ptr, (u64)ss->name.len);
+            else if (str_eq(fd->name, STR("push_size"))) members[i] = e_int(L, fd->type, (i64)push);
+            else members[i] = e_zero(L, fd->type);
+        }
+        return e_list(L, IR_MAKE, T, members, info->field_count, 0);
+    }
     case B_GROUP_BARRIER:
         return emit(L, (IrInst){ .op = IR_BARRIER });
     case B_GPU_SPIRV: {
@@ -1690,6 +1717,17 @@ static void lower_return(Lower *L, u32 n) {
     emit(L, (IrInst){ .op = IR_RETURN, .a = v });
 }
 
+// discard: the current lanes become helpers (they still run, so their
+// neighbors' derivatives stay defined, but write nothing), and are off from
+// here on, as after a return.
+static void lower_discard(Lower *L) {
+    IrValue m = mask_now(L);
+    emit(L, (IrInst){ .op = IR_DEMOTE, .type = L->t->t_void, .a = m });
+    write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
+    mask_set(L, e_bool(L, false));
+    L->varying_return = true;
+}
+
 static void lower_break_continue(Lower *L, u32 n, bool is_break) {
     if (!L->loop_depth) { lower_fail(L, "break outside a loop"); return; }
     LoopCtx *lp = &L->loops[L->loop_depth - 1];
@@ -1740,6 +1778,7 @@ static void lower_stmt(Lower *L, u32 n) {
     case N_SWITCH:    lower_switch(L, n); break;
     case N_RETURN:    lower_return(L, n); break;
     case N_BREAK:     lower_break_continue(L, n, true); break;
+    case N_DISCARD:   lower_discard(L); break;
     case N_CONTINUE:  lower_break_continue(L, n, false); break;
     case N_DEFER:
         if (L->defer_count == ARRAY_COUNT(L->defers)) lower_fail(L, "this many defers");

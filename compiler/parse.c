@@ -66,6 +66,13 @@ static bool token_is_word(Parser *p, u32 t, const char *word) {
            memcmp(p->text.ptr + p->toks->offset[t], word, n) == 0;
 }
 
+// `vertex name(` or `fragment name(`: a stage. The words are keywords only
+// there, so they stay usable as names everywhere else.
+static bool is_stage_start(Parser *p) {
+    return peek(p) == TOK_IDENT && (token_is_word(p, p->pos, "vertex") || token_is_word(p, p->pos, "fragment")) &&
+           peek_n(p, 1) == TOK_IDENT && peek_n(p, 2) == TOK_LPAREN;
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 
@@ -799,6 +806,11 @@ static u32 parse_switch(Parser *p) {
 
 static u32 parse_stmt_inner(Parser *p) {
     u32 t = p->pos;
+    if (peek(p) == TOK_IDENT && token_is_word(p, t, "discard") && peek_n(p, 1) == TOK_SEMI) {
+        advance(p);                                  // `discard;`: a keyword only as a statement of its own
+        expect_semi(p, "after 'discard'");
+        return node(p, N_DISCARD, t, 0, 0, 0);
+    }
     switch (peek(p)) {
     case TOK_LBRACE:          return parse_block(p, "");
     case TOK_KW_LET:          return parse_let(p);
@@ -903,6 +915,9 @@ static u32 parse_fn(Parser *p, u16 flags, u32 abi) {
         }
         advance(p);
         flags |= NF_KERNEL;
+    } else if (is_stage_start(p)) {               // vertex name(...) / fragment name(...)
+        flags |= token_is_word(p, p->pos, "vertex") ? NF_VERTEX : NF_FRAGMENT;
+        advance(p);
     } else {
         expect(p, TOK_KW_FN, (flags & NF_SPMD) ? "after 'spmd'" : "to start the function");
     }
@@ -1083,6 +1098,9 @@ static u32 parse_decl(Parser *p) {
     case TOK_KW_TYPE:      d = parse_type_alias(p); break;
     case TOK_KW_TEST:      d = parse_test(p, N_TEST); break;
     case TOK_KW_BENCH:     d = parse_test(p, N_BENCH); break;
+    case TOK_IDENT:
+        if (is_stage_start(p)) { d = parse_fn(p, 0, 0); break; }
+        // fall through
     default: {
         char buf[64];
         const char *found = describe_current(p, buf, sizeof buf);
