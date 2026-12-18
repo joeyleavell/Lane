@@ -1,0 +1,73 @@
+// Contiguous arrays of structs of 2..8 four-byte fields (f32x2-like, f32x3,
+// a 24-byte particle, eight fields): whole gangs move them by transposing
+// four lanes at a time; partial gangs and masked lanes one by one (lane test
+// --native compares with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+struct Two { a: f32, b: u32 }
+struct Six { p: f32x3, v: f32x3 }
+struct Eight { a: f32x4, b: i32, c: f32x3 }
+
+kernel step3(out: []f32x3, xs: []const f32x3) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let v = xs[i];
+        out[i] = f32x3(v.z, v.x * 2.0, v.y - 1.0);
+    }
+}
+
+kernel step2(out: []Two, xs: []const Two) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let t = xs[i];
+        out[i] = Two{ a = t.a + f32(t.b), b = t.b * 3 + i };
+    }
+}
+
+kernel step6(out: []Six, xs: []const Six, dt: f32) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out)) {
+        let q = xs[i];
+        var v = q.v;
+        if (i % 3 == 0) { v = v * 0.5; }   // a masked part
+        out[i] = Six{ p = q.p + v * dt, v = v };
+    }
+}
+
+kernel step8(out: []Eight, xs: []const Eight) grid(1) group(64) {
+    let i = global_id.x;
+    if (i < len(out) && i % 5 != 1) {   // some lanes off: their elements stay
+        let e = xs[i];
+        out[i] = Eight{ a = e.a * 2.0, b = e.b - 7, c = e.c + f32x3(1.0) };
+    }
+}
+
+test "arrays of small structs" {
+    var arena = mem.arena_reserve(1 << 22);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, cpu.PoolDesc{ threads = 1 });
+    let n: u32 = 203;
+    let a3 = mem.alloc(&arena, f32x3, 203);
+    let b3 = mem.alloc(&arena, f32x3, 203);
+    let a2 = mem.alloc(&arena, Two, 203);
+    let b2 = mem.alloc(&arena, Two, 203);
+    let a6 = mem.alloc(&arena, Six, 203);
+    let b6 = mem.alloc(&arena, Six, 203);
+    let a8 = mem.alloc(&arena, Eight, 203);
+    let b8 = mem.alloc(&arena, Eight, 203);
+    for (i in 0..n) {
+        let f = f32(i);
+        a3[i] = f32x3(f, f * 0.25, -f);
+        a2[i] = Two{ a = f * 1.5, b = i * 7 };
+        a6[i] = Six{ p = f32x3(f, f + 1.0, f + 2.0), v = f32x3(0.5, -f, f * 0.125) };
+        a8[i] = Eight{ a = f32x4(f, 2.0, 3.0, -f), b = 5 - bitcast(i32, i), c = f32x3(f, f, 1.0) };
+    }
+    cpu.dispatch(&pool, step3, n, b3, a3);
+    cpu.dispatch(&pool, step2, n, b2, a2);
+    cpu.dispatch(&pool, step6, n, b6, a6, 0.1);
+    cpu.dispatch(&pool, step8, n, b8, a8);
+    cpu.dispatch(&pool, step3, 64, b3, a3);
+    expect(b3[202].x == -202.0 && b2[10].b == 220 && b6[3].v.x == 0.25 && b8[1].b == 0);
+}

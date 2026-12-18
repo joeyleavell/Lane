@@ -2886,6 +2886,17 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             bool quad = in->flags == ACC_CONTIGUOUS && ls->n == 4 && i->aux == 16 && !i->w;
             for (u32 li = 0; li < ls->n && quad; li++)
                 quad = ls->l[li].size == 4 && ls->l[li].mem_size == 4 && ls->l[li].mem_off == 4 * li && ls->l[li].kind != LF_BOOL;
+            // 2..8 consecutive 4-byte fields (f32x3: 12 bytes, a struct of two f32x3: 24): transposed 4 lanes at a time
+            bool tr = !quad && in->flags == ACC_CONTIGUOUS && ls->n >= 2 && ls->n <= 8 && i->aux == 4 * ls->n && !i->w && !il->sg &&
+                      N->lane0[ea->b];
+            for (u32 li = 0; li < ls->n && tr; li++)
+                tr = ls->l[li].size == 4 && ls->l[li].mem_size == 4 && ls->l[li].mem_off == 4 * li && ls->l[li].kind != LF_BOOL;
+            if (tr) {
+                i->pp = 2;
+                i->u[i->nu++] = N->lane0[ea->b];   // (u[1] stays the index vector, for the lanes one by one)
+                for (u32 t = 0; t < 4; t++) i->t[t] = n2_vreg(N, RC_Y);
+                i->nt = 4;
+            }
             if (quad) {
                 i->pp = 1;
                 if (N->lane0[ea->b]) { i->u[1] = N->lane0[ea->b]; i->l0 = 1; }
@@ -5982,6 +5993,147 @@ static void n2_x_f2i64(X86 *x, int d, int a, int t, bool sg) {
     x_place(x, done);
 }
 
+// M_AOS lane by lane: each active lane's element (at base + index * stride,
+// or at the lane's own address), between it and the element area.
+static void n2_x_aos_lanes(N2Emit *E, MInst *i) {
+    N2 *N = E->N;
+    X86 *x = &N->G->x;
+        // Each active lane's element (at base + index * stride, or at the lane's
+        // own address): leaves between it and the element area (aos_area +
+        // the leaves before * lanes), which the code around fills or reads.
+        bool addrs = i->map == 1;
+        int base = addrs ? -1 : n2_r(E, i->u[0]);
+        int idx = n2_r(E, i->u[addrs ? 0 : 1]);
+        int idx_hi = addrs ? n2_r(E, i->u[1]) : (i->w ? n2_r(E, i->u[2]) : -1);
+        int mask = i->aux2 ? n2_r(E, i->u[addrs ? 2 : (i->w ? 3 : 2)]) : -1;
+        bool load = i->opc != 0;
+        const u32 *offs = (const u32 *)(uintptr_t)i->imm;
+        x_vmovdqu_store(x, xm(RSP, F_SCRATCH), idx);
+        if (idx_hi >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), idx_hi);
+        if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
+        for (u32 k = 0; k < NL; k++) {
+            u32 skip = x_label(x);
+            if (mask >= 0) { x_cmp_mem32_imm(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
+            if (addrs || i->w) x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + (i32)(8 * k)));
+            else if (i->sub) x_movsxd_load(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
+            else x_mov_load32(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
+            if (!addrs) {
+                x_mov_imm64(x, RCX, i->aux);
+                x_imul_rr(x, RAX, RCX);
+                x_alu_rr(x, ALU_ADD, RAX, base);
+            }
+            u32 at = 0;
+            for (u32 j = 0; j < i->imm8; j++) {
+                bool wide = (offs[4 * j + 2] & 2) != 0, sg = (offs[4 * j + 2] & 1) != 0, bo = offs[4 * j + 3] != 0;
+                u32 lsz = wide ? 8 : 4;
+                XMem lane = xm(RSP, (i32)(N->aos_area + at + lsz * k));
+                XMem mem = xm(RAX, (i32)offs[4 * j]);
+                u32 size = offs[4 * j + 1];
+                if (load) {
+                    if (size == 8) x_mov_load64(x, RCX, mem);
+                    else if (size == 1) { if (sg) x_movsx8_load(x, RCX, mem); else x_movzx8_load(x, RCX, mem); }
+                    else if (size == 2) { if (sg) x_movsx16_load(x, RCX, mem); else x_movzx16_load(x, RCX, mem); }
+                    else x_mov_load32(x, RCX, mem);
+                    if (bo) x_neg(x, RCX);   // a stored bool is 0 or 1; in lanes, 0 or -1
+                    if (wide) x_mov_store64(x, lane, RCX); else x_mov_store32(x, lane, RCX);
+                } else {
+                    if (wide) x_mov_load64(x, RCX, lane); else x_mov_load32(x, RCX, lane);
+                    if (bo) x_alu_imm(x, ALU_AND, RCX, 1);
+                    if (size == 8) x_mov_store64(x, mem, RCX);
+                    else if (size == 1) x_mov_store8(x, mem, RCX);
+                    else if (size == 2) x_mov_store16(x, mem, RCX);
+                    else x_mov_store32(x, mem, RCX);
+                }
+                at += lsz * NL;
+            }
+            x_place(x, skip);
+        }
+}
+
+static void x_v128_rrr(X86 *x, int map, int pp, u8 op, int dst, int a, int b) {
+    x_vex(x, map, pp, false, false, dst, a, -1, b);
+    x_byte(x, op);
+    x_modrm_reg(x, dst, b);
+}
+
+static void x_v128_rrm(X86 *x, int map, int pp, u8 op, int reg, int a, XMem m) {
+    x_vex(x, map, pp, false, false, reg, a, m.index, m.base);
+    x_byte(x, op);
+    x_modrm_mem(x, reg, m);
+}
+
+// Rows r[0..3] (4 floats each) to columns in r[0..3], s[0..3] scratch.
+static void n2_x_tr4(X86 *x, const int r[4], const int sc[4]) {
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x14, sc[0], r[0], r[1]);   // vunpcklps
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x15, sc[1], r[0], r[1]);   // vunpckhps
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x14, sc[2], r[2], r[3]);
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x15, sc[3], r[2], r[3]);
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x16, r[0], sc[0], sc[2]);  // vmovlhps: lows
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x12, r[1], sc[2], sc[0]);  // vmovhlps: highs
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x16, r[2], sc[1], sc[3]);
+    x_v128_rrr(x, VEX_0F, VEX_NP, 0x12, r[3], sc[3], sc[1]);
+}
+
+// M_AOS for contiguous elements of k (2..8, not 4) 4-byte fields when every
+// lane is on and lane 0's index + 7 does not wrap (else to `slow`): per half
+// gang and group of up to four fields, each lane's fields as one piece (16,
+// 12, 8 or 4 bytes: never past its element), transposed 4 x 4, to or from the
+// element area (field f's lanes at aos_area + 32 f).
+static void n2_x_aos_tr(N2Emit *E, MInst *i, u32 slow) {
+    N2 *N = E->N;
+    X86 *x = &N->G->x;
+    int base = n2_r(E, i->u[0]), l0 = n2_r(E, i->u[i->nu - 1]);
+    int mask = i->aux2 ? n2_r(E, i->u[2]) : -1;
+    bool load = i->opc != 0;
+    u32 k = i->imm8, es = i->aux;
+    int r[4] = { n2_r(E, i->t[0]), n2_r(E, i->t[1]), n2_r(E, i->t[2]), n2_r(E, i->t[3]) }, sc[4] = { 12, 13, 14, 15 };
+    i32 area = (i32)N->aos_area;
+    x_alu_imm32(x, ALU_CMP, l0, 0xFFFFFFF8u);
+    x_jcc(x, CC_A, slow);
+    if (mask >= 0) {
+        x_vmovmskps(x, RCX, mask);
+        x_alu_imm(x, ALU_CMP, RCX, 0xFF);
+        x_jcc(x, CC_NE, slow);
+    }
+    x_mov_rr(x, RAX, l0);   // rax: lane 0's element
+    x_mov_imm64(x, RCX, es);
+    x_imul_rr(x, RAX, RCX);
+    x_alu_rr(x, ALU_ADD, RAX, base);
+    for (u32 h = 0; h < 2; h++) {
+        for (u32 g = 0; 4 * g < k; g++) {
+            u32 c = k - 4 * g < 4 ? k - 4 * g : 4;
+            if (load) {
+                for (u32 l = 0; l < 4; l++) {
+                    XMem m = xm(RAX, (i32)((4 * h + l) * es + 16 * g));
+                    if (c == 4) x_movdqu_load128(x, r[l], m);
+                    else if (c == 1) x_movss_load(x, r[l], m);
+                    else {
+                        x_movsd_load(x, r[l], m);
+                        if (c == 3) { x_v128_rrm(x, VEX_0F3A, VEX_66, 0x21, r[l], r[l], xm(RAX, m.disp + 8)); x_byte(x, 0x20); }   // vinsertps [2]
+                    }
+                }
+                n2_x_tr4(x, r, sc);
+                for (u32 f = 0; f < c; f++) x_movdqu_store128(x, xm(RSP, area + (i32)(32 * (4 * g + f) + 16 * h)), r[f]);
+            } else {
+                for (u32 f = 0; f < 4; f++) {
+                    if (f < c) x_movdqu_load128(x, r[f], xm(RSP, area + (i32)(32 * (4 * g + f) + 16 * h)));
+                    else x_v128_rrr(x, VEX_0F, VEX_66, 0xEF, r[f], r[f], r[f]);   // (unused columns)
+                }
+                n2_x_tr4(x, r, sc);
+                for (u32 l = 0; l < 4; l++) {
+                    XMem m = xm(RAX, (i32)((4 * h + l) * es + 16 * g));
+                    if (c == 4) x_movdqu_store128(x, m, r[l]);
+                    else if (c == 1) x_movss_store(x, m, r[l]);
+                    else {
+                        x_movsd_store(x, m, r[l]);
+                        if (c == 3) { x_v128_rrm(x, VEX_0F3A, VEX_66, 0x17, r[l], 0, xm(RAX, m.disp + 8)); x_byte(x, 2); }   // vextractps [2]
+                    }
+                }
+            }
+        }
+    }
+}
+
 // AoS rows of 16-byte elements (e0 e1 | e2 e3 | e4 e5 | e6 e7) in a0..a3 to
 // four vectors of 8 lanes (x, y, z, w) in o[0..3]; s0..s2 scratch.
 static void n2_x_aos_to_soa(X86 *x, int a0, int a1, int a2, int a3, int s0, int s1, int s2, int o[4]) {
@@ -6937,56 +7089,18 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_AOS: {
         if (i->pp == 1) { n2_x_quad(E, i); break; }   // contiguous f32x4 and the like
-        // Each active lane's element (at base + index * stride, or at the lane's
-        // own address): leaves between it and the element area (aos_area +
-        // the leaves before * lanes), which the code around fills or reads.
-        bool addrs = i->map == 1;
-        int base = addrs ? -1 : P(i->u[0]);
-        int idx = P(i->u[addrs ? 0 : 1]);
-        int idx_hi = addrs ? P(i->u[1]) : (i->w ? P(i->u[2]) : -1);
-        int mask = i->aux2 ? P(i->u[addrs ? 2 : (i->w ? 3 : 2)]) : -1;
-        bool load = i->opc != 0;
-        const u32 *offs = (const u32 *)(uintptr_t)i->imm;
-        x_vmovdqu_store(x, xm(RSP, F_SCRATCH), idx);
-        if (idx_hi >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), idx_hi);
-        if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
-        for (u32 k = 0; k < NL; k++) {
-            u32 skip = x_label(x);
-            if (mask >= 0) { x_cmp_mem32_imm(x, xm(RSP, F_SCRATCH + 64 + (i32)(4 * k)), 0); x_jcc(x, CC_E, skip); }
-            if (addrs || i->w) x_mov_load64(x, RAX, xm(RSP, F_SCRATCH + (i32)(8 * k)));
-            else if (i->sub) x_movsxd_load(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
-            else x_mov_load32(x, RAX, xm(RSP, F_SCRATCH + (i32)(4 * k)));
-            if (!addrs) {
-                x_mov_imm64(x, RCX, i->aux);
-                x_imul_rr(x, RAX, RCX);
-                x_alu_rr(x, ALU_ADD, RAX, base);
-            }
-            u32 at = 0;
-            for (u32 j = 0; j < i->imm8; j++) {
-                bool wide = (offs[4 * j + 2] & 2) != 0, sg = (offs[4 * j + 2] & 1) != 0, bo = offs[4 * j + 3] != 0;
-                u32 lsz = wide ? 8 : 4;
-                XMem lane = xm(RSP, (i32)(N->aos_area + at + lsz * k));
-                XMem mem = xm(RAX, (i32)offs[4 * j]);
-                u32 size = offs[4 * j + 1];
-                if (load) {
-                    if (size == 8) x_mov_load64(x, RCX, mem);
-                    else if (size == 1) { if (sg) x_movsx8_load(x, RCX, mem); else x_movzx8_load(x, RCX, mem); }
-                    else if (size == 2) { if (sg) x_movsx16_load(x, RCX, mem); else x_movzx16_load(x, RCX, mem); }
-                    else x_mov_load32(x, RCX, mem);
-                    if (bo) x_neg(x, RCX);   // a stored bool is 0 or 1; in lanes, 0 or -1
-                    if (wide) x_mov_store64(x, lane, RCX); else x_mov_store32(x, lane, RCX);
-                } else {
-                    if (wide) x_mov_load64(x, RCX, lane); else x_mov_load32(x, RCX, lane);
-                    if (bo) x_alu_imm(x, ALU_AND, RCX, 1);
-                    if (size == 8) x_mov_store64(x, mem, RCX);
-                    else if (size == 1) x_mov_store8(x, mem, RCX);
-                    else if (size == 2) x_mov_store16(x, mem, RCX);
-                    else x_mov_store32(x, mem, RCX);
-                }
-                at += lsz * NL;
-            }
-            x_place(x, skip);
+        if (i->pp == 2) {   // contiguous elements of 2..8 4-byte fields: transposed; else (cold) lane by lane
+            u32 slow = x_label(x), done = x_label(x);
+            n2_x_aos_tr(E, i, slow);
+            x_jmp(x, done);
+            u32 cs = x_cold_begin(x, done);
+            x_place(x, slow);
+            n2_x_aos_lanes(E, i);
+            x_cold_end(x, cs, done);
+            x_place(x, done);
+            break;
         }
+        n2_x_aos_lanes(E, i);
         break;
     }
     case M_MATHCALL: {
