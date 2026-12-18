@@ -5792,7 +5792,7 @@ static void n2_debug_vars(N2 *N) {
 }
 
 static bool nx_function(NGen *G, u32 fi) {
-    IrFunc *f = G->m->fns[fi];
+    IrFunc *f = ninl_func(G, fi);   // small callees inlined (a private copy)
     N2 *N = arena_item(G->arena, N2);
     N->G = G;
     N->f = f;

@@ -90,6 +90,10 @@ typedef struct NGen {
     struct NLoc *locs;
     u32       loc_count, loc_cap;
     bool      debug_locals;  // lane build --debug: named locals' values also kept in their slots
+    IrFunc  **inl;           // per function: its copy with small callees inlined (native_inline.c)
+    u8       *inl_state;     // 0 not made, 1 being made, 2 made
+    u8       *inl_rec;       // per function: part of a recursion (never inlined)
+    u32      *inl_stack, inl_depth;   // the functions being made, innermost last
 } NGen;
 
 // A named local of a generated function and where it lives over its code.

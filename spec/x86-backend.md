@@ -84,9 +84,17 @@ are written before every operand is read.
   is it + k): `global_id.x`, `lane_id` and their sums and conversions with
   uniform values are also computed as scalars, and the index vectors are
   usually never made; wrap-around and bounds reports rebuild lane k's index.
-- **Value numbering.** Repeated pure instructions in a block are dropped
-  (constants, broadcasts, `i / w` and `i % w`'s shared division); vector
-  constants are made once in the entry block.
+- **Inlining.** Small functions called from the same unit (up to 400 IR
+  instructions, not in a recursion) are inlined into a private copy of the
+  caller (`native_inline.c`): no argument block, frame, or ymm spills around a
+  call. The interpreter and SPIR-V keep the calls. A failure in inlined code
+  names the caller. `LANE_NO_INLINE=1` turns it off.
+- **Value numbering.** Repeated pure instructions are dropped, over the
+  dominator tree (a block reuses what dominating blocks computed: constants,
+  broadcasts, `i / w` and `i % w`'s shared division, a loop condition's
+  `x * x` in its body); vector constants are made once in the entry block.
+- **Gang-loop hoisting.** In kernels, what blocks every gang runs compute from
+  values made before the gang loop is made once per workgroup.
 - **Spills cost little.** A vector instruction reads a spilled source from
   its slot; a result stored to its slot is not reloaded by the next
   instruction; GP immediates and zero/all-ones vectors are made again at
@@ -141,11 +149,11 @@ are written before every operand is read.
    first backend's dataflow: in its registers for their intervals, in spill
    slots, or in pieces; `--debug` keeps every value a local takes in its own
    slot), and the first backend removed.
-5. In progress. Done: live ranges with holes and copy coalescing, local
-   value numbering, lane 0 indices, folded spill loads, one gather, jump
-   threading (blur 8.7x -> 5.2x of AVX2 C, Mandelbrot 1.52x -> 1.40x, the
-   ray tracer 1.33x -> 1.23x). Next: value numbering across blocks (a loop's
-   condition and body compute `x * x` twice), loop rotation (one branch per
-   iteration), the per-gang work outside loops (inlining small spmd
-   functions), `f32x4` elements by shuffles instead of lane by lane,
-   interval splitting.
+5. In progress. Done: live ranges with holes and copy coalescing, value
+   numbering over the dominator tree, gang-loop hoisting, inlining, lane 0
+   indices, folded spill loads, one gather, jump threading (blur 8.7x ->
+   5.6x of AVX2 C, the ray tracer 1.33x -> 0.96x: faster than C, Mandelbrot
+   1.52x -> 1.39x). Mandelbrot's loop has the same dependency chain as
+   clang's but runs about 1.3x longer per iteration; what is left there needs
+   a closer look (loop rotation, the branch on vmovmskps). Next as well:
+   `f32x4` elements by shuffles instead of lane by lane, interval splitting.
