@@ -501,6 +501,45 @@ A program can drive the GPU itself: `std.vk` is Vulkan 1.3, called directly, and
 - **Results.** Creation functions return `(handle, gpu.Error)`; `gpu.describe(e)` and `gpu.message(dev)` say what happened, including the failed Vulkan call and its `VkResult`.
 - **Not yet:** a compute-only queue, image views of part of an image, debug labels and object names (`VK_EXT_debug_utils` needs function-pointer values), pipeline caches, and sparse or shared memory.
 
+### 9.4 Vertex and fragment stages
+
+A `vertex` or `fragment` declaration is an entry point of a graphics pipeline, as a `kernel` is of a compute pipeline. Both are SPMD: a gang is a subgroup of vertices or of fragments. `vertex` and `fragment` are keywords only where they start a declaration (`vertex name(`), and `discard` only as a statement of its own, so all three stay usable as names.
+
+```lane
+struct Varyings {
+    @position clip: f32x4,          // the clip-space position (in the fragment stage: the fragment's own position)
+    uv:  f32x2,                     // Location 0, interpolated with perspective
+    @flat material: u32,            // Location 1: integers are never interpolated
+}
+
+struct Targets {
+    @target(0) albedo: f32x4,       // the pipeline's first color target
+    @target(1) normal: f32x2,
+    @depth depth: f32,              // optional: replaces the rasterized depth
+}
+
+pub vertex gbuffer_vs(objects: []const Object, positions: []const f32x3, view: f32x4x4) -> Varyings {
+    let o = gather(objects, instance_id);       // vertex_id and instance_id are varying u32s
+    let p = gather(positions, vertex_id);       // vertex pulling: no vertex input state
+    return Varyings{ clip = view * f32x4(p, 1.0), uv = p.xy, material = o.material };
+}
+
+pub fragment gbuffer_fs(objects: []const Object, positions: []const f32x3, view: f32x4x4, input: Varyings) -> Targets {
+    if (input.uv.x < 0.0) { discard; }
+    return Targets{ albedo = f32x4(input.uv, 0.0, 1.0), normal = f32x2(ddx(input.uv.x), 0.0), depth = 0.5 };
+}
+```
+
+- **Parameters.** Every parameter is uniform and comes from the push-constant block, as for kernels, except a fragment stage's last parameter: its inputs, the vertex stage's outputs, per lane. `gpu.push_constants(stage, args...)` takes the uniform ones. The two stages of a pipeline share one block, so they take the same uniform parameters; `gpu.check_pipeline(vs, fs)` checks that at compile time, along with the inputs matching the outputs (L0231).
+- **Interface (L0231).** A vertex stage returns a struct with exactly one `@position f32x4` field. Every other field is an output `Location`, counted in field order without the `@position`, so the same struct is the fragment stage's input. Fields are 32-bit floats or integers, alone or in vectors of 2 to 4; integers must be `@flat`; `@noperspective` interpolates in screen space. A fragment stage returns a struct of `@target(n)` fields (n from 0 to 7) and at most one `@depth f32`. Formats, blending and the depth test belong to the pipeline (`gpu.GraphicsDesc`), not the stage.
+- **Built-ins (L0232 elsewhere).** Vertex stages: `vertex_id` (including the draw's vertex offset), `instance_id` (including its first instance) and `draw_id`. Fragment stages: `frag_coord: f32x4`, `front_facing: bool` and `sample_id`. All are varying. Pass them to the `spmd fn`s that need them.
+- **`discard`** (fragment stages only): the current lanes become helpers (SPIR-V `OpDemoteToHelperInvocation`). They keep running, so their neighbors' derivatives stay defined, write nothing, and are off for the rest of the stage, as after a `return`.
+- **Derivatives.** `ddx(v)`, `ddy(v)` and `fwidth(v)` (f32 and vectors of f32) and `sample(tex, smp, uv)` (the level of detail from the derivatives) are available in fragment stages and the `spmd fn`s they call (L0232 in kernels and vertex stages). Lane's control flow keeps every lane of a gang running (a varying `if` is predicated), so they are defined everywhere, also under varying control flow.
+- **The gang size is not fixed (L0233).** The GPU picks a stage's subgroup size, so `lane_count`, `lane_id`, `foreach` and the cross-lane operations that depend on lane counts or lane order (`reduce_*`, `prefix_add`, `ballot`, `broadcast_first`, `extract`, `shuffle`, `rotate`, `active_count`, `first_active`) are refused in a stage. `any`, `all` and `none` work. The same operations in an `spmd fn` a stage calls are refused when the stage is compiled (L0601).
+- **Not callable.** A stage is never called by Lane code (L0027); it runs in a pipeline: `gpu.spirv(stage)` is its SPIR-V and `gpu.stage_info(stage)` its entry point and push-constant size (`gpu.StageInfo`).
+- **SPIR-V.** Execution models `Vertex` and `Fragment` (`OriginUpperLeft`, `DepthReplacing` when it writes `@depth`); `Input`/`Output` variables with `Location`, `Flat` and `NoPerspective`; `BuiltIn` `Position`, `FragDepth`, `VertexIndex`, `InstanceIndex`, `DrawIndex`, `FragCoord`, `FrontFacing` and `SampleId`. `lane spirv` and `lane build` write one module and a reflection JSON per stage. `tests/exe/gpu_stages` draws with them and checks every feature on the GPU.
+- **Not yet:** running stages on the CPU (a reference rasterizer), mesh and task stages, and tessellation and geometry stages (not planned).
+
 ---
 
 ## 10. SPIR-V and atomics
@@ -704,6 +743,9 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0228 | `static_assert` failed |
   | L0229 | compile-time evaluation failed (an `expect`, a bounds trap, a value that depends on `lane_count`) |
   | L0230 | compile-time evaluation ran out of fuel |
+  | L0231 | a stage's inputs or outputs break the interface rules (§9.4) |
+  | L0232 | a stage's built-in, `discard` or a derivative outside the stage it belongs to |
+  | L0233 | `lane_count`, `foreach` or a lane-order cross-lane operation in a stage |
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |

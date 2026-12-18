@@ -79,67 +79,7 @@ Hardware rasterization through Lane `vertex` and `fragment` stages, with compute
 
 ### Graphics stages (language work)
 
-Lane gets two new kinds of entry point next to `kernel`. Each is SPMD: a gang is a subgroup of vertices or of fragments.
-
-```lane
-struct Instance { xform: f32x4x4, uv_rect: f32x4, tex: u32, _pad: [3]u32 }
-
-resources Sprites {
-    instances: []const Instance,
-    textures:  tex2d<f32x4>,              // the first of a bindless range
-    smp:       sampler,
-}
-
-struct SpriteVaryings {
-    @position clip: f32x4,                // SPIR-V BuiltIn Position
-    uv:  f32x2,                           // Location 0, perspective-correct
-    @flat tex: u32,                       // Location 1, not interpolated
-}
-
-pub vertex sprite_vs(res: Sprites, view: f32x4x4) -> SpriteVaryings {
-    let inst = gather(res.instances, instance_id);     // instance_id, vertex_id: varying u32
-    let corner = f32x2(f32(vertex_id & 1), f32(vertex_id >> 1));
-    return SpriteVaryings{
-        clip = view * inst.xform * f32x4(corner, 0.0, 1.0),
-        uv   = inst.uv_rect.xy + corner * inst.uv_rect.zw,
-        tex  = inst.tex,
-    };
-}
-
-struct SpriteTargets { @target(0) color: f32x4 }
-
-pub fragment sprite_fs(res: Sprites, view: f32x4x4, in: SpriteVaryings) -> SpriteTargets {
-    let t = bitcast(tex2d<f32x4>, bitcast(u32, res.textures) + in.tex);
-    let c = sample(t, res.smp, in.uv);                 // implicit derivatives: fragment only
-    if (c.a < 0.01) { discard; }
-    return SpriteTargets{ color = c };
-}
-```
-
-Rules:
-
-- **Parameters.** Every parameter but a fragment stage's last one is uniform and comes from the push-constant block, exactly as for kernels. The vertex and fragment stage of one pipeline take the same uniform parameters (L06xx otherwise), so one block serves both.
-- **Interface.** A vertex stage returns a struct with exactly one `@position f32x4` field. Every other field becomes an output `Location`, in field order. The fragment stage's last parameter must be that same struct type, so a mismatch is a type error and not a silent garbage interpolant. Integer fields must be `@flat`. `@noperspective` is the other qualifier.
-- **Built-ins.** In vertex stages: `vertex_id`, `instance_id`, `draw_id` (`DrawIndex`, for indirect draws). In fragment stages: `frag_coord: f32x4`, `front_facing: bool`, `sample_id`. All are varying.
-- **Outputs.** A fragment stage returns a struct of `@target(n)` fields and at most one `@depth f32`. The formats, blending and depth test are pipeline state chosen on the host, not in the shader.
-- **`discard`** is a varying return that keeps the lane as a helper (SPIR-V `OpDemoteToHelperInvocation`, core in 1.3), so derivatives stay defined for the rest of the quad.
-- **Derivatives.** `ddx`, `ddy`, `fwidth` and implicit-LOD `sample` are fragment-only. Under varying control flow they are a compile error, because the quad's other lanes may be off. Compute them before the branch, or use `sample_grad` / `sample_lod`. This keeps the "nothing is undefined" tenet.
-- **Memory.** Slices and pointers through device addresses, gathers spelled out (`vertex_id` in an indexed draw is an arbitrary index), bindless textures: all as in kernels. Fragment stages may write storage buffers with atomics (order-independent effects, counters).
-- **Lane count.** Vulkan can fix the subgroup size for compute, task and mesh stages, and for others only if the device lists them in `requiredSubgroupSizeStages`, which is uncommon. So inside `vertex` and `fragment`, `lane_count` is not a compile-time constant: cross-lane operations still work, but code that needs a constant `lane_count` (array sizes, `static_assert`) is refused there.
-- **Pipelines from the host.** `gpu.spirv(sprite_vs)` and `gpu.spirv(sprite_fs)` give each stage's module, `gpu.stage_info(fs)` gives its targets and depth output, and `gpu.push_constants(sprite_vs, args...)` is checked against the shared parameters. `gpu.check_pipeline(sprite_vs, sprite_fs)` is a compile-time check that the pair links. The engine creates the `VkPipeline` itself through `std.vk` with dynamic rendering (no render passes).
-- **SPIR-V.** Execution models `Vertex` and `Fragment`, `OriginUpperLeft`, `Location` / `Flat` / `NoPerspective` decorations, `BuiltIn` variables for the built-ins, `Input`/`Output` storage classes for the interface. `lane spirv` writes one module per stage with reflection JSON (interface locations and types, targets, push-constant layout).
-- **On the CPU.** The interpreter and native code run stages through a small reference rasterizer written in Lane (`std.raster`): vertex stage over the vertex range, clip, bin triangles into tiles, rasterize with the top-left fill rule, shade fragments in 2x2 quads so derivatives work. `lane test` can then test shaders. Results are compared with the GPU by image difference, not bit for bit, since rasterization precision is implementation-defined. This comes after the GPU path works.
-
-### sim
-
-- **Tables.** The game declares its tables explicitly: `struct Bodies { pos: []f32x3, vel: []f32x3, radius: []f32, alive: []u1, count: u32 }`. No runtime reflection and no generic ECS; a system is a kernel that takes the columns it uses. Removing a row swaps the last row in and updates the handle table.
-- **Physics.** Broadphase as a spatial hash: hash each body's cell, radix sort by cell (a Lane kernel), find cell ranges. Narrowphase for spheres, capsules and AABBs. A position-based solver with graph colouring, so each colour is one parallel dispatch. All of it CPU and GPU.
-- **Animation.** Later: skinning as a kernel over vertices, sampling baked clips.
-
-### tools
-
-- **Baker.** A Lane executable that reads source assets and writes engine formats: images as raw RGBA8 with a small header (TGA/QOI decoders first, PNG once deflate exists), meshes as indexed `f32x3` positions plus attributes, quantized and clustered, sounds as 16-bit PCM from WAV. Game files are loaded with `fs.read_file` into the level arena and used in place.
-- **Editor.** Not soon. FastIDE already speaks Lane; an in-game immediate-mode inspector (entity tables as rows, profiler, console) covers most needs.
+Done: see Lane's spec §9.4. What changed from the first design: the fragment input is named `input` (`in` is a keyword); derivatives and implicit-level `sample` work under varying control flow too, because Lane keeps every lane of a gang running; and `any`/`all`/`none` are allowed in stages, since they do not depend on the gang size. A CPU rasterizer that runs stages (`std.raster`) is still to come.
 
 ## Prototype milestones
 
@@ -159,7 +99,7 @@ P0 needs nothing the compiler lacks today. P1 needs graphics stages (below), whi
 
 In order of how soon the engine hits them.
 
-0. **`vertex` and `fragment` stages**, as described in "Graphics stages" above: parsing and checking, lowering, SPIR-V generation with the interface and built-ins, reflection, `gpu.spirv` / `gpu.stage_info` / `gpu.push_constants` / `gpu.check_pipeline`, and a GPU test that draws a triangle offscreen and reads the image back. The CPU rasterizer (`std.raster`) comes later.
+0. ~~`vertex` and `fragment` stages~~: done (spec §9.4). The CPU rasterizer (`std.raster`) comes later.
 1. **Libraries (dependencies) in `project.lane`.** Today `std.*` resolves to the std root and every other import to the project root, so an engine in its own repository cannot be imported by a game. Proposal:
    ```lane
    pub const project = build.Project{

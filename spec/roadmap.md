@@ -55,6 +55,10 @@ Milestones are ordered so that each one produces something that runs.
 - [x] `std.gpu`, the GPU library, in Lane over `std.vk`: a device with what Lane code needs, handle-checked buffers, images,
       samplers, compute and graphics pipelines (one bindless layout), commands, barriers, timelines, timestamps, Win32
       swapchains; replaces the built-in frame-graph stubs; `tests/exe/gpu_api`, `examples/particles` (GPU and CPU agree bit for bit)
+- [x] `vertex` and `fragment` stages (spec §9.4): interface structs with `@position`, `@flat`, `@noperspective`, `@target(n)`,
+      `@depth`; stage built-ins; `discard` as demote; `ddx`/`ddy`/`fwidth` and implicit-level `sample`; SPIR-V Vertex and Fragment
+      modules; `gpu.stage_info`, `gpu.check_pipeline`; `tests/exe/gpu_stages` draws and checks every feature on the GPU
+- Stages on the CPU (a reference rasterizer for `lane test`); mesh and task stages
 - A frame-graph library over `std.gpu` (barriers computed once); a compute-only queue; debug labels (needs function-pointer values)
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU
 

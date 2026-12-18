@@ -167,6 +167,27 @@ gpu.wait(dev, timeline, 1, 1000000000);
 - Images: `bitcast(tex2d<f32x4>, gpu.texture(img))`; samplers: `bitcast(sampler, gpu.sampler_index(s))`. Layout changes go in `gpu.ImageBarrier`s (`gpu.Layout.discard`, `general`, `read`, `target`, `copy_src`, `copy_dst`, `present`).
 - Descriptions end with `..`: names, attachments and clears left out are zero.
 
+## Graphics stages
+
+```lane
+struct Varyings { @position clip: f32x4, uv: f32x2, @flat material: u32 }   // integers must be @flat
+struct Targets  { @target(0) color: f32x4, @depth depth: f32 }
+
+pub vertex vs(verts: []const f32x3, view: f32x4x4) -> Varyings {
+    let p = gather(verts, vertex_id);                                         // vertex_id, instance_id, draw_id
+    return Varyings{ clip = view * f32x4(p, 1.0), uv = p.xy, material = instance_id };
+}
+pub fragment fs(verts: []const f32x3, view: f32x4x4, input: Varyings) -> Targets {   // same params, then the inputs
+    if (input.uv.x < 0.0) { discard; }                                                  // frag_coord, front_facing, sample_id
+    return Targets{ color = f32x4(input.uv, fwidth(input.uv.x), 1.0), depth = 0.5 };
+}
+// host: gpu.check_pipeline(vs, fs); gpu.spirv(vs); gpu.stage_info(vs).name; gpu.push_constants(vs, verts_buf, view)
+```
+
+- Not `in`: it is a keyword. Name the fragment input `input`.
+- `ddx`, `ddy`, `fwidth` and `sample(tex, smp, uv)` (implicit level) work in fragment stages and the spmd fns they call.
+- No `lane_count`, `lane_id`, `foreach` or lane-order cross-lane ops in stages (the gang size is not fixed); `any`/`all`/`none` are fine.
+
 ## C and Vulkan
 
 ```lane
@@ -235,6 +256,9 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
 | L0229 | compile-time evaluation failed | read the location inside the message: an `expect` or an index failed while computing the constant |
 | L0230 | compile-time evaluation ran out of fuel | the loop probably never ends; check its condition |
+| L0231 | stage interface | one `@position f32x4` in the vertex outputs; integers `@flat`; fragment outputs `@target(n)` or `@depth` |
+| L0232 | stage-only feature elsewhere | `vertex_id`/`frag_coord`/`discard`/`ddx` only in their stage; pass values to spmd fns |
+| L0233 | not in a stage | no `lane_count`, `foreach`, reductions or shuffles in stages |
 | L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |
 | L0303 | write through `[]const` / `*const` | take a `[]T` / `*T` parameter instead |
 | L0401 | call to an allocating function without an arena | pass an `*Arena`, or allocate in setup |
