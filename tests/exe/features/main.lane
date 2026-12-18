@@ -57,6 +57,24 @@ kernel grid2(out: []f32, w: u32) grid(2) group(64, 1)
     if (p.x < w && p.y < 3) { scatter(out, p.y * w + p.x, f32(p.x) * 0.5 + f32(p.y) * 100.0); }
 }
 
+// A struct of more than 256 leaves through a small (inlined) function: its
+// parts once stopped at 256 in the phi that joins the inlined return.
+struct Leaf
+{
+    a: f32x4,
+    b: f32x2,
+    c: f32x2,
+    d: f32,
+}
+
+struct Wide
+{
+    leaves: [40]Leaf,
+    tail: f32,
+}
+
+fn pass_wide(w: Wide) -> Wide { return w; }
+
 pub fn main() -> i32
 {
     io.print(GREETING);
@@ -88,6 +106,12 @@ pub fn main() -> i32
     line("squares:", s);
     let img = mem.alloc(&arena, f32, 100 * 3);
     cpu.dispatch(&pool, grid2, u32x2(100, 3), img, 100);
+    var wide = Wide{ tail = 7.0, .. };
+    wide.leaves[39].d = 5.0;
+    let back = pass_wide(wide);
+    io.print("wide:   ");
+    io.print_float(f64(back.tail + back.leaves[39].d));
+    io.print("\n");
     io.print("grid:   ");
     io.print_float(f64(img[0] + img[150] + img[299]));
     io.print("\n");

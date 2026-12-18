@@ -3375,13 +3375,23 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
     if (!sb->phi_count) return true;
     u32 pi = 0;
     while (pi < sb->pred_count && sb->preds[pi] != ir_pred) pi++;
-    u32 tmp[256], dst[256], n = 0;
+    // Every part of every phi (a large struct has many; they were capped at
+    // 256 here, and the rest silently dropped).
+    u32 total = 0;
+    for (u32 j = 0; j < sb->phi_count; j++) {
+        IrValue p = sb->insts[j];
+        total += n2_nparts(N, f->insts[p].type, f->insts[p].varying);
+    }
+    u32 small_tmp[256], small_dst[256];
+    u32 *tmp = total <= 256 ? small_tmp : arena_array(N->G->arena, u32, total);
+    u32 *dst = total <= 256 ? small_dst : arena_array(N->G->arena, u32, total);
+    u32 n = 0;
     for (u32 j = 0; j < sb->phi_count; j++) {
         IrValue p = sb->insts[j];
         IrValue src = ir_list_items(f, f->insts[p].list)[pi];
         u32 *pd = n2_parts(N, p);
         u32 np = n2_nparts(N, f->insts[p].type, f->insts[p].varying);
-        for (u32 k = 0; k < np && n < 256; k++) {
+        for (u32 k = 0; k < np && n < total; k++) {
             u32 s;
             if (!n2_parts(N, src)) return n2_no(N, "a phi of a value not yet selected");
             if (vy2(N, src) == f->insts[p].varying) s = n2_parts(N, src)[k];
