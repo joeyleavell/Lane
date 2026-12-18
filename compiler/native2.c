@@ -4918,6 +4918,230 @@ static void n2_dce_live(N2 *N) {
     }
 }
 
+// Loop versioning: a loop whose way on tests i < n (i its counter, n not
+// changed in it) and whose uniform bounds checks test i + a against a length
+// (a, the length not changed in it either) where i < n holds, gets a copy
+// without those checks, run when n + a <= length for each (tested once, before
+// the loop); else the loop as it was (which reports the first index out of
+// range, after the iterations before it, as always).
+static void n2_version_loops(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 *head;
+    u8 **body;
+    u32 nl = n2_loop_list(N, &head, &body), nb0 = N->nb, nv = N->nvreg;
+    if (!nl) return;
+    MInst **def = arena_array(A, MInst *, nv + 1);
+    u32 *ndef = arena_array(A, u32, nv + 1);
+    for (u32 b = 0; b < nb0; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        u32 ds[8];
+        u32 nd = n2_defs(&N->b[b].ins[i], ds);
+        for (u32 k = 0; k < nd; k++) { ndef[ds[k]]++; def[ds[k]] = &N->b[b].ins[i]; }
+    }
+    bool changed = false;
+    for (u32 li = 0; li < nl; li++) {
+        u32 h = head[li];
+        u8 *in = body[li];
+        if (N->kernel && h == N->top) continue;   // the gang loop
+        u32 size = 0;
+        for (u32 b = 0; b < nb0; b++) if (in[b]) size += N->b[b].n;
+        if (size > 400) continue;
+        // what the loop defines
+        u8 *inl = arena_array(A, u8, nv + 1);
+        for (u32 b = 0; b < nb0; b++) if (in[b]) for (u32 i = 0; i < N->b[b].n; i++) {
+            u32 ds[8];
+            u32 nd = n2_defs(&N->b[b].ins[i], ds);
+            for (u32 k = 0; k < nd; k++) inl[ds[k]] = 1;
+        }
+        // its test: i < n on its way on
+        u32 x = UINT32_MAX, iv = 0, n = 0, tin = UINT32_MAX;
+        for (u32 b = 0; b < nb0 && x == UINT32_MAX; b++) {
+            if (!in[b] || !N->b[b].n) continue;
+            MInst *t = &N->b[b].ins[N->b[b].n - 1];
+            if (t->op != M_BR || t->tgt[0] >= nb0 || t->tgt[1] >= nb0 || !in[t->tgt[0]] || in[t->tgt[1]]) continue;
+            for (u32 i = N->b[b].n - 1; i-- > 0;) {
+                MInst *c = &N->b[b].ins[i];
+                if (c->op == M_NOP) continue;
+                if (c->op == M_SETCC && c->d == t->u[0] && c->sub == CC_B && inl[c->u[0]] && !inl[c->u[1]]) { x = b; iv = c->u[0]; n = c->u[1]; tin = t->tgt[0]; }
+                break;
+            }
+        }
+        if (x == UINT32_MAX) continue;
+        // where i < n holds on the way in (killed by a definition of i or n)
+        u8 *fact = arena_array(A, u8, nb0 + 1);
+        for (u32 b = 0; b < nb0; b++) fact[b] = in[b] && b != h;
+        for (bool more = true; more;) {
+            more = false;
+            for (u32 b = 0; b < nb0; b++) {
+                if (!in[b] || b == h) continue;
+                bool all = true;
+                for (u32 q = N->pcount[b]; q < N->pcount[b + 1] && all; q++) {
+                    u32 p = N->preds[q];
+                    if (!in[p]) { all = false; break; }
+                    bool f = fact[p];
+                    for (u32 i = 0; i < N->b[p].n && f; i++) {
+                        u32 ds[8];
+                        u32 nd = n2_defs(&N->b[p].ins[i], ds);
+                        for (u32 k = 0; k < nd; k++) if (ds[k] == iv || ds[k] == n) f = false;
+                    }
+                    if (p == x && b == tin) f = true;   // the test's way on
+                    all = f;
+                }
+                if (fact[b] && !all) { fact[b] = 0; more = true; }
+            }
+        }
+        // the checks it removes: uniform, in a block where i < n holds, of i + a (a not changed in the loop)
+        u32 *cb = arena_array(A, u32, nb0 + 1), *ca = arena_array(A, u32, nb0 + 1), *cl = arena_array(A, u32, nb0 + 1), nc = 0;
+        i64 *ci = arena_array(A, i64, nb0 + 1);
+        for (u32 b = 0; b < nb0; b++) {
+            if (!in[b] || !fact[b] || !N->b[b].n) continue;
+            MInst *t = &N->b[b].ins[N->b[b].n - 1];
+            if (t->op != M_BOUNDS_FAST || t->w != 0 || t->aux2 || inl[t->u[1]]) continue;
+            bool clean = true;   // i and n not redefined in the block before it
+            for (u32 i = 0; i + 1 < N->b[b].n && clean; i++) {
+                u32 ds[8];
+                u32 nd = n2_defs(&N->b[b].ins[i], ds);
+                for (u32 k = 0; k < nd; k++) if (ds[k] == iv || ds[k] == n) clean = false;
+            }
+            if (!clean) continue;
+            u32 idx = t->u[0], a = 0;
+            i64 imm = 0;
+            if (idx != iv) {
+                MInst *d = ndef[idx] == 1 ? def[idx] : NULL;
+                if (!d) continue;
+                if (d->op == M_ALU && d->sub == A_ADD && d->u[0] == iv && !inl[d->u[1]]) a = d->u[1];
+                else if (d->op == M_ALU && d->sub == A_ADD && d->u[1] == iv && !inl[d->u[0]]) a = d->u[0];
+                else if (d->op == M_ALUI && d->sub == A_ADD && d->u[0] == iv && d->imm >= 0) imm = d->imm;
+                else continue;
+            }
+            cb[nc] = b; ca[nc] = a; ci[nc] = imm; cl[nc] = t->u[1]; nc++;
+        }
+        if (!nc) continue;
+        u32 pre = UINT32_MAX, outside = 0;
+        for (u32 q = N->pcount[h]; q < N->pcount[h + 1]; q++) if (!in[N->preds[q]]) { pre = N->preds[q]; outside++; }
+        if (outside != 1 || N->b[pre].nsucc != 1 || !N->b[pre].n || N->b[pre].ins[N->b[pre].n - 1].op != M_JMP) continue;
+        // the copy
+        u32 *map = arena_array(A, u32, nb0 + 1);
+        for (u32 b = 0; b < nb0; b++) map[b] = UINT32_MAX;
+        for (u32 b = 0; b < nb0; b++) if (in[b]) map[b] = n2_block(N);
+        for (u32 b = 0; b < nb0; b++) {
+            if (!in[b]) continue;
+            MBlock *S = &N->b[b], *D = &N->b[map[b]];
+            D->ins = arena_array(A, MInst, S->n + 1);
+            memcpy(D->ins, S->ins, sizeof(MInst) * S->n);
+            D->n = D->cap = S->n;
+            D->cold = S->cold;
+            D->nsucc = S->nsucc;
+            for (u32 k = 0; k < S->nsucc; k++) D->succ[k] = S->succ[k] < nb0 && map[S->succ[k]] != UINT32_MAX ? map[S->succ[k]] : S->succ[k];
+            if (D->n) {
+                MInst *t = &D->ins[D->n - 1];
+                if (t->op == M_JMP || t->op == M_BR || t->op == M_BRMASK || t->op == M_BOUNDS_FAST)
+                    for (u32 k = 0; k < 2; k++) if (t->tgt[k] < nb0 && map[t->tgt[k]] != UINT32_MAX) t->tgt[k] = map[t->tgt[k]];
+            }
+        }
+        // values made in the loop and read only in it: their own names in the copy
+        u8 *outside_use = arena_array(A, u8, nv + 1);
+        for (u32 b = 0; b < nb0; b++) {
+            if (in[b]) continue;
+            for (u32 i = 0; i < N->b[b].n; i++) {
+                u32 us[8];
+                u32 nus = n2_uses(&N->b[b].ins[i], us);
+                for (u32 k = 0; k < nus; k++) outside_use[us[k]] = 1;
+                u32 ds[8];
+                u32 nd = n2_defs(&N->b[b].ins[i], ds);
+                for (u32 k = 0; k < nd; k++) outside_use[ds[k]] = 1;   // (made outside too: one name)
+            }
+        }
+        u32 *rn = arena_array(A, u32, nv + 1);
+        for (u32 b = 0; b < nb0; b++) {
+            if (!in[b]) continue;
+            MBlock *D = &N->b[map[b]];
+            for (u32 i = 0; i < D->n; i++) {
+                MInst *m = &D->ins[i];
+                if (m->d && m->d < nv && !outside_use[m->d] && !rn[m->d]) rn[m->d] = n2_vreg(N, N->vclass[m->d]);
+                if (m->d2 && m->d2 < nv && !outside_use[m->d2] && !rn[m->d2]) rn[m->d2] = n2_vreg(N, N->vclass[m->d2]);
+                for (u32 k = 0; k < m->nt; k++) if (m->t[k] < nv && !rn[m->t[k]]) rn[m->t[k]] = n2_vreg(N, N->vclass[m->t[k]]);
+            }
+        }
+        for (u32 b = 0; b < nb0; b++) {
+            if (!in[b]) continue;
+            MBlock *D = &N->b[map[b]];
+            for (u32 i = 0; i < D->n; i++) {
+                MInst *m = &D->ins[i];
+                if (m->d && m->d < nv && rn[m->d]) m->d = rn[m->d];
+                if (m->d2 && m->d2 < nv && rn[m->d2]) m->d2 = rn[m->d2];
+                for (u32 k = 0; k < m->nt; k++) if (m->t[k] < nv && rn[m->t[k]]) m->t[k] = rn[m->t[k]];
+                for (u32 k = 0; k < m->nu; k++) if (m->u[k] < nv && rn[m->u[k]]) m->u[k] = rn[m->u[k]];
+                if (m->has_m) {
+                    if (m->m.base < nv && rn[m->m.base]) m->m.base = rn[m->m.base];
+                    if (m->m.index < nv && rn[m->m.index]) m->m.index = rn[m->m.index];
+                }
+            }
+        }
+        for (u32 c = 0; c < nc; c++) {   // in the copy, the checks are jumps on
+            MBlock *D = &N->b[map[cb[c]]];
+            MInst *t = &D->ins[D->n - 1];
+            u32 cont = t->tgt[1];
+            memset(t, 0, sizeof *t);
+            t->op = M_JMP; t->tgt[0] = cont;
+            D->succ[0] = cont; D->nsucc = 1;
+        }
+        // before the loop: n + a <= length for each (n + a not wrapped), the copy if all hold
+        MBlock *P = &N->b[pre];
+        MInst *ins = arena_array(A, MInst, P->n + 6 * nc + 2);
+        u32 at = P->n - 1;
+        memcpy(ins, P->ins, sizeof(MInst) * at);
+        u32 all = 0;
+        for (u32 c = 0; c < nc; c++) {
+            u32 sum = n, ok;
+            if (ca[c] || ci[c]) {
+                sum = n2_vreg(N, RC_GP);
+                MInst *m = &ins[at++];
+                memset(m, 0, sizeof *m);
+                if (ca[c]) { m->op = M_ALU; m->d = sum; m->u[0] = n; m->u[1] = ca[c]; m->nu = 2; m->sub = A_ADD; }
+                else { m->op = M_ALUI; m->d = sum; m->u[0] = n; m->nu = 1; m->sub = A_ADD; m->imm = ci[c]; }
+                u32 nw = n2_vreg(N, RC_GP);   // no wrap: sum >= n
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_SETCC; m->d = nw; m->u[0] = sum; m->u[1] = n; m->nu = 2; m->sub = CC_AE;
+                all = all ? all : nw;
+                if (all != nw) {
+                    u32 t2 = n2_vreg(N, RC_GP);
+                    m = &ins[at++]; memset(m, 0, sizeof *m);
+                    m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = nw; m->nu = 2; m->sub = A_AND;
+                    all = t2;
+                }
+            }
+            ok = n2_vreg(N, RC_GP);
+            MInst *m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_SETCC; m->d = ok; m->u[0] = sum; m->u[1] = cl[c]; m->nu = 2; m->sub = CC_BE;
+            if (!all) all = ok;
+            else {
+                u32 t2 = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = ok; m->nu = 2; m->sub = A_AND;
+                all = t2;
+            }
+        }
+        MInst *br = &ins[at++];
+        memset(br, 0, sizeof *br);
+        br->op = M_BR; br->u[0] = all; br->nu = 1; br->tgt[0] = map[h]; br->tgt[1] = h; br->node = P->ins[P->n - 1].node;
+        P = &N->b[pre];
+        P->ins = ins; P->n = at; P->cap = at;
+        P->succ[0] = map[h]; P->succ[1] = h; P->nsucc = 2;
+        // layout: the copy right after the block before the loop, its cold blocks last
+        u32 *order = arena_array(A, u32, N->norder + nb0 + 1), o = 0;
+        for (u32 oi = 0; oi < N->norder; oi++) {
+            order[o++] = N->order[oi];
+            if (N->order[oi] == pre) for (u32 k = 0; k < N->norder; k++) { u32 b = N->order[k]; if (b < nb0 && in[b] && !N->b[b].cold) order[o++] = map[b]; }
+        }
+        for (u32 k = 0; k < N->norder; k++) { u32 b = N->order[k]; if (b < nb0 && in[b] && N->b[b].cold) order[o++] = map[b]; }
+        N->order = order;
+        N->norder = o;
+        changed = true;
+        break;   // (one loop a pass: the lists are stale now)
+    }
+    if (changed) { u32 *rpo; n2_doms(N, &rpo); }
+}
+
 // Kernels: what the gang loop computes, in a block every gang runs (one that
 // dominates the latch), from values made before it (pure, not a load) is made
 // once, in the entry block, again and again until nothing more moves. Not
@@ -7532,11 +7756,12 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_licm(N);
     n2_lvn(N);   // again: what code motion moved side by side (blur's guards' limits are one)
     n2_bounds_facts(N);
+    for (u32 k = 0; k < 4; k++) { u32 before = N->nb; n2_version_loops(N); if (N->nb == before) break; }
     n2_reassoc(N);
     n2_dce(N);
-    n2_fold_lea(N);
     n2_rotate(N);
     n2_merge_blocks(N);
+    n2_fold_lea(N);
     n2_fold_loads(N);
     n2_mark_remat(N);
     n2_intervals(N);
