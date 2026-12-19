@@ -284,6 +284,19 @@ are written before every operand is read.
   dropped: on Zen 3/4 `vmovmskps + test; jcc` is 5% faster in Collatz.)
   Mandelbrot 19.27 -> 14.46 ms (0.75x; faster than hand-written C AVX2 15.5 ms
   and ISPC 18.1 ms), Collatz 4.90 -> 4.41 ms (0.90x; ISPC 5.48 ms, C 10.6 ms).
+- **Compact x86 encoding, u32/linear loop versioning and FMA load folding.**
+  `x_modrm_mem` emits `disp0`/`disp8`/`disp32`, `x_alu_imm` and
+  `x_cmp_mem32_imm` use `imm8` (`0x83`) when in range, and `x_vex` emits 2-byte
+  `C5` VEX prefixes when eligible. `n2_version_loops` unwraps 32-bit
+  normalizations (`M_NORM`), matches power-of-two shifted induction indices
+  (`(i << S) + a` / `i * 2^S + a`), and versions linear lane-0 `M_BOUNDS_FAST`
+  (`w == 3`) plus their following `M_CLOAD` (`pp == 1`) into plain `M_VLOAD`s
+  behind a single preheader range check. `n2_fold_loads` folds single-use
+  vector and scalar loads directly into `M_FMA` (`231`/`132`/`213` memory
+  forms) and peeks through single-use `M_VMOV`s. Matmul 19.34 -> 17.84 ms
+  (0.92x; faster than AVX2 C 19.7 ms; MT 1.93 -> 1.61 ms), scalar sum 8.06 ->
+  6.48 ms (0.80x), scalar gather 16.87 -> 15.96 ms (0.95x), particles 5.12 ->
+  4.95 ms (0.97x).
 
 ## Compile time
 

@@ -5457,6 +5457,8 @@ static void n2_fold_loads(N2 *N) {
         for (u32 i = 0; i < B->n; i++) {
             MInst *l = &B->ins[i];
             if ((l->op != M_VLOAD && l->op != M_SLOAD) || !l->has_m || ndef[l->d] != 1 || nuse[l->d] != 1) continue;
+            u32 cur_v = l->d;
+            MInst *mid = NULL;
             u32 end = i + 33 < B->n ? i + 33 : B->n;
             for (u32 j = i + 1; j < end; j++) {
                 MInst *op = &B->ins[j];
@@ -5464,22 +5466,47 @@ static void n2_fold_loads(N2 *N) {
                 u32 us[8], ds[8];
                 u32 nu = n2_uses(op, us), nd = n2_defs(op, ds);
                 bool uses_l = false;
-                for (u32 k = 0; k < nu; k++) if (us[k] == l->d) uses_l = true;
+                for (u32 k = 0; k < nu; k++) if (us[k] == cur_v) uses_l = true;
                 if (uses_l) {
-                    if (l->op == M_SLOAD && !l->w && op->op == M_VOP && op->aux == 1 && op->nu == 1 && op->u[0] == l->d && !op->has_m &&
+                    if (!mid && op->op == M_VMOV && op->nu == 1 && op->u[0] == cur_v && op->d < nv && ndef[op->d] == 1 && nuse[op->d] == 1) {
+                        mid = op;
+                        cur_v = op->d;
+                        continue;
+                    }
+                    bool folded = false;
+                    if (l->op == M_SLOAD && !l->w && op->op == M_VOP && op->aux == 1 && op->nu == 1 && op->u[0] == cur_v && !op->has_m &&
                         op->map == VEX_0F38 && op->pp == VEX_66 && op->opc == 0x58 && !op->w) {   // vpbroadcastd ymm, [m]
                         op->has_m = 1;
                         op->m = l->m;
                         op->nu = 0;
-                        memset(l, 0, sizeof *l);
-                        l->op = M_NOP;
-                    } else if (n2_foldable(op, l->op == M_SLOAD) && op->u[1] == l->d && op->u[0] != l->d && !op->has_m &&
+                        folded = true;
+                    } else if (n2_foldable(op, l->op == M_SLOAD) && op->u[1] == cur_v && op->u[0] != cur_v && !op->has_m &&
                                (l->op != M_SLOAD || (op->pp == VEX_F2) == (l->w != 0))) {
                         op->has_m = 1;
                         op->m = l->m;
                         op->nu = 1;
+                        folded = true;
+                    } else if (op->op == M_FMA && !op->has_m && (l->op == M_SLOAD) == (op->sub != 0) &&
+                               (l->op != M_SLOAD || (l->w != 0) == (op->w != 0))) {
+                        if (op->u[2] == cur_v && op->u[0] != cur_v && op->u[1] != cur_v) {
+                            op->has_m = 1;
+                            op->m = l->m;
+                            op->pp = 2;   // d = +-u0 * u1 +- [m] (213)
+                            op->nu = 2;
+                            folded = true;
+                        } else if (op->u[1] == cur_v && op->u[0] != cur_v && op->u[2] != cur_v) {
+                            op->has_m = 1;
+                            op->m = l->m;
+                            op->pp = 1;   // d = +-u0 * [m] +- u2 (231/132)
+                            op->u[1] = op->u[2];
+                            op->nu = 2;
+                            folded = true;
+                        }
+                    }
+                    if (folded) {
                         memset(l, 0, sizeof *l);
                         l->op = M_NOP;
+                        if (mid) { memset(mid, 0, sizeof *mid); mid->op = M_NOP; }
                     }
                     break;
                 }
@@ -5863,14 +5890,19 @@ static void n2_version_loops(N2 *N) {
                 if (fact[b] && !all) { fact[b] = 0; more = true; }
             }
         }
-        // the checks it removes: uniform, in a block where i < n holds, of i + a (a not changed in the loop)
+        // the checks it removes: uniform (w == 0) or linear lane-0 (w == 3, 32-bit), in a block where
+        // i < n holds, of (i << S) + a (a, length not changed in the loop), optionally u32-normalized.
         u32 *cb = arena_array(A, u32, nb0 + 1), *ca = arena_array(A, u32, nb0 + 1), *cl = arena_array(A, u32, nb0 + 1), nc = 0;
+        u32 *cl_blk = arena_array(A, u32, nb0 + 1), *cl_pos = arena_array(A, u32, nb0 + 1);
+        u8 *cu32 = arena_array(A, u8, nb0 + 1), *cshift = arena_array(A, u8, nb0 + 1), *clin = arena_array(A, u8, nb0 + 1);
         i64 *ci = arena_array(A, i64, nb0 + 1);
         for (u32 b = 0; b < nb0; b++) {
             if (!in[b] || !fact[b] || !N->b[b].n) continue;
             MInst *t = &N->b[b].ins[N->b[b].n - 1];
             // (under a mask too: in the copy no index is out of range, whichever lanes are on)
-            if (t->op != M_BOUNDS_FAST || t->w != 0 || inl[t->u[1]]) continue;
+            bool is_lin = t->op == M_BOUNDS_FAST && t->w == 3 && t->imm8 != 64 && !inl[t->u[1]];
+            bool is_uni = t->op == M_BOUNDS_FAST && t->w == 0 && !inl[t->u[1]];
+            if (!is_uni && !is_lin) continue;
             bool clean = true;   // i and n not redefined in the block before it
             for (u32 i = 0; i + 1 < N->b[b].n && clean; i++) {
                 u32 ds[8];
@@ -5879,16 +5911,68 @@ static void n2_version_loops(N2 *N) {
             }
             if (!clean) continue;
             u32 idx = t->u[0], a = 0;
+            u8 u32w = is_lin ? 1 : 0, sh = 0;
             i64 imm = 0;
-            if (idx != iv) {
-                MInst *d = ndef[idx] == 1 ? def[idx] : NULL;
-                if (!d) continue;
-                if (d->op == M_ALU && d->sub == A_ADD && d->u[0] == iv && !inl[d->u[1]]) a = d->u[1];
-                else if (d->op == M_ALU && d->sub == A_ADD && d->u[1] == iv && !inl[d->u[0]]) a = d->u[0];
-                else if (d->op == M_ALUI && d->sub == A_ADD && d->u[0] == iv && d->imm >= 0) imm = d->imm;
-                else continue;
+            u32 cur_idx = idx;
+            if (cur_idx < nv && ndef[cur_idx] == 1 && def[cur_idx] &&
+                def[cur_idx]->op == M_NORM && !def[cur_idx]->sub && def[cur_idx]->imm8 == 32) {
+                cur_idx = def[cur_idx]->u[0];
+                u32w = 1;
             }
-            cb[nc] = b; ca[nc] = a; ci[nc] = imm; cl[nc] = t->u[1]; nc++;
+            u32 iv_part = cur_idx;
+            if (cur_idx != iv) {
+                MInst *d = cur_idx < nv && ndef[cur_idx] == 1 ? def[cur_idx] : NULL;
+                if (!d) continue;
+                if (d->op == M_ALU && d->sub == A_ADD) {
+                    if (!inl[d->u[1]]) { iv_part = d->u[0]; a = d->u[1]; }
+                    else if (!inl[d->u[0]]) { iv_part = d->u[1]; a = d->u[0]; }
+                    else continue;
+                } else if (d->op == M_ALUI && d->sub == A_ADD && d->imm >= 0) {
+                    iv_part = d->u[0]; imm = d->imm;
+                } else {
+                    iv_part = cur_idx;
+                }
+            }
+            if (iv_part != iv) {
+                if (iv_part < nv && ndef[iv_part] == 1 && def[iv_part] &&
+                    def[iv_part]->op == M_NORM && !def[iv_part]->sub && def[iv_part]->imm8 == 32) {
+                    iv_part = def[iv_part]->u[0];
+                    u32w = 1;
+                }
+                MInst *sd = iv_part < nv && ndef[iv_part] == 1 ? def[iv_part] : NULL;
+                if (sd && sd->op == M_SHIFTI && sd->sub == SH_SHL && sd->u[0] == iv && sd->imm8 >= 1 && sd->imm8 <= 20) {
+                    sh = sd->imm8;
+                } else if (sd && sd->op == M_IMUL && (sd->u[0] == iv || sd->u[1] == iv)) {
+                    u32 cv = sd->u[0] == iv ? sd->u[1] : sd->u[0];
+                    if (cv < nv && ndef[cv] == 1 && def[cv] && def[cv]->op == M_MOVI &&
+                        def[cv]->imm > 1 && def[cv]->imm <= (1LL << 20) && !(def[cv]->imm & (def[cv]->imm - 1))) {
+                        u64 mval = (u64)def[cv]->imm;
+                        while ((1ull << sh) < mval) sh++;
+                    } else continue;
+                } else if (iv_part != iv) {
+                    continue;
+                }
+            }
+            if ((u32w || sh) && imm > 0xFFFFFFFFLL) continue;
+            u32 bound_v = t->u[1];
+            u32 mcb = UINT32_MAX, mcp = 0;
+            if (is_lin && t->tgt[1] < nb0 && in[t->tgt[1]]) {
+                MBlock *nb = &N->b[t->tgt[1]];
+                u32 p0 = 0;
+                while (p0 < nb->n && nb->ins[p0].op == M_NOP) p0++;
+                if (p0 < nb->n) {
+                    MInst *mc = &nb->ins[p0];
+                    if (mc->op == M_CLOAD && mc->pp == 1 && mc->l0 && mc->imm8 != 8 && !mc->w && !mc->sub && mc->aux == 32 &&
+                        mc->u[1] == idx && (u32)mc->imm == t->u[1] && !inl[mc->u[mc->nu - 1]]) {
+                        mcb = t->tgt[1]; mcp = p0;
+                        bound_v = mc->u[mc->nu - 1];   // lenc = min(len, 2^32)
+                    }
+                }
+            }
+            cb[nc] = b; ca[nc] = a; ci[nc] = imm; cl[nc] = bound_v;
+            cu32[nc] = u32w; cshift[nc] = sh; clin[nc] = is_lin ? 1 : 0;
+            cl_blk[nc] = mcb; cl_pos[nc] = mcp;
+            nc++;
         }
         // and tests whether a lane of a mask made outside is on (a uniform access in a
         // varying if): the copy runs when one is, so in it they are jumps on
@@ -5964,13 +6048,21 @@ static void n2_version_loops(N2 *N) {
                 }
             }
         }
-        for (u32 c = 0; c < nc; c++) {   // in the copy, the checks are jumps on
+        for (u32 c = 0; c < nc; c++) {   // in the copy, the checks are jumps on (and matched linear loads become plain vloads)
             MBlock *D = &N->b[map[cb[c]]];
             MInst *t = &D->ins[D->n - 1];
             u32 cont = t->tgt[1];
             memset(t, 0, sizeof *t);
             t->op = M_JMP; t->tgt[0] = cont;
             D->succ[0] = cont; D->nsucc = 1;
+            if (cl_blk[c] != UINT32_MAX) {
+                MInst *mc = &N->b[map[cl_blk[c]]].ins[cl_pos[c]];
+                u32 base = mc->u[0], lidx = mc->u[1], dst = mc->d, node = mc->node;
+                memset(mc, 0, sizeof *mc);
+                mc->op = M_VLOAD; mc->d = dst; mc->has_m = 1;
+                mc->m = (MMem){ base, lidx, 4, 0 };
+                mc->node = node;
+            }
         }
         for (u32 c = 0; c < nm; c++) {
             MBlock *D = &N->b[map[mb[c]]];
@@ -6120,7 +6212,7 @@ static void n2_version_loops(N2 *N) {
         }
         MBlock *P = &N->b[check_b];
         u32 at = check_b == pre ? P->n - 1 : 0;
-        MInst *ins = arena_array(A, MInst, at + 6 * nc + 2 * nmask + 2);
+        MInst *ins = arena_array(A, MInst, at + 20 * nc + 2 * nmask + 4);
         if (at) memcpy(ins, P->ins, sizeof(MInst) * at);
         u32 all = 0;
         for (u32 k = 0; k < nmask; k++) {   // a lane on: 0 or -1
@@ -6133,36 +6225,94 @@ static void n2_version_loops(N2 *N) {
             m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = any; m->nu = 2; m->sub = A_AND;
             all = t2;
         }
+        #define VL_AND(cond_) do { \
+            if (!all) all = (cond_); \
+            else { \
+                u32 t2_ = n2_vreg(N, RC_GP); \
+                MInst *ma_ = &ins[at++]; memset(ma_, 0, sizeof *ma_); \
+                ma_->op = M_ALU; ma_->d = t2_; ma_->u[0] = all; ma_->u[1] = (cond_); ma_->nu = 2; ma_->sub = A_AND; \
+                all = t2_; \
+            } \
+        } while (0)
         for (u32 c = 0; c < nc; c++) {
-            u32 sum = n, ok;
-            if (ca[c] || ci[c]) {
-                sum = n2_vreg(N, RC_GP);
-                MInst *m = &ins[at++];
-                memset(m, 0, sizeof *m);
-                if (ca[c]) { m->op = M_ALU; m->d = sum; m->u[0] = n; m->u[1] = ca[c]; m->nu = 2; m->sub = A_ADD; }
-                else { m->op = M_ALUI; m->d = sum; m->u[0] = n; m->nu = 1; m->sub = A_ADD; m->imm = ci[c]; }
-                u32 nw = n2_vreg(N, RC_GP);   // no wrap: sum >= n
-                m = &ins[at++]; memset(m, 0, sizeof *m);
-                m->op = M_SETCC; m->d = nw; m->u[0] = sum; m->u[1] = n; m->nu = 2; m->sub = CC_AE;
-                all = all ? all : nw;
-                if (all != nw) {
-                    u32 t2 = n2_vreg(N, RC_GP);
+            if (!cu32[c] && !cshift[c] && !clin[c]) {
+                u32 sum = n, ok;
+                if (ca[c] || ci[c]) {
+                    sum = n2_vreg(N, RC_GP);
+                    MInst *m = &ins[at++];
+                    memset(m, 0, sizeof *m);
+                    if (ca[c]) { m->op = M_ALU; m->d = sum; m->u[0] = n; m->u[1] = ca[c]; m->nu = 2; m->sub = A_ADD; }
+                    else { m->op = M_ALUI; m->d = sum; m->u[0] = n; m->nu = 1; m->sub = A_ADD; m->imm = ci[c]; }
+                    u32 nw = n2_vreg(N, RC_GP);   // no wrap: sum >= n
                     m = &ins[at++]; memset(m, 0, sizeof *m);
-                    m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = nw; m->nu = 2; m->sub = A_AND;
-                    all = t2;
+                    m->op = M_SETCC; m->d = nw; m->u[0] = sum; m->u[1] = n; m->nu = 2; m->sub = CC_AE;
+                    VL_AND(nw);
                 }
+                ok = n2_vreg(N, RC_GP);
+                MInst *m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_SETCC; m->d = ok; m->u[0] = sum; m->u[1] = cl[c]; m->nu = 2; m->sub = CC_BE;
+                VL_AND(ok);
+                continue;
             }
-            ok = n2_vreg(N, RC_GP);
+            // 32-bit / shifted / linear lane-0 guard:
+            // n > 0 && (n - 1) <= (0xFFFFFFFF >> sh) && a <= 0xFFFFFFFF && ((n - 1) << sh) + a + pad < min(len, 2^32).
+            u32 cz = n2_vreg(N, RC_GP), npos = n2_vreg(N, RC_GP), nm1 = n2_vreg(N, RC_GP);
             MInst *m = &ins[at++]; memset(m, 0, sizeof *m);
-            m->op = M_SETCC; m->d = ok; m->u[0] = sum; m->u[1] = cl[c]; m->nu = 2; m->sub = CC_BE;
-            if (!all) all = ok;
-            else {
-                u32 t2 = n2_vreg(N, RC_GP);
+            m->op = M_MOVI; m->d = cz; m->imm = 0;
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_SETCC; m->d = npos; m->u[0] = n; m->u[1] = cz; m->nu = 2; m->sub = CC_A;
+            VL_AND(npos);
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_ALUI; m->d = nm1; m->u[0] = n; m->nu = 1; m->sub = A_SUB; m->imm = 1;
+            u32 slim = n2_vreg(N, RC_GP), sok = n2_vreg(N, RC_GP);
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_MOVI; m->d = slim; m->imm = (i64)(0xFFFFFFFFull >> cshift[c]);
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_SETCC; m->d = sok; m->u[0] = nm1; m->u[1] = slim; m->nu = 2; m->sub = CC_BE;
+            VL_AND(sok);
+            u32 top = nm1;
+            if (cshift[c]) {
+                top = n2_vreg(N, RC_GP);
                 m = &ins[at++]; memset(m, 0, sizeof *m);
-                m->op = M_ALU; m->d = t2; m->u[0] = all; m->u[1] = ok; m->nu = 2; m->sub = A_AND;
-                all = t2;
+                m->op = M_SHIFTI; m->d = top; m->u[0] = nm1; m->nu = 1; m->sub = SH_SHL; m->imm8 = cshift[c];
             }
+            u32 hi = top;
+            if (ca[c]) {
+                u32 u32m = n2_vreg(N, RC_GP), aok = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_MOVI; m->d = u32m; m->imm = (i64)0xFFFFFFFFull;
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_SETCC; m->d = aok; m->u[0] = ca[c]; m->u[1] = u32m; m->nu = 2; m->sub = CC_BE;
+                VL_AND(aok);
+                hi = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_ALU; m->d = hi; m->u[0] = top; m->u[1] = ca[c]; m->nu = 2; m->sub = A_ADD;
+            } else if (ci[c]) {
+                hi = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_ALUI; m->d = hi; m->u[0] = top; m->nu = 1; m->sub = A_ADD; m->imm = ci[c];
+            }
+            if (clin[c]) {
+                u32 hi2 = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_ALUI; m->d = hi2; m->u[0] = hi; m->nu = 1; m->sub = A_ADD; m->imm = NL - 1;
+                hi = hi2;
+            }
+            u32 bnd = cl[c];
+            if (cl_blk[c] == UINT32_MAX) {
+                u32 lim32 = n2_vreg(N, RC_GP), bnd2 = n2_vreg(N, RC_GP);
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_MOVI; m->d = lim32; m->imm = (i64)0x100000000ull;
+                m = &ins[at++]; memset(m, 0, sizeof *m);
+                m->op = M_MINMAXI; m->d = bnd2; m->u[0] = bnd; m->u[1] = lim32; m->nu = 2;   // unsigned min
+                bnd = bnd2;
+            }
+            u32 ok = n2_vreg(N, RC_GP);
+            m = &ins[at++]; memset(m, 0, sizeof *m);
+            m->op = M_SETCC; m->d = ok; m->u[0] = hi; m->u[1] = bnd; m->nu = 2; m->sub = CC_B;
+            VL_AND(ok);
         }
+        #undef VL_AND
         MInst *br = &ins[at++];
         memset(br, 0, sizeof *br);
         br->op = M_BR; br->u[0] = all; br->nu = 1; br->tgt[0] = map[h]; br->tgt[1] = h; br->node = p_node;
@@ -11007,8 +11157,23 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         // factor, else the addend copied in first (d is none of the operands then).
         // sub: scalar (ss/sd), else packed (ps/pd); w: f64; aux: 0 fmadd, 1 fmsub, 2 fnmadd, 3 fnmsub.
         int d = P(i->d);
-        u8 o231 = (u8)((0xB8 + 2 * i->aux) | (i->sub ? 1 : 0));
+        u8 o132 = (u8)((0x98 + 2 * i->aux) | (i->sub ? 1 : 0));
         u8 o213 = (u8)((0xA8 + 2 * i->aux) | (i->sub ? 1 : 0));
+        u8 o231 = (u8)((0xB8 + 2 * i->aux) | (i->sub ? 1 : 0));
+        if (i->has_m) {
+            XMem m = n2_mem(E, i->m);
+            int a = P(i->u[0]), b = P(i->u[1]);
+            if (i->pp == 1) {   // d = +-a * [m] +- b  (b is addend)
+                if (d == b) x_vop_wm(x, VEX_0F38, VEX_66, i->w, o231, d, a, m);
+                else if (d == a) x_vop_wm(x, VEX_0F38, VEX_66, i->w, o132, d, b, m);
+                else { x_vop_rrr(x, VEX_0F, VEX_NP, 0x28, d, 0, b); x_vop_wm(x, VEX_0F38, VEX_66, i->w, o231, d, a, m); }
+            } else {            // pp == 2: d = +-a * b +- [m]
+                if (d == a) x_vop_wm(x, VEX_0F38, VEX_66, i->w, o213, d, b, m);
+                else if (d == b) x_vop_wm(x, VEX_0F38, VEX_66, i->w, o213, d, a, m);
+                else { x_vop_rrr(x, VEX_0F, VEX_NP, 0x28, d, 0, a); x_vop_wm(x, VEX_0F38, VEX_66, i->w, o213, d, b, m); }
+            }
+            break;
+        }
         if (E->fold) {
             XMem m = n2_slot(E, E->fold);
             if (E->fold == i->u[1]) x_vop_wm(x, VEX_0F38, VEX_66, i->w, o231, d, P(i->u[0]), m);

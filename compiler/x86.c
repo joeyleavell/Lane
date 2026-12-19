@@ -215,16 +215,18 @@ static XMem xmis(int base, int index, u8 scale, i32 disp) { return (XMem){ (i8)b
 
 static u8 x_scale_bits(u8 scale) { return scale == 8 ? 3 : scale == 4 ? 2 : scale == 2 ? 1 : 0; }
 
-// ModRM (+ SIB) + disp32 for a memory operand, with `reg` in the reg field.
+// ModRM (+ SIB) + compact disp0/disp8/disp32 for a memory operand, with `reg` in the reg field.
 static void x_modrm_mem(X86 *x, int reg, XMem m) {
+    u8 mod = (m.disp == 0 && (m.base & 7) != RBP) ? 0x00 : (m.disp >= -128 && m.disp <= 127) ? 0x40 : 0x80;
     if (m.index >= 0) {
-        x_byte(x, (u8)(0x80 | (reg & 7) << 3 | 4));
+        x_byte(x, (u8)(mod | (reg & 7) << 3 | 4));
         x_byte(x, (u8)(x_scale_bits(m.scale) << 6 | (m.index & 7) << 3 | (m.base & 7)));
     } else {
-        x_byte(x, (u8)(0x80 | (reg & 7) << 3 | (m.base & 7)));
+        x_byte(x, (u8)(mod | (reg & 7) << 3 | (m.base & 7)));
         if ((m.base & 7) == RSP) x_byte(x, 0x24);
     }
-    x_u32(x, (u32)m.disp);
+    if (mod == 0x40) x_byte(x, (u8)(i8)m.disp);
+    else if (mod == 0x80) x_u32(x, (u32)m.disp);
 }
 
 static void x_modrm_reg(X86 *x, int reg, int rm) { x_byte(x, (u8)(0xC0 | (reg & 7) << 3 | (rm & 7))); }
@@ -321,11 +323,17 @@ static void x_mov_imm64_sym(X86 *x, int r, u32 sym, i64 addend) {
 // add/or/adc/sbb/and/sub/xor/cmp r64, r64: opcode 01 09 11 19 21 29 31 39
 enum { ALU_ADD = 0, ALU_OR = 1, ALU_AND = 4, ALU_SUB = 5, ALU_XOR = 6, ALU_CMP = 7 };
 static void x_alu_rr(X86 *x, int op, int dst, int src) { x_op_reg(x, true, (u32)(op * 8 + 1), src, dst, 0); }
-static void x_alu_imm(X86 *x, int op, int r, i32 imm) {   // r64, imm32 (sign-extended)
+static void x_alu_imm(X86 *x, int op, int r, i32 imm) {   // r64, imm8/imm32 (sign-extended)
     x_rex(x, true, 0, -1, r, false);
-    x_byte(x, 0x81);
-    x_modrm_reg(x, op, r);
-    x_u32(x, (u32)imm);
+    if (imm >= -128 && imm <= 127) {
+        x_byte(x, 0x83);
+        x_modrm_reg(x, op, r);
+        x_byte(x, (u8)(i8)imm);
+    } else {
+        x_byte(x, 0x81);
+        x_modrm_reg(x, op, r);
+        x_u32(x, (u32)imm);
+    }
 }
 static void x_alu_imm32(X86 *x, int op, int r, u32 imm) {   // r32, imm32
     x_rex(x, false, 0, -1, r, false);
@@ -333,11 +341,17 @@ static void x_alu_imm32(X86 *x, int op, int r, u32 imm) {   // r32, imm32
     x_modrm_reg(x, op, r);
     x_u32(x, imm);
 }
-static void x_cmp_mem32_imm(X86 *x, XMem m, i32 imm) {    // cmp dword [m], imm32
+static void x_cmp_mem32_imm(X86 *x, XMem m, i32 imm) {    // cmp dword [m], imm8/imm32
     x_rex(x, false, 0, m.index, m.base, false);
-    x_byte(x, 0x81);
-    x_modrm_mem(x, 7, m);
-    x_u32(x, (u32)imm);
+    if (imm >= -128 && imm <= 127) {
+        x_byte(x, 0x83);
+        x_modrm_mem(x, 7, m);
+        x_byte(x, (u8)(i8)imm);
+    } else {
+        x_byte(x, 0x81);
+        x_modrm_mem(x, 7, m);
+        x_u32(x, (u32)imm);
+    }
 }
 static void x_test_rr(X86 *x, int a, int b) { x_op_reg(x, true, 0x85, b, a, 0); }
 static void x_imul_rr(X86 *x, int dst, int src) { x_op_reg(x, true, 0x0FAF, dst, src, 0); }
@@ -442,8 +456,15 @@ enum { VEX_0F = 1, VEX_0F38 = 2, VEX_0F3A = 3 };
 enum { VEX_NP = 0, VEX_66 = 1, VEX_F3 = 2, VEX_F2 = 3 };
 
 static void x_vex(X86 *x, int map, int pp, bool w, bool l256, int reg, int vvvv, int index, int base) {
+    bool xbit = index >= 0 && (index & 8);
+    bool bbit = base >= 0 && (base & 8);
+    if (map == VEX_0F && !w && !xbit && !bbit) {
+        x_byte(x, 0xC5);
+        x_byte(x, (u8)((((reg >> 3) & 1) ^ 1) << 7 | ((~vvvv) & 15) << 3 | (l256 ? 4 : 0) | pp));
+        return;
+    }
     x_byte(x, 0xC4);
-    x_byte(x, (u8)((((reg >> 3) & 1) ^ 1) << 7 | (((index >= 0 ? index >> 3 : 0) & 1) ^ 1) << 6 | (((base >> 3) & 1) ^ 1) << 5 | map));
+    x_byte(x, (u8)((((reg >> 3) & 1) ^ 1) << 7 | (xbit ? 0 : 0x40) | (bbit ? 0 : 0x20) | map));
     x_byte(x, (u8)((w ? 0x80 : 0) | ((~vvvv) & 15) << 3 | (l256 ? 4 : 0) | pp));
 }
 
