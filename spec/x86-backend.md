@@ -58,11 +58,11 @@ Linear scan over live ranges with holes: from a liveness dataflow on MIR
 blocks, each value's segments (positions in layout order), so a register is
 reused in another value's holes; no interval splitting. Copies link values
 that prefer one register (searched up to three copies away, copies in loops
-first), so phi copies mostly vanish. `GP` gets rbx, rsi, rdi, r8, r9,
-r12-r15; `Y` gets ymm0-10. r10, r11, rdx, rax and ymm11-15 hold one
-instruction's spilled values (enough for every kind; results share them with
-operands, except in expansions), and expansions use rax, rcx and rdx as
-scratch. An interval that crosses a call keeps only callee-saved `GP`
+first), so phi copies mostly vanish. `GP` gets rbx, rsi, rdi, r8, r9, r12-r15, rbp; `Y` gets ymm0-12 (shrinking to
+ymm0-10 only in functions with instructions needing 4-5 vector spill slots).
+r10, r11, rdx, rax and the remaining top ymm registers hold one instruction's
+spilled values (enough for every kind; results share them with operands, except
+in expansions), and expansions use rax, rcx and rdx as scratch. An interval that crosses a call keeps only callee-saved `GP`
 registers and is spilled if it is `Y`. Temporaries (an expansion's own
 registers) are never spilled and start at the instruction's uses, since they
 are written before every operand is read.
@@ -297,6 +297,21 @@ are written before every operand is read.
   (0.92x; faster than AVX2 C 19.7 ms; MT 1.93 -> 1.61 ms), scalar sum 8.06 ->
   6.48 ms (0.80x), scalar gather 16.87 -> 15.96 ms (0.95x), particles 5.12 ->
   4.95 ms (0.97x).
+- **Dynamic 13-YMM pool, multi-clause rare-path sinking and hot-only density.**
+  `n2_allocate` sizes the vector register pool per function (`ymm0-12` when all
+  instructions need at most 3 vector spill slots, reserving 4-5 slots only when
+  needed), with `n2_x_tr4_256` rewritten to 3 scratch YMMs (`ymm13-15`) and
+  `M_LDIVS` handling `oq == dB` without early-clobbering. `n2_mark_rare` also
+  recognizes multi-clause short-circuit fallback regions (`>= 3` `M_BR`
+  predecessors whose dominator subtree holds an inner loop, such as scalar
+  blur's clamping fallback), marking them `slow` and sinking them after hot
+  blocks; `n2_density` measures live length over non-cold, non-slow blocks so
+  cold/rare spans do not penalize hot loop variables. `n2_vpeep` also folds
+  `M_U2F` to a single `vcvtdq2ps` when bit 31 is proven clear. (2x sequential
+  burst unrolling in `n2_gang_fast` was tried and dropped: 0.99-1.02x in 9-round
+  A/B.) Ray tracer 11.46 -> 10.83 ms (0.94x; faster than ISPC 11.1 ms), scalar
+  blur 14.06 -> 9.48 ms (0.67x), scalar nbody 10.63 -> 9.96 ms (0.94x), scalar
+  horner 22.51 -> 21.70 ms (0.96x).
 
 ## Compile time
 

@@ -96,6 +96,7 @@ typedef struct N2 {
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
     MInst  **vconst;               // per vreg: the vector constant defining it, if one does (and nothing else)
     u32     *sg, *sg_first, *sg_n; // per vreg: where it is live, as [start, end] position pairs (lo..hi with holes)
+    u32     *hot_len;              // per vreg: live length in non-cold, non-slow blocks
     float   *bw;                   // per MIR block: 10 to the loops around it
     u32     *idom;                 // per MIR block: its immediate dominator (UINT32_MAX: unreachable)
     u32     *pcount, *preds;       // per MIR block: predecessors preds[pcount[b] .. pcount[b + 1])
@@ -115,6 +116,7 @@ typedef struct N2 {
     float   *weight;        // per virtual register: uses and definitions, 10x per loop level
     i32     *spill;         // frame offset of a spilled register
     u32      spill_size;
+    u32      y_pool;        // allocatable ymm registers (0 .. y_pool - 1); y_pool .. 15 hold spills
 } N2;
 
 static u32 n2_vreg(N2 *N, int cls) {
@@ -4387,6 +4389,59 @@ static bool n2_mark_rare(N2 *N, MInst **def, u8 *rare) {
         if (!ok) continue;
         for (u32 q = 0; q < qt; q++) { rare[que[q]] = 1; any = true; }
     }
+    // Also mark multi-clause short-circuit fallback regions (>= 3 M_BR preds at the
+    // same loop depth) whose dominator subtree contains a nested loop (e.g. scalar
+    // blur's `if (x > 0 && x + 1 < w && y > 0 && y + 1 < h) ... else { for dy/dx }`).
+    if (N->idom) {
+        u8 *is_hdr = arena_array(A, u8, nb + 1);
+        for (u32 b = 0; b < nb; b++) {
+            if (N->b[b].cold || N->idom[b] == UINT32_MAX) continue;
+            for (u32 k = 0; k < N->b[b].nsucc; k++) {
+                u32 s = N->b[b].succ[k];
+                if (s < nb && n2_dominates(N, s, b)) is_hdr[s] = 1;
+            }
+        }
+        u32 *cfirst = arena_array(A, u32, nb + 1), *cnext = arena_array(A, u32, nb + 1);
+        for (u32 b = 0; b <= nb; b++) cfirst[b] = cnext[b] = UINT32_MAX;
+        for (u32 b = 0; b < nb; b++) {
+            u32 p = N->idom[b];
+            if (p < nb && p != b) { cnext[b] = cfirst[p]; cfirst[p] = b; }
+        }
+        for (u32 e = 0; e < nb; e++) {
+            u32 d = N->loops[e];
+            if (!d || N->b[e].cold || is_hdr[e] || rare[e]) continue;
+            u32 n_br = 0;
+            bool ok = true;
+            for (u32 q = N->pcount[e]; q < N->pcount[e + 1]; q++) {
+                u32 p = N->preds[q];
+                if (N->b[p].cold) continue;
+                for (u32 hop = 0; hop < 4 && N->b[p].nsucc == 1 && N->b[p].n > 0 &&
+                     N->b[p].ins[N->b[p].n - 1].op == M_JMP &&
+                     N->pcount[p + 1] - N->pcount[p] == 1; hop++) {
+                    u32 live_n = 0;
+                    for (u32 i = 0; i < N->b[p].n; i++) if (N->b[p].ins[i].op != M_NOP) live_n++;
+                    if (live_n > 2) break;
+                    p = N->preds[N->pcount[p]];
+                }
+                if (N->b[p].cold) continue;
+                if (N->loops[p] != d || !N->b[p].n || N->b[p].nsucc != 2 ||
+                    N->b[p].ins[N->b[p].n - 1].op != M_BR) { ok = false; break; }
+                n_br++;
+            }
+            if (!ok || n_br < 3) continue;
+            u32 qh = 0, qt = 0;
+            que[qt++] = e;
+            bool has_inner = false;
+            while (qh < qt) {
+                u32 x = que[qh++];
+                if (N->loops[x] > d) has_inner = true;
+                for (u32 ch = cfirst[x]; ch != UINT32_MAX; ch = cnext[ch])
+                    if (!N->b[ch].cold && qt < nb) que[qt++] = ch;
+            }
+            if (!has_inner) continue;
+            for (u32 q = 0; q < qt; q++) { rare[que[q]] = 1; any = true; }
+        }
+    }
     return any;
 }
 
@@ -4437,7 +4492,10 @@ static void n2_sink_rare(N2 *N) {
     }
     u8 *rare = arena_array(A, u8, nb + 1);
     bool any = n2_mark_rare(N, def, rare);
-    for (u32 b = 0; b < nb; b++) if (N->b[b].slow) { rare[b] = 1; any = true; }
+    for (u32 b = 0; b < nb; b++) {
+        if (rare[b]) N->b[b].slow = 1;
+        if (N->b[b].slow) { rare[b] = 1; any = true; }
+    }
     if (!any) return;
     u32 *order = arena_array(A, u32, N->norder + 1), at = 0;
     for (u32 oi = 0; oi < N->norder; oi++) { u32 b = N->order[oi]; if (!N->b[b].cold && !rare[b]) order[at++] = b; }
@@ -6969,6 +7027,29 @@ static void n2_vpeep(N2 *N) {
                 m->m.base = n2_vp_ren_find(ren, nv0, m->m.base);
                 m->m.index = n2_vp_ren_find(ren, nv0, m->m.index);
             }
+            if (m->op == M_U2F && m->u[0] < nv0 && ndef[m->u[0]] == 1) {
+                // u32 -> f32 when bit 31 is guaranteed 0: a single vcvtdq2ps is bit-exact.
+                MInst *sd = def[m->u[0]];
+                bool nonneg = false;
+                if (sd->op == M_VSHIFTI && sd->sub == 2 && sd->imm8 >= 1) nonneg = true;
+                else if (sd->op == M_VCONST && !sd->w && ((u32)sd->imm & 0x80000000u) == 0) nonneg = true;
+                else if (sd->op == M_LANEIDS) nonneg = true;
+                else if (n2_vp_is_vop(sd, VEX_0F, VEX_66, 0xDB) || n2_vp_is_vop(sd, VEX_0F, VEX_NP, 0x54)) {
+                    u32 c;
+                    if ((n2_vp_const32(def, ndef, nv0, sd->u[0], &c) && (c & 0x80000000u) == 0) ||
+                        (n2_vp_const32(def, ndef, nv0, sd->u[1], &c) && (c & 0x80000000u) == 0)) nonneg = true;
+                }
+                if (nonneg) {
+                    u32 d = m->d, src = m->u[0], node = m->node;
+                    u8 csr = m->csr;
+                    memset(m, 0, sizeof *m);
+                    m->op = M_VOP; m->d = d; m->u[0] = src; m->nu = 1;
+                    m->map = VEX_0F; m->pp = VEX_NP; m->opc = 0x5B; m->aux = 1;
+                    m->csr = csr; m->node = node;
+                    if (out) out[out_n++] = *m;
+                    continue;
+                }
+            }
             if (m->op == M_VBLEND && m->u[1] == m->u[2]) {
                 u32 d = m->d, src = m->u[1], node = m->node;
                 if (d < nv0 && ndef[d] == 1 && (src >= nv0 || ndef[src] == 1)) {
@@ -9207,7 +9288,6 @@ static bool n2_early(MInst *i) {
     switch (i->op) {
     case M_VUDIV: case M_VCMPWIDE: case M_GATHER: case M_CLOAD: case M_U2F: case M_DIVU: case M_SETCC:
     case M_MASKANY: case M_LATCH: case M_IMUL: case M_VMINMAX: case M_VF2I: case M_MINMAXI: case M_ABSI: case M_LDIV:
-    case M_LDIVS:
         return true;
     default:
         return false;
@@ -9328,11 +9408,15 @@ static void n2_intervals(N2 *N) {
         u32 *endp = arena_array(A, u32, nv + 1);
         u32 *lstamp = arena_array(A, u32, nv + 1);
         u32 *llist = arena_array(A, u32, nv + 1);
+        N->hot_len = arena_array(A, u32, nv + 1);
+        bool is_hot = true;
         #define ADDSEG(v_, s_, e_) do { \
             if (cnt == cap) { u32 *nt = arena_array(A, u32, cap * 6); memcpy(nt, tv, sizeof(u32) * cap * 3); tv = nt; cap *= 2; } \
+            if (is_hot && (v_) < nv) N->hot_len[(v_)] += (e_) - (s_) + 1; \
             tv[3 * cnt] = (v_); tv[3 * cnt + 1] = (s_); tv[3 * cnt + 2] = (e_); cnt++; } while (0)
         for (u32 oi = 0; oi < N->norder; oi++) {
             u32 b = N->order[oi];
+            is_hot = !N->b[b].cold && !N->b[b].slow;
             u32 stamp = oi + 1, nlive = 0;
             u64 *bo = out + (u64)b * words;
             u32 be = bend[b];
@@ -9421,17 +9505,17 @@ static void n2_intervals(N2 *N) {
 
 // How much keeping v in a register is worth per position it occupies.
 static float n2_density(N2 *N, u32 v) {
-    // per position it is live: over its segments, not its hull (a value also live in a cold block
-    // laid out at the end of the function spans most of it, live in little of that)
-    u32 len = 0;
-    for (u32 q = 0; q < N->sg_n[v]; q++) len += N->sg[N->sg_first[v] + 2 * q + 1] - N->sg[N->sg_first[v] + 2 * q] + 1;
-    if (!N->sg_n[v]) len = N->hi[v] - N->lo[v] + 1;
+    // Use hot-block live length so cold/rare blocks do not penalize hot values.
+    u32 len = N->hot_len && v < N->nvreg ? N->hot_len[v] : 0;
+    if (!len) {
+        for (u32 q = 0; q < N->sg_n[v]; q++) len += N->sg[N->sg_first[v] + 2 * q + 1] - N->sg[N->sg_first[v] + 2 * q] + 1;
+        if (!N->sg_n[v]) len = N->hi[v] - N->lo[v] + 1;
+    }
     float d = N->weight[v] / (float)(len + 1);
     return N->remat && N->remat[v] ? d * 0.05f : d;   // a constant spilled is only made again at its uses
 }
 
 static const int n2_gp_pool[] = { RBX, RSI, RDI, R8, R9, R12, R13, R14, R15, RBP };   // rbp: pushed in every prologue
-enum { N2_Y_POOL = 11 };   // ymm0-10; ymm11-15 hold spilled values
 
 typedef struct N2Iv { u32 v, lo, hi; bool temp; } N2Iv;
 
@@ -9497,9 +9581,32 @@ static void n2_allocate(N2 *N) {
     N->spill = arena_array(A, i32, nv + 1);
     u8 *is_temp = arena_array(A, u8, nv + 1);
     for (u32 b = 0; b < N->nb; b++) for (u32 i = 0; i < N->b[b].n; i++) for (u32 k = 0; k < N->b[b].ins[i].nt; k++) is_temp[N->b[b].ins[i].t[k]] = 1;
-    // An instruction has 5 ymm and 4 GPRs for its spilled values (results
-    // share them with operands, except in expansions): enough for every kind;
-    // should one need more, its values get registers as temporaries do.
+    // Reserve just enough ymm spill registers for the widest instruction in this
+    // function (3..5 -> 13..11 allocatable ymms) and 4 GPR spill registers; if
+    // an instruction still needs more, pin its values as temporaries.
+    u32 y_tmp_need = 3;
+    for (u32 b = 0; b < N->nb; b++) {
+        for (u32 i = 0; i < N->b[b].n; i++) {
+            MInst *mi = &N->b[b].ins[i];
+            u32 us[8], ds[8];
+            u32 nu = n2_uses(mi, us), nd = (mi->d ? 1 : 0) + (mi->d2 ? 1 : 0);
+            if (mi->d) ds[0] = mi->d;
+            if (mi->d2) ds[nd - 1] = mi->d2;
+            u32 cu = 0, cd = 0;
+            for (u32 k = 0; k < nu; k++) {
+                bool dup = false;
+                for (u32 j = 0; j < k; j++) dup |= us[j] == us[k];
+                if (!dup && us[k] != VR_RSP && N->vclass[us[k]] == RC_Y) cu++;
+            }
+            for (u32 k = 0; k < nd; k++) if (N->vclass[ds[k]] == RC_Y) cd++;
+            u32 need = n2_early(mi) ? cu + cd : (cu > cd ? cu : cd);
+            // M_AOS transpose/quad paths use ymm13-15 as scratch; reserve below 13 for any spilled YMM operands.
+            if (mi->op == M_AOS && mi->pp >= 1 && cu > 0 && 3 + cu > need) need = 3 + cu;
+            if (need > y_tmp_need) y_tmp_need = need;
+        }
+    }
+    if (y_tmp_need > 5) y_tmp_need = 5;
+    N->y_pool = 16 - y_tmp_need;
     for (u32 b = 0; b < N->nb; b++) {
         for (u32 i = 0; i < N->b[b].n; i++) {
             MInst *mi = &N->b[b].ins[i];
@@ -9516,7 +9623,7 @@ static void n2_allocate(N2 *N) {
                 }
                 for (u32 k = 0; k < nd; k++) if (N->vclass[ds[k]] == cls) cd++;
                 u32 need = n2_early(mi) ? cu + cd : (cu > cd ? cu : cd);
-                if (need <= (cls == RC_Y ? 5u : 4u)) continue;
+                if (need <= (cls == RC_Y ? y_tmp_need : 4u)) continue;
                 for (u32 k = 0; k < nu; k++) if (us[k] != VR_RSP && N->vclass[us[k]] == cls) is_temp[us[k]] = 1;
                 for (u32 k = 0; k < nd; k++) if (N->vclass[ds[k]] == cls) is_temp[ds[k]] = 1;
             }
@@ -9587,7 +9694,7 @@ static void n2_allocate(N2 *N) {
     static int spill_all = -1;   // LANE_NO_REGALLOC=1: every value in its spill slot (the spill paths, tested)
     if (spill_all < 0) spill_all = getenv("LANE_NO_REGALLOC") != NULL;
     for (int cls = 0; cls < 2; cls++) {
-        u32 nregs = cls == RC_GP ? (u32)ARRAY_COUNT(n2_gp_pool) : N2_Y_POOL;
+        u32 nregs = cls == RC_GP ? (u32)ARRAY_COUNT(n2_gp_pool) : N->y_pool;
         // Per register: at most one active value covering it->lo, plus a min-heap of inactive
         // values (in a live-range hole) keyed by their next segment's start.
         u32 act[16] = { 0 };
@@ -9800,7 +9907,6 @@ typedef struct N2Emit {
 } N2Emit;
 
 static const int n2_gp_tmp[] = { R10, R11, RDX, RAX };
-static const int n2_y_tmp[] = { 11, 12, 13, 14, 15 };   // enough for any one instruction's spilled values
 
 static XMem n2_slot(N2Emit *E, u32 v) { return xm(RSP, (i32)(E->spill_base + (u32)E->N->spill[v])); }
 
@@ -9838,7 +9944,8 @@ static int n2_spilled(N2Emit *E, u32 v, bool load) {
     MInst *rm = load ? E->N->remat[v] : NULL;
     u32 *held = E->N->vclass[v] == RC_GP ? E->held : E->held_y;
     bool gp = E->N->vclass[v] == RC_GP;
-    if ((u32)(gp ? E->next_gp : E->next_y) >= (u32)(gp ? ARRAY_COUNT(n2_gp_tmp) : ARRAY_COUNT(n2_y_tmp))) {
+    u32 y_tmp_cnt = 16 - E->N->y_pool;
+    if ((u32)(gp ? E->next_gp : E->next_y) >= (u32)(gp ? ARRAY_COUNT(n2_gp_tmp) : y_tmp_cnt)) {
         // n2_allocate keeps the values of such instructions in registers
         ng_fail(E->N->G, 0, "internal: an instruction (kind %u) with more spilled values than spill registers", (unsigned)E->op);
         if (gp) E->next_gp = 0; else E->next_y = 0;
@@ -9848,7 +9955,7 @@ static int n2_spilled(N2Emit *E, u32 v, bool load) {
         if (rm) x_mov_imm64(x, r, (u64)rm->imm);
         else if (load && held[r] != v) x_mov_load64(x, r, n2_slot(E, v));   // just stored from r: still there
     } else {
-        r = n2_y_tmp[E->next_y++];
+        r = (int)(E->N->y_pool + (u32)E->next_y++);
         if (rm) { n2_x_vconst(x, r, rm->imm, rm->w); E->held[RAX] = 0; }   // uses rax: before any GP operand is loaded
         else if (load && held[r] != v) x_vmovdqu_load(x, r, n2_slot(E, v));
     }
@@ -9987,15 +10094,15 @@ static void x_v128_rrm(X86 *x, int map, int pp, u8 op, int reg, int a, XMem m) {
 }
 
 // Two parallel 4 x 4 transposes in 256-bit YMM lanes (lanes 0..3 in low 128, lanes 4..7 in high 128).
-static void n2_x_tr4_256(X86 *x, const int r[4], const int sc[4]) {
+static void n2_x_tr4_256(X86 *x, const int r[4], const int sc[3]) {
     x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, sc[0], r[0], r[1]);   // vunpcklps ymm
     x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, sc[1], r[0], r[1]);   // vunpckhps ymm
     x_vop_rrr(x, VEX_0F, VEX_NP, 0x14, sc[2], r[2], r[3]);
-    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, sc[3], r[2], r[3]);
+    x_vop_rrr(x, VEX_0F, VEX_NP, 0x15, r[3],  r[2], r[3]);
     x_vshufps(x, r[0], sc[0], sc[2], 0x44);
     x_vshufps(x, r[1], sc[0], sc[2], 0xEE);
-    x_vshufps(x, r[2], sc[1], sc[3], 0x44);
-    x_vshufps(x, r[3], sc[1], sc[3], 0xEE);
+    x_vshufps(x, r[2], sc[1], r[3],  0x44);
+    x_vshufps(x, r[3], sc[1], r[3],  0xEE);
 }
 
 // M_AOS for contiguous elements of k (2..8, not 4) 4-byte fields when every
@@ -10008,7 +10115,7 @@ static void n2_x_aos_tr(N2Emit *E, MInst *i, u32 slow) {
     int base = n2_r(E, i->u[0]);
     bool load = i->opc != 0;
     u32 k = i->imm8, es = i->aux;
-    int r[4] = { n2_r(E, i->t[0]), n2_r(E, i->t[1]), n2_r(E, i->t[2]), n2_r(E, i->t[3]) }, sc[4] = { 12, 13, 14, 15 };
+    int r[4] = { n2_r(E, i->t[0]), n2_r(E, i->t[1]), n2_r(E, i->t[2]), n2_r(E, i->t[3]) }, sc[3] = { 13, 14, 15 };
     i32 area = (i32)N->aos_area;
     if (i->nu == 1) {
         x_mov_rr(x, RAX, base);   // strength-reduced byte pointer to lane 0's element
@@ -10226,7 +10333,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         }
         if (pd >= 0 && pu < 0) {
             int hit = -1;
-            for (u32 k = 0; k < ARRAY_COUNT(n2_y_tmp); k++) if (E->held_y[n2_y_tmp[k]] == i->u[0]) { hit = n2_y_tmp[k]; break; }
+            for (u32 k = N->y_pool; k < 16; k++) if (E->held_y[k] == i->u[0]) { hit = (int)k; break; }
             if (hit >= 0) x_vmov_yy(x, pd, hit);
             else x_vmovdqu_load(x, pd, n2_slot(E, i->u[0]));
             return;
@@ -10464,14 +10571,26 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_vmovd_xr(x, t, rs);
         x_vpbroadcastd_rr(x, t, t);
         x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, t, t, ids);      // remainders before correcting
-        x_vop_rrr(x, VEX_0F, VEX_66, 0x66, oq, dB, t);      // d > r: -1
-        x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, orr, oq, dB);    // d where r >= d
-        x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, orr, t, orr);
-        x_mov_rr(x, RCX, qs);
-        x_alu_imm(x, ALU_ADD, RCX, 1);
-        x_vmovd_xr(x, t, RCX);
-        x_vpbroadcastd_rr(x, t, t);
-        x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, oq, t, oq);      // q + 1, less one where r < d
+        if (oq == dB) {
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, orr, dB, t);      // d > r: -1 (in orr, preserving dB)
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, oq, orr, dB);     // d where r >= d (dB dead after)
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, oq, t, oq);       // final remainder in oq
+            x_mov_rr(x, RCX, qs);
+            x_alu_imm(x, ALU_ADD, RCX, 1);
+            x_vmovd_xr(x, t, RCX);
+            x_vpbroadcastd_rr(x, t, t);
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, orr, t, orr);     // final quotient in orr
+            x_vmov_yy(x, t, oq); x_vmov_yy(x, oq, orr); x_vmov_yy(x, orr, t);
+        } else {
+            x_vop_rrr(x, VEX_0F, VEX_66, 0x66, oq, dB, t);      // d > r: -1
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xDF, orr, oq, dB);    // d where r >= d
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFA, orr, t, orr);
+            x_mov_rr(x, RCX, qs);
+            x_alu_imm(x, ALU_ADD, RCX, 1);
+            x_vmovd_xr(x, t, RCX);
+            x_vpbroadcastd_rr(x, t, t);
+            x_vop_rrr(x, VEX_0F, VEX_66, 0xFE, oq, t, oq);      // q + 1, less one where r < d
+        }
         x_jmp(x, done);
         u32 cs = x_cold_begin(x, done);
         x_place(x, slow);
@@ -12142,7 +12261,7 @@ static bool nx_function(NGen *G, u32 fi) {
         Symbol *fs = G->c->syms[f->sym];
         if (fs->module == f->module && fs->unit == f->unit) ng_mark_line(G, fs->node);
     }
-    // ymm11-15 are written by spill code and expansions: entries save them too.
+    // ymm11-15 are written by spill code, expansions, or callees: entries save them too.
     u32 xmm_saved = G->used_ymm | (N->entry ? 0xF800u : 0);
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
