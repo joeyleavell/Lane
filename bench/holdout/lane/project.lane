@@ -1,0 +1,10 @@
+// Untested-territory holdout benchmarks (CPU AVX2).
+
+import std.build;
+
+pub const project = build.Project{
+    name = "holdout",
+    outputs = [build.exe("holdout", ".")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

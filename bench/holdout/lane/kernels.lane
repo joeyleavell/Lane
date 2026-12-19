@@ -1,0 +1,357 @@
+// Untested-territory holdout kernels in Lane (SPMD).
+// Written idiomatically to exercise codegen areas not covered by the core 12:
+//   1. matmul_npot : non-power-of-two runtime-stride matmul (grid(2))
+//   2. gauss_5x5   : 2-D grid(2) 25-tap stencil with clamped edge fallback
+//   3. bvh_walk    : divergent multi-block while + local [8]u32 stack + gathers
+//   4. fbm_noise   : 6-octave 2-D value-noise FBM (nested spmd fn, floor, hashes)
+//   5. skinning    : 48-byte mixed-type AoS + 4x4 bone matrix palette gathers
+//   6. rk4_f64     : pure double-precision (f64) AVX2 + 8-byte loads/stores
+//   7. histogram   : 256-bin atomic scatter
+
+pub struct BvhNode
+{
+    bmin: f32x3,
+    left: u32,
+    bmax: f32x3,
+    count: u32,
+}
+
+pub struct LeafSphere
+{
+    center: f32x3,
+    radius: f32,
+}
+
+pub struct Ray
+{
+    o: f32x3,
+    pad0: f32,
+    d: f32x3,
+    pad1: f32,
+}
+
+pub struct SkinVertex
+{
+    pos: f32x3,
+    norm: f32x3,
+    uv: f32x2,
+    bone0: u32,
+    bone1: u32,
+    w0: f32,
+    w1: f32,
+}
+
+pub struct SkinOut
+{
+    pos: f32x3,
+    norm: f32x3,
+    uv: f32x2,
+}
+
+pub struct BoneMat
+{
+    r0: f32x4,
+    r1: f32x4,
+    r2: f32x4,
+    r3: f32x4,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Non-power-of-two runtime-stride matmul (500 x 500, foreach per row)
+
+pub kernel matmul_npot(c: []f32, a: []const f32, b: []const f32, n: u32) grid(1) group(8)
+{
+    let row = group_id.x;
+    if (row < n)
+    {
+        let row_base = u64(row) * u64(n);
+        foreach (col in 0..n)
+        {
+            var acc: f32 = 0.0;
+            for (k in 0..n)
+            {
+                acc += a[row_base + u64(k)] * b[u64(k) * u64(n) + u64(col)];
+            }
+            c[row_base + u64(col)] = acc;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 5x5 Gaussian blur (foreach per row, exact [1, 4, 6, 4, 1] / 256)
+
+pub kernel gauss_5x5(out: []f32, src: []const f32, w: u32, h: u32) grid(1) group(8)
+{
+    let y = group_id.x;
+    if (y < h)
+    {
+        let r = w;
+        let row_off = y * r;
+        foreach (x in 0..w)
+        {
+            let i = row_off + x;
+            var s: f32 = 0.0;
+            let inside = x >= 2 && x + 2 < w && y >= 2 && y + 2 < h;
+            if (inside)
+            {
+                let r0 = src[i - 2 * r - 2]
+                    + src[i - 2 * r - 1] * 4.0
+                    + src[i - 2 * r] * 6.0
+                    + src[i - 2 * r + 1] * 4.0
+                    + src[i - 2 * r + 2];
+                let r1 = src[i - r - 2]
+                    + src[i - r - 1] * 4.0
+                    + src[i - r] * 6.0
+                    + src[i - r + 1] * 4.0
+                    + src[i - r + 2];
+                let r2 = src[i - 2]
+                    + src[i - 1] * 4.0
+                    + src[i] * 6.0
+                    + src[i + 1] * 4.0
+                    + src[i + 2];
+                let r3 = src[i + r - 2]
+                    + src[i + r - 1] * 4.0
+                    + src[i + r] * 6.0
+                    + src[i + r + 1] * 4.0
+                    + src[i + r + 2];
+                let r4 = src[i + 2 * r - 2]
+                    + src[i + 2 * r - 1] * 4.0
+                    + src[i + 2 * r] * 6.0
+                    + src[i + 2 * r + 1] * 4.0
+                    + src[i + 2 * r + 2];
+                s = r0 + r1 * 4.0 + r2 * 6.0 + r3 * 4.0 + r4;
+            }
+            if (any(!inside))
+            {
+                if (!inside)
+                {
+                    let kw: [5]f32 = [1.0, 4.0, 6.0, 4.0, 1.0];
+                    for (dy in 0..5)
+                    {
+                        let cy = min(max(bitcast(i32, y) + i32(dy) - 2, 0), bitcast(i32, h) - 1);
+                        var rs: f32 = 0.0;
+                        for (dx in 0..5)
+                        {
+                            let cx = min(
+                                max(bitcast(i32, x) + i32(dx) - 2, 0),
+                                bitcast(i32, w) - 1,
+                            );
+                            rs += gather(src, bitcast(u32, cy) * r + bitcast(u32, cx)) * kw[dx];
+                        }
+                        s += rs * kw[dy];
+                    }
+                }
+            }
+            out[i] = s * (1.0 / 256.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Divergent binary BVH ray-AABB traversal with local [8]u32 stack
+
+pub kernel bvh_walk(
+    out: []f32,
+    rays: []const Ray,
+    nodes: []const BvhNode,
+    spheres: []const LeafSphere,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let ray = rays[i];
+        let inv = f32x3(1.0 / ray.d.x, 1.0 / ray.d.y, 1.0 / ray.d.z);
+        var best: f32 = 1.0e30;
+        var stk: [8]u32 = undefined;
+        var sp: u32 = 1;
+        stk[0] = 0;
+        while (sp > 0)
+        {
+            sp -= 1;
+            let ni = stk[sp];
+            let nd = gather(nodes, ni);
+            let t0 = (nd.bmin - ray.o) * inv;
+            let t1 = (nd.bmax - ray.o) * inv;
+            let tmin = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
+            let tmax = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), min(max(t0.z, t1.z), best));
+            if (tmin <= tmax)
+            {
+                if (nd.count != 0)
+                {
+                    let s = gather(spheres, nd.left);
+                    let oc = ray.o - s.center;
+                    let b = dot(oc, ray.d);
+                    let c = dot(oc, oc) - s.radius * s.radius;
+                    let disc = b * b - c;
+                    if (disc > 0.0)
+                    {
+                        let t = -b - sqrt(disc);
+                        if (t > 0.001 && t < best) { best = t; }
+                    }
+                }
+                else
+                {
+                    stk[sp] = nd.left;
+                    stk[sp + 1] = nd.left + 1;
+                    sp += 2;
+                }
+            }
+        }
+        out[i] = select(best < 1.0e20, best, 0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 2-D Procedural Value-Noise FBM (6 octaves, nested spmd fn)
+
+spmd fn hash2f(ix: varying i32, iy: varying i32) -> varying f32
+{
+    var h = (bitcast(u32, ix) * 0x9E3779B1) ^ (bitcast(u32, iy) * 0x85EBCA77);
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D;
+    h = (h ^ (h >> 12)) * 0x297A2D39;
+    return f32((h ^ (h >> 15)) >> 8) * (1.0 / 16777216.0);
+}
+
+spmd fn vnoise2(x: varying f32, y: varying f32) -> varying f32
+{
+    let fx = floor(x);
+    let fy = floor(y);
+    let ix = i32(fx);
+    let iy = i32(fy);
+    let ux = x - fx;
+    let uy = y - fy;
+    let sx = ux * ux * (3.0 - 2.0 * ux);
+    let sy = uy * uy * (3.0 - 2.0 * uy);
+    let n00 = hash2f(ix, iy);
+    let n10 = hash2f(ix + 1, iy);
+    let n01 = hash2f(ix, iy + 1);
+    let n11 = hash2f(ix + 1, iy + 1);
+    let nx0 = n00 + (n10 - n00) * sx;
+    let nx1 = n01 + (n11 - n01) * sx;
+    return nx0 + (nx1 - nx0) * sy;
+}
+
+spmd fn fbm6(x: varying f32, y: varying f32) -> varying f32
+{
+    var sum: f32 = 0.0;
+    var amp: f32 = 0.5;
+    var freq: f32 = 1.0;
+    for (oct in 0..6)
+    {
+        sum += vnoise2(x * freq, y * freq) * amp;
+        freq *= 2.0;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+pub kernel fbm_noise(out: []f32, w: u32, h: u32) grid(2) group(8, 1)
+{
+    let px = group_id.x * 8 + lane_id;
+    let py = group_id.y;
+    if (px < w && py < h)
+    {
+        let x = f32(px) * (8.0 / f32(w));
+        let y = f32(py) * (8.0 / f32(h));
+        out[py * w + px] = fbm6(x, y);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. 48-byte AoS skinned vertex transform
+
+spmd fn mul_pt(m: varying BoneMat, p: varying f32x3) -> varying f32x3
+{
+    let x = m.r0.w + m.r0.x * p.x + m.r0.y * p.y + m.r0.z * p.z;
+    let y = m.r1.w + m.r1.x * p.x + m.r1.y * p.y + m.r1.z * p.z;
+    let z = m.r2.w + m.r2.x * p.x + m.r2.y * p.y + m.r2.z * p.z;
+    return f32x3(x, y, z);
+}
+
+spmd fn mul_dir(m: varying BoneMat, n: varying f32x3) -> varying f32x3
+{
+    let x = m.r0.x * n.x + m.r0.y * n.y + m.r0.z * n.z;
+    let y = m.r1.x * n.x + m.r1.y * n.y + m.r1.z * n.z;
+    let z = m.r2.x * n.x + m.r2.y * n.y + m.r2.z * n.z;
+    return f32x3(x, y, z);
+}
+
+pub kernel skinning(
+    out: []SkinOut,
+    verts: []const SkinVertex,
+    bones: []const BoneMat,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let v = verts[i];
+        let m0 = gather(bones, v.bone0);
+        let m1 = gather(bones, v.bone1);
+        let p0 = mul_pt(m0, v.pos);
+        let p1 = mul_pt(m1, v.pos);
+        let n0 = mul_dir(m0, v.norm);
+        let n1 = mul_dir(m1, v.norm);
+        let p = p0 * v.w0 + p1 * v.w1;
+        let n = n0 * v.w0 + n1 * v.w1;
+        let inv = 1.0 / sqrt(dot(n, n));
+        out[i] = { pos = p, norm = n * inv, uv = v.uv };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Double-precision (f64) RK4 Duffing oscillator
+
+spmd fn duffing(x: varying f64, v: varying f64) -> varying f64
+{
+    let x3 = x * x * x;
+    return (-1.5 * x - 0.25 * x3) - 0.05 * v;
+}
+
+pub kernel rk4_f64(xo: []f64, vo: []f64, xi: []const f64, vi: []const f64) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(xo))
+    {
+        let dt: f64 = 0.015625;
+        let half: f64 = 0.5 * dt;
+        let sixth: f64 = dt / 6.0;
+        var x = xi[i];
+        var v = vi[i];
+        for (s in 0..64)
+        {
+            let k1x = v;
+            let k1v = duffing(x, v);
+            let x2 = x + half * k1x;
+            let v2 = v + half * k1v;
+            let k2x = v2;
+            let k2v = duffing(x2, v2);
+            let x3 = x + half * k2x;
+            let v3 = v + half * k2v;
+            let k3x = v3;
+            let k3v = duffing(x3, v3);
+            let x4 = x + dt * k3x;
+            let v4 = v + dt * k3v;
+            let k4x = v4;
+            let k4v = duffing(x4, v4);
+            x = x + sixth * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+            v = v + sixth * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+        }
+        xo[i] = x;
+        vo[i] = v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. 256-bin atomic histogram
+
+pub kernel histogram(bins: []u32, data: []const u32) grid(1) group(256)
+{
+    let i = global_id.x;
+    if (i < len(data))
+    {
+        let b = data[i] & 255;
+        atomic_add(&bins[b], 1);
+    }
+}

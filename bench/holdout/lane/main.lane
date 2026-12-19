@@ -1,0 +1,473 @@
+// Lane driver for the untested-territory holdout benchmarks.
+// Prints `R <impl> <kernel> <checksum> <ms> ...` matching bench/holdout/c/main.c.
+
+import std.mem;
+import std.cpu;
+import std.io;
+import std.time;
+import std.str;
+
+const WARMUP: u32 = 2;
+const REPS: u32 = 10;
+
+const H_MN: u32 = 500;
+const H_GW: u32 = 1024;
+const H_GH: u32 = 1024;
+const H_RAYS: u32 = 1 << 17;
+const H_NODES: u32 = 63;
+const H_LEAVES: u32 = 32;
+const H_NW: u32 = 512;
+const H_NH: u32 = 512;
+const H_VERTS: u32 = 1 << 19;
+const H_BONES: u32 = 32;
+const H_ODE: u32 = 1 << 16;
+const H_HIST_N: u32 = 1 << 22;
+const H_BINS: u32 = 256;
+
+struct Samples
+{
+    ms: [32]f64,
+    n: u32,
+}
+
+fn add(s: *Samples, rep: u32, t0: u64)
+{
+    let t1 = time.now_ns();
+    if (rep >= WARMUP && s.n < 32)
+    {
+        s.ms[s.n] = f64(t1 - t0) / 1.0e6;
+        s.n += 1;
+    }
+}
+
+fn report(a: *mem.Arena, impl_name: []const u8, name: []const u8, check: f64, s: *Samples)
+{
+    var b = str.builder(a, 1024);
+    str.append(&b, "R ");
+    str.append(&b, impl_name);
+    str.append(&b, " ");
+    str.append(&b, name);
+    str.append(&b, " ");
+    str.append_float(&b, check);
+    for (i in 0..s.n)
+    {
+        str.append(&b, " ");
+        str.append_fixed(&b, s.ms[i], 4);
+    }
+    str.append(&b, "\n");
+    io.print(str.text(&b));
+}
+
+fn h_hash(i: u32) -> u32
+{
+    var h = i * 0x9E3779B1;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6D;
+    h = (h ^ (h >> 12)) * 0x297A2D39;
+    return h ^ (h >> 15);
+}
+
+fn h_unit(i: u32, stream: u32) -> f32
+{
+    return f32(h_hash(i ^ (stream * 0x85EBCA77)) >> 8) / 16777216.0;
+}
+
+fn clear_f32(xs: []f32) { for (i in 0..len(xs)) { xs[i] = 0.0; } }
+fn clear_f64(xs: []f64) { for (i in 0..len(xs)) { xs[i] = 0.0; } }
+fn clear_u32(xs: []u32) { for (i in 0..len(xs)) { xs[i] = 0; } }
+fn clear_skin(xs: []SkinOut)
+{
+    for (i in 0..len(xs)) { xs[i] = { pos = f32x3(0.0), norm = f32x3(0.0), uv = f32x2(0.0) }; }
+}
+
+fn sum_f32(xs: []const f32) -> f64
+{
+    var s: f64 = 0.0;
+    for (i in 0..len(xs)) { s += f64(xs[i]); }
+    return s;
+}
+
+fn sum_f64(a: []const f64, b: []const f64) -> f64
+{
+    var s: f64 = 0.0;
+    for (i in 0..len(a)) { s += a[i] + b[i]; }
+    return s;
+}
+
+fn sum_skin(xs: []const SkinOut) -> f64
+{
+    var s: f64 = 0.0;
+    for (i in 0..len(xs))
+    {
+        s += f64(xs[i].pos.x);
+        s += f64(xs[i].pos.y);
+        s += f64(xs[i].pos.z);
+        s += f64(xs[i].norm.x);
+        s += f64(xs[i].norm.y);
+        s += f64(xs[i].norm.z);
+        s += f64(xs[i].uv.x);
+        s += f64(xs[i].uv.y);
+    }
+    return s;
+}
+
+fn sum_hist(bins: []const u32) -> f64
+{
+    var s: f64 = 0.0;
+    for (i in 0..len(bins)) { s += f64(i + 1) * f64(bins[i]); }
+    return s;
+}
+
+fn build_bvh(nodes: []BvhNode, spheres: []LeafSphere)
+{
+    for (k in 0..H_LEAVES)
+    {
+        let ix = k & 3;
+        let iy = (k >> 2) & 3;
+        let iz = (k >> 4) & 1;
+        let cx = -3.0 + 2.0 * f32(ix) + (h_unit(k, 40) - 0.5) * 0.4;
+        let cy = -3.0 + 2.0 * f32(iy) + (h_unit(k, 41) - 0.5) * 0.4;
+        let cz = 3.0 + 2.0 * f32(iz) + (h_unit(k, 42) - 0.5) * 0.4;
+        let r = 0.45 + 0.25 * h_unit(k, 43);
+        spheres[k] = { center = f32x3(cx, cy, cz), radius = r };
+        let ni = 31 + k;
+        nodes[ni] = {
+            bmin = f32x3(cx - r, cy - r, cz - r),
+            left = k,
+            bmax = f32x3(cx + r, cy + r, cz + r),
+            count = 1,
+        };
+    }
+    var i: i32 = 30;
+    while (i >= 0)
+    {
+        let u = bitcast(u32, i);
+        let l = 2 * u + 1;
+        let r = l + 1;
+        nodes[u] = {
+            bmin = min(nodes[l].bmin, nodes[r].bmin),
+            left = l,
+            bmax = max(nodes[l].bmax, nodes[r].bmax),
+            count = 0,
+        };
+        i -= 1;
+    }
+}
+
+fn make_ray(i: u32) -> Ray
+{
+    let ox = (h_unit(i, 50) - 0.5) * 6.0;
+    let oy = (h_unit(i, 51) - 0.5) * 6.0;
+    let oz: f32 = -2.0;
+    let tx = (h_unit(i, 52) - 0.5) * 8.0;
+    let ty = (h_unit(i, 53) - 0.5) * 8.0;
+    let tz: f32 = 4.0;
+    var dx = tx - ox;
+    var dy = ty - oy;
+    let dz = tz - oz;
+    if (dx > -0.001 && dx < 0.001) { dx = 0.05; }
+    if (dy > -0.001 && dy < 0.001) { dy = 0.05; }
+    let inv = 1.0 / sqrt(dx * dx + dy * dy + dz * dz);
+    return {
+        o = f32x3(ox, oy, oz),
+        pad0 = 0.0,
+        d = f32x3(dx * inv, dy * inv, dz * inv),
+        pad1 = 0.0,
+    };
+}
+
+fn make_bone(b: u32) -> BoneMat
+{
+    let a = f32(b) * 0.19634954;
+    let c = cos(a);
+    let s = sin(a);
+    let tx = (h_unit(b, 60) - 0.5) * 2.0;
+    let ty = (h_unit(b, 61) - 0.5) * 2.0;
+    let tz = (h_unit(b, 62) - 0.5) * 2.0;
+    return {
+        r0 = f32x4(c, -s, 0.0, tx),
+        r1 = f32x4(s, c, 0.0, ty),
+        r2 = f32x4(0.0, 0.0, 1.0, tz),
+        r3 = f32x4(0.0, 0.0, 0.0, 1.0),
+    };
+}
+
+fn make_vertex(i: u32) -> SkinVertex
+{
+    let nx = h_unit(i, 73) - 0.5;
+    let ny = h_unit(i, 74) - 0.5;
+    let nz = h_unit(i, 75) + 0.1;
+    let inv = 1.0 / sqrt(nx * nx + ny * ny + nz * nz);
+    let w0 = 0.25 + 0.5 * h_unit(i, 78);
+    return {
+        pos = f32x3(
+            (h_unit(i, 70) - 0.5) * 4.0,
+            (h_unit(i, 71) - 0.5) * 4.0,
+            (h_unit(i, 72) - 0.5) * 4.0,
+        ),
+        norm = f32x3(nx * inv, ny * inv, nz * inv),
+        uv = f32x2(h_unit(i, 76), h_unit(i, 77)),
+        bone0 = h_hash(i ^ (u32(79) * 0x85EBCA77)) & (H_BONES - 1),
+        bone1 = h_hash(i ^ (u32(80) * 0x85EBCA77)) & (H_BONES - 1),
+        w0 = w0,
+        w1 = 1.0 - w0,
+    };
+}
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(512 << 20);
+    defer mem.arena_release(&arena);
+    var one = cpu.create_pool(&arena, { threads = 1 });
+    var all = cpu.create_pool(&arena, { threads = 0 });
+
+    let mm = u64(H_MN) * u64(H_MN);
+    let ma = mem.alloc(&arena, f32, mm);
+    let mb = mem.alloc(&arena, f32, mm);
+    let mc = mem.alloc(&arena, f32, mm);
+    for (i in 0..mm) { ma[i] = h_unit(trunc(u32, i), 101); mb[i] = h_unit(trunc(u32, i), 102); }
+
+    let gpx = u64(H_GW) * u64(H_GH);
+    let gsrc = mem.alloc(&arena, f32, gpx);
+    let gdst = mem.alloc(&arena, f32, gpx);
+    for (i in 0..gpx) { gsrc[i] = h_unit(trunc(u32, i), 103); }
+
+    let nodes = mem.alloc(&arena, BvhNode, H_NODES);
+    let spheres = mem.alloc(&arena, LeafSphere, H_LEAVES);
+    build_bvh(nodes, spheres);
+    let rays = mem.alloc(&arena, Ray, H_RAYS);
+    let hits = mem.alloc(&arena, f32, H_RAYS);
+    for (i in 0..H_RAYS) { rays[i] = make_ray(i); }
+
+    let npx = u64(H_NW) * u64(H_NH);
+    let noise = mem.alloc(&arena, f32, npx);
+
+    let bones = mem.alloc(&arena, BoneMat, H_BONES);
+    for (b in 0..H_BONES) { bones[b] = make_bone(b); }
+    let verts = mem.alloc(&arena, SkinVertex, H_VERTS);
+    let vout = mem.alloc(&arena, SkinOut, H_VERTS);
+    for (i in 0..H_VERTS) { verts[i] = make_vertex(i); }
+
+    let xi = mem.alloc(&arena, f64, H_ODE);
+    let vi = mem.alloc(&arena, f64, H_ODE);
+    let xo = mem.alloc(&arena, f64, H_ODE);
+    let vo = mem.alloc(&arena, f64, H_ODE);
+    for (i in 0..H_ODE)
+    {
+        xi[i] = (f64(h_unit(i, 110)) - 0.5) * 2.0;
+        vi[i] = (f64(h_unit(i, 111)) - 0.5) * 2.0;
+    }
+
+    let hdata = mem.alloc(&arena, u32, H_HIST_N);
+    let bins = mem.alloc(&arena, u32, H_BINS);
+    for (i in 0..H_HIST_N) { hdata[i] = h_hash(i ^ (u32(112) * 0x85EBCA77)); }
+
+    var s = Samples{ n = 0, .. };
+
+    // 1. matmul_npot (one 8-lane workgroup per row, foreach across columns)
+    s = { n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        matmul_npot_scalar(mc, ma, mb, H_MN);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "matmul_npot", sum_f32(mc), &s);
+    s = { n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, matmul_npot, H_MN * 8, mc, ma, mb, H_MN);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "matmul_npot", sum_f32(mc), &s);
+    s = { n = 0, .. };
+    clear_f32(mc);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, matmul_npot, H_MN * 8, mc, ma, mb, H_MN);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "matmul_npot", sum_f32(mc), &s);
+
+    // 2. gauss_5x5 (one 8-lane workgroup per row, foreach across columns)
+    s = { n = 0, .. };
+    clear_f32(gdst);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        gauss_5x5_scalar(gdst, gsrc, H_GW, H_GH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "gauss_5x5", sum_f32(gdst), &s);
+    s = { n = 0, .. };
+    clear_f32(gdst);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, gauss_5x5, H_GH * 8, gdst, gsrc, H_GW, H_GH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "gauss_5x5", sum_f32(gdst), &s);
+    s = { n = 0, .. };
+    clear_f32(gdst);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, gauss_5x5, H_GH * 8, gdst, gsrc, H_GW, H_GH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "gauss_5x5", sum_f32(gdst), &s);
+
+    // 3. bvh_walk
+    s = { n = 0, .. };
+    clear_f32(hits);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        bvh_walk_scalar(hits, rays, nodes, spheres);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "bvh_walk", sum_f32(hits), &s);
+    s = { n = 0, .. };
+    clear_f32(hits);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, bvh_walk, H_RAYS, hits, rays, nodes, spheres);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "bvh_walk", sum_f32(hits), &s);
+    s = { n = 0, .. };
+    clear_f32(hits);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, bvh_walk, H_RAYS, hits, rays, nodes, spheres);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "bvh_walk", sum_f32(hits), &s);
+
+    // 4. fbm_noise
+    s = { n = 0, .. };
+    clear_f32(noise);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        fbm_noise_scalar(noise, H_NW, H_NH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "fbm_noise", sum_f32(noise), &s);
+    s = { n = 0, .. };
+    clear_f32(noise);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, fbm_noise, u32x2(H_NW, H_NH), noise, H_NW, H_NH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "fbm_noise", sum_f32(noise), &s);
+    s = { n = 0, .. };
+    clear_f32(noise);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, fbm_noise, u32x2(H_NW, H_NH), noise, H_NW, H_NH);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "fbm_noise", sum_f32(noise), &s);
+
+    // 5. skinning
+    s = { n = 0, .. };
+    clear_skin(vout);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        skinning_scalar(vout, verts, bones);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "skinning", sum_skin(vout), &s);
+    s = { n = 0, .. };
+    clear_skin(vout);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, skinning, H_VERTS, vout, verts, bones);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "skinning", sum_skin(vout), &s);
+    s = { n = 0, .. };
+    clear_skin(vout);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, skinning, H_VERTS, vout, verts, bones);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "skinning", sum_skin(vout), &s);
+
+    // 6. rk4_f64
+    s = { n = 0, .. };
+    clear_f64(xo);
+    clear_f64(vo);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        rk4_f64_scalar(xo, vo, xi, vi);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "rk4_f64", sum_f64(xo, vo), &s);
+    s = { n = 0, .. };
+    clear_f64(xo);
+    clear_f64(vo);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, rk4_f64, H_ODE, xo, vo, xi, vi);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "rk4_f64", sum_f64(xo, vo), &s);
+    s = { n = 0, .. };
+    clear_f64(xo);
+    clear_f64(vo);
+    for (r in 0..WARMUP + REPS)
+    {
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, rk4_f64, H_ODE, xo, vo, xi, vi);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "rk4_f64", sum_f64(xo, vo), &s);
+
+    // 7. histogram
+    s = { n = 0, .. };
+    for (r in 0..WARMUP + REPS)
+    {
+        clear_u32(bins);
+        let t0 = time.now_ns();
+        histogram_scalar(bins, hdata);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-scalar", "histogram", sum_hist(bins), &s);
+    s = { n = 0, .. };
+    for (r in 0..WARMUP + REPS)
+    {
+        clear_u32(bins);
+        let t0 = time.now_ns();
+        cpu.dispatch(&one, histogram, H_HIST_N, bins, hdata);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-1t", "histogram", sum_hist(bins), &s);
+    s = { n = 0, .. };
+    for (r in 0..WARMUP + REPS)
+    {
+        clear_u32(bins);
+        let t0 = time.now_ns();
+        cpu.dispatch(&all, histogram, H_HIST_N, bins, hdata);
+        add(&s, r, t0);
+    }
+    report(&arena, "lane-simd-mt", "histogram", sum_hist(bins), &s);
+
+    return 0;
+}

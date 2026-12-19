@@ -1,12 +1,17 @@
 # bench
 
-The benchmark matrix: the same twelve kernels in Lane, C and GLSL, on the CPU
+The benchmark matrix: the same twelve kernels in Lane, C, ISPC and GLSL, on the CPU
 (x86-64, AVX2) and the GPU (Vulkan), with checks that every implementation
-computed the same thing. The latest numbers are in [results.md](results.md).
+computed the same thing. The latest runtime numbers (`p50 / p99` plus `min / p50 / p90 / p99`
+detail) are in [results.md](results.md), the separate build-time matrix is in
+[build_results.md](build_results.md), and the untested-territory holdout suite is in
+[holdout/](holdout/) ([holdout/results.md](holdout/results.md)).
 
 ```
-python bench/run.py            # builds everything, runs 3 rounds, writes results.md
-python bench/run.py --no-gpu   # CPU only
+python bench/run.py                 # builds everything, runs 5 rounds, writes results.md + build_results.md
+python bench/run.py --no-gpu        # CPU only
+python bench/run.py --build-only    # build-time matrix only (add --laneengine DIR if not a sibling)
+python bench/holdout/run.py         # cold holdout suite (7 untested workloads)
 ```
 
 It needs `lane.exe` (build.bat), clang-cl (LLVM) and, for the GPU, the Vulkan
