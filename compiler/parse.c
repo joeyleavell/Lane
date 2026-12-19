@@ -1255,13 +1255,22 @@ static u32 parse_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *to
     u32 errors_before = diags->error_count;
 
     u32 mark = list_begin(&p);
+    u32 decl_count = 0, decl_cap = 0;
     while (peek(&p) != TOK_EOF) {
         u32 before = p.pos;
         u32 d = parse_decl(&p);
-        if (d) list_push(&p, d);
+        if (d) {
+            if (decl_count + 1 >= decl_cap) {
+                decl_cap = decl_cap ? decl_cap * 2 : 16;
+                ast->decl_start = grow_array(arena, ast->decl_start, decl_count, decl_cap, sizeof(u32));
+            }
+            ast->decl_start[decl_count++] = before;
+            list_push(&p, d);
+        }
         if (p.panic) sync_decl(&p);
         if (p.pos == before) advance(&p);
     }
+    if (decl_count) ast->decl_start[decl_count] = p.pos;
     ast->root = node(&p, N_FILE, p.pos, list_end(&p, mark), 0, 0);
     return diags->error_count - errors_before;
 }

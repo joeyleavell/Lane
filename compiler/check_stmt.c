@@ -1503,16 +1503,19 @@ static void check_recursion(Checker *c) {
     }
 }
 
+static void resolve_module(Checker *c, Module *mod) {
+    for (u32 i = 0; i < mod->sym_count; i++) resolve_symbol(c, mod->syms[i]);
+}
+
 static void check_program(Checker *c) {
+    for (u32 m = 0; m < c->module_count; m++) {
+        Module *mod = c->modules[m];
+        if (!mod->broken && !mod->checked_cached) resolve_module(c, mod);
+    }
     u32 module_count = c->module_count;
     for (u32 m = 0; m < module_count; m++) {
         Module *mod = c->modules[m];
-        if (mod->broken) continue;
-        for (u32 i = 0; i < mod->sym_count; i++) resolve_symbol(c, mod->syms[i]);
-    }
-    for (u32 m = 0; m < module_count; m++) {
-        Module *mod = c->modules[m];
-        if (mod->broken) continue;
+        if (mod->broken || mod->checked_cached) continue;
         for (u32 i = 0; i < mod->sym_count; i++) {
             Symbol *s = c->syms[mod->syms[i]];
             if (s->kind == SYM_TEST) check_fn_body(c, mod->syms[i], 0, false);

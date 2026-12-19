@@ -157,7 +157,7 @@ static bool coff_write(const char *path, CoffSection *secs, u32 nsec, CoffSymbol
     cb_bytes(&b, strtab.p, strtab.n);
     FILE *f = fopen(path, "wb");
     bool ok = f && fwrite(b.p, 1, b.n, f) == b.n;
-    if (f) fclose(f);
+    if (f && fclose(f)) ok = false;
     free(b.p);
     free(strtab.p);
     return ok;
@@ -769,6 +769,7 @@ static u64 g_time_codegen, g_time_obj;
 
 static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, bool debug, bool *skipped) {
     u64 t_start = time_now_ns();
+    native_lib_count = 0;
     *skipped = false;
     NGen *G = arena_item(c->arena, NGen);
     G->c = c;

@@ -154,3 +154,49 @@ here, the harness's `main` included; the first backend is gone.
 | raytrace | 2.0x | 1.3x | - |
 
 See results.md for the numbers and spec/roadmap.md for what is next.
+
+## Incremental builds
+
+Run `build.bat release`, then `python bench/build_cache.py --runs 9`. To compare
+with an older compiler, add `--baseline bin/lane-before-cache.exe` with a copy
+of the old release compiler beside the same runtime object. The phase table in
+`run.py` uses `--rebuild` to keep measuring full builds.
+
+Median wall time on Windows, Ryzen 9 5900X, nine trials after one warmup,
+including process startup and shutdown. Each trial runs the original compiler
+over existing outputs, deletes the temporary project's `lane-out` for a cold
+build, then repeats the build unchanged. The OS file cache stays warm.
+The script checks the hit count and zero backend times on every warm build.
+
+| Example | Original unchanged | Cold | Cached unchanged | Speedup vs original |
+|---|---:|---:|---:|---:|
+| stats | 319.7 ms | 340.9 ms | 39.3 ms | 8.13× |
+| particles | 477.3 ms | 479.9 ms | 49.3 ms | 9.69× |
+| raytracer | 466.5 ms | 488.0 ms | 54.3 ms | 8.59× |
+
+### Module cache compared with output caching alone
+
+Run `python bench/module_cache.py --baseline bin/lane-stage-one.exe --runs 11`
+with a saved stage-one release compiler and the current release build.
+Both compilers use the same runtime and standard library. Each gets its own
+temporary copy of the project. The script primes the output caches, discards
+one warmup pair per scenario, and alternates compiler order. These medians
+come from the same run on the Ryzen 9 5900X. Wall times include process startup
+and exit. Front-end times come from `LANE_TIME` and include cache lookup and
+the shared lowering pass on a miss.
+
+| Project and edit | Stage 1 wall | Stage 2 wall | Stage 1 front | Stage 2 front | Modules reused |
+|---|---:|---:|---:|---:|---:|
+| stats unchanged | 35.79 ms | 34.52 ms | 21.13 ms | 20.22 ms | 6/6 |
+| particles unchanged | 42.32 ms | 41.29 ms | 28.86 ms | 26.62 ms | 8/8 |
+| raytracer unchanged | 45.27 ms | 43.73 ms | 31.25 ms | 29.62 ms | 12/12 |
+| modules unchanged | 63.59 ms | 59.57 ms | 48.74 ms | 45.01 ms | 16/16 |
+| modules private edit | 341.64 ms | 340.81 ms | 79.33 ms | 75.82 ms | 15/16 |
+| modules public edit | 343.85 ms | 343.77 ms | 78.02 ms | 80.75 ms | 3/16 |
+
+The generated project has twelve clients importing a shared leaf. Each client
+contains 100 additional private functions to exercise checking. The private edit
+changes a helper's return value. The public edit adds or removes a public
+function. All twelve clients recheck on the public edit, and their unchanged
+signatures let the application reuse its check. Both edits still trigger a full
+executable build and link, so overall edit times were essentially unchanged.

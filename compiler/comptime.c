@@ -115,6 +115,7 @@ static bool type_has_pointers(Checker *c, TypeId id) {
 }
 
 static bool comptime_eval(Checker *c, u32 node, TypeId type, u8 *out) {
+    cur_module(c)->evaluated = true;
     u32 blocker = comptime_blocker(c, node);
     if (blocker) {
         Str name = node_str(c, blocker);

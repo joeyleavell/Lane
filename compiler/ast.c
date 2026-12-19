@@ -157,6 +157,7 @@ typedef struct Ast {
     u32   *extra;
     u32    extra_count, extra_capacity;
     u32    root;
+    u32   *decl_start;   // first token of each top-level declaration, then EOF
 } Ast;
 
 static void *grow_array(Arena *arena, void *old, u32 count, u32 new_cap, u32 elem_size) {

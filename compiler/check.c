@@ -231,6 +231,11 @@ typedef struct Module {
     u32    unit_count;
     u8     state;
     bool   broken;             // has syntax errors: not collected or checked
+    u8     source_hash[32], implementation[32]; // own source and transitive implementation
+    bool   hashing, hashed;
+    bool   checked_cached;     // successful body checks reused by the manifest pass
+    bool   evaluated;          // compile-time execution can observe imported bodies
+    bool   uses_fmt;           // implicit std.fmt dependency through an @fmt sink
     bool   root;               // named on the command line (not only imported)
     u32   *table;              // symbol name hash table: symbol index + 1
     u32    table_cap;
@@ -845,7 +850,10 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         u32 np = ast_list_count(ast, fe.params);
         for (u32 i = 0; i < np; i++) {
             u32 item = ast_list_items(ast, fe.params)[i];
-            if (ast->kind[item] == N_ATTRS && attr_list_find(c, ast->a[item], "fmt")) fmt_load(c);
+            if (ast->kind[item] == N_ATTRS && attr_list_find(c, ast->a[item], "fmt")) {
+                c->modules[mod]->uses_fmt = true;
+                fmt_load(c);
+            }
         }
         u16 f = ast->flags[decl];
         sym->fn_kind = (f & NF_KERNEL) ? FK_KERNEL : (f & NF_VERTEX) ? FK_VERTEX : (f & NF_FRAGMENT) ? FK_FRAGMENT

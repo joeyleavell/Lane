@@ -16,7 +16,7 @@ Milestones are ordered so that each one produces something that runs.
 - [x] Type checking: widths, conversions, `bits`, uniformity inference, access patterns, kernels, generics
 - [x] Structured diagnostics (`--json`, source order) and `lane check` over modules; `tests/check`
 - [x] std stubs (`mem`, `cpu`, `gpu`, `reduce`, `build`) so every example checks
-- Module interfaces (hashed `pub` signatures) for incremental re-checking
+- [x] Module interfaces (hashed `pub` signatures) for incremental re-checking in the `lane build` manifest pass
 - Target: a 1M lines/sec front end on one core, with files parsed in parallel
   (today, release build: checking about 800k lines/s, but opening many small files dominates;
   the lexer's keyword and punctuation lookups are the next hot spot)
@@ -28,6 +28,7 @@ Milestones are ordered so that each one produces something that runs.
 - [x] Compile-time evaluation in the interpreter: constants, array lengths, bit bounds, comptime arguments,
       enum/case values, static_assert; callees lowered on demand; fuel limit; lane-count independence check
 - [x] `project.lane`: `lane build` evaluates and validates the manifest and checks the outputs; `lane eval` prints constants
+- [x] Per-output content checks for executables and SPIR-V in `lane build`; `--rebuild` forces regeneration
 - Workgroups with more than one gang (`group_barrier` needs gangs to run as coroutines)
 - [x] `lane explain`: per line uniformity, IR ops, masking, memory patterns, cross-lane ops, control-flow notes; `--json`; `--expect` tests
 

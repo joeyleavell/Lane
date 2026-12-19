@@ -251,7 +251,7 @@ def lane_phases(project):
     env = dict(os.environ, LANE_TIME="1", LANE_STD=os.path.join(ROOT, "std"))
     best = None
     for _ in range(3):
-        r = subprocess.run([LANEC, "build", project], capture_output=True, text=True, env=env)
+        r = subprocess.run([LANEC, "build", "--rebuild", project], capture_output=True, text=True, env=env)
         if r.returncode != 0:
             sys.exit("failed: lane build %s\n%s%s" % (project, r.stdout, r.stderr))
         line = next(l for l in r.stderr.splitlines() if l.startswith("T "))

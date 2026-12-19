@@ -249,7 +249,8 @@ static IrFunc *ninl_func(NGen *G, u32 fi) {
     if (G->inl_state[fi] == 1 || !orig->built || orig->broken) return orig;   // recursion: as it is
     static int off = -1;   // LANE_NO_INLINE=1: calls stay calls
     if (off < 0) off = getenv("LANE_NO_INLINE") != NULL;
-    if (off) return orig;
+    // The PDB has no inline frames. Preserve call sites for F5 breakpoints and stepping.
+    if (off || G->debug_locals) return orig;
     G->inl_state[fi] = 1;
     G->inl_stack[G->inl_depth++] = fi;
     IrFunc *f = ninl_clone(m, orig);

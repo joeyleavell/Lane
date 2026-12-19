@@ -24,8 +24,12 @@ static void print_usage(void) {
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
-        "  lane build [--debug] [dir]          build project.lane's outputs: executables (AVX2) and SPIR-V kernels;\n"
-        "                                      --debug keeps every local visible in a debugger (a little slower)\n"
+        "  lane build [options] [dir]          build project.lane outputs (AVX2 executables and SPIR-V)\n"
+        "                                      --target NAME builds one output\n"
+        "                                      --startup selects an executable (default: last declared)\n"
+        "                                      --list-targets lists output kinds and names without building\n"
+        "                                      --debug keeps locals visible and disables function inlining\n"
+        "                                      --rebuild ignores cached outputs and refreshes them\n"
         "  lane run [dir] [-- args]            run the module's main in the interpreter, with arguments\n"
         "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
@@ -512,9 +516,12 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     return failed ? 1 : 0;
 }
 
+#include "build_cache.c"
+#include "module_cache.c"
+
 // Checks the modules under `paths` (without lowering every function) and
 // returns the checker. Prints diagnostics; false when there are errors.
-static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print) {
+static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print, ModuleCache *cache) {
     PathList roots = {0};
     for (u32 i = 0; i < paths->count; i++) collect_module_roots(arena, paths->items[i], &roots);
     qsort(roots.items, roots.count, sizeof(char *), compare_cstr);
@@ -525,7 +532,9 @@ static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths,
             return false;
         }
     }
+    if (cache && !diags->error_count) module_cache_lookup(c, cache);
     check_program(c);
+    if (cache && !diags->error_count && !getenv("LANE_BUILD_CHILD")) module_cache_save(c, cache);   // (one writer: not parallel builds' children)
     if (print && diags->count) diags_print(diags, false);
     return diags->error_count == 0;
 }
@@ -547,7 +556,7 @@ static int cmd_eval(Arena *arena, int argc, char **argv) {
     path_list_add(arena, &paths, argv[0]);
     Diags diags = { .arena = arena };
     Checker c;
-    if (!check_paths(arena, &diags, &c, &paths, true)) return 1;
+    if (!check_paths(arena, &diags, &c, &paths, true, NULL)) return 1;
     Symbol *s = find_root_symbol(&c, argv[1]);
     if (!s || s->kind != SYM_CONST) {
         fprintf(stderr, "error: no constant named '%s' in %s\n", argv[1], argv[0]);
@@ -617,8 +626,8 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
     snprintf(path, sizeof path, "%s\\%.*s.spv", out_dir, (int)f->name.len, f->name.ptr);
     FILE *fp = fopen(path, "wb");
     if (!fp) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
-    fwrite(r.words, 4, r.count, fp);
-    fclose(fp);
+    bool ok = fwrite(r.words, 4, r.count, fp) == r.count;
+    if (fclose(fp) || !ok) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
     snprintf(path, sizeof path, "%s\\%.*s.json", out_dir, (int)f->name.len, f->name.ptr);
     fp = fopen(path, "wb");
     if (!fp) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
@@ -639,7 +648,8 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
                 r.params[p].size);
     }
     fprintf(fp, "\n    ]\n  }\n}\n");
-    fclose(fp);
+    ok = !ferror(fp);
+    if (fclose(fp) || !ok) { fprintf(stderr, "error: cannot write %s\n", path); return false; }
     if (stage) {
         printf("  %-24.*s %6u bytes  %s stage  push constants %u bytes\n", (int)f->name.len, f->name.ptr, r.count * 4,
                f->kind == FK_VERTEX ? "vertex" : "fragment", r.push_size);
@@ -650,16 +660,198 @@ static bool write_kernel_spirv(Checker *c, IrModule *ir, u32 fi, u32 lanes, cons
     return true;
 }
 
-// lane build [dir]: evaluates project.lane, checks the manifest and every
-// output's module, and prints the build plan. Code generation comes with M3/M4.
+// Several outputs to build (not up to date): one child `lane build --target NAME` for
+// each, as many at a time as there are processors. Each output is a whole program,
+// compiled and linked on its own, so they are independent; a child repeats the front
+// end for its own output only (a fraction of a second). Each child's output is printed
+// whole, in the manifest's order, so its "name -> path" line and diagnostics read as
+// a serial build's. -1: fewer than two to build (the caller builds them itself).
+typedef struct BuildChild {
+    Str name;
+    char log[1600];
+    HANDLE process;
+    bool started, done;
+    DWORD code;
+} BuildChild;
+
+static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, TypeId out_type, u64 out_ptr, u64 out_count,
+                                  u64 osize, const u8 *compiler, bool rebuild, bool debug, u32 lane_count,
+                                  const void *targets, u64 target_bytes) {
+    BuildChild *ch = arena_array(arena, BuildChild, out_count + 1);
+    u32 n = 0, cached = 0;
+    for (u64 i = 0; i < out_count; i++) {
+        const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
+        TypeId kt;
+        const u8 *kb = field_bytes(c, out_type, o, "kind", &kt);
+        const char *kname = enum_value_name(c, kt, const_from_bytes(&c->types, c->syms, kt, kb));
+        Str oname = slice_string(field_bytes(c, out_type, o, "name", &kt));
+        Str root = slice_string(field_bytes(c, out_type, o, "root", &kt));
+        char dir[1200], full[1200], out_dir[1400], stamp[1600], exe[1600];
+        snprintf(dir, sizeof dir, "%s\\%.*s", proj, (int)root.len, root.ptr);
+        for (char *p = dir; *p; p++) if (*p == '/') *p = '\\';
+        if (!GetFullPathNameA(dir, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", dir);
+        size_t fl = strlen(full);
+        if (fl > 1 && full[fl - 1] == '\\') full[fl - 1] = 0;
+        snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
+        bool exe_output = !strcmp(kname, "exe");
+        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
+        snprintf(stamp, sizeof stamp, "%s\\.lane-cache", out_dir);
+        BuildRecord record;
+        if (compiler && !rebuild && build_key(compiler, out_dir, kname, debug, lane_count, targets, target_bytes, record.inputs)
+            && build_sources(c, full, record.sources) && build_cached(arena, stamp, out_dir, oname, exe_output, &record)) {
+            cached++;
+            continue;   // (reported below, in order)
+        }
+        make_dirs(out_dir);
+        ch[n].name = oname;
+        snprintf(ch[n].log, sizeof ch[n].log, "%s\\.build-log", out_dir);
+        n++;
+    }
+    if (n < 2) return -1;
+
+    char self[MAX_PATH];
+    DWORD sl = GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (!sl || sl >= MAX_PATH) return -1;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    u32 width = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
+    const char *wenv = getenv("LANE_BUILD_JOBS");
+    if (wenv && atoi(wenv) > 0) width = (u32)atoi(wenv);
+    SetEnvironmentVariableA("LANE_BUILD_CHILD", "1");   // children leave the shared module cache alone
+
+    u32 next = 0, running = 0, printed = 0;
+    u32 written = 0, exes = 0, failed = 0, skipped = 0;
+    // Up-to-date outputs first, as a serial build reports them in place.
+    for (u64 i = 0; i < out_count; i++) {
+        const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
+        TypeId kt;
+        Str oname = slice_string(field_bytes(c, out_type, o, "name", &kt));
+        bool building = false;
+        for (u32 k = 0; k < n && !building; k++) building = str_eq(ch[k].name, oname);
+        if (!building) {
+            const u8 *kb = field_bytes(c, out_type, o, "kind", &kt);
+            bool exe_output = !strcmp(enum_value_name(c, kt, const_from_bytes(&c->types, c->syms, kt, kb)), "exe");
+            printf("%.*s -> %s\\lane-out\\%.*s%s%.*s%s  (up to date)\n", (int)oname.len, oname.ptr, proj, (int)oname.len, oname.ptr,
+                   exe_output ? "\\" : "", exe_output ? (int)oname.len : 0, oname.ptr, exe_output ? ".exe" : "");
+        }
+    }
+    fflush(stdout);
+    while (printed < n) {
+        while (next < n && running < width) {
+            BuildChild *b = &ch[next++];
+            char cmd[4096];
+            snprintf(cmd, sizeof cmd, "\"%s\" build \"%s\" --target \"%.*s\"%s%s", self, proj, (int)b->name.len, b->name.ptr,
+                     rebuild ? " --rebuild" : "", debug ? " --debug" : "");
+            SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+            HANDLE log = CreateFileA(b->log, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            STARTUPINFOA st;
+            memset(&st, 0, sizeof st);
+            st.cb = sizeof st;
+            st.dwFlags = STARTF_USESTDHANDLES;
+            st.hStdOutput = st.hStdError = log;
+            st.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            PROCESS_INFORMATION pi;
+            b->started = log != INVALID_HANDLE_VALUE
+                      && CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &st, &pi);
+            if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+            if (!b->started) { b->done = true; b->code = 1; continue; }
+            CloseHandle(pi.hThread);
+            b->process = pi.hProcess;
+            running++;
+        }
+        // Wait for any running child.
+        HANDLE hs[MAXIMUM_WAIT_OBJECTS];
+        u32 at[MAXIMUM_WAIT_OBJECTS], nh = 0;
+        for (u32 k = 0; k < next && nh < MAXIMUM_WAIT_OBJECTS; k++) if (ch[k].started && !ch[k].done) { hs[nh] = ch[k].process; at[nh++] = k; }
+        if (nh) {
+            DWORD w = WaitForMultipleObjects(nh, hs, FALSE, INFINITE);
+            if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + nh) {
+                BuildChild *b = &ch[at[w - WAIT_OBJECT_0]];
+                GetExitCodeProcess(b->process, &b->code);
+                CloseHandle(b->process);
+                b->done = true;
+                running--;
+            }
+        }
+        // Print what has finished, in order: the child's lines but its project header,
+        // its output list and its summary (counted into this build's).
+        while (printed < n && ch[printed].done) {
+            BuildChild *b = &ch[printed++];
+            if (!b->started) {
+                fprintf(stderr, "error: could not start a build of output \"%.*s\"\n", (int)b->name.len, b->name.ptr);
+                failed++;
+                continue;
+            }
+            Str text = {0};
+            FILE *fp = fopen(b->log, "rb");
+            if (fp) {
+                fseek(fp, 0, SEEK_END);
+                long len = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                char *buf = arena_array(arena, char, (u64)len + 1);
+                text.len = (i64)fread(buf, 1, (size_t)len, fp);
+                text.ptr = buf;
+                fclose(fp);
+            }
+            bool summary = false;
+            for (i64 k = 0; k < text.len;) {
+                i64 e = k;
+                while (e < text.len && text.ptr[e] != '\n') e++;
+                Str line = { text.ptr + k, e - k };
+                k = e + 1;
+                if (line.len && line.ptr[line.len - 1] == '\r') line.len--;   // (the child's stdout is text mode)
+                if (!line.len) continue;
+                u32 w1 = 0, e1 = 0;
+                if (line.len >= 9 && !memcmp(line.ptr, "project \"", 9)) continue;
+                if (line.len >= 2 && line.ptr[0] == ' ' && line.ptr[1] == ' ') continue;
+                if (sscanf(line.ptr, "%u kernel(s) and %u executable(s) written", &w1, &e1) == 2) {
+                    written += w1;
+                    exes += e1;
+                    summary = true;
+                    const char *sk = strstr(line.ptr, "output(s) skipped");
+                    if (sk && sk - line.ptr < line.len) skipped++;
+                    continue;
+                }
+                printf("%.*s\n", (int)line.len, line.ptr);
+            }
+            if (b->code || !summary) failed++;
+            DeleteFileA(b->log);
+            fflush(stdout);
+        }
+    }
+    printf("%u kernel(s) and %u executable(s) written", written, exes);
+    if (failed) printf(", %u failed", failed);
+    if (skipped) printf(", %u output(s) skipped", skipped);
+    if (cached) printf(", %u output(s) up to date", cached);
+    printf("\n");
+    return failed ? 1 : 0;
+}
+
+// Evaluate the manifest every time. Lower the program only on a cache miss.
 static int cmd_build(Arena *arena, int argc, char **argv) {
     u64 t_build = time_now_ns();
     u64 t_link = 0, t_spirv = 0, t_front = 0;
+    bool rebuild = false, startup = false, list_targets = false;
+    const char *target = NULL;
     bool debug = false;   // --debug: locals always visible in a debugger
     int kept = 0;
     for (int a = 0; a < argc; a++) {
         if (strcmp(argv[a], "--debug") == 0) debug = true;
+        else if (strcmp(argv[a], "--rebuild") == 0) rebuild = true;
+        else if (strcmp(argv[a], "--startup") == 0) startup = true;
+        else if (strcmp(argv[a], "--list-targets") == 0) list_targets = true;
+        else if (strcmp(argv[a], "--target") == 0) {
+            if (target || ++a == argc || !argv[a][0] || !strncmp(argv[a], "--", 2)) {
+                fprintf(stderr, "error: specify --target once with an output name\n");
+                return 1;
+            }
+            target = argv[a];
+        }
         else argv[kept++] = argv[a];
+    }
+    if (kept > 1 || (list_targets && (target || startup))) {
+        fprintf(stderr, "usage: lane build [--debug] [--rebuild] [--list-targets | [--startup] [--target NAME]] [dir]\n");
+        return 1;
     }
     argc = kept;
     const char *start = argc > 0 ? argv[0] : ".";
@@ -672,7 +864,11 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     path_list_add(arena, &paths, proj);
     Diags diags = { .arena = arena };
     Checker c;
-    bool ok = check_paths(arena, &diags, &c, &paths, false);
+    u8 compiler[32];
+    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && build_compiler_digest(compiler);
+    ModuleCache cache = { .compiler = compiler, .rebuild = rebuild };
+    snprintf(cache.path, sizeof cache.path, "%s\\lane-out\\.lane-modules", proj);
+    bool ok = check_paths(arena, &diags, &c, &paths, false, use_cache ? &cache : NULL);
     Symbol *ps = find_root_symbol(&c, "project");
     Types *t = &c.types;
     u32 errors = 0;
@@ -717,6 +913,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     if (!name.len) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "the project needs a name");
     if (!out_count) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "the project has no outputs; add build.exe(...) or build.spirv(...)");
     bool any_exe = false, any_spirv = false;
+    u64 selected = UINT64_MAX;
+    bool single = target || startup;
+    Str requested = {target, target ? (i64)strlen(target) : 0};
     u64 osize = type_size(&c, out_type);
     PathList out_roots = {0};
     for (u64 i = 0; i < out_count; i++) {
@@ -726,7 +925,12 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
         Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
         Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
-        if (!strcmp(kname, "exe")) any_exe = true;
+        bool is_exe = !strcmp(kname, "exe");
+        if (is_exe) any_exe = true;
+        if (target ? str_eq(requested, oname) : (startup && is_exe)) {
+            if (startup && !is_exe) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "startup target '%s' is not an executable", target);
+            selected = i;
+        }
         if (!strcmp(kname, "spirv")) any_spirv = true;
         if (!oname.len) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "output %llu has no name", (unsigned long long)i + 1);
         for (u64 j = 0; j < i; j++) {
@@ -744,7 +948,8 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             MANIFEST_ERROR(DIAG_BAD_MANIFEST, "output \"%.*s\": '%.*s' is not a module (a directory of .lane files)",
                            (int)oname.len, oname.ptr, (int)root.len, root.ptr);
         } else {
-            path_list_add(arena, &out_roots, full);
+            if (single && selected == i) out_roots.count = 0;
+            if (!single || selected == i) path_list_add(arena, &out_roots, full);
         }
     }
     if (any_exe && !tgt_count) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "an exe output needs at least one CPU target in cpu_targets");
@@ -753,14 +958,24 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     }
     if (errors) { diags_print(&diags, false); return 1; }
 
-    printf("project \"%.*s\" in %s\n", (int)name.len, name.ptr, proj);
+    if (single && selected == UINT64_MAX) {
+        if (target) fprintf(stderr, "error: no output named '%s' in project.lane (use --list-targets)\n", target);
+        else fprintf(stderr, "error: project.lane declares no executable startup target\n");
+        return 1;
+    }
+    if (!list_targets) printf("project \"%.*s\" in %s\n", (int)name.len, name.ptr, proj);
     for (u64 i = 0; i < out_count; i++) {
+        if (single && i != selected) continue;
         const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
         TypeId kt;
         const u8 *kb = field_bytes(&c, out_type, o, "kind", &kt);
         const char *kname = enum_value_name(&c, kt, const_from_bytes(t, c.syms, kt, kb));
         Str oname = slice_string(field_bytes(&c, out_type, o, "name", &kt));
         Str root = slice_string(field_bytes(&c, out_type, o, "root", &kt));
+        if (list_targets) {
+            printf("%s\t%.*s\n", kname, (int)oname.len, oname.ptr);
+            continue;
+        }
         printf("  %-6s %-20.*s from %.*s", kname, (int)oname.len, oname.ptr, (int)root.len, root.ptr);
         if (!strcmp(kname, "exe")) {
             printf("  (CPU targets:");
@@ -775,14 +990,21 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         printf("\n");
     }
 
-    // Check and lower every output's module, then write the outputs that can be built.
+    if (list_targets) return 0;
+    if (!single && !getenv("LANE_BUILD_SERIAL") && !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && !getenv("LANE_TIME")) {
+        int r = build_outputs_parallel(arena, &c, proj, out_type, out_ptr, out_count, osize, use_cache ? compiler : NULL,
+                                       rebuild, debug, lane_count, (const void *)(uintptr_t)tgt_ptr, tgt_count * type_size(&c, target_type));
+        if (r >= 0) return r;   // (-1: fewer than two outputs to build, built here as before)
+    }
+    bool loaded = false;
+    u32 cached = 0;
     Diags out_diags = { .arena = arena };
     Checker oc;
     IrModule oir;
-    if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
     t_front = time_now_ns() - t_build;
     u32 written = 0, failed = 0, skipped = 0, exes = 0;
     for (u64 i = 0; i < out_count; i++) {
+        if (single && i != selected) continue;
         const u8 *o = (const u8 *)(uintptr_t)out_ptr + osize * i;
         TypeId kt;
         const u8 *kb = field_bytes(&c, out_type, o, "kind", &kt);
@@ -796,7 +1018,32 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         size_t fl = strlen(full);
         if (fl > 1 && full[fl - 1] == '\\') full[fl - 1] = 0;
         snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
-        if (strcmp(kname, "exe") == 0) {
+        bool exe_output = !strcmp(kname, "exe");
+        char stamp[1600], exe[1600];
+        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
+        snprintf(stamp, sizeof stamp, "%s\\.lane-cache", out_dir);
+        BuildRecord record;
+        u64 lookup = time_now_ns();
+        bool cacheable = use_cache && build_key(compiler, out_dir, kname, debug, lane_count,
+                                                (const void *)(uintptr_t)tgt_ptr,
+                                                tgt_count * type_size(&c, target_type), record.inputs);
+        if (cacheable && !rebuild && build_sources(&c, full, record.sources)
+            && build_cached(arena, stamp, out_dir, oname, exe_output, &record)) {
+            // FastIDE discovers the executable for Run and Debug from this line.
+            printf("%.*s -> %s  (up to date)\n", (int)oname.len, oname.ptr, exe_output ? exe : out_dir);
+            cached++;
+            t_front += time_now_ns() - lookup;
+            continue;
+        }
+        if (!loaded) {
+            if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
+            loaded = true;
+        }
+        t_front += time_now_ns() - lookup;
+        // Save the source snapshot actually lowered, even if files changed since the manifest check.
+        cacheable = cacheable && build_sources(&oc, full, record.sources);
+        DeleteFileA(stamp);
+        if (exe_output) {
             // main and everything it reaches, as AVX2 code linked with the CPU runtime.
             // Executables are AVX2 code for now: the project must allow it.
             bool avx2 = false;
@@ -817,9 +1064,8 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 continue;
             }
             make_dirs(out_dir);
-            char obj[1600], exe[1600];
+            char obj[1600];
             snprintf(obj, sizeof obj, "%s\\%.*s.obj", out_dir, (int)oname.len, oname.ptr);
-            snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
             bool built = native_build_obj(&oc, &oir, fi, obj, debug, &skip);
@@ -829,6 +1075,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             if (built) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
                 exes++;
+                if (cacheable) build_remember(arena, stamp, out_dir, oname, true, &record);
             } else if (skip) {
                 printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);
                 skipped++;
@@ -840,6 +1087,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         if (strcmp(kname, "spirv") != 0) { skipped++; continue; }
         make_dirs(out_dir);
         printf("%.*s -> %s\n", (int)oname.len, oname.ptr, out_dir);
+        u32 before = failed;
         u64 ts = time_now_ns();
         for (u32 fi = 0; fi < oir.fn_count; fi++) {
             IrFunc *f = oir.fns[fi];
@@ -849,6 +1097,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             else failed++;
         }
         t_spirv += time_now_ns() - ts;
+        if (cacheable && failed == before) build_remember(arena, stamp, out_dir, oname, false, &record);
     }
     if (out_diags.count) diags_print(&out_diags, false);
     if (getenv("LANE_TIME")) {   // where the build's time went (bench/run.py's compile-time table)
@@ -863,6 +1112,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     printf("%u kernel(s) and %u executable(s) written", written, exes);
     if (failed) printf(", %u failed", failed);
     if (skipped) printf(", %u output(s) skipped", skipped);
+    if (cached) printf(", %u output(s) up to date", cached);
     printf("\n");
     return failed ? 1 : 0;
     #undef MANIFEST_ERROR

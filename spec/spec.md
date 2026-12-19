@@ -848,12 +848,16 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
       cpu_targets = [build.avx2, build.avx512],
   };
   ```
-- `lane build [dir]` finds `project.lane` in `dir` or the nearest directory above it. It then:
+- `lane build [options] [dir]` finds `project.lane` in `dir` or the nearest directory above it. It then:
   - evaluates `project`;
   - checks the manifest: every output root is a module, output names are unique, an exe has CPU targets, and `gpu_lane_count` is a power of two from 4 to 64;
-  - checks every output's module;
-  - writes each `build.spirv` output to `lane-out/<name>/` (§9.1);
-  - compiles each `build.exe` output to `lane-out/<name>/<name>.exe`.
+  - checks modules, reusing successful semantic checks keyed by source content and imported
+    interfaces. Public function signatures and data declarations contribute to the interface.
+    Generic code, globals and compile-time evaluation can require full implementation hashes;
+  - lists kinds and names and exits for `--list-targets`. Otherwise `--target NAME` selects one output. `--startup` requires an executable and defaults to the last declared executable. With neither option all outputs are selected;
+  - reuses selected outputs whose inputs and artifacts match their saved content hashes, unless given `--rebuild`;
+  - writes changed `build.spirv` outputs to `lane-out/<name>/` (§9.1);
+  - compiles changed `build.exe` outputs to `lane-out/<name>/<name>.exe`.
 
   Manifest errors are L05xx.
 - **Executables.** A `build.exe` output's module must have `pub fn main() -> i32` (its result is the exit code). `main` and every function and kernel it reaches compile to AVX2 code (lane count 8, so `cpu_targets` must include `build.avx2`) in a COFF object file, linked by `lld-link` with the CPU runtime (`runtime/cpu`).
@@ -862,7 +866,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - Debug info: each object carries CodeView (a symbol, a type and a line table per function, named `module.function`), and `lane-out/<name>/<name>.pdb` is linked next to the executable. Debuggers (Visual Studio, WinDbg, lldb) set breakpoints on Lane lines, step, show call stacks, and show locals and parameters:
     - where each local's current value lives over the code: a register (until the value's last use), or its frame slot;
     - a varying local shows as its 8 lanes (`n: u32[8]`; a vector as `x`, `y`, ... of 8 lanes each), a uniform one as itself, a local in memory (an array) with its type;
-    - a value only in a vector register is described with the CodeView ymm registers, which LLVM's tools (lldb) do not read: `lane build --debug` also keeps every value of a named local in its slot, so any debugger shows it (about 3% slower on a Mandelbrot loop);
+    - `lane build --debug` keeps named locals in slots for debuggers that cannot read CodeView ymm registers. It disables function inlining to preserve call sites and stack frames;
     - a local after its last use, or a uniform value assigned to a varying local, shows as not available.
   - A crash (a stack overflow from runaway recursion, or a fault) prints the Lane frames of the crashed thread with their lines, from the PDB, and exits with 101.
   - A module variable starts with the value its initializer has at build time: the compiler runs the initializer in the interpreter (L0703 if it cannot, or if the value holds a pointer known only at run time).

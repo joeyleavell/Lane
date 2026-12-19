@@ -45,6 +45,40 @@ build.bat            debug build -> bin\lane.exe
 build.bat release    optimized build
 ```
 
+### Incremental project builds
+
+`lane build --target editor` builds only the named manifest output.
+`lane build --list-targets` prints the evaluated output kinds and names.
+FastIDE uses `--startup` for Run and Debug, which selects the last executable
+unless `--target NAME` specifies another one. F7 builds all outputs.
+`--debug` keeps calls intact for breakpoints and stepping.
+
+`bin\lane build examples\particles` reports each unchanged output as `(up to date)`.
+Lane parses the project and evaluates the manifest on each invocation.
+`lane-out/.lane-modules` records successful module checks and interface hashes.
+An edit to a private function normally rechecks just its module. A public signature
+change also rechecks direct importers and propagates through exposed types.
+Generics, globals and compile-time execution use more conservative checks.
+Set `LANE_CACHE_TRACE=1` to see which modules the manifest pass reuses.
+
+When all outputs match, Lane skips the shared lowering pass, code generation
+and linking. A miss still checks and lowers the output program for fresh IR,
+then regenerates only the affected outputs.
+
+When two or more outputs need building, each is built by its own `lane build --target`
+process, as many at a time as there are processors (`LANE_BUILD_JOBS=N` caps them,
+`LANE_BUILD_SERIAL=1` builds in one process). Their output is printed in the
+manifest's order. LaneEngine's 12 executables rebuild about three times faster.
+
+Each `lane-out/<name>/.lane-cache` stores SHA-256 digests of the compiler, relevant
+build settings, module sources and transitive imports, and generated files. Native
+outputs also track the CPU runtime object and linker path. Use `lane build --rebuild`
+to refresh every output, including after replacing a linker or external library
+in place. Deleting `lane-out` also clears the cache.
+
+Run `python tests/build_cache.py` and `python tests/module_cache.py` for invalidation tests and
+`python bench/build_cache.py` for median cold and unchanged build times.
+
 ## Formatting
 
 `lane fmt <files|dirs>` rewrites `.lane` files in the canonical layout (`compiler/fmt.c` describes it;
