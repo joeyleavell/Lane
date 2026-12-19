@@ -241,6 +241,22 @@ are written before every operand is read.
   scalar loads into `vpbroadcastd ymm, [m]`; power-of-two `imul` becomes `shl`;
   and register-to-spill copies emit direct loads/stores. Ray tracer 22.8 ->
   11.2 ms (ISPC 11.1), scalar Mandelbrot 118 -> 102 ms, Horner 8.7 -> 8.0 ms.
+- **Interior gang fast paths, linear wide compares and cold-block weights.**
+  `M_VCMPWIDE` (`i < len(s)`) checks linear `lane0 + 7 < len` on the hot path
+  so 1-D kernels never build the `global_id.x` vector; unsigned `u32` compares
+  against zero use `vpcmpeqd(x, 0)` and non-constant unsigned orders use
+  `vpmaxud` + `vpcmpeqd`, with De Morgan / double-not / blend-mask flipping in
+  `n2_vpeep`; `n2_group_checks` hoists kernel guard limits to the entry block
+  and clones the final load's single-use vector op so all loads in a group fold
+  into `vaddps`; rare one-sided `any(...)` loops and cold/slow blocks are laid
+  out after the hot loop and discounted in register-allocator spill weights;
+  `M_LATCH` drops the unused mask pointer and skips unused vector id updates on
+  workgroup boundaries; and `n2_gang_fast` specializes 1-D whole-gang kernels
+  with stepped 2-D division (`M_LDIVS`/`M_STEPQR`) into a row-burst inner loop
+  with strength-reduced row bases and combined slice guards when all lanes
+  satisfy the interior predicates. Blur 4.34 -> 1.22 ms (0.28x; ISPC 2.35,
+  hand-written C AVX2 1.14), Horner 7.23 -> 6.66 ms, gather 20.9 -> 19.6 ms,
+  grayscale 6.84 -> 6.57 ms, matmul 22.4 -> 21.5 ms.
 
 ## Compile time
 
