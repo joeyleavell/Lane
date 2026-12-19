@@ -270,6 +270,20 @@ are written before every operand is read.
   stalls. Saxpy 10.12 -> 8.69 ms (0.86x), particles 6.22 -> 5.25 ms (0.84x),
   horner 7.18 -> 6.55 ms (0.91x), gather 20.72 -> 18.88 ms (0.91x), grayscale
   7.11 -> 6.78 ms (0.95x).
+- **Varying-loop counter scalarization and dead loop-mask blend elimination.**
+  In 2-block varying `while` loops (`H -> B -> H`) with a monotonically
+  shrinking canonical loop mask `M_phi` (`M_next = M_phi & ...` or `~c & M_phi`):
+  a constant-initialized counter guarded by `n < C` and updated strictly via
+  `vpsubd(n, M_next)` is lifted to a scalar countdown at `B`'s latch (`subq $1;
+  jne`, with `M_ALUI` fusing its flags directly into an adjacent `M_BR`),
+  removing the vector compare from the loop header; and loop-carried vector
+  phis dead outside `(H, B)` whose uses in `(H, B)` are pure lane-wise ops
+  sanitized by `M_phi` or a submask before reaching any live-out value or
+  branch drop their `vblendvps(M_next, new, old)` update, breaking the critical
+  loop recurrence off the mask path. (`vptest` for `M_BRMASK` was tried and
+  dropped: on Zen 3/4 `vmovmskps + test; jcc` is 5% faster in Collatz.)
+  Mandelbrot 19.27 -> 14.46 ms (0.75x; faster than hand-written C AVX2 15.5 ms
+  and ISPC 18.1 ms), Collatz 4.90 -> 4.41 ms (0.90x; ISPC 5.48 ms, C 10.6 ms).
 
 ## Compile time
 

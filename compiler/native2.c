@@ -6339,6 +6339,443 @@ static u32 n2_vp_ren_find(u32 *ren, u32 nv, u32 v) {
 
 static void n2_dce(N2 *N);
 
+// Compute canonical 0/-1 vector mask proof across the function in O(N) time.
+static u8 *n2_canon_masks(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nv = N->nvreg, nb = N->nb;
+    u8 *is_mask = arena_array(A, u8, nv + 1);
+    u32 *ecnt = arena_array(A, u32, nv + 1);
+    u32 *ndef = arena_array(A, u32, nv + 1);
+    for (u32 v = 0; v < nv; v++) if (N->vclass[v] == RC_Y) is_mask[v] = 1;
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_NOP) continue;
+        if (m->d2 && m->d2 < nv) { ndef[m->d2]++; is_mask[m->d2] = 0; }
+        for (u32 k = 0; k < m->nt; k++) if (m->t[k] < nv) { ndef[m->t[k]]++; is_mask[m->t[k]] = 0; }
+        if (!m->d || m->d >= nv) continue;
+        ndef[m->d]++;
+        if (N->vclass[m->d] != RC_Y) continue;
+        if (m->d == N->entry_mask) continue;
+        bool ok = false;
+        if (m->op == M_VCONST && !m->w && ((u32)m->imm == 0u || (u32)m->imm == 0xFFFFFFFFu)) ok = true;
+        else if (m->op == M_VCMPWIDE) ok = true;
+        else if (m->op == M_VOP && !m->has_m && !m->aux && !m->w && m->map == VEX_0F) {
+            if ((m->pp == VEX_66 && (m->opc == 0x76 || m->opc == 0x66)) || (m->pp == VEX_NP && m->opc == 0xC2)) ok = true;
+            else if ((m->pp == VEX_66 && (m->opc == 0xDB || m->opc == 0xDF || m->opc == 0xEB || m->opc == 0xEF)) ||
+                     (m->pp == VEX_NP && (m->opc == 0x54 || m->opc == 0x55 || m->opc == 0x56 || m->opc == 0x57))) {
+                ok = true;
+                if (m->u[0] < nv) ecnt[m->u[0]]++;
+                if (m->u[1] < nv) ecnt[m->u[1]]++;
+            }
+        } else if (m->op == M_VMOV && m->nu == 1) {
+            ok = true;
+            if (m->u[0] < nv) ecnt[m->u[0]]++;
+        } else if (m->op == M_VBLEND) {
+            ok = true;
+            if (m->u[1] < nv) ecnt[m->u[1]]++;
+            if (m->u[2] < nv) ecnt[m->u[2]]++;
+        }
+        if (!ok) is_mask[m->d] = 0;
+    }
+    for (u32 v = 0; v < nv; v++) if (!ndef[v] && v != N->entry_mask) is_mask[v] = 0;
+    u32 *eoff = arena_array(A, u32, nv + 2);
+    for (u32 v = 0; v < nv; v++) eoff[v + 1] = eoff[v] + ecnt[v];
+    u32 *eto = arena_array(A, u32, eoff[nv] + 1);
+    u32 *ecur = arena_array(A, u32, nv + 1);
+    memcpy(ecur, eoff, sizeof(u32) * (nv + 1));
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_NOP || !m->d || m->d >= nv || N->vclass[m->d] != RC_Y || m->d == N->entry_mask) continue;
+        if (m->op == M_VOP && !m->has_m && !m->aux && !m->w && m->map == VEX_0F &&
+            ((m->pp == VEX_66 && (m->opc == 0xDB || m->opc == 0xDF || m->opc == 0xEB || m->opc == 0xEF)) ||
+             (m->pp == VEX_NP && (m->opc == 0x54 || m->opc == 0x55 || m->opc == 0x56 || m->opc == 0x57)))) {
+            if (m->u[0] < nv) eto[ecur[m->u[0]]++] = m->d;
+            if (m->u[1] < nv) eto[ecur[m->u[1]]++] = m->d;
+        } else if (m->op == M_VMOV && m->nu == 1) {
+            if (m->u[0] < nv) eto[ecur[m->u[0]]++] = m->d;
+        } else if (m->op == M_VBLEND) {
+            if (m->u[1] < nv) eto[ecur[m->u[1]]++] = m->d;
+            if (m->u[2] < nv) eto[ecur[m->u[2]]++] = m->d;
+        }
+    }
+    u32 *que = arena_array(A, u32, nv + 1), qh = 0, qt = 0;
+    for (u32 v = 0; v < nv; v++) if (!is_mask[v]) que[qt++] = v;
+    while (qh < qt) {
+        u32 v = que[qh++];
+        for (u32 e = eoff[v]; e < eoff[v + 1]; e++) {
+            u32 to = eto[e];
+            if (is_mask[to]) { is_mask[to] = 0; que[qt++] = to; }
+        }
+    }
+    return is_mask;
+}
+
+// For 2-block varying while loops (H -> B -> H) with a monotonically shrinking
+// canonical loop mask M_phi (M_next = M_phi & ...; M_phi' = M_next):
+//  1) Scalarize a monotonic loop counter guard (n < C where n starts at constant c0
+//     and updates only via vpsubd(n, M_next)) into a scalar countdown at B's latch.
+//  2) Drop M_VBLEND(M_next, new_x, x) for loop-carried vector phis dead at exit
+//     whose uses inside (H, B) are pure lane-wise ops masked by M_phi/M_next.
+static u32 n2_slc_follow_blk(MBlock *Blk, u32 v) {
+    for (u32 hop = 0; hop < 8; hop++) {
+        MInst *last = NULL;
+        for (u32 i = Blk->n; i-- > 0;) {
+            MInst *m = &Blk->ins[i];
+            if (m->op == M_NOP) continue;
+            if (m->d == v || m->d2 == v) { last = m; break; }
+        }
+        if (!last || last->op != M_VMOV || last->nu != 1) break;
+        v = last->u[0];
+    }
+    return v;
+}
+
+static bool n2_slc_const_in_pred(N2 *N, MInst **sdef, u32 *ndef, u32 nv, u32 pb, u32 v, u32 *out) {
+    v = n2_slc_follow_blk(&N->b[pb], v);
+    for (u32 hop = 0; hop < 8 && v < nv && ndef[v] == 1 && sdef[v]; hop++) {
+        MInst *d = sdef[v];
+        if (d->op == M_VCONST && !d->w) { *out = (u32)d->imm; return true; }
+        if (d->op == M_VMOV && d->nu == 1) { v = d->u[0]; continue; }
+        break;
+    }
+    return false;
+}
+
+static void n2_scalar_loop_cnt(N2 *N) {
+    Arena *A = N->G->arena;
+    u32 nb = N->nb, nv = N->nvreg;
+    bool has_brmask = false;
+    for (u32 b = 0; b < nb && !has_brmask; b++)
+        if (N->b[b].n && N->b[b].ins[N->b[b].n - 1].op == M_BRMASK) has_brmask = true;
+    if (!has_brmask) return;
+
+    // Precompute CSR predecessors, def/use counts, and up-to-2 use blocks per vreg in O(N).
+    u32 *pcnt = arena_array(A, u32, nb + 2);
+    for (u32 b = 0; b < nb; b++) for (u32 k = 0; k < N->b[b].nsucc; k++) if (N->b[b].succ[k] < nb) pcnt[N->b[b].succ[k] + 1]++;
+    for (u32 b = 0; b < nb; b++) pcnt[b + 1] += pcnt[b];
+    u32 *preds = arena_array(A, u32, pcnt[nb] + 1), *pfill = arena_array(A, u32, nb + 1);
+    for (u32 b = 0; b < nb; b++) for (u32 k = 0; k < N->b[b].nsucc; k++) {
+        u32 s = N->b[b].succ[k];
+        if (s < nb) preds[pcnt[s] + pfill[s]++] = b;
+    }
+    const u32 UB_NONE = UINT32_MAX - 1, UB_MANY = UINT32_MAX;
+    u32 *ub0 = arena_array(A, u32, nv + 1), *ub1 = arena_array(A, u32, nv + 1);
+    u32 *nuse = arena_array(A, u32, nv + 1), *ndef = arena_array(A, u32, nv + 1);
+    MInst **sdef = arena_array(A, MInst *, nv + 1);
+    for (u32 v = 0; v <= nv; v++) { ub0[v] = UB_NONE; ub1[v] = UB_NONE; }
+    for (u32 b = 0; b < nb; b++) for (u32 i = 0; i < N->b[b].n; i++) {
+        MInst *m = &N->b[b].ins[i];
+        if (m->op == M_NOP) continue;
+        u32 us[8], ds[8];
+        u32 nu = n2_uses(m, us), nd = n2_defs(m, ds);
+        for (u32 k = 0; k < nu; k++) {
+            u32 v = us[k];
+            if (v >= nv) continue;
+            nuse[v]++;
+            if (ub0[v] == UB_NONE) ub0[v] = b;
+            else if (ub0[v] != b && ub1[v] != b) {
+                if (ub1[v] == UB_NONE) ub1[v] = b;
+                else ub0[v] = UB_MANY;
+            }
+        }
+        for (u32 k = 0; k < nd; k++) if (ds[k] < nv) { ndef[ds[k]]++; sdef[ds[k]] = m; }
+    }
+    u8 *is_mask = n2_canon_masks(N);
+
+    // Scratch stamp arrays (zero O(nv) resets per loop).
+    u32 *hs = arena_array(A, u32, nv + 1), *bs = arena_array(A, u32, nv + 1);
+    MInst **hd = arena_array(A, MInst *, nv + 1), **bd = arena_array(A, MInst *, nv + 1);
+    u32 *hcnt = arena_array(A, u32, nv + 1), *bcnt = arena_array(A, u32, nv + 1);
+    u32 *taint = arena_array(A, u32, nv + 1), *in_S = arena_array(A, u32, nv + 1), *is_cbl = arena_array(A, u32, nv + 1);
+    u32 *eq_M = arena_array(A, u32, nv + 1);
+    u32 stamp = 0;
+    bool changed = false;
+
+    for (u32 H = 0; H < nb; H++) {
+        MBlock *HB = &N->b[H];
+        if (!HB->n) continue;
+        MInst *br = &HB->ins[HB->n - 1];
+        if (br->op != M_BRMASK || br->sub != 0 || br->nu != 1) continue;
+        u32 M_next = br->u[0], B = br->tgt[0], Exit = br->tgt[1];
+        if (M_next >= nv || !is_mask[M_next] || B >= nb || Exit >= nb || B == H || Exit == H || Exit == B) continue;
+        MBlock *BB = &N->b[B];
+        if (!BB->n || BB->nsucc != 1 || BB->succ[0] != H || BB->ins[BB->n - 1].op != M_JMP) continue;
+        if (pcnt[B + 1] - pcnt[B] != 1 || preds[pcnt[B]] != H) continue;
+        // Collect pre-loop predecessors of H (all must end with M_JMP H).
+        u32 pre_list[32], npre = 0;
+        bool pre_ok = true;
+        for (u32 q = pcnt[H]; q < pcnt[H + 1]; q++) {
+            u32 P = preds[q];
+            if (P == B) continue;
+            MBlock *PB = &N->b[P];
+            if (npre >= 32 || !PB->n || PB->nsucc != 1 || PB->ins[PB->n - 1].op != M_JMP || PB->ins[PB->n - 1].tgt[0] != H) {
+                pre_ok = false; break;
+            }
+            pre_list[npre++] = P;
+        }
+        if (!pre_ok || !npre) continue;
+
+        stamp++;
+        for (u32 i = 0; i < HB->n; i++) {
+            MInst *m = &HB->ins[i];
+            if (m->op == M_NOP) continue;
+            u32 ds[8]; u32 nd = n2_defs(m, ds);
+            for (u32 k = 0; k < nd; k++) if (ds[k] < nv) {
+                if (hs[ds[k]] != stamp) { hs[ds[k]] = stamp; hcnt[ds[k]] = 0; }
+                hcnt[ds[k]]++; hd[ds[k]] = m;
+            }
+        }
+        for (u32 i = 0; i < BB->n; i++) {
+            MInst *m = &BB->ins[i];
+            if (m->op == M_NOP) continue;
+            u32 ds[8]; u32 nd = n2_defs(m, ds);
+            for (u32 k = 0; k < nd; k++) if (ds[k] < nv) {
+                if (bs[ds[k]] != stamp) { bs[ds[k]] = stamp; bcnt[ds[k]] = 0; }
+                bcnt[ds[k]]++; bd[ds[k]] = m;
+            }
+        }
+        // Walk vpand tree rooted at M_next in H to find M_phi and leaves.
+        u32 leaves[16], nleaf = 0;
+        MInst *leaf_par[16];
+        u8 leaf_side[16];
+        {
+            u32 wv[16], wn = 0;
+            MInst *wp[16]; u8 ws[16];
+            wv[wn] = M_next; wp[wn] = NULL; ws[wn] = 0; wn++;
+            while (wn && nleaf < 16) {
+                u32 v = wv[--wn]; MInst *par = wp[wn]; u8 side = ws[wn];
+                if (v < nv && hs[v] == stamp && hcnt[v] == 1 && n2_vp_is_vop(hd[v], VEX_0F, VEX_66, 0xDB) && wn + 2 <= 16) {
+                    MInst *andm = hd[v];
+                    wv[wn] = andm->u[0]; wp[wn] = andm; ws[wn] = 0; wn++;
+                    wv[wn] = andm->u[1]; wp[wn] = andm; ws[wn] = 1; wn++;
+                } else if (v < nv && hs[v] == stamp && hcnt[v] == 1 && n2_vp_is_vop(hd[v], VEX_0F, VEX_66, 0xDF) && wn + 1 <= 16) {
+                    // vpandn(a, b) = ~a & b: only b (u[1]) is a positive supermask.
+                    wv[wn] = hd[v]->u[1]; wp[wn] = NULL; ws[wn] = 1; wn++;
+                } else {
+                    leaves[nleaf] = v; leaf_par[nleaf] = par; leaf_side[nleaf] = side; nleaf++;
+                }
+            }
+        }
+        u32 M_phi = 0;
+        for (u32 k = 0; k < nleaf; k++) {
+            u32 v = leaves[k];
+            if (v >= nv || !is_mask[v] || hs[v] == stamp || bs[v] != stamp || bcnt[v] != 1) continue;
+            if (n2_slc_follow_blk(BB, v) == M_next) { M_phi = v; break; }
+        }
+        if (!M_phi) continue;
+
+        #define ONLY_HB(v_) ((ub0[(v_)] == UB_NONE || ub0[(v_)] == H || ub0[(v_)] == B) && (ub1[(v_)] == UB_NONE || ub1[(v_)] == H || ub1[(v_)] == B))
+
+        // 1) Monotonic counter scalarization (n < C).
+        bool h_pure_local = true;
+        for (u32 i = 0; i + 1 < HB->n && h_pure_local; i++) {
+            MInst *m = &HB->ins[i];
+            if (m->op == M_NOP) continue;
+            switch (m->op) {
+            case M_VOP: case M_FMA: case M_VMINMAX: case M_VSHIFTI: case M_VBLEND: case M_VMOV: case M_VCONST: case M_VBCAST:
+                if (m->has_m) h_pure_local = false;
+                break;
+            default:
+                h_pure_local = false; break;
+            }
+            if (!h_pure_local) break;
+            u32 ds[8]; u32 nd = n2_defs(m, ds);
+            for (u32 k = 0; k < nd; k++) if (ds[k] >= nv || !ONLY_HB(ds[k])) { h_pure_local = false; break; }
+        }
+        if (h_pure_local) {
+            for (u32 k = 0; k < nleaf; k++) {
+                u32 lv = leaves[k];
+                MInst *par = leaf_par[k];
+                if (!par || lv == M_phi || lv >= nv || nuse[lv] != 1 || hs[lv] != stamp || hcnt[lv] != 1) continue;
+                MInst *cm = hd[lv];
+                if (!n2_vp_is_vop(cm, VEX_0F, VEX_66, 0x66)) continue;   // vpcmpgtd
+                u32 n_phi = 0, C = 0;
+                bool is_signed = false, matched = false;
+                u32 c_hi = 0;
+                if (n2_vp_const32(sdef, ndef, nv, cm->u[0], &c_hi)) {
+                    u32 rhs = cm->u[1];
+                    if (rhs < nv && hs[rhs] == stamp && hcnt[rhs] == 1 && n2_vp_is_vop(hd[rhs], VEX_0F, VEX_66, 0xEF)) {
+                        MInst *xm = hd[rhs];
+                        u32 s0 = 0, s1 = 0;
+                        if (n2_vp_const32(sdef, ndef, nv, xm->u[1], &s1) && s1 == 0x80000000u) {
+                            n_phi = xm->u[0]; C = c_hi ^ 0x80000000u; is_signed = false; matched = true;
+                        } else if (n2_vp_const32(sdef, ndef, nv, xm->u[0], &s0) && s0 == 0x80000000u) {
+                            n_phi = xm->u[1]; C = c_hi ^ 0x80000000u; is_signed = false; matched = true;
+                        }
+                    } else if (rhs < nv && hs[rhs] != stamp) {
+                        n_phi = rhs; C = c_hi; is_signed = true; matched = true;
+                    }
+                }
+                if (!matched || n_phi >= nv || hs[n_phi] == stamp || bs[n_phi] != stamp || bcnt[n_phi] != 1) continue;
+                // Check n_phi updates in B strictly via vpsubd(n_phi, M_next).
+                u32 n_src = n2_slc_follow_blk(BB, n_phi);
+                if (n_src >= nv || bs[n_src] != stamp || bcnt[n_src] != 1) continue;
+                MInst *inc = bd[n_src];
+                if (!n2_vp_is_vop(inc, VEX_0F, VEX_66, 0xFA) || inc->u[0] != n_phi || inc->u[1] != M_next) continue;
+                // Check n_phi is initialized to the same constant c0 on every pre-loop pred.
+                u32 c0 = 0;
+                bool init_ok = true;
+                for (u32 p = 0; p < npre && init_ok; p++) {
+                    u32 cp = 0;
+                    if (!n2_slc_const_in_pred(N, sdef, ndef, nv, pre_list[p], n_phi, &cp)) init_ok = false;
+                    else if (p == 0) c0 = cp;
+                    else if (cp != c0) init_ok = false;
+                }
+                if (!init_ok) continue;
+                u32 limit = 0;
+                if (!is_signed) {
+                    if (C <= c0) continue;
+                    limit = C - c0;
+                } else {
+                    if ((i32)C <= (i32)c0) continue;
+                    i64 diff = (i64)(i32)C - (i64)(i32)c0;
+                    if (diff <= 0 || diff > 0x7FFFFFFFLL) continue;
+                    limit = (u32)diff;
+                }
+                // Replace parent vpand(lv, other) with M_VMOV(parent->d, other).
+                u32 other = par->u[leaf_side[k] ^ 1], pd = par->d, pnode = par->node;
+                memset(par, 0, sizeof *par);
+                par->op = M_VMOV; par->d = pd; par->u[0] = other; par->nu = 1; par->node = pnode;
+                // Insert cnt = limit in each pre-loop pred P, and decrement/branch at B's latch.
+                u32 cnt = n2_vreg(N, RC_GP);
+                for (u32 p = 0; p < npre; p++) {
+                    MBlock *PB = &N->b[pre_list[p]];
+                    MInst *pins = arena_array(A, MInst, PB->n + 1);
+                    memcpy(pins, PB->ins, sizeof(MInst) * (PB->n - 1));
+                    memset(&pins[PB->n - 1], 0, sizeof(MInst));
+                    pins[PB->n - 1].op = M_MOVI; pins[PB->n - 1].d = cnt; pins[PB->n - 1].imm = (i64)limit;
+                    pins[PB->n] = PB->ins[PB->n - 1];
+                    PB->ins = pins; PB->n++; PB->cap = PB->n;
+                }
+                MInst *bins = arena_array(A, MInst, BB->n + 2);
+                memcpy(bins, BB->ins, sizeof(MInst) * (BB->n - 1));
+                u32 bi = BB->n - 1;
+                memset(&bins[bi], 0, sizeof(MInst) * 2);
+                bins[bi].op = M_ALUI; bins[bi].d = cnt; bins[bi].u[0] = cnt; bins[bi].nu = 1; bins[bi].sub = A_SUB; bins[bi].imm = 1; bi++;
+                bins[bi].op = M_BR; bins[bi].u[0] = cnt; bins[bi].nu = 1; bins[bi].tgt[0] = H; bins[bi].tgt[1] = Exit; bi++;
+                BB->ins = bins; BB->n = bi; BB->cap = bi;
+                BB->succ[0] = H; BB->succ[1] = Exit; BB->nsucc = 2;
+                for (u32 j = 0; j < BB->n; j++) {
+                    MInst *bm = &BB->ins[j];
+                    if (bm->op == M_NOP) continue;
+                    u32 ds[8]; u32 nd = n2_defs(bm, ds);
+                    for (u32 q = 0; q < nd; q++) if (ds[q] < nv) bd[ds[q]] = bm;
+                }
+                changed = true;
+                break;
+            }
+        }
+
+        // 2) Dead-at-exit loop-mask blend elimination: x = blend(M_next, new_x, x) -> x = new_x
+        // when x is dead outside (H, B) and every tainted op inside (H, B) is pure lane-wise and masked before escaping.
+        u32 cands[16], ncand = 0;
+        MInst *cbl[16];
+        for (u32 i = 0; i < BB->n && ncand < 16; i++) {
+            MInst *m = &BB->ins[i];
+            if (m->op != M_VMOV || m->nu != 1) continue;
+            u32 v = m->d;
+            if (v >= nv || v == M_phi || N->vclass[v] != RC_Y || hs[v] == stamp || bs[v] != stamp || bcnt[v] != 1) continue;
+            if (!ONLY_HB(v)) continue;
+            // Ensure no instruction in B after m reads v.
+            bool read_after = false;
+            for (u32 j = i + 1; j < BB->n && !read_after; j++) {
+                u32 us[8]; u32 nu = n2_uses(&BB->ins[j], us);
+                for (u32 q = 0; q < nu; q++) if (us[q] == v) read_after = true;
+            }
+            if (read_after) continue;
+            u32 src = n2_slc_follow_blk(BB, v);
+            if (src >= nv || bs[src] != stamp || bcnt[src] != 1) continue;
+            MInst *bl = bd[src];
+            if (bl->op != M_VBLEND || bl->u[0] != M_next || bl->u[2] != v) continue;
+            cands[ncand] = v; cbl[ncand] = bl; ncand++;
+        }
+        if (ncand) {
+            u32 tstamp = stamp;
+            eq_M[M_phi] = tstamp;
+            eq_M[M_next] = tstamp;
+            for (u32 c = 0; c < ncand; c++) {
+                in_S[cands[c]] = tstamp;
+                taint[cands[c]] = tstamp;
+                is_cbl[cbl[c]->d] = tstamp;
+            }
+            bool b_ok = true;
+            for (int pass = 0; pass < 2 && b_ok; pass++) {
+                MBlock *blk = pass == 0 ? HB : BB;
+                for (u32 i = 0; i < blk->n && b_ok; i++) {
+                    MInst *m = &blk->ins[i];
+                    if (m->op == M_NOP) continue;
+                    // Track untainted values guaranteed 0 on inactive lanes (submasks of M_phi).
+                    if (m->d && m->d < nv) {
+                        if (m->op == M_VMOV && m->nu == 1 && m->u[0] < nv && eq_M[m->u[0]] == tstamp && taint[m->u[0]] != tstamp)
+                            eq_M[m->d] = tstamp;
+                        else if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xDB) &&
+                                 ((m->u[0] < nv && eq_M[m->u[0]] == tstamp && taint[m->u[0]] != tstamp) ||
+                                  (m->u[1] < nv && eq_M[m->u[1]] == tstamp && taint[m->u[1]] != tstamp)))
+                            eq_M[m->d] = tstamp;
+                        else if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xDF) &&
+                                 m->u[1] < nv && eq_M[m->u[1]] == tstamp && taint[m->u[1]] != tstamp)
+                            eq_M[m->d] = tstamp;
+                    }
+                    u32 us[8]; u32 nu = n2_uses(m, us);
+                    bool any_t = false;
+                    for (u32 q = 0; q < nu; q++) if (us[q] < nv && taint[us[q]] == tstamp) any_t = true;
+                    if (!any_t) continue;
+                    if (m->op == M_VBLEND && m->d < nv && is_cbl[m->d] == tstamp) {
+                        if (m->u[0] < nv && taint[m->u[0]] == tstamp) { b_ok = false; break; }
+                        taint[m->d] = tstamp;
+                        continue;
+                    }
+                    if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xDB)) {   // vpand with a submask of M_phi sanitizes inactive lanes
+                        u32 u0 = m->u[0], u1 = m->u[1];
+                        if ((u0 < nv && eq_M[u0] == tstamp && taint[u0] != tstamp) ||
+                            (u1 < nv && eq_M[u1] == tstamp && taint[u1] != tstamp)) continue;
+                    }
+                    if (n2_vp_is_vop(m, VEX_0F, VEX_66, 0xDF)) {   // vpandn(a, b) with b a submask of M_phi sanitizes inactive lanes
+                        u32 u1 = m->u[1];
+                        if (u1 < nv && eq_M[u1] == tstamp && taint[u1] != tstamp) continue;
+                    }
+                    if (m->op == M_VBLEND && m->u[0] < nv && eq_M[m->u[0]] == tstamp &&
+                        taint[m->u[0]] != tstamp && (m->u[2] >= nv || taint[m->u[2]] != tstamp)) continue;
+                    bool pure_lane = false;
+                    switch (m->op) {
+                    case M_FMA: case M_VMINMAX: case M_VSHIFTI: case M_VMOV: case M_VBLEND:
+                        pure_lane = !m->has_m && !m->nt; break;
+                    case M_VOP:
+                        pure_lane = n2_vp_lanewise(m) && !(m->map == VEX_0F && (m->opc == 0x51 || m->opc == 0x5E));
+                        if (!pure_lane && !m->has_m && !m->nt && m->map == VEX_0F && m->pp == VEX_66 && m->w) {
+                            switch (m->opc) {
+                            case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5F: case 0xC2: pure_lane = true; break;
+                            default: break;
+                            }
+                        }
+                        break;
+                    default: break;
+                    }
+                    if (!pure_lane || !m->d || m->d >= nv || m->d2 || !ONLY_HB(m->d)) { b_ok = false; break; }
+                    u32 local_defs = (hs[m->d] == stamp ? hcnt[m->d] : 0) + (bs[m->d] == stamp ? bcnt[m->d] : 0);
+                    if (ndef[m->d] != local_defs && in_S[m->d] != tstamp) { b_ok = false; break; }
+                    taint[m->d] = tstamp;
+                }
+            }
+            if (b_ok && taint[M_next] != tstamp && taint[M_phi] != tstamp) {
+                for (u32 c = 0; c < ncand; c++) {
+                    MInst *bl = cbl[c];
+                    u32 d = bl->d, nvx = bl->u[1], node = bl->node;
+                    memset(bl, 0, sizeof *bl);
+                    bl->op = M_VMOV; bl->d = d; bl->u[0] = nvx; bl->nu = 1; bl->node = node;
+                }
+                changed = true;
+            }
+        }
+        #undef ONLY_HB
+    }
+    if (changed) {
+        n2_dce(N);
+        u32 *rpo;
+        n2_doms(N, &rpo);
+    }
+}
+
 static void n2_vpeep(N2 *N) {
     Arena *A = N->G->arena;
     u32 nv = N->nvreg, nb = N->nb;
@@ -9746,7 +10183,14 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         if (d != a) x_mov_rr(x, d, a);
         if (i->imm == -1 && i->sub == A_XOR) x_not(x, d);
         else if (i->imm == 0 && i->sub == A_AND) x_alu_rr(x, ALU_XOR, d, d);
-        else if (i->imm || i->sub == A_AND) x_alu_imm(x, i->sub, d, (i32)i->imm);   // (+0, -0, |0, ^0: nothing)
+        else if (i->imm || i->sub == A_AND) {
+            x_alu_imm(x, i->sub, d, (i32)i->imm);   // (+0, -0, |0, ^0: nothing)
+            if (E->next && E->next->op == M_BR && E->next->u[0] == i->d && N->phys[i->d] >= 0 &&
+                (i->sub == A_ADD || i->sub == A_SUB || i->sub == A_AND || i->sub == A_OR || i->sub == A_XOR)) {
+                E->br = E->next;
+                E->br_cc = CC_NE;
+            }
+        }
         break;
     }
     case M_IMUL: {
@@ -11485,6 +11929,8 @@ static bool nx_function(NGen *G, u32 fi) {
     n2_reassoc(N);
     n2_dce(N);
     n2_gang_fast(N);
+    n2_merge_blocks(N);
+    n2_scalar_loop_cnt(N);
     n2_rotate(N);
     n2_merge_blocks(N);
     n2_skip_masked(N);
