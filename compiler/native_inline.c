@@ -11,7 +11,12 @@
 // inlined into first (bottom up); a function in a recursion is not inlined. A
 // failure or crash in inlined code names the caller (and the callee's line).
 
-enum { NINL_MAX_INSTS = 400, NINL_SINGLE_MAX_INSTS = 2000 };
+enum {
+    NINL_MAX_INSTS = 400,
+    NINL_SINGLE_SPMD_INSTS = 2000,   // single-caller SPMD callees (avoids saving/clobbering all YMMs)
+    NINL_CALLER_MAX = 2000,          // cap resulting caller size for scalar fn
+    NINL_CALLER_SPMD_MAX = 4000,     // cap resulting caller size for kernels / spmd fn
+};
 
 static IrFunc *ninl_clone(IrModule *m, IrFunc *f) {
     Arena *A = m->arena;
@@ -59,10 +64,11 @@ static bool ninl_uses(IrFunc *g, u8 op) {
 static IrFunc *ninl_func(NGen *G, u32 fi);
 
 // Whether call v (in f) to g can be inlined, g being g's own inlined copy.
-static bool ninl_ok(NGen *G, IrFunc *f, IrInst *call, IrFunc *g, IrFunc *orig) {
+static bool ninl_ok(NGen *G, IrFunc *f, IrInst *call, IrFunc *g, IrFunc *orig, u32 g_size) {
     if (!orig->built || orig->broken || orig->kind == FK_KERNEL) return false;
-    u32 lim = G->inl_callers && G->inl_callers[call->imm] == 1 ? NINL_SINGLE_MAX_INSTS : NINL_MAX_INSTS;
-    if (ninl_size(g) > lim) return false;
+    u32 lim = (orig->kind == FK_SPMD && G->inl_callers && G->inl_callers[call->imm] == 1)
+              ? NINL_SINGLE_SPMD_INSTS : NINL_MAX_INSTS;
+    if (g_size > lim) return false;
     u32 n = ir_list_count(f, call->list);
     u32 *args = ir_list_items(f, call->list);
     if (n != orig->param_count) return false;
@@ -254,6 +260,8 @@ static IrFunc *ninl_func(NGen *G, u32 fi) {
     G->inl_state[fi] = 1;
     G->inl_stack[G->inl_depth++] = fi;
     IrFunc *f = ninl_clone(m, orig);
+    u32 f_size = ninl_size(f);
+    u32 f_cap = f->kind == FK_FN ? NINL_CALLER_MAX : NINL_CALLER_SPMD_MAX;
     for (u32 b = 0; b < f->block_count; b++) {
         for (u32 i = 0; i < f->blocks[b].count; i++) {
             IrValue v = f->blocks[b].insts[i];
@@ -267,9 +275,11 @@ static IrFunc *ninl_func(NGen *G, u32 fi) {
                 continue;
             }
             IrFunc *g = ninl_func(G, in->imm);
-            if (!ninl_ok(G, f, in, g, gorig)) continue;
-            if (ninl_size(f) + ninl_size(g) > 20000) continue;
+            u32 g_size = ninl_size(g);
+            if (!ninl_ok(G, f, in, g, gorig, g_size)) continue;
+            if (f_size + g_size > f_cap) continue;
             ninl_one(G, f, b, i, v, g, gorig->module != orig->module || gorig->unit != orig->unit);
+            f_size += g_size;
             break;   // the rest of this block moved: go on with the next block (the rest comes later)
         }
     }

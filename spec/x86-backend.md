@@ -286,6 +286,26 @@ the compiler (bench/tools/sample.c over `lane build`) found a liveness
 fixpoint that was half the code generation, now a fifth. The largest piece
 left is the link: lld-link, a process (about 95 ms to start) and its PDB.
 
+On larger real-world programs (LaneEngine, 31k lines, 11 executables), four
+superlinear bottlenecks surfaced once functions reached tens of thousands of
+vregs: `n2_allocate` scanned every call position per vreg (`O(nv * ncalls)`),
+kept dead-in-a-hole cold-block intervals in a flat per-register array
+(`O(nv^2)`), and ran an `O(deg^2)` selection loop inside copy-coalescing BFS
+on high-degree copy hubs; `n2_intervals` scanned bitsets bit by bit and
+`memset` per block (`O(nb * nv)`); `n2_lvn` scanned the dominator value table
+linearly (`O(N^2)`); and `n2_thread` nested three loops over blocks
+(`O(nb^3)`). Replacing call checks with a prefix sum (`O(1)`), per-register
+tracking with an active slot plus inactive min-heap keyed by next segment
+start (computing eviction costs only when all registers are busy) and a
+bounded pre-sorted copy BFS, word-level `ctz` bitset iteration with a stamped
+sparse live list in `n2_intervals`, a scoped hash table in `n2_lvn`, inverted
+block threading in `n2_thread`, and capping caller size in `native_inline.c`
+(2000 IR insts for scalar `fn`, 4000 for kernels/`spmd fn`, with the 2000-inst
+single-caller limit restricted to `spmd fn` callees) brought LaneEngine's full
+serial rebuild from 47.7 s (45.0 s codegen at `adb076c`; `ui` 684 s at
+`af2a29e`) down to 5.12 s (2.27 s codegen; `ui` 539 ms), while keeping all
+SIMD runtime wins intact and speeding up scalar benchmarks 1.3x-2.9x.
+
 ## Order of work
 
 1. [x] Kernels and `fn` code without calls: parameters, ids, 32/64-bit
