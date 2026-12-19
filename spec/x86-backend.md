@@ -257,6 +257,19 @@ are written before every operand is read.
   satisfy the interior predicates. Blur 4.34 -> 1.22 ms (0.28x; ISPC 2.35,
   hand-written C AVX2 1.14), Horner 7.23 -> 6.66 ms, gather 20.9 -> 19.6 ms,
   grayscale 6.84 -> 6.57 ms, matmul 22.4 -> 21.5 ms.
+- **1-D gang burst paths and 256-bit AoS transpose.** `n2_gang_fast` extends
+  to straight-line 1-D whole-gang kernels without 2-D division (`M_VCMPWIDE` on
+  `lane0`), merging all slice bounds into one entry-block limit, rewriting
+  contiguous loads/stores (`M_CLOAD`/`M_CSTORE`) into plain `M_VLOAD`/`M_VSTORE`
+  and `M_AOS` (`pp == 2`) into unmasked stepping byte pointers (`pp == 3`),
+  simplifying `vpand(all_ones, x)` -> `x`, and keeping non-linear gather checks
+  (`M_BOUNDS_FAST` + cold `M_BOUNDS`) inline inside the burst loop. `n2_x_aos_tr`
+  transposes both 4-lane half-gangs together in 256-bit YMM registers using
+  `vinserti128`/`vextracti128` and full 32-byte `vmovdqu` stores/loads to
+  `aos_area`, halving transpose work and eliminating store-to-load forwarding
+  stalls. Saxpy 10.12 -> 8.69 ms (0.86x), particles 6.22 -> 5.25 ms (0.84x),
+  horner 7.18 -> 6.55 ms (0.91x), gather 20.72 -> 18.88 ms (0.91x), grayscale
+  7.11 -> 6.78 ms (0.95x).
 
 ## Compile time
 
