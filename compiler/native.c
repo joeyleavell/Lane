@@ -435,6 +435,25 @@ static void nh_tex_sample(u32 index, u32 sampler, const float *uv, u8 *out) {
     NH_DEFAULT_CSR(sample_texture(g_native_interp, &g_textures[index], &g_samplers[sampler], u, out));
 }
 
+// sample_cmp_lod, gather4 and gather4_cmp: in[0..2] the coordinates, in[3] the
+// reference (an f32) or gather4's component (a u32), in[4] (a u32) the builtin.
+static void nh_tex_sample_ext(u32 index, u32 sampler, const float *in, u8 *out) {
+    if (index >= g_texture_count || sampler >= g_sampler_count) { memset(out, 0, 16); return; }
+    double u[3] = { in[0], in[1], in[2] };
+    u32 comp, b;
+    memcpy(&comp, in + 3, 4);
+    memcpy(&b, in + 4, 4);
+    LaneTexture *t = &g_textures[index];
+    LaneSampler *s = &g_samplers[sampler];
+    if (b == B_SAMPLE_CMP_LOD) {
+        float r;
+        NH_DEFAULT_CSR(r = sample_compare(t, s, u, in[3]));
+        memcpy(out, &r, 4);
+    } else {
+        NH_DEFAULT_CSR(gather_texture(t, s, u, comp, b == B_GATHER4_CMP, in[3], out));
+    }
+}
+
 // Every C function native code calls, by name: in an executable the runtime
 // defines each (runtime/cpu), in the JIT the compiler's own copy is called.
 static const struct { const char *name; const void *fn; } nh_table[] = {
@@ -447,7 +466,8 @@ static const struct { const char *name; const void *fn; } nh_table[] = {
     { "nh_fma", (const void *)nh_fma }, { "nh_fmod", (const void *)nh_fmod }, { "nh_u64_to_f64", (const void *)nh_u64_to_f64 },
     { "nh_f2i", (const void *)nh_f2i }, { "nh_bitop", (const void *)nh_bitop },
     { "nh_tex_load", (const void *)nh_tex_load }, { "nh_tex_store", (const void *)nh_tex_store },
-    { "nh_tex_sample", (const void *)nh_tex_sample }, { "lane_gang_yield", (const void *)gang_yield },
+    { "nh_tex_sample", (const void *)nh_tex_sample },
+    { "nh_tex_sample_ext", (const void *)nh_tex_sample_ext }, { "lane_gang_yield", (const void *)gang_yield },
 };
 
 static void call_c(NGen *G, const void *fn) {

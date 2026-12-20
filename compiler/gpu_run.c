@@ -124,6 +124,23 @@ static bool uses_approximate_math(Types *t, IrModule *m, u32 fi, u8 *seen) {
     return false;
 }
 
+// Does a kernel (or anything it calls) compare-sample (sample_cmp_lod,
+// gather4_cmp)? Vulkan compares only in depth images, and gpu.texture2d's
+// textures are color images (R32_SFLOAT has no depth-comparison feature), so
+// lane test --gpu runs such kernels in the interpreter only; std.gpu's depth
+// textures run them on the GPU (tests/exe/gpu_stages).
+static bool compares_depth(IrModule *m, u32 fi, u8 *seen) {
+    if (seen[fi]) return false;
+    seen[fi] = 1;
+    IrFunc *f = m->fns[fi];
+    for (IrValue v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        if (in->op == IR_INTRINSIC && (in->imm == B_SAMPLE_CMP_LOD || in->imm == B_GATHER4_CMP)) return true;
+        if (in->op == IR_CALL && compares_depth(m, in->imm, seen)) return true;
+    }
+    return false;
+}
+
 // Whether the order lanes' atomics run in can show in memory: an exchange or a
 // cas, or an atomic whose old value is used (a slot taken from a counter).
 // The sums, minimums, maximums and bits atomics leave do not depend on it.
@@ -337,6 +354,13 @@ static void gpu_texture_mismatch(Interp *I, Frame *fr, IrInst *in, IrFunc *k, u3
 static void gpu_dispatch(Interp *I, Frame *fr, IrInst *in) {
     GpuRunner *R = I->gpu;
     IrFunc *k = I->m->fns[in->imm];
+    u8 *cmp_seen = calloc(I->m->fn_count + 1, 1);
+    bool cmp = compares_depth(I->m, in->imm, cmp_seen);
+    free(cmp_seen);
+    if (cmp) {   // the interpreter alone (see compares_depth)
+        exec_dispatch_cpu(I, fr, in);
+        return;
+    }
     char err[512] = "";
     GpuKernelEntry *e = gpu_kernel_for(I, R, in->imm, err, sizeof err);
     if (!e) { interp_fail_at(I, fr->f, in->node, "GPU: %s", err); return; }

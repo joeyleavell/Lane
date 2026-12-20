@@ -1,6 +1,8 @@
 // Vertex and fragment stages written in Lane, drawn through std.gpu and read
 // back: vertex pulling, interpolation, a flat integer, discard, derivatives,
 // implicit-level sampling, two color targets, a depth output and clip distances.
+// Then a kernel reads the depth target back through compare samplers (shadow
+// sampling: sample_cmp_lod, gather4_cmp) and gather4.
 //
 //   gpu_stages [--validation]
 
@@ -69,6 +71,29 @@ pub fragment cover_fs(
         ids = u32x2(id, per_pixel(input.uv.x)),
         depth = 0.25,
     };
+}
+
+// The depth target holds 0.25 where the triangle drew (x >= 8, y < CLIP_ROW) and
+// the clear value 0 elsewhere. Probes on the edge at x = 8 and inside.
+kernel shadow_probe(depth: tex2d<f32>, cmp: sampler, plain: sampler, out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i == 0)
+    {
+        let side = f32(SIDE);
+        // between texels 7 (0) and 8 (0.25), rows 19 and 20
+        let edge = f32x2(8.0 / side, 20.0 / side);
+        let inside = f32x2(20.5 / side, 20.5 / side);
+        out[0] = f32x4(
+            sample_cmp_lod(depth, cmp, edge, 0.2, 0.0),   // 0.2 >= 0 passes, 0.2 >= 0.25 fails: 0.5
+            sample_cmp_lod(depth, cmp, inside, 0.3, 0.0),    // 1
+            sample_cmp_lod(depth, cmp, inside, 0.2, 0.0),    // 0
+            sample_cmp_lod(depth, cmp, inside, 0.25, 0.0),   // equal passes: 1
+        );
+        // (x0, y1) (x1, y1) (x1, y0) (x0, y0): 1 0 0 1
+        out[1] = gather4_cmp(depth, cmp, edge, 0.2);
+        out[2] = gather4(depth, plain, edge, 0);   // 0 0.25 0.25 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -151,12 +176,32 @@ pub fn main() -> i32
         dev,
         {
             format = .d32_float,
-            usage = { depth_target = 1, copy_src = 1, .. },
+            usage = { depth_target = 1, copy_src = 1, sampled = 1, .. },
             width = SIDE,
             height = SIDE,
             ..
         },
     );
+    let (cmp, e8) = gpu.create_sampler(
+        dev,
+        { wrap_u = .clamp, wrap_v = .clamp, compare = true, compare_op = .greater_equal, .. },
+    );
+    let (plain, e9) = gpu.create_sampler(dev, { wrap_u = .clamp, wrap_v = .clamp, .. });
+    let (work, e10) = gpu.create_buffer(
+        dev,
+        { size = 256, usage = { storage = 1, copy_src = 1, .. }, .. },
+    );
+    let (probe, e11) = gpu.create_compute_pipeline(
+        dev,
+        { code = gpu.spirv(shadow_probe), info = gpu.kernel_info(shadow_probe), .. },
+    );
+    if (!need(dev, e8, "compare sampler")
+        || !need(dev, e9, "sampler")
+        || !need(dev, e10, "work")
+        || !need(dev, e11, "create_compute_pipeline"))
+    {
+        return 1;
+    }
     if (!need(dev, e1, "upload")
         || !need(dev, e2, "readback")
         || !need(dev, e3, "texture")
@@ -331,6 +376,50 @@ pub fn main() -> i32
     gpu.copy_image_to_buffer(dev, cmd, color, gpu.range(back, 0, pixels * 4), { .. });
     gpu.copy_image_to_buffer(dev, cmd, ids, gpu.range(back, pixels * 4, pixels * 8), { .. });
     gpu.copy_image_to_buffer(dev, cmd, depth, gpu.range(back, pixels * 12, pixels * 4), { .. });
+    // The depth target as a texture: compare-sampled by a kernel.
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+    gpu.barrier(
+        dev,
+        cmd,
+        [],
+        [
+            {
+                image = depth,
+                src_stages = copy,
+                src_access = to_copy,
+                dst_stages = compute,
+                dst_access = { sampled_read = 1, .. },
+                old_layout = .copy_src,
+                new_layout = .read,
+                ..
+            },
+        ],
+    );
+    let probes = gpu.range(work, 0, 3 * 16);
+    gpu.bind_pipeline(dev, cmd, probe);
+    var probe_push = gpu.push_constants(
+        shadow_probe,
+        bitcast(tex2d<f32>, gpu.texture(depth)),
+        bitcast(sampler, gpu.sampler_index(cmp)),
+        bitcast(sampler, gpu.sampler_index(plain)),
+        probes,
+    );
+    gpu.push(dev, cmd, probe_push[..]);
+    gpu.dispatch(dev, cmd, 1, 1, 1);
+    gpu.barrier(
+        dev,
+        cmd,
+        [
+            {
+                src_stages = compute,
+                src_access = { storage_write = 1, .. },
+                dst_stages = copy,
+                dst_access = to_copy,
+            },
+        ],
+        [],
+    );
+    gpu.copy_buffer(dev, cmd, probes, gpu.range(back, pixels * 16, probes.size));
     gpu.barrier(
         dev,
         cmd,
@@ -390,6 +479,11 @@ pub fn main() -> i32
             depth_ok = depth_ok && depths[i] == 0.25;
         }
     }
+    let pr = gpu.values(dev, gpu.range(back, pixels * 16, 3 * 16), f32x4);
+    let tol: f32 = 1.0 / 128.0;   // the filter's weights have a few bits of precision
+    let cmp_ok = abs(pr[0].x - 0.5) <= tol && pr[0].y == 1.0 && pr[0].z == 0.0 && pr[0].w == 1.0;
+    let gcmp_ok = pr[1].x == 1.0 && pr[1].y == 0.0 && pr[1].z == 0.0 && pr[1].w == 1.0;
+    let gather_ok = pr[2].x == 0.0 && pr[2].y == 0.25 && pr[2].z == 0.25 && pr[2].w == 0.0;
     var failures: u32 = 0;
     failures += u32(u1(!check(uv_ok, "vertex pulling and interpolation: uv across the target")));
     failures += u32(u1(!check(tex_ok, "sample: implicit level of detail")));
@@ -400,6 +494,9 @@ pub fn main() -> i32
     failures += u32(
         u1(!check(clip_ok, "@clip_distance clips, and reads back in the fragment stage")),
     );
+    failures += u32(u1(!check(cmp_ok, "sample_cmp_lod: a compare sampler on the depth target")));
+    failures += u32(u1(!check(gcmp_ok, "gather4_cmp: four comparisons in gather order")));
+    failures += u32(u1(!check(gather_ok, "gather4 on the depth target")));
     if (failures != 0) { io.print_uint(u64(failures)); io.print(" failed\n"); return 1; }
     io.print("all passed\n");
     return 0;

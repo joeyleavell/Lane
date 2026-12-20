@@ -94,7 +94,9 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(CPU_ATOMIC_CAS, "cpu.atomic_cas", BF_ATTR) X(CPU_SPAWN, "cpu.spawn", BF_ATTR) \
     X(ATOMIC_ADD, "atomic_add", BF_SPMD) X(ATOMIC_MIN, "atomic_min", BF_SPMD) X(ATOMIC_MAX, "atomic_max", BF_SPMD) \
     X(ATOMIC_AND, "atomic_and", BF_SPMD) X(ATOMIC_OR, "atomic_or", BF_SPMD) X(ATOMIC_XOR, "atomic_xor", BF_SPMD) \
-    X(ATOMIC_EXCHANGE, "atomic_exchange", BF_SPMD) X(ATOMIC_CAS, "atomic_cas", BF_SPMD)
+    X(ATOMIC_EXCHANGE, "atomic_exchange", BF_SPMD) X(ATOMIC_CAS, "atomic_cas", BF_SPMD) \
+    X(SAMPLE_CMP, "sample_cmp", BF_SPMD | BF_FRAGMENT) X(SAMPLE_CMP_LOD, "sample_cmp_lod", 0) \
+    X(GATHER4, "gather4", 0) X(GATHER4_CMP, "gather4_cmp", 0)
 
 enum {
     B_INVALID,
@@ -2071,6 +2073,64 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         return v_rvalue(tt.elem, varying);
     }
+    case B_SAMPLE_CMP: case B_SAMPLE_CMP_LOD: case B_GATHER4: case B_GATHER4_CMP: {
+        // sample_cmp(tex, smp, uv, ref) and sample_cmp_lod(tex, smp, uv, ref, lod): depth comparison
+        // (shadow) sampling with a compare sampler, f32 in 0..1. gather4(tex, smp, uv, component) and
+        // gather4_cmp(tex, smp, uv, ref): the four texels bilinear filtering would read at uv
+        // (one component of each, or each one's comparison), in the order (-,+) (+,+) (+,-) (-,-).
+        bool gather = b == B_GATHER4 || b == B_GATHER4_CMP, cmp = b != B_GATHER4;
+        u32 need = b == B_SAMPLE_CMP_LOD ? 5 : 4;
+        if (!arg_count(c, n, count, need, need, name)) return v_error(c);
+        Val tex = check_value(c, a[0], 0);
+        if (v_err(c, tex)) return v_error(c);
+        if (type_kind(t, tex.type) != TY_TEXTURE) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s needs a texture, found %s", name, TN(c, tex.type, x));
+            return v_error(c);
+        }
+        const Type tt = *type_get(t, tex.type);
+        u32 dims = tt.bits == TEX_CUBE ? 3 : tt.bits;
+        if (tt.flags & TF_RW) coerce(c, tex, type_texture(t, tt.bits, false, tt.elem), a[0]);   // rwtex -> tex
+        TypeId es = ty_scalar(t, tt.elem);
+        u32 comps = type_kind(t, tt.elem) == TY_VECTOR ? (u32)type_get(t, tt.elem)->count : 1;
+        if (cmp && tt.elem != t->t_f32) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s compares depths: it needs a texture of f32, found %s", name,
+                     TN(c, tex.type, x));
+        } else if (gather && tt.bits != TEX_2D && tt.bits != TEX_CUBE) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s reads a 2x2 footprint: it needs a tex2d or texcube, found %s", name,
+                     TN(c, tex.type, x));
+        } else if (cmp && tt.bits == TEX_3D) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s cannot compare in a 3-D texture", name);
+        }
+        Val s = check_value(c, a[1], 0);
+        if (!v_err(c, s) && s.type != t->t_sampler) error_at(c, a[1], DIAG_TYPE_MISMATCH, "expected a sampler");
+        TypeId coord = dims == 1 ? t->t_f32 : type_vector(t, t->t_f32, dims);
+        Val uv = check_value(c, a[2], coord);
+        coerce(c, uv, coord, a[2]);
+        bool varying = tex.varying || s.varying || uv.varying;
+        if (b == B_GATHER4) {
+            Val k = check_value(c, a[3], t->t_u32);
+            if (v_err(c, k)) return v_error(c);
+            k = coerce(c, k, t->t_u32, a[3]);
+            if (!(k.flags & VF_CONST)) {
+                error_at(c, a[3], DIAG_NOT_CONST, "gather4's component must be a compile-time constant");
+            } else if (k.cv.i < 0 || (u64)k.cv.i >= comps) {
+                error_at(c, a[3], DIAG_OUT_OF_RANGE, "component %lld is out of range for %s (0..%u)", (long long)k.cv.i,
+                         TN(c, tex.type, x), comps - 1);
+            }
+            return v_rvalue(type_vector(t, es, 4), varying);
+        }
+        Val ref = check_value(c, a[3], t->t_f32);
+        coerce(c, ref, t->t_f32, a[3]);
+        varying |= ref.varying;
+        if (b == B_SAMPLE_CMP) return v_rvalue(t->t_f32, true);   // the level comes from the quad: per lane
+        if (b == B_SAMPLE_CMP_LOD) {
+            Val lod = check_value(c, a[4], t->t_f32);
+            coerce(c, lod, t->t_f32, a[4]);
+            varying |= lod.varying;
+            return v_rvalue(t->t_f32, varying);
+        }
+        return v_rvalue(type_vector(t, t->t_f32, 4), varying);
+    }
     case B_CPU_DISPATCH: case B_GPU_RUN: {
         // cpu.dispatch(pool, kernel, count, args...)   gpu.run(frame, kernel, groups, args...)
         if (count < 3) { arg_count(c, n, count, 3, 64, name); return v_error(c); }
@@ -2233,13 +2293,19 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         return v_rvalue(type_texture(t, dims == 1 ? TEX_1D : dims == 2 ? TEX_2D : TEX_3D, true, e), false);
     }
     case B_GPU_SAMPLER: {
-        // gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp)
-        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        // gpu.sampler(gpu.Filter.linear, gpu.Wrap.clamp), and a compare sampler for sample_cmp and
+        // gather4_cmp: gpu.sampler(.linear, .clamp, gpu.Compare.greater_equal)
+        if (!arg_count(c, n, count, 2, 3, name)) return v_error(c);
         TypeId filter = std_type(c, decl_sym, "Filter"), wrap = std_type(c, decl_sym, "Wrap");
         Val f = check_value(c, a[0], filter);
         coerce(c, f, filter, a[0]);
         Val w = check_value(c, a[1], wrap);
         coerce(c, w, wrap, a[1]);
+        if (count == 3) {
+            TypeId cmp = std_type(c, decl_sym, "Compare");
+            Val o = check_value(c, a[2], cmp);
+            coerce(c, o, cmp, a[2]);
+        }
         return v_rvalue(t->t_sampler, false);
     }
     case B_GPU_READS: case B_GPU_WRITES: {

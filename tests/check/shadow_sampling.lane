@@ -1,0 +1,33 @@
+// expect: L0200 L0200 L0200 L0218 L0205 L0232
+// Compare sampling needs a one-component f32 texture, gathers a 2-D or cube
+// texture and a constant component; sample_cmp needs a fragment's neighbors.
+
+import std.gpu;
+
+struct V { @position clip: f32x4 }
+
+kernel k(
+    color: tex2d<f32x2>,
+    vol: tex3d<f32>,
+    depth: tex2d<f32>,
+    cmp: sampler,
+    out: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let a = sample_cmp_lod(color, cmp, f32x2(0.5), 0.5, 0.0);   // two components
+        let b = gather4(vol, cmp, f32x3(0.5), 0);                   // 3-D
+        let c = gather4_cmp(vol, cmp, f32x3(0.5), 0.5);             // 3-D
+        let d = gather4(depth, cmp, f32x2(0.5), i % 1);             // not a constant
+        let e = gather4(depth, cmp, f32x2(0.5), 1);   // tex2d<f32> has component 0 only
+        out[i] = a;
+    }
+}
+
+vertex vs(depth: tex2d<f32>, cmp: sampler) -> V
+{
+    let s = sample_cmp(depth, cmp, f32x2(0.5), 0.5);   // fragment stages only
+    return V{ clip = f32x4(s) };
+}

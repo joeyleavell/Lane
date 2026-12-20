@@ -79,6 +79,16 @@ in place. Deleting `lane-out` also clears the cache.
 Run `python tests/build_cache.py` and `python tests/module_cache.py` for invalidation tests and
 `python bench/build_cache.py` for median cold and unchanged build times.
 
+## Textures
+
+Textures and samplers are 32-bit indices into bindless descriptor arrays, so a kernel or a stage takes
+them as ordinary parameters. `load`/`store` use integer coordinates, `sample_lod` (and `sample` in fragment
+stages) filters. Shadow maps use a compare sampler (`gpu.sampler(.linear, .clamp, .greater_equal)`, or
+`SamplerDesc{ compare = true, compare_op = .greater_equal, .. }` in std.gpu) on a plain `tex2d<f32>`:
+`sample_cmp_lod(depth, cmp, uv, ref, lod)` returns the filtered fraction of texels that pass `ref OP texel`
+(hardware PCF), and `gather4_cmp` / `gather4` return the four texels of the bilinear footprint. They run in
+the interpreter and native code too; see [the spec](spec/spec.md) ("Textures and samplers").
+
 ## Formatting
 
 `lane fmt <files|dirs>` rewrites `.lane` files in the canonical layout (`compiler/fmt.c` describes it;

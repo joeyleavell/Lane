@@ -526,6 +526,49 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         else SPV(G, &G->code, SpvOpImageSampleExplicitLod, image_vec4(G, ti), v4, si, val(G, args[2]), 2, val(G, args[3]));
         return texel_from_vec4(G, ti, v4);
     }
+    case B_SAMPLE_CMP:
+        if (G->stage != FK_FRAGMENT) {
+            spv_fail(G, node, "sample_cmp outside a fragment stage (its level of detail comes from neighbors); use sample_cmp_lod");
+            return 0;
+        }
+        // fall through
+    case B_SAMPLE_CMP_LOD: case B_GATHER4: case B_GATHER4_CMP: {
+        // The image type is the one sample and load use (Depth 0): Dref sampling is a
+        // property of the instruction and the compare sampler, so a depth texture
+        // needs no type or descriptor array of its own.
+        TypeId tt = f->insts[args[0]].type;
+        TexInfo ti = tex_info(G, tt, false);
+        u32 img_type;
+        u32 var = tex_var(G, ti, &img_type, node);
+        if (!var) return 0;
+        bool varying = f->insts[args[0]].varying || f->insts[args[1]].varying;
+        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+                                  SpvCapSampledImageArrayNonUniformIndexing);
+        u32 svar = sampler_var(G);
+        u32 smp = load_descriptor(G, svar, G->sampler_type, val(G, args[1]), f->insts[args[1]].varying, 0);
+        u32 si = op2(G, SpvOpSampledImage, sampled_image_type(G, img_type), img, smp);
+        if (varying) SPV(G, &G->annot, SpvOpDecorate, si, SpvDecNonUniform);
+        u32 uv = val(G, args[2]), r = spv_id(G);
+        switch (in->imm) {
+        case B_SAMPLE_CMP:       // OpImageSampleDrefImplicitLod
+            SPV(G, &G->code, 89, vt(G, G->t->t_f32, node), r, si, uv, val(G, args[3]));
+            return r;
+        case B_SAMPLE_CMP_LOD:   // OpImageSampleDrefExplicitLod, Lod
+            SPV(G, &G->code, 90, vt(G, G->t->t_f32, node), r, si, uv, val(G, args[3]), 2, val(G, args[4]));
+            return r;
+        case B_GATHER4_CMP:      // OpImageDrefGather
+            SPV(G, &G->code, 97, vt(G, in->type, node), r, si, uv, val(G, args[3]));
+            return r;
+        default: {               // OpImageGather: the component is a constant
+            if (f->insts[args[3]].op != IR_CONST) { spv_fail(G, node, "gather4 with a component that is not a constant"); return 0; }
+            SPV(G, &G->code, 96, image_vec4(G, ti), r, si, uv, val(G, args[3]));
+            TexInfo four = ti;
+            four.comps = 4;
+            four.texel = in->type;
+            return texel_from_vec4(G, four, r);
+        }
+        }
+    }
     default:
         spv_fail(G, node, "%s in GPU code", builtin_info[in->imm].name);
         return 0;

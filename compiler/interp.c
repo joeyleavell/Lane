@@ -1449,6 +1449,8 @@ typedef struct LaneTexture {
 
 typedef struct LaneSampler {
     u8 filter, wrap;   // gpu.Filter, gpu.Wrap
+    u8 compare;        // a compare sampler (sample_cmp_lod, gather4_cmp)
+    u8 compare_op;     // gpu.Compare (Vulkan's order)
 } LaneSampler;
 
 static LaneTexture g_textures[4096];
@@ -1482,35 +1484,97 @@ static i64 wrap_coord(i64 i, i64 n, u8 wrap) {
     return m < n ? m : 2 * n - 1 - m;
 }
 
+// The texels filtering reads at normalized coordinates u, and their weights:
+// nearest, the texel containing the point; linear, the 2^dims texels around it
+// (texel centres at +0.5), tap bit d choosing the upper texel in dimension d.
+static u32 texture_footprint(LaneTexture *t, LaneSampler *s, bool linear, const double *u, u8 **texels, double *w) {
+    i64 base[3] = { 0, 0, 0 };
+    double frac[3] = { 0, 0, 0 };
+    for (u32 d = 0; d < t->dims; d++) {
+        double x = u[d] * t->size[d];
+        if (!linear) { base[d] = (i64)floor(x); }
+        else { x -= 0.5; base[d] = (i64)floor(x); frac[d] = x - floor(x); }
+    }
+    u32 taps = linear ? 1u << t->dims : 1;
+    for (u32 tap = 0; tap < taps; tap++) {
+        i64 p[3] = { 0, 0, 0 };
+        w[tap] = 1.0;
+        for (u32 d = 0; d < t->dims; d++) {
+            u32 hi = (tap >> d) & 1;
+            p[d] = wrap_coord(base[d] + hi, t->size[d], s->wrap);
+            if (linear) w[tap] *= hi ? frac[d] : 1.0 - frac[d];
+        }
+        texels[tap] = texel_at(t, p);
+    }
+    return taps;
+}
+
 // Filters texture t at normalized coordinates u with sampler s, writing a
 // texel (memory layout) to out. Shared by the interpreter and native code.
 static void sample_texture(Interp *I, LaneTexture *t, LaneSampler *s, const double *u, u8 *out) {
     TypeId es = type_kind(I->t, t->texel) == TY_VECTOR ? type_get(I->t, t->texel)->elem : t->texel;
     Sc ts = scalar_of(I, es);
     u32 comps = t->texel_size / 4;
-    double acc[4] = { 0, 0, 0, 0 };
-    // Nearest: the texel containing the point. Linear: the 2^dims texels
-    // around it, weighted (texel centres at +0.5).
-    i64 base[3] = { 0, 0, 0 };
-    double frac[3] = { 0, 0, 0 };
-    for (u32 d = 0; d < t->dims; d++) {
-        double x = u[d] * t->size[d];
-        if (s->filter == 0) { base[d] = (i64)floor(x); }
-        else { x -= 0.5; base[d] = (i64)floor(x); frac[d] = x - floor(x); }
-    }
-    u32 taps = s->filter == 0 ? 1 : 1u << t->dims;
+    double acc[4] = { 0, 0, 0, 0 }, w[8];
+    u8 *texels[8];
+    u32 taps = texture_footprint(t, s, s->filter != 0, u, texels, w);
     for (u32 tap = 0; tap < taps; tap++) {
-        i64 p[3] = { 0, 0, 0 };
-        double w = 1.0;
-        for (u32 d = 0; d < t->dims; d++) {
-            u32 hi = (tap >> d) & 1;
-            p[d] = wrap_coord(base[d] + hi, t->size[d], s->wrap);
-            if (s->filter) w *= hi ? frac[d] : 1.0 - frac[d];
-        }
-        u8 *texel = texel_at(t, p);
-        for (u32 c2 = 0; c2 < comps && texel; c2++) acc[c2] += w * rd_float(texel + 4 * c2, ts);
+        for (u32 c2 = 0; c2 < comps && texels[tap]; c2++) acc[c2] += w[tap] * rd_float(texels[tap] + 4 * c2, ts);
     }
     for (u32 c2 = 0; c2 < comps; c2++) wr_float(out + 4 * c2, ts, acc[c2]);
+}
+
+// A depth comparison, as a compare sampler makes it: ref (the reference) against
+// the texel's value d, 1 when it passes.
+static float compare_depth(const LaneSampler *s, float ref, float d) {
+    switch (s->compare_op) {
+    case 0: return 0.0f;                    // never
+    case 1: return ref < d ? 1.0f : 0.0f;   // less
+    case 2: return ref == d ? 1.0f : 0.0f;
+    case 3: return ref <= d ? 1.0f : 0.0f;
+    case 4: return ref > d ? 1.0f : 0.0f;
+    case 5: return ref != d ? 1.0f : 0.0f;
+    case 6: return ref >= d ? 1.0f : 0.0f;
+    default: return 1.0f;                   // always
+    }
+}
+
+// sample_cmp_lod: each texel of the filter's footprint compared with ref, then
+// filtered (percentage-closer filtering). t holds f32 texels.
+static float sample_compare(LaneTexture *t, LaneSampler *s, const double *u, float ref) {
+    double w[8], acc = 0.0;
+    u8 *texels[8];
+    u32 taps = texture_footprint(t, s, s->filter != 0, u, texels, w);
+    for (u32 tap = 0; tap < taps; tap++) {
+        float d = 0.0f;
+        if (texels[tap]) memcpy(&d, texels[tap], 4);
+        acc += w[tap] * compare_depth(s, ref, d);
+    }
+    return (float)acc;
+}
+
+// gather4 / gather4_cmp on a 2-D texture: the four texels of the bilinear
+// footprint in Vulkan's order, (i0, j1) (i1, j1) (i1, j0) (i0, j0). Writes four
+// 4-byte values: component `comp` of each texel, or (cmp) each one's comparison
+// with ref as an f32.
+static void gather_texture(LaneTexture *t, LaneSampler *s, const double *u, u32 comp, bool cmp, float ref, u8 *out) {
+    double w[8];
+    u8 *texels[8];
+    texture_footprint(t, s, true, u, texels, w);
+    static const u32 order[4] = { 2, 3, 1, 0 };   // tap bits: x is bit 0, y is bit 1
+    for (u32 k = 0; k < 4; k++) {
+        u8 *tx = texels[order[k]];
+        if (cmp) {
+            float d = 0.0f;
+            if (tx) memcpy(&d, tx, 4);
+            float r = compare_depth(s, ref, d);
+            memcpy(out + 4 * k, &r, 4);
+        } else if (tx) {
+            memcpy(out + 4 * k, tx + 4 * comp, 4);
+        } else {
+            memset(out + 4 * k, 0, 4);
+        }
+    }
 }
 
 static LaneTexture *texture_of(Interp *I, Frame *fr, IrInst *in, IrValue v, u32 lane) {
@@ -1552,6 +1616,8 @@ static bool exec_texture(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         LaneSampler *s = &g_samplers[g_sampler_count];
         s->filter = *lane_ptr(vref(fr, args[0]), 0);
         s->wrap = *lane_ptr(vref(fr, args[1]), 0);
+        s->compare = n == 3;
+        s->compare_op = n == 3 ? *lane_ptr(vref(fr, args[2]), 0) : 0;
         u32 index = g_sampler_count++;
         memcpy(out, &index, 4);
         return true;
@@ -1590,10 +1656,55 @@ static bool exec_texture(Interp *I, Frame *fr, IrInst *in, u8 *out) {
             memcpy(&si, lane_ptr(vref(fr, args[1]), k), 4);
             if (si >= g_sampler_count) { interp_fail_at(I, f, in->node, "sampler %u does not exist", si); return true; }
             LaneSampler *s = &g_samplers[si];
+            if (s->compare) {
+                interp_fail_at(I, f, in->node, "sample_lod with a compare sampler (use sample_cmp_lod)");
+                return true;
+            }
             const u8 *cp = lane_ptr(vref(fr, args[2]), k);
             double u[3] = { 0, 0, 0 };
             for (u32 d = 0; d < cn && d < 3; d++) u[d] = rd_float(cp + d * cs.size, cs);
             sample_texture(I, t, s, u, out + (u64)t->texel_size * k);
+        }
+        return true;
+    }
+    case B_SAMPLE_CMP_LOD: case B_GATHER4: case B_GATHER4_CMP: {
+        // ref (or gather4's component) is args[3]; sample_cmp_lod's level is ignored,
+        // like sample_lod's (textures here have one level).
+        TypeId ct = f->insts[args[2]].type;
+        Sc cs = scalar_of(I, elem_of(I, ct));
+        u32 cn = count_of(I, ct);
+        bool cmp = in->imm != B_GATHER4;
+        u32 out_size = in->imm == B_SAMPLE_CMP_LOD ? 4 : 16;
+        for (u32 k = 0; k < nl; k++) {
+            LaneTexture *t = texture_of(I, fr, in, args[0], k);
+            if (!t) return true;
+            u32 si;
+            memcpy(&si, lane_ptr(vref(fr, args[1]), k), 4);
+            if (si >= g_sampler_count) { interp_fail_at(I, f, in->node, "sampler %u does not exist", si); return true; }
+            LaneSampler *s = &g_samplers[si];
+            if (cmp && !s->compare) {
+                interp_fail_at(I, f, in->node, "%s needs a compare sampler: gpu.sampler(filter, wrap, compare)",
+                               builtin_info[in->imm].name);
+                return true;
+            }
+            if (!cmp && s->compare) {
+                interp_fail_at(I, f, in->node, "gather4 with a compare sampler (it only works with gather4_cmp and sample_cmp)");
+                return true;
+            }
+            const u8 *cp = lane_ptr(vref(fr, args[2]), k);
+            double u[3] = { 0, 0, 0 };
+            for (u32 d = 0; d < cn && d < 3; d++) u[d] = rd_float(cp + d * cs.size, cs);
+            u32 x3;
+            memcpy(&x3, lane_ptr(vref(fr, args[3]), k), 4);
+            float ref;
+            memcpy(&ref, &x3, 4);
+            u8 *o = out + (u64)out_size * k;
+            if (in->imm == B_SAMPLE_CMP_LOD) {
+                float r = sample_compare(t, s, u, ref);
+                memcpy(o, &r, 4);
+            } else {
+                gather_texture(t, s, u, x3, cmp, ref, o);
+            }
         }
         return true;
     }

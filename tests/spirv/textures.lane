@@ -45,3 +45,66 @@ kernel blend_kinds(color: tex2d<f32x4>, folded: tex2d<f32x2>, out: []f32x4) grid
         out[i] = load(color, p) + f32x4(load(folded, p), 0.0, 0.0);
     }
 }
+
+// Shadow sampling: compare samplers (OpImageSampleDrefExplicitLod, OpImageDrefGather)
+// and gathers (OpImageGather) on the same descriptor arrays as sample and load.
+kernel shadow_taps(
+    depth: tex2d<f32>,
+    cmp: sampler,
+    plain: sampler,
+    out: []f32x4,
+    n: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < n)
+    {
+        let uv = f32x2((f32(i % 8) + 0.5) / 8.0, (f32(i / 8) + 0.5) / 8.0);
+        let ref = f32(i % 9) * 0.1;
+        let g = gather4_cmp(depth, cmp, uv, ref);
+        let d = gather4(depth, plain, uv, 0);
+        out[i] = f32x4(sample_cmp_lod(depth, cmp, uv, ref, 0.0), g.x + g.y + g.z + g.w, d.x, d.w);
+    }
+}
+
+// A depth texture per lane (NonUniform), cube shadows, and a signed gather.
+kernel shadow_per_lane(
+    base: u32,
+    cube: texcube<f32>,
+    cmp: sampler,
+    ints: tex2d<i32x4>,
+    plain: sampler,
+    out: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let page = bitcast(tex2d<f32>, base + i % 4);
+        let dir = f32x3(1.0, f32(i) * 0.01, -0.5);
+        let s = sample_cmp_lod(page, cmp, f32x2(0.5, 0.5), 0.5, 0.0)
+            + sample_cmp_lod(cube, cmp, dir, 0.25, 0.0);
+        let gc = gather4_cmp(cube, cmp, dir, 0.75);
+        let w = gather4(ints, plain, f32x2(0.25, 0.75), 3);
+        out[i] = s + gc.x + f32(w.y);
+    }
+}
+
+// gather4 on the GPU must give the interpreter's texels in the same order
+// (coordinates away from texel centres, where rounding could pick a neighbor).
+kernel gather_taps(
+    src: tex2d<f32x2>,
+    smp: sampler,
+    ints: tex2d<i32x4>,
+    out: []f32x4,
+    n: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < n)
+    {
+        let uv = f32x2((f32(i % 8) + 0.3) / 8.0, (f32(i / 8) + 0.8) / 8.0);
+        let w = gather4(ints, smp, uv, 2);
+        out[i] = gather4(src, smp, uv, 1) + gather4(src, smp, uv, 0) * 100.0 + f32x4(w) * 10000.0;
+    }
+}

@@ -36,7 +36,7 @@ Milestones are ordered so that each one produces something that runs.
 - [x] Generates SPIR-V directly (structured control flow recorded by lowering, no regalloc); `lane spirv`;
       `lane build` writes `build.spirv` outputs; every test kernel passes `spirv-val` at lane counts 4, 32, 64
 - [x] Reflection JSON (push-constant layout, workgroup size, lane count)
-- [x] Textures and samplers: bindless descriptor arrays, `gpu.texture1d/2d/3d`, `gpu.sampler`, load/store/sample_lod
+- [x] Textures and samplers: bindless descriptor arrays, `gpu.texture1d/2d/3d`, `gpu.sampler`, load/store/sample_lod; compare (shadow) samplers with sample_cmp/sample_cmp_lod, and gather4/gather4_cmp
       in the interpreter, SPIR-V and `runtime/gpu`; compared on the GPU like buffers
 - Cube textures and mip levels; local arrays in GPU code; GPU bounds checks in debug builds
 - [x] `runtime/gpu`, first part: Vulkan loaded at run time, device with the required features, device-address heap,

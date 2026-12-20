@@ -301,6 +301,12 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
     case TY_VECTOR: {
         if (ty.count > 4) { spv_fail(G, node, "vectors of more than 4 elements (%s)", TN(G->c, id, tn)); return 0; }
         if (mem && type_kind(t, ty.elem) == TY_BOOL) { spv_fail(G, node, "bool vectors in memory"); return 0; }
+        if (type_kind(t, ty.elem) == TY_INT && ty_is_signed(t, ty.elem)) {
+            // Integers are signless in SPIR-V: i32x4 is u32x4's type (a second
+            // OpTypeVector of the same int would be a duplicate type).
+            r = spv_type(G, type_vector(t, type_int(t, ty_bits(t, ty.elem), false), (u32)ty.count), mem, node);
+            break;
+        }
         u32 e = spv_type(G, ty.elem, false, node);
         if (!e) return 0;
         r = spv_id(G);

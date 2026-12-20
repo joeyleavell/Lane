@@ -229,9 +229,12 @@ let img = gpu.texture2d(f32x4, w, h);                       // rwtex2d<f32x4>; c
 let smp = gpu.sampler(.linear, .clamp);
 store(img, p, v); let t = load(img, p);                     // integer coordinates; out of range: 0 / dropped
 let c = sample_lod(img, smp, uv, 0.0);                      // float textures, normalized uv
+let cmp = gpu.sampler(.linear, .clamp, .greater_equal);      // compare sampler (std.gpu: SamplerDesc.compare)
+let lit = sample_cmp_lod(depth, cmp, uv, ref, 0.0);          // shadow PCF: f32 in 0..1 (sample_cmp in fragment stages)
+let g = gather4_cmp(depth, cmp, uv, ref);                   // 4 comparisons; gather4(t, smp, uv, comp) for texels
 ```
 
-Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` index: `bitcast(tex2d<f32>, base + i)` picks one per lane. `cpu.dispatch` takes a `u32x2` count for a `grid(2)` kernel.
+Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. Compare builtins take an `f32` texture (a depth image on the GPU) and pass where `ref OP texel`; gather order is (x0,y1) (x1,y1) (x1,y0) (x0,y0). A texture is a `u32` index: `bitcast(tex2d<f32>, base + i)` picks one per lane. `cpu.dispatch` takes a `u32x2` count for a `grid(2)` kernel.
 
 ## Arithmetic rules worth remembering
 

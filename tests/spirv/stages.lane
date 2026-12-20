@@ -53,3 +53,10 @@ fn host()
     let words = gpu.spirv(fs);
     let info = gpu.stage_info(vs);
 }
+
+// A shadow lookup in a fragment stage: sample_cmp takes its level from the quad.
+pub fragment shadow_fs(shadow: tex2d<f32>, cmp: sampler, input: Varyings) -> Targets
+{
+    let lit = sample_cmp(shadow, cmp, input.uv, frag_coord.z);
+    return { color = f32x4(lit, lit, lit, 1.0), ids = u32x2(0, 0), depth = frag_coord.z };
+}

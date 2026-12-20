@@ -2508,7 +2508,7 @@ static bool n2_dyn(N2 *N, IrValue v, IrInst *in) {
 // coordinate d (+64 + 32 d as f32, or + 64 d as i64 qwords), texel leaf j
 // (+256 + 32 j), the mask (+384), the helper's block (+448: coordinates, then
 // the texel at +32).
-typedef struct N2Tex { u8 kind, ncoord, nleaf, lanes, masked; u8 off[4], size[4], sg[4], fl[4]; } N2Tex;
+typedef struct N2Tex { u8 kind, ncoord, nleaf, lanes, masked; u8 off[4], size[4], sg[4], fl[4]; u16 builtin; } N2Tex;
 
 static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
     u16 b = (u16)in->imm;
@@ -2516,7 +2516,7 @@ static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
     if (G->obj) {
         // As the first backend: the GPU host API is reported once (a warning;
         // the executable is not built); other builtins are errors.
-        if (strncmp(builtin_info[b].name, "gpu.", 4) == 0 && b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) {
+        if (strncmp(builtin_info[b].name, "gpu.", 4) == 0) {
             if (!G->gpu_host) {
                 IrFunc *f = N->f;
                 Unit *u = &G->c->modules[f->module]->units[f->unit];
@@ -2537,15 +2537,18 @@ static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
         }
         return true;
     }
-    if (b != B_LOAD && b != B_STORE && b != B_SAMPLE_LOD) return n2_no(N, "this builtin");
+    // Sampled access: sample_lod, and (with args[3] at +160) sample_cmp_lod, gather4 and gather4_cmp.
+    bool sampled = b == B_SAMPLE_LOD || b == B_SAMPLE_CMP_LOD || b == B_GATHER4 || b == B_GATHER4_CMP;
+    if (b != B_LOAD && b != B_STORE && !sampled) return n2_no(N, "this builtin");
     u32 *args = ir_list_items(N->f, in->list);
-    IrValue coord = b == B_SAMPLE_LOD ? args[2] : args[1];
+    IrValue coord = sampled ? args[2] : args[1];
     TypeId tt = b == B_STORE ? vt2(N, args[2]) : in->type;
     if (!n2_type_ok(N, tt) || !n2_type_ok(N, vt2(N, coord))) return n2_no(N, "a texel or coordinate of this type");
     NLeaves *tl = leaves(N->G, tt), *cl = leaves(N->G, vt2(N, coord));
     if (tl->n > 4 || cl->n > 3) return n2_no(N, "a texel this large");
     N2Tex *t = arena_item(N->G->arena, N2Tex);
-    t->kind = b == B_LOAD ? 0 : b == B_STORE ? 1 : 2;
+    t->kind = b == B_LOAD ? 0 : b == B_STORE ? 1 : b == B_SAMPLE_LOD ? 2 : 3;
+    t->builtin = b;
     t->ncoord = (u8)cl->n;
     t->nleaf = (u8)tl->n;
     for (u32 j = 0; j < tl->n; j++) {
@@ -2559,9 +2562,10 @@ static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
     t->lanes = (u8)(b == B_STORE ? (any_vary ? NL : 1) : (in->varying ? NL : 1));
     u32 T = N->tex_area;
     n2_y_store(N, VR_RSP, (i32)T, n2_y(N, args[0], 0));
-    if (b == B_SAMPLE_LOD) n2_y_store(N, VR_RSP, (i32)T + 32, n2_y(N, args[1], 0));
+    if (sampled) n2_y_store(N, VR_RSP, (i32)T + 32, n2_y(N, args[1], 0));
+    if (t->kind == 3) n2_y_store(N, VR_RSP, (i32)T + 160, n2_y(N, args[3], 0));
     for (u32 dd = 0; dd < cl->n; dd++) {
-        if (b == B_SAMPLE_LOD) {
+        if (sampled) {
             if (cl->l[dd].kind != LF_FLOAT || cl->l[dd].size != 4) return n2_no(N, "these coordinates");
             n2_y_store(N, VR_RSP, (i32)(T + 64 + 32 * dd), n2_y(N, coord, n2_leaf_part(N, vt2(N, coord), vy2(N, coord), dd)));
         } else {
@@ -11583,7 +11587,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_alu_rr(x, ALU_XOR, RAX, RAX);
             for (i32 o = 0; o < 64; o += 8) x_mov_store64(x, xm(RSP, S + o), RAX);
             for (u32 dd = 0; dd < t->ncoord; dd++) {
-                if (t->kind == 2) { x_mov_load32(x, RAX, xm(RSP, T + 64 + (i32)(32 * dd + 4 * k))); x_mov_store32(x, xm(RSP, S + (i32)(4 * dd)), RAX); }
+                if (t->kind >= 2) { x_mov_load32(x, RAX, xm(RSP, T + 64 + (i32)(32 * dd + 4 * k))); x_mov_store32(x, xm(RSP, S + (i32)(4 * dd)), RAX); }
                 else { x_mov_load64(x, RAX, xm(RSP, T + 64 + (i32)(64 * dd + 8 * k))); x_mov_store64(x, xm(RSP, S + (i32)(8 * dd)), RAX); }
             }
             if (t->kind == 1) {   // the texel, in its memory layout
@@ -11594,11 +11598,18 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
                 }
             }
             x_mov_load32(x, RCX, xm(RSP, T + (i32)(4 * k)));
-            if (t->kind == 2) {
+            if (t->kind == 3) {   // the reference or component, and which builtin
+                x_mov_load32(x, RAX, xm(RSP, T + 160 + (i32)(4 * k)));
+                x_mov_store32(x, xm(RSP, S + 12), RAX);
+                x_mov_imm64(x, RAX, t->builtin);
+                x_mov_store32(x, xm(RSP, S + 16), RAX);
+                x_mov_load32(x, RCX, xm(RSP, T + (i32)(4 * k)));
+            }
+            if (t->kind >= 2) {
                 x_mov_load32(x, RDX, xm(RSP, T + 32 + (i32)(4 * k)));
                 x_lea(x, R8, xm(RSP, S));
                 x_lea(x, R9, xm(RSP, S + 32));
-                call_c(G, (const void *)nh_tex_sample);
+                call_c(G, t->kind == 3 ? (const void *)nh_tex_sample_ext : (const void *)nh_tex_sample);
             } else {
                 x_lea(x, RDX, xm(RSP, S));
                 x_lea(x, R8, xm(RSP, S + 32));

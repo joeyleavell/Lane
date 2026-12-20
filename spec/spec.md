@@ -554,6 +554,11 @@ let smp  = gpu.sampler(.linear, .clamp);              // gpu.Filter, gpu.Wrap
 store(img, u32x2(3, 4), f32x4(1.0));                    // write one texel
 let t    = load(img, u32x2(3, 4));                      // read one texel
 let c    = sample_lod(img, smp, f32x2(0.5, 0.5), 0.0);  // filtered read, normalized coordinates
+
+let cmp  = gpu.sampler(.linear, .clamp, .greater_equal);       // a compare (shadow) sampler
+let lit  = sample_cmp_lod(depth, cmp, uv, z + bias, 0.0);       // 2x2 PCF in one tap: 0..1
+let quad = gather4_cmp(depth, cmp, uv, z + bias);               // the four comparisons, unfiltered
+let d4   = gather4(depth, smp, uv, 0);                          // the four texels' component 0
 ```
 
 - **Texel types:** `f32`, `u32` or `i32`, with 1, 2 or 4 components (`f32x4`, `u32x2`, ...).
@@ -565,6 +570,13 @@ let c    = sample_lod(img, smp, f32x2(0.5, 0.5), 0.0);  // filtered read, normal
   - Linear filtering weights the 2, 4 or 8 texels around `uv * size - 0.5`.
   - Wrap modes: `repeat`, `clamp` (to the edge texel) and `mirror`.
   - GPUs filter at limited sub-texel precision, so sampled results can differ from the CPU in low bits.
+- **Shadow sampling:** a compare sampler, `gpu.sampler(filter, wrap, compare)` (a `gpu.Compare`; in std.gpu `SamplerDesc{ compare = true, compare_op = ... }`), compares each texel with a reference before filtering, which is hardware percentage-closer filtering. The texture is an ordinary `tex1d/tex2d/texcube<f32>` (on the GPU, a depth image); there is no separate shadow texture type, because comparison is a property of the sampler and the instruction, so a depth texture shares the sampled-image array with every other texture.
+  - `sample_cmp_lod(t, smp, uv, ref, lod) -> f32` works in any code. Each texel in the filter's footprint passes when `ref OP texel` (Vulkan's order: `.greater_equal` passes when `ref >= texel`), and the passing weights are summed: nearest gives 0 or 1, linear gives the fraction of the 2x2 footprint that passes.
+  - `sample_cmp(t, smp, uv, ref) -> f32` takes its level from the quad, so it is available where `sample` is (fragment stages and the `spmd fn`s they call; L0232 elsewhere).
+  - The texture must hold `f32` (L0200); 3-D textures cannot be compared.
+- **Gathers:** `gather4(t, smp, uv, c)` returns component `c` (a compile-time constant below the texel's component count) of the four texels bilinear filtering reads at `uv`, as a 4-vector of the texel's scalar type. `gather4_cmp(t, smp, uv, ref) -> f32x4` returns each one's comparison (0 or 1) instead. Both take `tex2d` or `texcube` and ignore the sampler's filter. The order is Vulkan's: with `x0 = floor(u * w - 0.5)`, `y0` likewise and `x1 = x0 + 1`, the components are `(x0, y1)`, `(x1, y1)`, `(x1, y0)`, `(x0, y0)`.
+  - The names keep the `4` so they do not read as the memory `gather` (§10).
+- **Compare samplers on every target:** the interpreter and native code implement all four (an f32 texture stands in for a depth image). A compare sampler is an error with `sample_lod` and `gather4`, and a plain sampler is an error with the compare builtins, in the interpreter; on the GPU, Vulkan leaves both undefined. `lane test --gpu` runs dispatches that compare in the interpreter only, because `gpu.texture2d` makes color textures, which Vulkan does not compare (`tests/exe/gpu_stages` compare-samples a real depth target through std.gpu).
 - **Generic names:** in an expression, a texture type name followed by `<` is a type, as in `bitcast(rwtex2d<u32>, i)`. These are the only generic types.
 - Every struct reachable from a resource uses scalar block layout, which is identical to the CPU layout.
 - **Classic bindings:** writing `@binding(set, n)` on a field turns that resource into a classic descriptor. This is for interop with existing pipelines.
@@ -590,6 +602,8 @@ How a kernel runs on the GPU:
   - binding 0: sampled images;
   - binding 1: storage images, declared with their exact format (`R32f`, `Rg32ui`, `Rgba32f`, ...);
   - binding 2: samplers.
+
+  `sample_cmp`/`sample_cmp_lod` are `OpImageSampleDref{Implicit,Explicit}Lod`, `gather4` is `OpImageGather` and `gather4_cmp` is `OpImageDrefGather`, all on binding 0's image type (`Depth` 0: whether a read compares is decided by the instruction, not the type).
 - **Not supported yet (L0601):**
   - cube textures;
   - local arrays, and locals whose address is taken;

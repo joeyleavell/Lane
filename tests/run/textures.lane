@@ -72,3 +72,95 @@ test "linear filtering between texels"
     let wrap = gpu.sampler(.linear, .repeat);
     expect(sample_lod(t, wrap, 0.0, 0.0) == 15.0);     // halfway between texels 3 and 0
 }
+
+fn same(a: f32x4, b: f32x4) -> bool { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
+
+fn same_u(a: u32x4, b: u32x4) -> bool
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+// A 4x2 depth texture: row 0 is 0.1 0.2 0.3 0.4, row 1 is 0.5 0.6 0.7 0.8.
+fn depths() -> rwtex2d<f32>
+{
+    let t = gpu.texture2d(f32, 4, 2);
+    for (y in u32(0)..2)
+    {
+        for (x in u32(0)..4) { store(t, u32x2(x, y), f32(y * 4 + x + 1) * 0.1); }
+    }
+    return t;
+}
+
+test "compare sampling"
+{
+    let t = depths();
+    let lin = gpu.sampler(.linear, .clamp, .greater_equal);
+    let near = gpu.sampler(.nearest, .clamp, .greater_equal);
+    // The centre of texels (0,0) (1,0) (0,1) (1,1): 0.1 0.2 0.5 0.6, three of them <= 0.55.
+    expect(sample_cmp_lod(t, lin, f32x2(0.25, 0.5), 0.55, 0.0) == 0.75);
+    // texel (1,0), equal passes
+    expect(sample_cmp_lod(t, near, f32x2(0.375, 0.25), 0.2, 0.0) == 1.0);
+    expect(sample_cmp_lod(t, near, f32x2(0.375, 0.25), 0.19, 0.0) == 0.0);
+    // In Vulkan's gather order: (x0, y1) (x1, y1) (x1, y0) (x0, y0).
+    expect(same(gather4_cmp(t, lin, f32x2(0.25, 0.5), 0.55), f32x4(1.0, 0.0, 1.0, 1.0)));
+    let plain = gpu.sampler(.nearest, .clamp);
+    expect(same(gather4(t, plain, f32x2(0.25, 0.5), 0), f32x4(0.5, 0.6, 0.2, 0.1)));
+    // clamped at the corner
+    expect(same(gather4(t, plain, f32x2(0.0, 0.0), 0), f32x4(0.1, 0.1, 0.1, 0.1)));
+    let less = gpu.sampler(.linear, .clamp, .less);
+    expect(sample_cmp_lod(t, less, f32x2(0.25, 0.5), 0.55, 0.0) == 0.25);
+}
+
+test "gather4 picks one component"
+{
+    let t = gpu.texture2d(u32x2, 2, 2);
+    store(t, u32x2(0, 0), u32x2(1, 10));
+    store(t, u32x2(1, 0), u32x2(2, 20));
+    store(t, u32x2(0, 1), u32x2(3, 30));
+    store(t, u32x2(1, 1), u32x2(4, 40));
+    let s = gpu.sampler(.nearest, .clamp);
+    expect(same_u(gather4(t, s, f32x2(0.5, 0.5), 1), u32x4(30, 40, 20, 10)));
+}
+
+// Four-tap PCF across the texture, varying per lane.
+kernel pcf(depth: tex2d<f32>, cmp: sampler, plain: sampler, out: []f32x4, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < n)
+    {
+        let uv = f32x2((f32(i % 8) + 0.5) / 8.0, (f32(i / 8) + 0.5) / 4.0);
+        let r = f32(i % 9) * 0.1;
+        let g = gather4_cmp(depth, cmp, uv, r);
+        out[i] = f32x4(
+            sample_cmp_lod(depth, cmp, uv, r, 0.0),
+            g.x + g.y + g.z + g.w,
+            gather4(depth, plain, uv, 0).y,
+            0.0,
+        );
+    }
+}
+
+test "compare sampling in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let t = depths();
+    var out: [32]f32x4 = undefined;
+    cpu.dispatch(
+        &pool,
+        pcf,
+        32,
+        t,
+        gpu.sampler(.linear, .clamp, .greater_equal),
+        gpu.sampler(.nearest, .clamp),
+        out[..],
+        32,
+    );
+    // Lane 0: uv (1/16, 1/8), at the texel (0,0) corner: clamped, all four taps read 0.1; r = 0.
+    expect(same(out[0], f32x4(0.0, 0.0, 0.1, 0.0)));
+    // Lane 5: uv (11/16, 1/8): x between texels 2 and 3, y clamped to row 0; r = 0.5.
+    expect(same(out[5], f32x4(1.0, 4.0, 0.4, 0.0)));
+    // Lane 14: uv (13/16, 3/8): x between 2 and 3 (frac 0.75), y between rows (frac 0.25); r = 0.5.
+    // Row 0 (0.3, 0.4) passes, row 1 (0.7, 0.8) fails: 0.75 of the weight is row 0.
+    expect(out[14].x == 0.75 && out[14].y == 2.0);
+}
