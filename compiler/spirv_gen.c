@@ -378,7 +378,21 @@ static void gen_store(SpvGen *G, IrInst *in) {
 static u32 gen_load(SpvGen *G, IrInst *in) {
     u32 ty = vt(G, in->type, in->node);
     u32 after = 0, before = G->cur_label;
-    if (needs_guard(G, in->c)) begin_guard(G, val(G, in->c), &after);
+    // A uniform load must give every invocation of the gang the same value, the lanes that are
+    // off too: they still run the uniform loops and branches it decides, and the cross-lane
+    // operations in them. It loads when any lane is on (its address is uniform), and gives
+    // zero when none is.
+    bool uniform = !in->varying && !fk_stage(G->stage);
+    if (needs_guard(G, in->c)) {
+        u32 m = val(G, in->c);
+        if (uniform) {
+            spv_cap(G, SpvCapGroupNonUniformVote);
+            u32 any = spv_id(G);
+            SPV(G, &G->code, SpvOpGroupNonUniformAny, spv_bool(G), any, spv_const_u32(G, SpvScopeSubgroup), m);
+            m = any;
+        }
+        begin_guard(G, m, &after);
+    }
     u32 r;
     if (G->logical[in->a]) {
         r = op1(G, SpvOpLoad, ty, val(G, in->a));
@@ -394,11 +408,12 @@ static u32 gen_load(SpvGen *G, IrInst *in) {
         note_narrow_access(G, in->type, false);
     }
     if (!after) return r;
-    // Lanes that do not load get an undefined value: the IR never uses it.
+    // Lanes that do not load get an undefined value: the IR never uses it. (A uniform load
+    // that no lane makes gives zero, the same in every invocation.)
     u32 inner = G->cur_label;
     end_guard(G, after);
     u32 undef = spv_id(G);
-    SPV(G, &G->globals, SpvOpUndef, ty, undef);
+    SPV(G, &G->globals, uniform ? 46 : SpvOpUndef, ty, undef);   // OpConstantNull
     u32 phi = spv_id(G);
     SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
     return phi;
