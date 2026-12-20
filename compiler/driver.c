@@ -904,7 +904,25 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     Diags diags = { .arena = arena };
     Checker c;
     u8 compiler[32];
-    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && build_compiler_digest(compiler);
+    bool identified = build_compiler_digest(compiler);
+    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && identified;
+    // Native reload hosts must distinguish compilers even across coordinator restarts.
+    // The parent writes the identity before spawning workers. Every worker checks it.
+    const char *snapshot = getenv("LANE_BUILD_SNAPSHOT");
+    if (snapshot) {
+        char path[1600];
+        snprintf(path, sizeof path, "%s\\.compiler", snapshot);
+        bool child = getenv("LANE_BUILD_CHILD") != NULL;
+        FILE *f = identified ? fopen(path, child ? "rb" : "wb") : NULL;
+        u8 expected[32];
+        bool valid = f && (child ? fread(expected, sizeof expected, 1, f) == 1 && !memcmp(compiler, expected, sizeof expected)
+                                 : fwrite(compiler, sizeof compiler, 1, f) == 1);
+        if (f && fclose(f)) valid = false;
+        if (!valid) {
+            fprintf(stderr, "error: cannot verify compiler identity for %s\n", snapshot);
+            return 1;
+        }
+    }
     ModuleCache cache = { .compiler = compiler, .rebuild = rebuild };
     snprintf(cache.path, sizeof cache.path, "%s\\lane-out\\.lane-modules", proj);
     bool ok = check_paths(arena, &diags, &c, &paths, false, use_cache ? &cache : NULL);

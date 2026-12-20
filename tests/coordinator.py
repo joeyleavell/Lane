@@ -100,7 +100,9 @@ pub const project = build.Project{
             r = request("build")
             assert r["state"] == "ok", r
             new = Path(r["working_dir"])
-            assert {x.name for x in new.iterdir()} == {"new"}
+            assert {x.name for x in new.iterdir()} == {"new", ".compiler"}
+            assert len((new / ".compiler").read_bytes()) == 32
+            assert (new / ".compiler").read_bytes() == (old / ".compiler").read_bytes()
             assert {x.name for x in (new / "new").iterdir()} == {"new.dll", "new.pdb"}
             assert (new / "new/new.pdb").read_bytes() == (p / "lane-out/new/new.pdb").read_bytes()
 
