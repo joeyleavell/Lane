@@ -554,6 +554,19 @@ static u32 io_var(SpvGen *G, u32 storage, u32 ty, Str name) {
     return id;
 }
 
+// A @clip_distance field's variable: an array of f32, BuiltIn ClipDistance, one per
+// component of the field (Input in a fragment stage, Output in a vertex stage).
+static SpvIo clip_var(SpvGen *G, u32 storage, Field *fd) {
+    Types *t = G->t;
+    u32 count = type_kind(t, fd->type) == TY_VECTOR ? (u32)type_get(t, fd->type)->count : 1;
+    u32 arr = spv_id(G);
+    SPV(G, &G->globals, SpvOpTypeArray, arr, vt(G, t->t_f32, 0), spv_const_u32(G, count));
+    u32 id = io_var(G, storage, arr, fd->name);
+    SPV(G, &G->annot, SpvOpDecorate, id, SpvDecBuiltIn, 3);   // ClipDistance
+    spv_cap(G, SpvCapClipDistance);
+    return (SpvIo){ id, vt(G, fd->type, 0), arr, count };
+}
+
 static void decorate_interp(SpvGen *G, u32 id, Field *fd) {
     if (fd->interp == FINTERP_FLAT) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecFlat);
     if (fd->interp == FINTERP_NOPERSPECTIVE) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecNoPerspective);
@@ -571,6 +584,10 @@ static bool stage_interface(SpvGen *G, IrFunc *k) {
     u32 loc = 0;
     for (u32 i = 0; i < os->field_count; i++) {
         Field *fd = &os->fields[i];
+        if (fd->io == FIO_CLIP) {
+            G->outputs[i] = clip_var(G, SpvStorageOutput, fd);
+            continue;
+        }
         u32 ty = vt(G, fd->type, 0);
         u32 id = io_var(G, SpvStorageOutput, ty, fd->name);
         if (fd->io == FIO_POSITION) SPV(G, &G->annot, SpvOpDecorate, id, SpvDecBuiltIn, 0);         // Position
@@ -580,7 +597,7 @@ static bool stage_interface(SpvGen *G, IrFunc *k) {
             SPV(G, &G->annot, SpvOpDecorate, id, SpvDecLocation, loc++);
             decorate_interp(G, id, fd);
         }
-        G->outputs[i] = (SpvIo){ id, ty };
+        G->outputs[i] = (SpvIo){ id, ty, 0, 0 };
     }
     if (k->kind == FK_FRAGMENT) {
         G->input_param = k->param_count - 1;
@@ -591,14 +608,18 @@ static bool stage_interface(SpvGen *G, IrFunc *k) {
         for (u32 i = 0; i < is->field_count; i++) {
             Field *fd = &is->fields[i];
             if (fd->io == FIO_POSITION) {            // the fragment's own position: FragCoord
-                G->inputs[i] = (SpvIo){ builtin_var(G, BV_SPV_FRAG_COORD), builtin_type(G, BV_SPV_FRAG_COORD) };
+                G->inputs[i] = (SpvIo){ builtin_var(G, BV_SPV_FRAG_COORD), builtin_type(G, BV_SPV_FRAG_COORD), 0, 0 };
+                continue;
+            }
+            if (fd->io == FIO_CLIP) {                // the interpolated distances: ClipDistance
+                G->inputs[i] = clip_var(G, SpvStorageInput, fd);
                 continue;
             }
             u32 ty = vt(G, fd->type, 0);
             u32 id = io_var(G, SpvStorageInput, ty, fd->name);
             SPV(G, &G->annot, SpvOpDecorate, id, SpvDecLocation, loc++);
             decorate_interp(G, id, fd);
-            G->inputs[i] = (SpvIo){ id, ty };
+            G->inputs[i] = (SpvIo){ id, ty, 0, 0 };
         }
     }
     return depth;
@@ -608,7 +629,28 @@ static bool stage_interface(SpvGen *G, IrFunc *k) {
 static u32 load_inputs(SpvGen *G, u32 node) {
     Symbol *is = G->c->syms[type_get(G->t, G->input_type)->decl];
     u32 words[2 + 32] = { vt(G, G->input_type, node), spv_id(G) };
-    for (u32 i = 0; i < is->field_count; i++) words[2 + i] = op1(G, SpvOpLoad, G->inputs[i].type, G->inputs[i].var);
+    for (u32 i = 0; i < is->field_count; i++) {
+        SpvIo io = G->inputs[i];
+        if (!io.array) {
+            words[2 + i] = op1(G, SpvOpLoad, io.type, io.var);
+            continue;
+        }
+        // @clip_distance: the array, as the field's f32 or vector
+        u32 arr = op1(G, SpvOpLoad, io.array, io.var), f32t = vt(G, G->t->t_f32, 0);
+        if (io.count == 1) {
+            u32 x = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, f32t, x, arr, 0);
+            words[2 + i] = x;
+            continue;
+        }
+        u32 parts[2 + 4] = { io.type, spv_id(G) };
+        for (u32 k = 0; k < io.count; k++) {
+            parts[2 + k] = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, f32t, parts[2 + k], arr, k);
+        }
+        spv_emitv(G, &G->code, SpvOpCompositeConstruct, parts, 2 + io.count);
+        words[2 + i] = parts[1];
+    }
     spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + is->field_count);
     return words[1];
 }
@@ -617,9 +659,22 @@ static u32 load_inputs(SpvGen *G, u32 node) {
 static void store_outputs(SpvGen *G, u32 value) {
     Symbol *os = G->c->syms[type_get(G->t, G->output_type)->decl];
     for (u32 i = 0; i < os->field_count; i++) {
+        SpvIo io = G->outputs[i];
         u32 x = spv_id(G);
-        SPV(G, &G->code, SpvOpCompositeExtract, G->outputs[i].type, x, value, i);
-        SPV(G, &G->code, SpvOpStore, G->outputs[i].var, x);
+        SPV(G, &G->code, SpvOpCompositeExtract, io.type, x, value, i);
+        if (io.array) {
+            // @clip_distance: the f32 or vector, as the variable's array
+            u32 parts[2 + 4] = { io.array, spv_id(G) };
+            u32 f32t = vt(G, G->t->t_f32, 0);
+            for (u32 k = 0; k < io.count; k++) {
+                if (io.count == 1) { parts[2] = x; break; }
+                parts[2 + k] = spv_id(G);
+                SPV(G, &G->code, SpvOpCompositeExtract, f32t, parts[2 + k], x, k);
+            }
+            spv_emitv(G, &G->code, SpvOpCompositeConstruct, parts, 2 + io.count);
+            x = parts[1];
+        }
+        SPV(G, &G->code, SpvOpStore, io.var, x);
     }
 }
 

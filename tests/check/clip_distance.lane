@@ -1,0 +1,37 @@
+// expect: L0231 L0231 L0231
+// A @clip_distance field: one per stage, f32 or a vector of up to 4 f32, not interpolated
+// otherwise.
+
+struct NotFloat
+{
+    @position clip: f32x4,
+    @clip_distance planes: u32x2,   // integers are not distances
+}
+
+struct Twice
+{
+    @position clip: f32x4,
+    @clip_distance a: f32,
+    @clip_distance b: f32,   // a stage has one ClipDistance array
+}
+
+struct Flat
+{
+    @position clip: f32x4,
+    @flat @clip_distance d: f32,   // clip distances take no interpolation attribute
+}
+
+vertex not_float() -> NotFloat
+{
+    return NotFloat{ clip = f32x4(0.0), planes = u32x2(0, 0) };
+}
+
+vertex twice() -> Twice
+{
+    return Twice{ clip = f32x4(0.0), a = 0.0, b = 0.0 };
+}
+
+vertex flat() -> Flat
+{
+    return Flat{ clip = f32x4(0.0), d = 0.0 };
+}

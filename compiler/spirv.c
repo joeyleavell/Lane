@@ -50,7 +50,7 @@ enum {
 };
 
 enum {
-    SpvCapShader = 1, SpvCapFloat16 = 9, SpvCapFloat64 = 10, SpvCapInt64 = 11, SpvCapInt16 = 22, SpvCapInt8 = 39,
+    SpvCapShader = 1, SpvCapClipDistance = 32, SpvCapFloat16 = 9, SpvCapFloat64 = 10, SpvCapInt64 = 11, SpvCapInt16 = 22, SpvCapInt8 = 39,
     SpvCapGroupNonUniform = 61, SpvCapGroupNonUniformVote = 62, SpvCapGroupNonUniformArithmetic = 63,
     SpvCapGroupNonUniformBallot = 64, SpvCapGroupNonUniformShuffle = 65, SpvCapStorageBuffer16BitAccess = 4433,
     SpvCapStoragePushConstant16 = 4435, SpvCapStorageBuffer8BitAccess = 4448, SpvCapStoragePushConstant8 = 4450,
@@ -80,6 +80,8 @@ typedef enum { BV_SPV_GLOBAL_ID, BV_SPV_LOCAL_ID, BV_SPV_GROUP_ID, BV_SPV_GROUP_
 typedef struct SpvIo {
     u32 var;          // the variable (0: none)
     u32 type;         // its value type
+    u32 array;        // @clip_distance: the variable's f32 array type (the value is a vector or f32)
+    u32 count;        // @clip_distance: its length
 } SpvIo;
 
 typedef struct SpvGen {

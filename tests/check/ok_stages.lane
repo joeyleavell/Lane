@@ -9,6 +9,7 @@ struct Varyings
     uv: f32x2,
     @noperspective screen: f32x2,
     @flat material: u32,
+    @clip_distance planes: f32x4,   // no Location: the fragment stage reads it anyway
 }
 
 struct Targets
@@ -22,7 +23,13 @@ pub vertex vs(positions: []const f32x3, tex: tex2d<f32x4>, smp: sampler) -> Vary
 {
     let p = gather(positions, vertex_id);
     let vertex = instance_id + draw_id;   // `vertex` is still a name outside a declaration
-    return Varyings{ clip = f32x4(p, 1.0), uv = p.xy, screen = p.xy, material = vertex };
+    return Varyings{
+        clip = f32x4(p, 1.0),
+        uv = p.xy,
+        screen = p.xy,
+        material = vertex,
+        planes = f32x4(p, 1.0),
+    };
 }
 
 spmd fn soft(x: varying f32) -> varying f32 { return x / max(fwidth(x), 0.001); }

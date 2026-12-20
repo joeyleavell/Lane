@@ -1,6 +1,6 @@
 // Vertex and fragment stages written in Lane, drawn through std.gpu and read
 // back: vertex pulling, interpolation, a flat integer, discard, derivatives,
-// implicit-level sampling, two color targets and a depth output.
+// implicit-level sampling, two color targets, a depth output and clip distances.
 //
 //   gpu_stages [--validation]
 
@@ -19,7 +19,11 @@ struct Varyings
     @position clip: f32x4,
     uv: f32x2,   // 0..1 across the target
     @flat id: u32,
+    // x: clips the rows past CLIP_ROW; y: always 1 (the fragment stage reads it back)
+    @clip_distance planes: f32x2,
 }
+
+const CLIP_ROW: u32 = 56;   // rows from here down are clipped away
 
 struct Targets
 {
@@ -33,7 +37,13 @@ struct Targets
 pub vertex cover_vs(corners: []const Corner, picture: tex2d<f32x4>, smp: sampler) -> Varyings
 {
     let c = gather(corners, vertex_id);   // vertex pulling: no vertex input state
-    return { clip = f32x4(c.pos, 0.5, 1.0), uv = c.pos * 0.5 + 0.5, id = instance_id + 7 };
+    let uv = c.pos * 0.5 + 0.5;
+    return {
+        clip = f32x4(c.pos, 0.5, 1.0),
+        uv = uv,
+        id = instance_id + 7,
+        planes = f32x2(f32(CLIP_ROW) / f32(SIDE) - uv.y, 1.0),
+    };
 }
 
 spmd fn per_pixel(uv: varying f32) -> varying u32
@@ -51,9 +61,12 @@ pub fragment cover_fs(
 {
     if (input.clip.x < 8.0) { discard; }   // the fragment's @position is its frag_coord
     let texel = sample(picture, smp, input.uv);
+    // a clip distance the fragment reads is interpolated as any input (here 1 everywhere)
+    let planes_ok = abs(input.planes.y - 1.0) < 1.0e-5;
+    let id = input.id + select(planes_ok, u32(0), u32(1000));
     return {
         color = f32x4(input.uv, texel.x, 1.0),
-        ids = u32x2(input.id, per_pixel(input.uv.x)),
+        ids = u32x2(id, per_pixel(input.uv.x)),
         depth = 0.25,
     };
 }
@@ -348,12 +361,18 @@ pub fn main() -> i32
     var ddx_ok = true;
     var discard_ok = true;
     var depth_ok = true;
+    var clip_ok = true;
     for (y in 0..SIDE)
     {
         for (x in 0..SIDE)
         {
             let i = y * SIDE + x;
             let c = rgba[i];
+            if (y >= CLIP_ROW)
+            {
+                clip_ok = clip_ok && c == 0 && id_px[i].x == 99 && depths[i] == 0.0;
+                continue;
+            }
             if (x < 8)
             {
                 discard_ok = discard_ok && c == 0 && id_px[i].x == 99 && depths[i] == 0.0;
@@ -378,6 +397,9 @@ pub fn main() -> i32
     failures += u32(u1(!check(ddx_ok, "ddx in an spmd fn a fragment stage calls")));
     failures += u32(u1(!check(discard_ok, "discard leaves every target untouched")));
     failures += u32(u1(!check(depth_ok, "@depth")));
+    failures += u32(
+        u1(!check(clip_ok, "@clip_distance clips, and reads back in the fragment stage")),
+    );
     if (failures != 0) { io.print_uint(u64(failures)); io.print(" failed\n"); return 1; }
     io.print("all passed\n");
     return 0;

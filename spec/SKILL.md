@@ -276,7 +276,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. A texture is a `u32` ind
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
 | L0229 | compile-time evaluation failed | read the location inside the message: an `expect` or an index failed while computing the constant |
 | L0230 | compile-time evaluation ran out of fuel | the loop probably never ends; check its condition |
-| L0231 | stage interface | one `@position f32x4` in the vertex outputs; integers `@flat`; fragment outputs `@target(n)` or `@depth` |
+| L0231 | stage interface | one `@position f32x4` in the vertex outputs; integers `@flat`; at most one `@clip_distance` (f32 or up to f32x4); fragment outputs `@target(n)` or `@depth` |
 | L0232 | stage-only feature elsewhere | `vertex_id`/`frag_coord`/`discard`/`ddx` only in their stage; pass values to spmd fns |
 | L0233 | not in a stage | no `lane_count`, `foreach`, reductions or shuffles in stages |
 | L0302 | recursion in SPMD code | rewrite it as a loop with an explicit stack array |

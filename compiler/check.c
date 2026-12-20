@@ -98,14 +98,14 @@ typedef struct Field {
     u64    offset;       // structs: byte offset (scalar block layout)
     bool   has_def;      // declared with a default: name: T = value
     u64    def_bits;     // the default's bits (a scalar or null)
-    u8     io;           // stage interface: FIO_* from @position, @depth, @target(n)
+    u8     io;           // stage interface: FIO_* from @position, @depth, @target(n), @clip_distance
     u8     interp;       // FINTERP_*: @flat, @noperspective
     u8     target;       // @target(n)
     u8     meta;         // has attributes that are metadata (@range(0, 1), @hidden): read with meta.attr
     u32    attrs;        // the field's attribute list (0: none), in its struct's unit
 } Field;
 
-enum { FIO_NONE, FIO_POSITION, FIO_DEPTH, FIO_TARGET };
+enum { FIO_NONE, FIO_POSITION, FIO_DEPTH, FIO_TARGET, FIO_CLIP };
 enum { FINTERP_SMOOTH, FINTERP_FLAT, FINTERP_NOPERSPECTIVE };
 
 typedef struct EnumValue {

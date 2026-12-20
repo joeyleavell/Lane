@@ -269,7 +269,8 @@ static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resourc
     f->has_def = true;
 }
 
-// A field's stage-interface attributes: @position, @depth, @target(n), @flat, @noperspective.
+// A field's stage-interface attributes: @position, @depth, @target(n), @clip_distance, @flat,
+// @noperspective.
 static void field_attrs(Checker *c, Field *f, u32 attrs) {
     Ast *ast = cur_ast(c);
     f->attrs = attrs;
@@ -281,6 +282,7 @@ static void field_attrs(Checker *c, Field *f, u32 attrs) {
         u8 io = FIO_NONE;
         if (str_eq(name, STR("position"))) io = FIO_POSITION;
         else if (str_eq(name, STR("depth"))) io = FIO_DEPTH;
+        else if (str_eq(name, STR("clip_distance"))) io = FIO_CLIP;
         else if (str_eq(name, STR("target"))) {
             io = FIO_TARGET;
             Val v = nargs == 1 ? comptime_value(c, check_value(c, ast_list_items(ast, args)[0], 0)) : v_error(c);
@@ -298,7 +300,7 @@ static void field_attrs(Checker *c, Field *f, u32 attrs) {
         }
         if (io != FIO_TARGET && nargs) error_at(c, a, DIAG_STAGE_INTERFACE, "@%.*s takes no arguments", (int)name.len, name.ptr);
         if (io) {
-            if (f->io) error_at(c, a, DIAG_STAGE_INTERFACE, "a field has one of @position, @depth and @target(n)");
+            if (f->io) error_at(c, a, DIAG_STAGE_INTERFACE, "a field has one of @position, @depth, @target(n) and @clip_distance");
             f->io = io;
         }
     }
@@ -322,12 +324,12 @@ static void stage_meta_attr(Checker *c, Field *f) {
     for (u32 i = 0; i < ast_list_count(ast, f->attrs); i++) {
         u32 a = ast_list_items(ast, f->attrs)[i];
         Str name = node_str(c, a);
-        static const char *stage[] = { "position", "depth", "target", "flat", "noperspective" };
+        static const char *stage[] = { "position", "depth", "target", "clip_distance", "flat", "noperspective" };
         bool known = false;
         for (u32 k = 0; k < ARRAY_COUNT(stage); k++) known |= str_eq(name, (Str){ stage[k], (i64)strlen(stage[k]) });
         if (!known) {
             error_at(c, a, DIAG_STAGE_INTERFACE, "unknown attribute '@%.*s' on a stage's field; they take @position, "
-                     "@flat, @noperspective, @target(n) and @depth", (int)name.len, name.ptr);
+                     "@clip_distance, @flat, @noperspective, @target(n) and @depth", (int)name.len, name.ptr);
         }
     }
 }
@@ -341,17 +343,32 @@ static void check_varyings(Checker *c, TypeId ty, u32 at, const char *what, bool
     }
     Symbol *s = c->syms[type_get(t, ty)->decl];
     resolve_symbol(c, type_get(t, ty)->decl);
-    u32 positions = 0;
+    u32 positions = 0, clips = 0;
     SavedCtx sv = ctx_enter(c, s->module, s->unit);   // field errors point into the struct's own file
     for (u32 i = 0; i < s->field_count; i++) {
         Field *f = &s->fields[i];
         if (f->io == FIO_POSITION) positions++;
+        if (f->io == FIO_CLIP && ++clips == 2) {
+            error_at(c, f->node, DIAG_STAGE_INTERFACE, "a stage's outputs have at most one @clip_distance field");
+        }
         if (f->meta) stage_meta_attr(c, f);
         if (!fields) continue;
         if (f->io == FIO_POSITION) {
             if (f->type != type_vector(t, t->t_f32, 4)) {
                 error_at(c, f->node, DIAG_STAGE_INTERFACE, "the @position field is f32x4, found %s", TN(c, f->type, x));
             }
+            continue;
+        }
+        if (f->io == FIO_CLIP) {
+            // ClipDistance: one f32 per plane, at most 4 (Vulkan guarantees 8), never interpolated otherwise
+            TypeId sc = ty_scalar(t, f->type);
+            bool vec_ok = type_kind(t, f->type) == TY_FLOAT
+                || (type_kind(t, f->type) == TY_VECTOR && type_get(t, f->type)->count <= 4);
+            if (!vec_ok || sc != t->t_f32) {
+                error_at(c, f->node, DIAG_STAGE_INTERFACE, "the @clip_distance field is f32 or a vector of up to 4 f32, "
+                         "found %s", TN(c, f->type, x));
+            }
+            if (f->interp) error_at(c, f->node, DIAG_STAGE_INTERFACE, "a @clip_distance field takes no @flat or @noperspective");
             continue;
         }
         if (f->io != FIO_NONE) {

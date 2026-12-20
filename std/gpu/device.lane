@@ -630,6 +630,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         samplerAnisotropy = have.f10.samplerAnisotropy,
         fillModeNonSolid = have.f10.fillModeNonSolid,
         depthClamp = have.f10.depthClamp,
+        shaderClipDistance = have.f10.shaderClipDistance,   // a stage's @clip_distance
         depthBiasClamp = have.f10.depthBiasClamp,
         textureCompressionBC = have.f10.textureCompressionBC,
         shaderStorageImageExtendedFormats = have.f10.shaderStorageImageExtendedFormats,
