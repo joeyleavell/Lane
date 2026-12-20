@@ -142,6 +142,7 @@ typedef struct Symbol {
     u8       kind, state, is_pub, fn_kind;
     u8       is_extern, is_generic, layout_state;
     u8       c_abi;            // extern "C" fn with a body: a Lane function C can call
+    u8       exported;         // @export: a dll output exports it by name
     u16      builtin;          // @builtin("...") id
     Str      link;             // extern "C" fn: @link("library"), the DLL (and import library) it comes from
     void    *ffi;              // the interpreter: the function, once loaded from `link`
@@ -879,6 +880,16 @@ static void collect_decl(Checker *c, u32 mod, u32 unit, u32 decl) {
         } else if (!sym->is_extern && !ast_fn(ast, decl).body) {
             error_at(c, decl, DIAG_NEEDS_BODY, "function '%.*s' needs a body", (int)name.len, name.ptr);
         }
+        u32 ex = attr_list_find(c, attrs, "export");
+        if (ex) {
+            if (sym->fn_kind != FK_FN || sym->is_extern || sym->c_abi || !(f & NF_PUB)) {
+                error_at(c, ex, DIAG_BAD_LINK, "@export is for pub fn functions with Lane's convention");
+            } else if (ast_list_count(ast, ast->a[ex]) != 0) {
+                error_at(c, ex, DIAG_BAD_LINK, "@export takes no arguments: the function's name is the export's");
+            } else {
+                sym->exported = 1;
+            }
+        }
         u32 lk = attr_list_find(c, attrs, "link");
         if (lk) {
             u32 args = ast->a[lk];
@@ -1104,6 +1115,7 @@ static u32 type_bit_width(Checker *c, TypeId id) {
         resolve_symbol(c, ty.decl);
         return type_bit_width(c, c->syms[ty.decl]->backing);
     case TY_TEXTURE: case TY_SAMPLER: return 32;   // an index into the descriptor heap
+    case TY_FNPTR: return 64;   // a code address (std.lib turns an export's into a function value)
     default: return 0;
     }
 }

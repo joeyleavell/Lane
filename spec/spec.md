@@ -890,6 +890,11 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - `std.fs` (whole files) and `std.os` (arguments, environment) behave the same in executables and `lane run` (one implementation, `runtime/cpu/lane_os.h`). They are not available at compile time (L0229): builds do not depend on the files or the environment around them.
   - C functions from DLLs (`@link`, §12) and Vulkan (`std.vk`, §9.2) work in executables and `lane run` alike.
   - Not in executables yet: the built-in textures (`gpu.texture2d` and the like; an output that uses them is skipped with warning L0705). Textures made with the GPU library (§9.3) work.
+- **Libraries.** A `build.dll` output compiles the `@export pub fn` functions of its module, and everything they reach, as executables do, into `lane-out/<name>/<name>.dll` with its PDB. Each export keeps Lane's own calling convention, so its parameters and result can be any Lane types (structs, slices, vectors, pointers into the host's memory).
+  - `@export` goes on a `pub fn` with Lane's convention, without arguments (L0032 otherwise). The export's name is the function's.
+  - A library has its own copy of the runtime and its own module variables. It shares memory with the host (arenas, pointers), and a failed bounds check, `expect` or crash in it is reported as in the host, with the library's source lines.
+  - A Lane program loads one with `std.lib`: `lib.open(path)`, `lib.symbol(F, &lib, name)` for an export as a function value of the type `F` the caller names (it must match the declaration; nothing checks it), `lib.close(&lib)`. Values that point into the library (its strings, function values) are invalid after `close`. A function type is a type argument like any other: `lib.symbol(fn (u32) -> u32, &l, "add")`.
+  - Calls into a library work in executables. `lane run` loads libraries but refuses to call their exports.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.

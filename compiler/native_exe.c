@@ -767,7 +767,10 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
 // LANE_TIME: what lane build spent in x86 code generation and in writing the object (code, debug info).
 static u64 g_time_codegen, g_time_obj;
 
-static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, bool debug, bool *skipped) {
+// main_fi: the entry (lane_main); exports: a library's @export functions, each also
+// given a symbol lane_export_<name> that the link exports as <name>.
+static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *exports, u32 nexports, const char *obj_path,
+                             bool debug, bool *skipped) {
     u64 t_start = time_now_ns();
     native_lib_count = 0;
     *skipped = false;
@@ -785,6 +788,8 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     G->global_used = arena_array(c->arena, u8, m->global_count + 1);
     G->global_off = arena_array(c->arena, u32, m->global_count + 1);
     u32 entry = native_fn_label(G, main_fi);
+    u32 *export_labels = arena_array(c->arena, u32, nexports + 1);
+    for (u32 k = 0; k < nexports; k++) export_labels[k] = native_fn_label(G, exports[k]);
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
         IrFunc *f = m->fns[G->queue[q]];
         SavedCtx saved = ctx_enter(c, f->module, f->unit);
@@ -896,7 +901,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
     // lane_main and the section starts the unwind data refers to, then one
     // per function (named module.function, so debuggers and profilers name
     // the code; a name used twice, by generic instances, gets #2, #3, ...).
-    u32 nsym = G->sym_count + 3 + G->func_count;
+    u32 nsym = G->sym_count + 3 + G->func_count + nexports;
     CoffSymbol *syms = arena_array(c->arena, CoffSymbol, nsym);
     for (u32 i = 0; i < G->sym_count; i++) {
         const char *n = G->syms[i].name;
@@ -921,6 +926,12 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *o
         char *copy = arena_array(c->arena, char, strlen(name) + 1);
         memcpy(copy, name, strlen(name) + 1);
         syms[G->sym_count + 3 + i] = (CoffSymbol){ copy, G->funcs[i].start, 1, 1, 1 };
+    }
+    for (u32 k = 0; k < nexports; k++) {
+        Str nm = m->fns[exports[k]]->name;
+        char *name = arena_array(c->arena, char, (u64)nm.len + 16);
+        snprintf(name, (size_t)nm.len + 16, "lane_export_%.*s", (int)nm.len, nm.ptr);
+        syms[G->sym_count + 3 + G->func_count + k] = (CoffSymbol){ name, G->x.labels[export_labels[k]], 1, 1, 1 };
     }
 
     CoffReloc *trel = arena_array(c->arena, CoffReloc, G->x.reloc_count + 1);
@@ -1014,7 +1025,8 @@ static bool find_runtime_obj(char *out, u32 cap) {
     return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
 }
 
-static bool native_link(Checker *c, const char *obj_path, const char *exe_path) {
+// A library (nexports > 0) is linked with /dll and exports each function by its name.
+static bool native_link(Checker *c, const char *obj_path, const char *exe_path, IrModule *m, const u32 *exports, u32 nexports) {
     char lld[MAX_PATH], rt[MAX_PATH];
     if (!find_lld_link(lld, sizeof lld)) {
         diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "lld-link was not found: install LLVM, or put lld-link.exe on PATH");
@@ -1024,14 +1036,19 @@ static bool native_link(Checker *c, const char *obj_path, const char *exe_path) 
         diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "the CPU runtime (lane_cpu.obj) is missing next to lane.exe: run build.bat");
         return false;
     }
-    char cmd[6 * MAX_PATH + 256];
+    char cmd[6 * MAX_PATH + 256 + 256 * 160];
     // /DEBUG: a PDB next to the executable, for debuggers and the runtime's crash report.
     char pdb[MAX_PATH];
     snprintf(pdb, sizeof pdb, "%s", exe_path);
     char *dot = strrchr(pdb, '.');
     if (dot) strcpy(dot, ".pdb");
-    int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo /subsystem:console /stack:0x1000000 /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
-                       lld, pdb, exe_path, obj_path, rt);
+    int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo %s /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
+                       lld, nexports ? "/dll" : "/subsystem:console /stack:0x1000000", pdb, exe_path, obj_path, rt);
+    for (u32 k = 0; k < nexports && len > 0 && (size_t)len < sizeof cmd; k++) {
+        Str nm = m->fns[exports[k]]->name;
+        len += snprintf(cmd + len, sizeof cmd - (size_t)len, " /export:%.*s=lane_export_%.*s", (int)nm.len, nm.ptr,
+                        (int)nm.len, nm.ptr);
+    }
     // @link libraries: import libraries on the linker's path, or the Vulkan SDK's.
     const char *sdk = getenv("VULKAN_SDK");
     if (native_lib_count && sdk && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " /libpath:\"%s\\Lib\"", sdk);

@@ -730,6 +730,19 @@ static int has_avx2(void) {
     return avx2 && bmi1 && lzcnt;
 }
 
+// A library (lane build's dll outputs) has a runtime of its own: the floating-point
+// modes main sets up for an executable, for this module's helpers. The host keeps
+// its threads, crash report and control register.
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
+    (void)module;
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_csr_default = _mm_getcsr() & ~0x8040u;
+        g_csr_ftz = g_csr_default | 0x8040u;
+    }
+    return TRUE;
+}
+
 int main(void) {
     if (!has_avx2()) {
         fprintf(stderr, "error: this program needs an x86-64 CPU with AVX2 (Haswell or newer)\n");

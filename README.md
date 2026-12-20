@@ -79,6 +79,22 @@ in place. Deleting `lane-out` also clears the cache.
 Run `python tests/build_cache.py` and `python tests/module_cache.py` for invalidation tests and
 `python bench/build_cache.py` for median cold and unchanged build times.
 
+### Libraries
+
+`build.dll("game", "game")` in project.lane builds `lane-out/game/game.dll` from the module's
+`@export pub fn` functions, with Lane's own calling convention and a PDB. A Lane program loads it
+with `std.lib` and calls the exports as function values of the types it names:
+
+```lane
+let (l, ok) = lib.open("lane-out/game/game.dll");
+var game = l;
+let (add, found) = lib.symbol(fn (u32, u32) -> u32, &game, "add");
+```
+
+The library has its own runtime copy and module variables, shares the host's memory, and reports
+failures with its own source lines. Two copies (two versions) load side by side. Calls work in
+executables; `lane run` refuses them. Run `python tests/dll.py`.
+
 ### The build coordinator
 
 `lane serve [dir]` owns one project's builds, so editors, the engine's editor, agents and

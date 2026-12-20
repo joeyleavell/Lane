@@ -946,7 +946,11 @@ static void exec_fn_value(Interp *I, Frame *fr, IrInst *in, u8 *out, u32 size) {
     memcpy(&target, lane_ptr(vref(fr, in->a), 0), 8);
     if (!target) { interp_fail_at(I, fr->f, in->node, "a call through a null function value"); return; }
     if (in->op == IR_CALL_C) { exec_ffi_call(I, fr, in, (void *)(uintptr_t)target, out); return; }
-    if (target > I->m->fn_count) { interp_fail_at(I, fr->f, in->node, "a call through a bad function value"); return; }
+    if (target > I->m->fn_count) {   // an address, not a function of this program (a library's, from std.lib)
+        interp_fail_at(I, fr->f, in->node, "a call through a function value that is not this program's: "
+                                           "a library's export (std.lib) runs only in a native build (lane build)");
+        return;
+    }
     u32 *items = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
     VRef vals[64];

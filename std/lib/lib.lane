@@ -1,0 +1,64 @@
+// std.lib: native libraries loaded at run time.
+//
+// A library built by lane build (build.dll in project.lane) exports its @export
+// functions by name with Lane's own calling convention, so a Lane program calls
+// them like its own: symbol turns an export into a function value of the type
+// the caller names. That type must match the export's declaration exactly; the
+// loader cannot check it. Calls work in native executables (lane build); the
+// interpreter refuses them.
+//
+// What a library returns (slices of its strings, function values) is valid until
+// close. Memory from arenas stays valid: arenas belong to whoever created them.
+
+@link("kernel32") extern "C" fn LoadLibraryW(path: *const u16) -> u64;
+@link("kernel32") extern "C" fn GetProcAddress(module: u64, name: *const u8) -> u64;
+@link("kernel32") extern "C" fn FreeLibrary(module: u64) -> i32;
+@link("kernel32") extern "C" fn MultiByteToWideChar(
+    page: u32,
+    flags: u32,
+    text: *const u8,
+    bytes: i32,
+    wide: *u16,
+    chars: i32,
+) -> i32;
+
+pub struct Library
+{
+    handle: u64,
+}
+
+// Loads the library at `path` (UTF-8). False when it cannot be loaded.
+pub fn open(path: []const u8) -> (Library, bool)
+{
+    var wide: [1040]u16 = undefined;
+    if (len(path) == 0 || len(path) > 1024) { return ({ handle = 0 }, false); }
+    let n = MultiByteToWideChar(65001, 0, path.ptr, trunc(i32, len(path)), &wide[0], 1039);
+    if (n <= 0) { return ({ handle = 0 }, false); }
+    wide[u64(bitcast(u32, n))] = 0;
+    let h = LoadLibraryW(&wide[0]);
+    return ({ handle = h }, h != 0);
+}
+
+pub fn close(lib: *Library)
+{
+    if (lib.handle != 0) { FreeLibrary(lib.handle); }
+    lib.handle = 0;
+}
+
+// The address of the export `name`, or 0.
+pub fn address(lib: *const Library, name: []const u8) -> u64
+{
+    var c: [256]u8 = undefined;
+    if (lib.handle == 0 || len(name) == 0 || len(name) > 255) { return 0; }
+    for (i in 0..len(name)) { c[i] = name[i]; }
+    c[len(name)] = 0;
+    return GetProcAddress(lib.handle, &c[0]);
+}
+
+// The export `name` as a function value of type F (a fn type matching its
+// declaration), and whether the library has it.
+pub fn symbol(comptime F: type, lib: *const Library, name: []const u8) -> (F, bool)
+{
+    let a = address(lib, name);
+    return (bitcast(F, a), a != 0);
+}

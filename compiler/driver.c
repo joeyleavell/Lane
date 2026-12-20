@@ -696,12 +696,14 @@ static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, Ty
         size_t fl = strlen(full);
         if (fl > 1 && full[fl - 1] == '\\') full[fl - 1] = 0;
         snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
-        bool exe_output = !strcmp(kname, "exe");
-        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
+        // A native output (an executable or a library): its binary's extension.
+        const char *bin = !strcmp(kname, "exe") ? "exe" : !strcmp(kname, "dll") ? "dll" : NULL;
+        bool exe_output = bin != NULL;
+        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.%s", out_dir, (int)oname.len, oname.ptr, bin);
         snprintf(stamp, sizeof stamp, "%s\\.lane-cache", out_dir);
         BuildRecord record;
         if (compiler && !rebuild && build_key(compiler, out_dir, kname, debug, lane_count, targets, target_bytes, record.inputs)
-            && build_sources(c, full, record.sources) && build_cached(arena, stamp, out_dir, oname, exe_output, &record)) {
+            && build_sources(c, full, record.sources) && build_cached(arena, stamp, out_dir, oname, bin, &record)) {
             cached++;
             continue;   // (reported below, in order)
         }
@@ -733,9 +735,10 @@ static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, Ty
         for (u32 k = 0; k < n && !building; k++) building = str_eq(ch[k].name, oname);
         if (!building) {
             const u8 *kb = field_bytes(c, out_type, o, "kind", &kt);
-            bool exe_output = !strcmp(enum_value_name(c, kt, const_from_bytes(&c->types, c->syms, kt, kb)), "exe");
-            printf("%.*s -> %s\\lane-out\\%.*s%s%.*s%s  (up to date)\n", (int)oname.len, oname.ptr, proj, (int)oname.len, oname.ptr,
-                   exe_output ? "\\" : "", exe_output ? (int)oname.len : 0, oname.ptr, exe_output ? ".exe" : "");
+            const char *kn = enum_value_name(c, kt, const_from_bytes(&c->types, c->syms, kt, kb));
+            bool exe_output = !strcmp(kn, "exe") || !strcmp(kn, "dll");
+            printf("%.*s -> %s\\lane-out\\%.*s%s%.*s%s%s  (up to date)\n", (int)oname.len, oname.ptr, proj, (int)oname.len, oname.ptr,
+                   exe_output ? "\\" : "", exe_output ? (int)oname.len : 0, oname.ptr, exe_output ? "." : "", exe_output ? kn : "");
         }
     }
     fflush(stdout);
@@ -1030,9 +1033,11 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         size_t fl = strlen(full);
         if (fl > 1 && full[fl - 1] == '\\') full[fl - 1] = 0;
         snprintf(out_dir, sizeof out_dir, "%s\\lane-out\\%.*s", proj, (int)oname.len, oname.ptr);
-        bool exe_output = !strcmp(kname, "exe");
+        // A native output (an executable or a library): its binary's extension.
+        const char *bin = !strcmp(kname, "exe") ? "exe" : !strcmp(kname, "dll") ? "dll" : NULL;
+        bool exe_output = bin != NULL;
         char stamp[1600], exe[1600];
-        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.exe", out_dir, (int)oname.len, oname.ptr);
+        if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.%s", out_dir, (int)oname.len, oname.ptr, bin);
         snprintf(stamp, sizeof stamp, "%s\\.lane-cache", out_dir);
         BuildRecord record;
         u64 lookup = time_now_ns();
@@ -1040,7 +1045,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                                                 (const void *)(uintptr_t)tgt_ptr,
                                                 tgt_count * type_size(&c, target_type), record.inputs);
         if (cacheable && !rebuild && build_sources(&c, full, record.sources)
-            && build_cached(arena, stamp, out_dir, oname, exe_output, &record)) {
+            && build_cached(arena, stamp, out_dir, oname, bin, &record)) {
             // FastIDE discovers the executable for Run and Debug from this line.
             printf("%.*s -> %s  (up to date)\n", (int)oname.len, oname.ptr, exe_output ? exe : out_dir);
             cached++;
@@ -1069,7 +1074,25 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 failed++;
                 continue;
             }
-            u32 fi = find_main(&oc, &oir, full);
+            // An executable starts at main; a library at its @export functions.
+            u32 exports[256], nexports = 0;
+            u32 fi = UINT32_MAX;
+            if (!strcmp(bin, "dll")) {
+                for (u32 k = 0; k < oir.fn_count; k++) {
+                    IrFunc *f = oir.fns[k];
+                    if (f->kind != FK_FN || f->is_comptime || f->sym == UINT32_MAX || !oc.syms[f->sym]->exported) continue;
+                    if (_stricmp(oc.modules[f->module]->key, full) != 0) continue;
+                    if (nexports < 256) exports[nexports++] = k;
+                }
+                if (!nexports) {
+                    fprintf(stderr, "error: output \"%.*s\": no @export pub fn in %s\n", (int)oname.len, oname.ptr, full);
+                    failed++;
+                    continue;
+                }
+                fi = exports[0];
+            } else {
+                fi = find_main(&oc, &oir, full);
+            }
             if (fi == UINT32_MAX) {
                 fprintf(stderr, "error: output \"%.*s\": no 'fn main' in %s\n", (int)oname.len, oname.ptr, full);
                 failed++;
@@ -1080,14 +1103,14 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             snprintf(obj, sizeof obj, "%s\\%.*s.obj", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
-            bool built = native_build_obj(&oc, &oir, fi, obj, debug, &skip);
+            bool built = native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip);
             u64 tl = time_now_ns();
-            built = built && native_link(&oc, obj, exe);
+            built = built && native_link(&oc, obj, exe, &oir, exports, nexports);
             t_link += time_now_ns() - tl;
             if (built) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
                 exes++;
-                if (cacheable) build_remember(arena, stamp, out_dir, oname, true, &record);
+                if (cacheable) build_remember(arena, stamp, out_dir, oname, bin, &record);
             } else if (skip) {
                 printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);
                 skipped++;
@@ -1109,7 +1132,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             else failed++;
         }
         t_spirv += time_now_ns() - ts;
-        if (cacheable && failed == before) build_remember(arena, stamp, out_dir, oname, false, &record);
+        if (cacheable && failed == before) build_remember(arena, stamp, out_dir, oname, NULL, &record);
     }
     if (out_diags.count) diags_print(&out_diags, false);
     if (getenv("LANE_TIME")) {   // where the build's time went (bench/run.py's compile-time table)

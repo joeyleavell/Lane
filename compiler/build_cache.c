@@ -134,11 +134,12 @@ static bool build_key(const u8 compiler[32], const char *dir, const char *kind,
     return build_hash_end(&h, key);
 }
 
-static bool build_artifacts(Arena *arena, const char *dir, Str name, bool exe, u8 digest[32]) {
+// bin: "exe" or "dll" for a native output (its object, binary and PDB); NULL for SPIR-V.
+static bool build_artifacts(Arena *arena, const char *dir, Str name, const char *bin, u8 digest[32]) {
     BuildHash h = build_hash_start();
     char path[1600];
-    if (exe) {
-        const char *ext[] = {"obj", "exe", "pdb"};
+    if (bin) {
+        const char *ext[] = {"obj", bin, "pdb"};
         for (u32 i = 0; i < ARRAY_COUNT(ext); i++) {
             snprintf(path, sizeof path, "%s\\%.*s.%s", dir, (int)name.len, name.ptr, ext[i]);
             build_hash_file(&h, path);
@@ -167,7 +168,7 @@ static bool build_artifacts(Arena *arena, const char *dir, Str name, bool exe, u
     return build_hash_end(&h, digest);
 }
 
-static bool build_cached(Arena *arena, const char *path, const char *dir, Str name, bool exe, BuildRecord *record) {
+static bool build_cached(Arena *arena, const char *path, const char *dir, Str name, const char *exe, BuildRecord *record) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     BuildRecord old;
@@ -179,7 +180,7 @@ static bool build_cached(Arena *arena, const char *path, const char *dir, Str na
         && !memcmp(old.artifacts, record->artifacts, sizeof old.artifacts);
 }
 
-static void build_remember(Arena *arena, const char *path, const char *dir, Str name, bool exe, BuildRecord *record) {
+static void build_remember(Arena *arena, const char *path, const char *dir, Str name, const char *exe, BuildRecord *record) {
     if (!build_artifacts(arena, dir, name, exe, record->artifacts)) return;
     FILE *f = fopen(path, "wb");
     if (!f) return;

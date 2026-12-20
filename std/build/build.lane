@@ -18,6 +18,7 @@ pub enum OutputKind : u8
 {
     exe,
     spirv,
+    dll,
 }
 
 pub struct Output
@@ -39,6 +40,13 @@ pub struct Project
 pub fn exe(name: []const u8, root: []const u8) -> Output
 {
     return { kind = .exe, name = name, root = root };
+}
+
+// A native library (DLL): the @export functions of `root` and everything they
+// reach, for a host to load with std.lib. Exports keep Lane's calling convention.
+pub fn dll(name: []const u8, root: []const u8) -> Output
+{
+    return { kind = .dll, name = name, root = root };
 }
 
 // SPIR-V for every kernel in `root`, with reflection data.
