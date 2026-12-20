@@ -677,6 +677,28 @@ typedef struct BuildChild {
     DWORD code;
 } BuildChild;
 
+// Each worker knows exactly which files it emitted or verified. Never enumerate
+// lane-out for publication: it can still contain retired targets and kernels.
+static bool snapshot_pair(const char *proj, Str target, Str file, const char *ext, const char *other) {
+    const char *snapshot = getenv("LANE_BUILD_SNAPSHOT");
+    if (!snapshot) return true;
+    char dir[1600];
+    snprintf(dir, sizeof dir, "%s\\%.*s", snapshot, (int)target.len, target.ptr);
+    make_dirs(dir);
+    const char *extensions[] = {ext, other};
+    for (u32 i = 0; i < ARRAY_COUNT(extensions); i++) {
+        char from[1800], to[1800];
+        snprintf(from, sizeof from, "%s\\lane-out\\%.*s\\%.*s.%s", proj, (int)target.len, target.ptr,
+                 (int)file.len, file.ptr, extensions[i]);
+        snprintf(to, sizeof to, "%s\\%.*s.%s", dir, (int)file.len, file.ptr, extensions[i]);
+        if (!CopyFileA(from, to, TRUE)) {
+            fprintf(stderr, "error: cannot publish %s (Windows error %lu)\n", from, GetLastError());
+            return false;
+        }
+    }
+    return true;
+}
+
 static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, TypeId out_type, u64 out_ptr, u64 out_count,
                                   u64 osize, const u8 *compiler, bool rebuild, bool debug, u32 lane_count,
                                   const void *targets, u64 target_bytes) {
@@ -702,7 +724,8 @@ static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, Ty
         if (exe_output) snprintf(exe, sizeof exe, "%s\\%.*s.%s", out_dir, (int)oname.len, oname.ptr, bin);
         snprintf(stamp, sizeof stamp, "%s\\.lane-cache", out_dir);
         BuildRecord record;
-        if (compiler && !rebuild && build_key(compiler, out_dir, kname, debug, lane_count, targets, target_bytes, record.inputs)
+        // Shader cache records have no kernel list. Re-emit to know the exact set.
+        if ((bin || !getenv("LANE_BUILD_SNAPSHOT")) && compiler && !rebuild && build_key(compiler, out_dir, kname, debug, lane_count, targets, target_bytes, record.inputs)
             && build_sources(c, full, record.sources) && build_cached(arena, stamp, out_dir, oname, bin, &record)) {
             cached++;
             continue;   // (reported below, in order)
@@ -737,6 +760,7 @@ static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, Ty
             const u8 *kb = field_bytes(c, out_type, o, "kind", &kt);
             const char *kn = enum_value_name(c, kt, const_from_bytes(&c->types, c->syms, kt, kb));
             bool exe_output = !strcmp(kn, "exe") || !strcmp(kn, "dll");
+            if (exe_output && !snapshot_pair(proj, oname, oname, kn, "pdb")) return 1;
             printf("%.*s -> %s\\lane-out\\%.*s%s%.*s%s%s  (up to date)\n", (int)oname.len, oname.ptr, proj, (int)oname.len, oname.ptr,
                    exe_output ? "\\" : "", exe_output ? (int)oname.len : 0, oname.ptr, exe_output ? "." : "", exe_output ? kn : "");
         }
@@ -947,6 +971,12 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             selected = i;
         }
         if (!strcmp(kname, "spirv")) any_spirv = true;
+        if (getenv("LANE_BUILD_SNAPSHOT")) {
+            for (i64 j = 0; j < oname.len; j++) {
+                if (!oname.ptr[j] || strchr("\\/:", oname.ptr[j]) || (j == oname.len - 1 && strchr(". ", oname.ptr[j])))
+                    MANIFEST_ERROR(DIAG_BAD_MANIFEST, "invalid snapshot target name");
+            }
+        }
         if (!oname.len) MANIFEST_ERROR(DIAG_BAD_MANIFEST, "output %llu has no name", (unsigned long long)i + 1);
         for (u64 j = 0; j < i; j++) {
             const u8 *o2 = (const u8 *)(uintptr_t)out_ptr + osize * j;
@@ -1044,8 +1074,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         bool cacheable = use_cache && build_key(compiler, out_dir, kname, debug, lane_count,
                                                 (const void *)(uintptr_t)tgt_ptr,
                                                 tgt_count * type_size(&c, target_type), record.inputs);
-        if (cacheable && !rebuild && build_sources(&c, full, record.sources)
+        if ((bin || !getenv("LANE_BUILD_SNAPSHOT")) && cacheable && !rebuild && build_sources(&c, full, record.sources)
             && build_cached(arena, stamp, out_dir, oname, bin, &record)) {
+            if (bin && !snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
             // FastIDE discovers the executable for Run and Debug from this line.
             printf("%.*s -> %s  (up to date)\n", (int)oname.len, oname.ptr, exe_output ? exe : out_dir);
             cached++;
@@ -1109,6 +1140,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             t_link += time_now_ns() - tl;
             if (built) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
+                if (!snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
                 exes++;
                 if (cacheable) build_remember(arena, stamp, out_dir, oname, bin, &record);
             } else if (skip) {
@@ -1128,7 +1160,8 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             IrFunc *f = oir.fns[fi];
             if (!f->built || f->broken || !fk_entry(f->kind)) continue;
             if (_stricmp(oc.modules[f->module]->key, full) != 0) continue;
-            if (write_kernel_spirv(&oc, &oir, fi, lane_count, out_dir)) written++;
+            if (write_kernel_spirv(&oc, &oir, fi, lane_count, out_dir)
+                && snapshot_pair(proj, oname, f->name, "spv", "json")) written++;
             else failed++;
         }
         t_spirv += time_now_ns() - ts;

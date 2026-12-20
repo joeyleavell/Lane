@@ -82,6 +82,36 @@ pub const project = build.Project{
         app = subprocess.Popen([Path(r["working_dir"]) / "app" / "app.exe"])
         app.wait()
         assert app.returncode == 4
+
+        # Mixed cached and parallel targets, then a removal and rename. The old
+        # DLL must remain usable from its own snapshot only.
+        manifest = p / "project.lane"
+        original = manifest.read_text()
+        (p / "game").mkdir()
+        (p / "game/game.lane").write_text("@export pub fn version() -> u32 { return 7; }\n")
+        manifest.write_text(original.replace('build.exe("app", "app")',
+            'build.exe("app", "app"), build.dll("old", "game"), build.exe("retired", "app")'))
+        r = request("build")
+        assert r["state"] == "ok", r
+        old = Path(r["working_dir"])
+        assert (old / "old/old.dll").exists() and (old / "retired/retired.exe").exists()
+        manifest.write_text(original.replace('build.exe("app", "app")', 'build.dll("new", "game")'))
+        for _ in range(2):  # fresh, then cached
+            r = request("build")
+            assert r["state"] == "ok", r
+            new = Path(r["working_dir"])
+            assert {x.name for x in new.iterdir()} == {"new"}
+            assert {x.name for x in (new / "new").iterdir()} == {"new.dll", "new.pdb"}
+            assert (new / "new/new.pdb").read_bytes() == (p / "lane-out/new/new.pdb").read_bytes()
+
+        (p / "shader").mkdir()
+        manifest.write_text(original.replace('build.exe("app", "app")', 'build.spirv("gpu", "shader")'))
+        for name in ("first", "second"):
+            (p / "shader/k.lane").write_text(f"pub kernel {name}() grid(1) group(64) {{}}\n")
+            r = request("build")
+            assert r["state"] == "ok", r
+            files = Path(r["working_dir"]) / "gpu"
+            assert {x.name for x in files.iterdir()} == {name + ".spv", name + ".json"}
     finally:
         request("stop", check=False)
 

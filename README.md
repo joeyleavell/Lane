@@ -110,6 +110,9 @@ rebuilt meanwhile, and out of the caller's job):
 - A successful build becomes the working build: its outputs are copied to
   `lane-out/builds/<id>/` (named by `lane-out/builds/current.json`), so programs run from
   there never hold files the next build writes. A failed build keeps the working build.
+  Each snapshot contains only emitted or verified binaries with their matching PDBs
+  and current SPIR-V kernels with reflection. Coordinated builds re-emit shaders
+  because shader cache records do not list individual entry points.
 - Diagnostics are data: `lane build --diagnostics FILE` appends each one as a JSON object per
   line (absolute path, line, column, code, message), which the server returns.
 

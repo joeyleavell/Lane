@@ -154,45 +154,9 @@ static void serve_delete_tree(const char *dir) {
     RemoveDirectoryA(dir);   // fails while a file in it is in use: kept, tried again later
 }
 
-// lane-out\<output>\ for each output folder into dst\<output>\ (files only,
-// without build bookkeeping).
-static bool serve_copy_outputs(const char *proj, const char *dst) {
-    char out[1200], pattern[1300];
-    snprintf(out, sizeof out, "%s\\lane-out", proj);
-    snprintf(pattern, sizeof pattern, "%s\\*", out);
-    make_dirs(dst);
-    WIN32_FIND_DATAA fd;
-    HANDLE f = FindFirstFileA(pattern, &fd);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
-        if (!_stricmp(fd.cFileName, "builds")) continue;
-        char from[1400], to[1400], files[1500];
-        snprintf(from, sizeof from, "%s\\%s", out, fd.cFileName);
-        snprintf(to, sizeof to, "%s\\%s", dst, fd.cFileName);
-        make_dirs(to);
-        snprintf(files, sizeof files, "%s\\*", from);
-        WIN32_FIND_DATAA g;
-        HANDLE h = FindFirstFileA(files, &g);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (g.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            const char *ext = strrchr(g.cFileName, '.');
-            if (g.cFileName[0] == '.' || (ext && (!_stricmp(ext, ".obj") || !_stricmp(ext, ".pdb")))) continue;
-            char a[1600], b[1600];
-            snprintf(a, sizeof a, "%s\\%s", from, g.cFileName);
-            snprintf(b, sizeof b, "%s\\%s", to, g.cFileName);
-            if (!CopyFileA(a, b, FALSE)) ok = false;
-        } while (FindNextFileA(h, &g));
-        FindClose(h);
-    } while (FindNextFileA(f, &fd));
-    FindClose(f);
-    return ok;
-}
-
 // Runs `lane build` for build `id`; its exit code.
-static DWORD serve_run_build(u32 id, const char *diag_path, const char *log_path) {
+static DWORD serve_run_build(const char *dir, const char *diag_path, const char *log_path) {
+    if (!CreateDirectoryA(dir, NULL) || !SetEnvironmentVariableA("LANE_BUILD_SNAPSHOT", dir)) return 1;
     DeleteFileA(diag_path);
     SetEnvironmentVariableA("LANE_DIAGNOSTICS", diag_path);
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
@@ -215,18 +179,20 @@ static DWORD serve_run_build(u32 id, const char *diag_path, const char *log_path
         CloseHandle(pi.hProcess);
     }
     CloseHandle(log);
-    (void)id;
     return code;
 }
 
-static void serve_write_current(void) {
-    char path[1300];
+// Publish the pointer only once the entire candidate has succeeded.
+static bool serve_write_current(u32 id, const char *working) {
+    char path[1300], tmp[1300];
     snprintf(path, sizeof path, "%s\\lane-out\\builds\\current.json", S.proj);
-    char *dir = serve_json_string(S.working_dir);
-    FILE *f = fopen(path, "wb");
-    if (f && dir) fprintf(f, "{\"id\":%u,\"dir\":%s}\n", S.working_id, dir);
-    if (f) fclose(f);
+    snprintf(tmp, sizeof tmp, "%s\\lane-out\\builds\\.current.tmp", S.proj);
+    char *dir = serve_json_string(working);
+    FILE *f = fopen(tmp, "wb");
+    bool ok = f && dir && fprintf(f, "{\"id\":%u,\"dir\":%s}\n", id, dir) > 0;
+    if (f && fclose(f)) ok = false;
     free(dir);
+    return ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 static DWORD WINAPI serve_builder(void *arg) {
@@ -247,7 +213,13 @@ static DWORD WINAPI serve_builder(void *arg) {
                 SleepConditionVariableSRW(&S.wake, &S.lock, 1000, 0);
             }
         }
-        u32 id = ++S.next_id;
+        // Failed or interrupted builds may have left partial directories across restarts.
+        char dir[1200];
+        u32 id;
+        do {
+            id = ++S.next_id;
+            snprintf(dir, sizeof dir, "%s\\%u", builds, id);
+        } while (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES);
         S.pending = false;
         S.building = true;
         S.building_id = id;
@@ -258,24 +230,18 @@ static DWORD WINAPI serve_builder(void *arg) {
         snprintf(diag, sizeof diag, "%s\\.diagnostics-%u", builds, id);
         snprintf(logp, sizeof logp, "%s\\.log-%u", builds, id);
         u64 t0 = time_now_ns();
-        DWORD code = serve_run_build(id, diag, logp);
+        DWORD code = serve_run_build(dir, diag, logp);
         u64 ms = (time_now_ns() - t0) / 1000000ull;
 
         AcquireSRWLockShared(&S.lock);
         bool stale = S.touched;
         ReleaseSRWLockShared(&S.lock);
         char *diags = NULL, *logj = NULL;
-        char dir[1200] = "";
-        bool copied = false;
         if (!stale) {
             diags = serve_diag_array(diag);
             char *text = serve_read_file(logp, SERVE_LOG_CAP, NULL);
             logj = serve_json_string(text ? text : "");
             free(text);
-            if (code == 0) {
-                snprintf(dir, sizeof dir, "%s\\%u", builds, id);
-                copied = serve_copy_outputs(S.proj, dir);
-            }
         }
         DeleteFileA(diag);
         DeleteFileA(logp);
@@ -295,11 +261,10 @@ static DWORD WINAPI serve_builder(void *arg) {
             S.latest_ms = ms;
             S.latest_errors = 0;
             for (const char *p = diags; p && (p = strstr(p, "\"severity\":\"error\"")); p++) S.latest_errors++;
-            S.latest_state = code == 0 && copied ? 1 : 2;
+            S.latest_state = code == 0 && serve_write_current(id, dir) ? 1 : 2;
             if (S.latest_state == 1) {
                 S.working_id = id;
                 snprintf(S.working_dir, sizeof S.working_dir, "%s", dir);
-                serve_write_current();
             }
         }
         WakeAllConditionVariable(&S.wake);
