@@ -30,6 +30,9 @@ static void print_usage(void) {
         "                                      --list-targets lists output kinds and names without building\n"
         "                                      --debug keeps locals visible and disables function inlining\n"
         "                                      --rebuild ignores cached outputs and refreshes them\n"
+        "                                      --diagnostics FILE also writes diagnostics there, a JSON object per line\n"
+        "  lane serve [dir]                    coordinate the project's builds (see lane request)\n"
+        "  lane request [--json] [dir] CMD     ask the coordinator: build | changed [files] | wait | status | stop\n"
         "  lane run [dir] [-- args]            run the module's main in the interpreter, with arguments\n"
         "  lane spirv [-o dir] [--lanes 32] <file|dir>  write a SPIR-V module and reflection JSON per kernel\n",
         stderr);
@@ -840,6 +843,15 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         else if (strcmp(argv[a], "--rebuild") == 0) rebuild = true;
         else if (strcmp(argv[a], "--startup") == 0) startup = true;
         else if (strcmp(argv[a], "--list-targets") == 0) list_targets = true;
+        else if (strcmp(argv[a], "--diagnostics") == 0) {
+            // Diagnostics as JSON lines in FILE as well; child builds inherit it.
+            if (++a == argc || !argv[a][0]) {
+                fprintf(stderr, "error: --diagnostics needs a file\n");
+                return 1;
+            }
+            DeleteFileA(argv[a]);
+            SetEnvironmentVariableA("LANE_DIAGNOSTICS", argv[a]);
+        }
         else if (strcmp(argv[a], "--target") == 0) {
             if (target || ++a == argc || !argv[a][0] || !strncmp(argv[a], "--", 2)) {
                 fprintf(stderr, "error: specify --target once with an output name\n");
@@ -1327,6 +1339,8 @@ static int cmd_gpu(void) {
     return 0;
 }
 
+#include "serve.c"
+
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
@@ -1353,6 +1367,10 @@ int main(int argc, char **argv) {
         rc = cmd_eval(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "run") == 0) {
         return cmd_run(&arena, argc - 2, argv + 2);
+    } else if (strcmp(cmd, "serve") == 0) {
+        return cmd_serve(argc - 2, argv + 2);
+    } else if (strcmp(cmd, "request") == 0) {
+        return cmd_request(argc - 2, argv + 2);
     } else if (strcmp(cmd, "build") == 0) {
         rc = cmd_build(&arena, argc - 2, argv + 2);
     } else if (strcmp(cmd, "test") == 0 && argc >= 3) {

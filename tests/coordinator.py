@@ -1,0 +1,92 @@
+"""Run with python tests/coordinator.py after build.bat: lane serve and lane request."""
+from pathlib import Path
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_coordinator(p):
+    compiler = p / "lane.exe"
+    for name in ("lane.exe", "lane_cpu.obj"):
+        shutil.copyfile(ROOT / "bin" / name, p / name)
+    env = dict(os.environ, LANE_STD=str(ROOT / "std"), LANE_SERVE_IDLE="30")
+    (p / "project.lane").write_text("""import std.build;
+pub const project = build.Project{
+    name = "coord",
+    outputs = [build.exe("app", "app")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};
+""")
+    (p / "app").mkdir()
+    main = p / "app/main.lane"
+    main.write_text("pub fn main() -> i32 { return 3; }\n")
+
+    def request(*args, check=True):
+        r = subprocess.run([compiler, "request", "--json", p, *args], text=True, capture_output=True, env=env)
+        if check:
+            assert r.returncode == 0 or args[0] in ("build", "wait"), r.stdout + r.stderr
+        return json.loads(r.stdout) if r.stdout.strip().startswith("{") else r
+
+    try:
+        # A first request starts the server; nothing is built yet.
+        s = request("status")
+        assert s["latest"] == 0 and s["state"] == "none" and s["working"] == 0, s
+        # build: the result once done, the outputs copied to the working build's folder.
+        r = request("build")
+        assert r["state"] == "ok" and r["latest"] == 1 and r["working"] == 1, r
+        working = Path(r["working_dir"])
+        assert (working / "app" / "app.exe").exists()
+        assert json.loads((p / "lane-out/builds/current.json").read_text())["id"] == 1
+        assert subprocess.run([working / "app" / "app.exe"]).returncode == 3
+        # The text form prints the build like lane build does, and its exit code.
+        t = subprocess.run([compiler, "request", p, "build"], text=True, capture_output=True, env=env)
+        assert t.returncode == 0 and "working build:" in t.stdout, t.stdout + t.stderr
+        # A failed build reports diagnostics as data and keeps the working build.
+        main.write_text("pub fn main() -> i32 { return missing; }\n")
+        r = request("build")
+        assert r["state"] == "failed" and r["errors"] == 1 and r["working"] == 2, r
+        d = r["diagnostics"][0]
+        assert d["code"] == "L0020" and d["line"] == 1 and Path(d["file"]).name == "main.lane", d
+        # Changes in a burst make one build.
+        main.write_text("pub fn main() -> i32 { return 4; }\n")
+        before = r["latest"]
+        for _ in range(5):
+            request("changed", str(main))
+        r = request("wait")
+        assert r["state"] == "ok" and r["latest"] == before + 1 and r["stale"] == 0, r
+        # A change during a build makes it stale: dropped, and a newer build follows.
+        started = threading.Event()
+
+        def slow_change():
+            while not request("status")["building"]:
+                time.sleep(0.01)
+            started.set()
+            request("changed", str(main))
+
+        request("build")  # (waits) a clean baseline
+        watcher = threading.Thread(target=slow_change)
+        watcher.start()
+        request("changed", str(main))
+        watcher.join(30)
+        r = request("wait")
+        assert started.is_set() and r["stale"] >= 1 and r["state"] == "ok", r
+        assert r["working"] == r["latest"], r
+        # The working build's program runs from its own folder, so a build can replace lane-out's.
+        app = subprocess.Popen([Path(r["working_dir"]) / "app" / "app.exe"])
+        app.wait()
+        assert app.returncode == 4
+    finally:
+        request("stop", check=False)
+
+
+with tempfile.TemporaryDirectory() as d:
+    test_coordinator(Path(d))
+    time.sleep(0.5)  # the server's copy lets go of the folder
+print("coordinator: ok")

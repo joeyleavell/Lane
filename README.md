@@ -79,6 +79,28 @@ in place. Deleting `lane-out` also clears the cache.
 Run `python tests/build_cache.py` and `python tests/module_cache.py` for invalidation tests and
 `python bench/build_cache.py` for median cold and unchanged build times.
 
+### The build coordinator
+
+`lane serve [dir]` owns one project's builds, so editors, the engine's editor, agents and
+scripts stop running `lane build` against each other. Ask it with `lane request [--json] [dir] CMD`,
+which starts the server when none runs (from a copy in the temp folder, so the compiler can be
+rebuilt meanwhile, and out of the caller's job):
+
+- `lane request build`: a build, waited for and printed like `lane build`, with its exit code.
+  `changed [files]` notes changes, `wait` waits for the latest result, `status` answers at
+  once, `stop` ends the server. `--json` prints the reply: state, build ids, diagnostics.
+- Changes are coalesced: a build starts once none has arrived for 150 ms. A change during a
+  build makes it stale: its result is dropped and a newer build follows.
+- A successful build becomes the working build: its outputs are copied to
+  `lane-out/builds/<id>/` (named by `lane-out/builds/current.json`), so programs run from
+  there never hold files the next build writes. A failed build keeps the working build.
+- Diagnostics are data: `lane build --diagnostics FILE` appends each one as a JSON object per
+  line (absolute path, line, column, code, message), which the server returns.
+
+The protocol is one line in and one JSON object out on the pipe
+`\\.\pipe\lane-build-<FNV-1a of the lower-case project folder>`. The server exits after an
+hour without requests (`LANE_SERVE_IDLE` seconds). Run `python tests/coordinator.py`.
+
 ## Textures
 
 Textures and samplers are 32-bit indices into bindless descriptor arrays, so a kernel or a stage takes

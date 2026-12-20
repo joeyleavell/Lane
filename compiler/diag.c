@@ -107,9 +107,49 @@ static void diags_sort(Diags *d) {
     }
 }
 
+// With LANE_DIAGNOSTICS set (lane build --diagnostics, lane serve), every
+// printed diagnostic is also appended to that file as one JSON object per line,
+// with an absolute path. Each line is one append, so the parallel child builds
+// of one lane build can share the file.
+static void diags_append_ndjson(Diags *d) {
+    const char *dst = getenv("LANE_DIAGNOSTICS");
+    if (!dst || !*dst || !d->count) return;
+    HANDLE h = CreateFileA(dst, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    for (u32 i = 0; i < d->count; i++) {
+        Diag *g = &d->items[i];
+        SourceFile *src = &d->files[g->file];
+        u32 line, col;
+        offset_to_line_col(src->text, g->offset, &line, &col);
+        char full[1024];
+        if (!GetFullPathNameA(src->path, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", src->path);
+        char buf[4096];
+        int n = snprintf(buf, sizeof buf, "{\"severity\":\"%s\",\"code\":\"L%04u\",\"file\":\"",
+                         severity_name(g->severity), g->code);
+        for (const char *p = full; *p && n < (int)sizeof buf - 8; p++) {
+            if (*p == '\\' || *p == '"') buf[n++] = '\\';
+            buf[n++] = *p;
+        }
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "\",\"line\":%u,\"col\":%u,\"length\":%u,\"message\":\"",
+                      line, col, g->length);
+        for (const char *p = g->message; *p && n < (int)sizeof buf - 8; p++) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch == '"' || ch == '\\') { buf[n++] = '\\'; buf[n++] = (char)ch; }
+            else if (ch == '\n') { buf[n++] = '\\'; buf[n++] = 'n'; }
+            else if (ch >= 0x20) buf[n++] = (char)ch;
+        }
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "\"}\n");
+        DWORD wrote;
+        WriteFile(h, buf, (DWORD)n, &wrote, NULL);
+    }
+    CloseHandle(h);
+}
+
 static void diags_print(Diags *d, bool json) {
     FILE *f = json ? stdout : stderr;
     diags_sort(d);
+    diags_append_ndjson(d);
     if (json) fputs("[", f);
     for (u32 i = 0; i < d->count; i++) {
         Diag *g = &d->items[i];
