@@ -3232,9 +3232,10 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             return true;
         }
         if (in->flags == ACC_SCALAR && !vy2(N, in->a)) {
-            u32 guard_cont = 0;
+            u32 guard_cont = 0, guard_from = 0;
             if (in->c && vy2(N, in->c)) {
                 // Under a varying mask: only when a lane is on (else nothing is read or written).
+                guard_from = N->cur;
                 u32 body = n2_block(N), cont = n2_block(N);
                 n2_lay_after(N, body, N->cur);
                 n2_lay_after(N, cont, body);
@@ -3277,7 +3278,34 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                         d[k++] = r;
                     }
                 }
-                if (guard_cont) { n2_jump(N, guard_cont); N->cur = guard_cont; }
+                if (guard_cont) {
+                    // With no lane on, the value is 0 (as the interpreter's), not what a register
+                    // held before: a loop bound or a count read this way must not be stale.
+                    u32 skip = n2_block(N);
+                    n2_lay_after(N, skip, N->cur);
+                    for (u32 j = 0; j < k; j++) {
+                        u32 f = n2_vreg(N, N->vclass[d[j]]);
+                        MInst *m = n2_emit(N, N->vclass[f] == RC_GP ? M_MOV : M_VMOV);
+                        m->d = f; m->u[0] = d[j]; m->nu = 1;
+                        d[j] = f;
+                    }
+                    n2_jump(N, guard_cont);
+                    N->cur = skip;
+                    for (u32 j = 0; j < k; j++) {
+                        if (N->vclass[d[j]] == RC_GP) {
+                            MInst *m = n2_emit(N, M_MOVI);
+                            m->d = d[j]; m->imm = 0;
+                        } else {
+                            MInst *m = n2_emit(N, M_VMOV);
+                            m->d = d[j]; m->u[0] = n2_y_const(N, 0, false); m->nu = 1;
+                        }
+                    }
+                    n2_jump(N, guard_cont);
+                    MBlock *G0 = &N->b[guard_from];
+                    G0->ins[G0->n - 1].tgt[1] = skip;
+                    G0->succ[1] = skip;
+                    N->cur = guard_cont;
+                }
                 return true;
             }
             if (vy2(N, in->b)) return n2_no(N, "storing a varying value to a uniform address");

@@ -37,3 +37,57 @@ test "masked contiguous loads"
     cpu.dispatch(&pool, picky, n, out, sums, src);
     expect(out[0] == 2 && out[1] == 0);
 }
+
+// Uniform loads under a mask with no lane on (every lane of the gang returned):
+// native code read nothing and kept whatever the register held, so the loaded
+// counts bounding these loops were garbage and the kernel ran for minutes.
+struct Ring
+{
+    reach: u32,
+    first: u32,
+    sides: u32,
+}
+
+struct Rings
+{
+    count: u32,
+    rings: [16]Ring,
+}
+
+kernel ring_walk(xs: []const u32, rings: *const Rings, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let x = xs[i];
+    for (j in 0..rings.count % 17)
+    {
+        let r = rings.rings[j];
+        if (x < r.reach)
+        {
+            for (k in 0..r.sides)
+            {
+                out[i] += x + r.first + k;
+            }
+        }
+    }
+}
+
+test "uniform loads under an empty mask"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 8;
+    let xs = mem.alloc(&arena, u32, n);
+    for (i in 0..n) { xs[i] = i * 100; }
+    let rings = mem.alloc(&arena, Rings, 1);
+    rings[0].count = 3;
+    for (j in 0..u32(16))
+    {
+        rings[0].rings[j] = { reach = (j + 1) * 83, first = j * 5, sides = 1 + j % 6 };
+    }
+    let out = mem.alloc(&arena, u32, n);
+    for (i in 0..n) { out[i] = 0; }
+    cpu.dispatch(&pool, ring_walk, n, xs, &rings[0], out);
+    expect(out[0] == 44 && out[1] == 544);
+}
