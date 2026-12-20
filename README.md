@@ -95,6 +95,16 @@ The library has its own runtime copy and module variables, shares the host's mem
 failures with its own source lines. Two copies (two versions) load side by side. Calls work in
 executables; `lane run` refuses them. Run `python tests/dll.py`.
 
+### External modules
+
+Beside project.lane, an optional project.imports maps one top-level module per
+line, for example `eng=../LaneEngine/eng`. The right side is an absolute
+directory or a path relative to this project. Spaces inside paths are preserved.
+`import eng.scene` then loads the scene subdirectory of that directory. An
+imported project resolves its own imports from its own project.lane. The std
+prefix stays reserved. Native target folders include a .compiler identity for
+hosts loading libraries built in a different project.
+
 ### The build coordinator
 
 `lane serve [dir]` owns one project's builds, so editors, the engine's editor, agents and

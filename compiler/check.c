@@ -694,6 +694,35 @@ static u32 load_module(Checker *c, const char *raw_path, const char *display) {
     return c->module_count++;
 }
 
+// project.imports maps a leading module name to its directory. Resolve
+// relative paths against the declaring project, never the process cwd.
+static void project_import(char *base, size_t cap, const char **rest, i64 *len) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s\\project.imports", base);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    i64 prefix = 0;
+    while (prefix < *len && (*rest)[prefix] != '.') prefix++;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *eq = strchr(line, '=');
+        if (!eq || eq - line != prefix || memcmp(line, *rest, (size_t)prefix)) continue;
+        char *dir = eq + 1;
+        char joined[3200];
+        if (!*dir) { base[0] = 0; break; }
+        if (dir[0] == '\\' || dir[0] == '/' || dir[1] == ':') snprintf(joined, sizeof joined, "%s", dir);
+        else snprintf(joined, sizeof joined, "%s\\%s", base, dir);
+        DWORD n = GetFullPathNameA(joined, (DWORD)cap, base, NULL);
+        if (!n || n >= cap) base[0] = 0;
+        if (prefix < *len) prefix++;
+        *rest += prefix;
+        *len -= prefix;
+        break;
+    }
+    fclose(f);
+}
+
 // std.a.b -> <std_root>\a\b; other imports resolve against the project root:
 // the nearest directory above the importing module that holds project.lane,
 // or else the importing module's own directory.
@@ -718,12 +747,21 @@ static void import_path(Checker *c, Module *from, Str dotted, char *out, size_t 
         snprintf(dir, sizeof dir, "%s", base);
         for (;;) {
             snprintf(probe, sizeof probe, "%s\\project.lane", dir);
-            if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) { snprintf(base, sizeof base, "%s", dir); break; }
+            if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+                snprintf(base, sizeof base, "%s", dir);
+                project_import(base, sizeof base, &rest, &rest_len);
+                break;
+            }
             char *slash = strrchr(dir, '\\');
             if (!slash) break;
             *slash = 0;
         }
     }
+    if (!base[0] || strlen(base) + 1 + (size_t)rest_len >= size) {
+        snprintf(out, size, "<invalid import path>");
+        return;
+    }
+    if (!rest_len) { snprintf(out, size, "%s", base); return; }
     size_t n = (size_t)snprintf(out, size, "%s\\", base);
     for (i64 i = 0; i < rest_len && n + 1 < size; i++) out[n++] = rest[i] == '.' ? '\\' : rest[i];
     out[n] = 0;

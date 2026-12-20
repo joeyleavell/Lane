@@ -1176,6 +1176,16 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
                 if (!direct && !snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
                 exes++;
+                // A directly launched host also needs its compiler identity
+                // before it can accept external Lane libraries.
+                if (identified && !direct) {
+                    char identity[1600];
+                    snprintf(identity, sizeof identity, "%s\\.compiler", out_dir);
+                    FILE *f = fopen(identity, "wb");
+                    if (!f) return 1;
+                    bool saved = fwrite(compiler, sizeof compiler, 1, f) == 1;
+                    if (fclose(f) || !saved) return 1;
+                }
                 if (cacheable && !direct) build_remember(arena, stamp, out_dir, oname, bin, &record);
             } else if (skip) {
                 printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);

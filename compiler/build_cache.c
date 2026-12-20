@@ -139,6 +139,8 @@ static bool build_artifacts(Arena *arena, const char *dir, Str name, const char 
     BuildHash h = build_hash_start();
     char path[1600];
     if (bin) {
+        snprintf(path, sizeof path, "%s\\.compiler", dir);
+        build_hash_file(&h, path);
         const char *ext[] = {"obj", bin, "pdb"};
         for (u32 i = 0; i < ARRAY_COUNT(ext); i++) {
             snprintf(path, sizeof path, "%s\\%.*s.%s", dir, (int)name.len, name.ptr, ext[i]);
