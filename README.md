@@ -113,6 +113,7 @@ rebuilt meanwhile, and out of the caller's job):
   Each snapshot contains only emitted or verified binaries with their matching PDBs
   and current SPIR-V kernels with reflection. Coordinated builds re-emit shaders
   because shader cache records do not list individual entry points.
+  An executable locked by an older session links directly into the new snapshot.
   The snapshot's `.compiler` holds the 32-byte build-cache compiler identity
   (path and contents). Native reload hosts can compare it before loading code.
 - Diagnostics are data: `lane build --diagnostics FILE` appends each one as a JSON object per

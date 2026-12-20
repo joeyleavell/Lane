@@ -83,6 +83,26 @@ pub const project = build.Project{
         app.wait()
         assert app.returncode == 4
 
+        # Deny writes to the ordinary exe as a running editor would. A working
+        # snapshot still links, and releasing the lock must not hit a stale cache.
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.windll.kernel32
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        normal = p / "lane-out/app/app.exe"
+        locked = kernel.CreateFileW(str(normal), 0x80000000, 1, None, 3, 0, None)
+        assert locked != wintypes.HANDLE(-1).value
+        try:
+            main.write_text("pub fn main() -> i32 { return 5; }\n")
+            r = request("build")
+            assert r["state"] == "ok", r
+            assert subprocess.run([Path(r["working_dir"]) / "app/app.exe"]).returncode == 5
+            assert subprocess.run([normal]).returncode == 4
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(locked))
+        assert request("build")["state"] == "ok"
+        assert subprocess.run([normal]).returncode == 5
+
         # Mixed cached and parallel targets, then a removal and rename. The old
         # DLL must remain usable from its own snapshot only.
         manifest = p / "project.lane"

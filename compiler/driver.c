@@ -1153,14 +1153,30 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             u64 t0 = time_now_ns();
             bool skip = false;
             bool built = native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip);
+            // A pre-coordinator editor can still hold the ordinary executable.
+            // Link this build directly in its private directory in that case.
+            // Never stamp the old executable as up to date for the new sources.
+            bool direct = false;
+            if (built && snapshot && !nexports && GetFileAttributesA(exe) != INVALID_FILE_ATTRIBUTES) {
+                HANDLE probe = CreateFileA(exe, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+                else {
+                    char dst[1400];
+                    snprintf(dst, sizeof dst, "%s\\%.*s", snapshot, (int)oname.len, oname.ptr);
+                    make_dirs(dst);
+                    snprintf(exe, sizeof exe, "%s\\%.*s.exe", dst, (int)oname.len, oname.ptr);
+                    direct = true;
+                }
+            }
             u64 tl = time_now_ns();
             built = built && native_link(&oc, obj, exe, &oir, exports, nexports);
             t_link += time_now_ns() - tl;
             if (built) {
                 printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
-                if (!snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
+                if (!direct && !snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
                 exes++;
-                if (cacheable) build_remember(arena, stamp, out_dir, oname, bin, &record);
+                if (cacheable && !direct) build_remember(arena, stamp, out_dir, oname, bin, &record);
             } else if (skip) {
                 printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);
                 skipped++;
