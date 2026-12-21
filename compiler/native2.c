@@ -12532,6 +12532,8 @@ static bool nx_function(NGen *G, u32 fi) {
     G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms,
                                           fi, line_first, G->line_count - line_first };
     PT_END("emit");
-    PT_BEGIN; if (G->obj) n2_debug_vars(N); PT_END("debugvars");
+    // Named locals' locations: lane build --debug (FastIDE's F5). Without it the PDB has each
+    // function, its frame and its lines (breakpoints, stepping, call stacks), which cost far less.
+    PT_BEGIN; if (G->obj && G->debug_locals) n2_debug_vars(N); PT_END("debugvars");
     return true;
 }

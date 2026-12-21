@@ -323,12 +323,25 @@ static void npar_merge(NGen *G, u32 fi, NParResult *R) {
     }
 }
 
-// How many threads compile: LANE_THREADS, else every processor.
+// How many threads compile: LANE_THREADS, else one per physical core (a second thread on a core
+// slows the longest function, which bounds the whole: the editor's 24 threads were 20% slower than 12).
 static u32 npar_threads(void) {
     const char *env = getenv("LANE_THREADS");
-    if (env && *env) { u32 n = (u32)atoi(env); return n ? n : 1; }
-    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    return n ? (n > 64 ? 64 : n) : 1;
+    if (env && *env) { u32 n = (u32)atoi(env); return n ? (n > 64 ? 64 : n) : 1; }
+    u32 cores = 0;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    u8 *buf = len ? malloc(len) : NULL;
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        for (DWORD at = 0; at < len;) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + at);
+            cores++;
+            at += e->Size;
+        }
+    }
+    free(buf);
+    if (!cores) cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return cores ? (cores > 64 ? 64 : cores) : 1;
 }
 
 // Compiles everything the entry (and the exports) reach into G, as the serial loop does.

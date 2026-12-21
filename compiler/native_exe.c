@@ -1096,7 +1096,11 @@ static bool native_link(Checker *c, const char *obj_path, const char *extra_obj,
     snprintf(pdb, sizeof pdb, "%s", exe_path);
     char *dot = strrchr(pdb, '.');
     if (dot) strcpy(dot, ".pdb");
-    int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo %s /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
+    // The hybrid C runtime: vcruntime and the startup code static, the Universal CRT from Windows
+    // (ucrtbase.dll, part of Windows 10 and later), as lane.exe itself links it (build.bat): the
+    // interpreter and executables run the same math. libucrt's code and debug info made up a
+    // third of the link.
+    int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo %s /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\" /nodefaultlib:libucrt.lib ucrt.lib",
                        lld, nexports ? "/dll" : "/subsystem:console /stack:0x1000000", pdb, exe_path, obj_path, rt);
     if (extra_obj && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " \"%s\"", extra_obj);
     for (u32 k = 0; k < nexports && len > 0 && (size_t)len < sizeof cmd; k++) {

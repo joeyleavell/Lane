@@ -29,7 +29,7 @@ static void print_usage(void) {
         "                                      --target NAME builds one output\n"
         "                                      --startup selects an executable (default: last declared)\n"
         "                                      --list-targets lists output kinds and names without building\n"
-        "                                      --debug keeps locals visible and disables function inlining\n"
+        "                                      --debug describes locals in the PDB (and keeps them in memory); without it, functions and lines only\n"
         "                                      --opt runs the x86 backend's optimization passes and inlining (slower to build)\n"
         "                                      --rebuild ignores cached outputs and refreshes them\n"
         "                                      --diagnostics FILE also writes diagnostics there, a JSON object per line\n"

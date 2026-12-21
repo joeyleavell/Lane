@@ -173,6 +173,10 @@ set "D=%ROOT%tests\exe\features\lane-out"
 "%PDBUTIL%" dump -symbols "%D%\features\features.pdb" > "%D%\pdb.txt"
 if errorlevel 1 (echo debug info: llvm-pdbutil could not read features.pdb & exit /b 1)
 findstr /c:"`features.fib`" "%D%\pdb.txt" >nul || (echo debug info: no symbol for features.fib & exit /b 1)
+"%PDBUTIL%" dump -l "%D%\features\features.pdb" | findstr /c:"features\main.lane" >nul || (echo debug info: features.pdb has no lines for main.lane & exit /b 1)
+rem Locals: lane build --debug (a plain build describes functions and lines only).
+"%ROOT%bin\lane.exe" build --debug "%ROOT%tests\exe\features" >nul || exit /b 1
+"%PDBUTIL%" dump -symbols "%D%\features\features.pdb" > "%D%\pdb.txt"
 powershell -NoProfile -Command "if ((Get-Content '%D%\pdb.txt' -Raw) -notmatch '(?s)`features\.fib`.{0,800}?S_LOCAL \[size = \d+\] `n`.{0,200}?S_DEFRANGE_REGISTER') { exit 1 }" || (echo debug info: features.fib has no local n with a location & exit /b 1)
-echo debug info: features.pdb has functions, lines and locals
+echo debug info: features.pdb has functions and lines, and locals with --debug
 exit /b 0
