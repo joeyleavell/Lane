@@ -227,7 +227,7 @@ typedef struct Unit {
 
 // The unit's table of line starts (made on first use; not thread safe: made before code generation's threads start).
 static void unit_line_starts(Arena *arena, Unit *u) {
-    if (u->line_starts) return;
+    if (u->line_starts) return;   // (threads may make it at once: the same table; count before pointer)
     u32 n = 1;
     for (i64 i = 0; i < u->text.len; i++) n += u->text.ptr[i] == '\n';
     u32 *ls = arena_array(arena, u32, n + 1);
@@ -235,6 +235,7 @@ static void unit_line_starts(Arena *arena, Unit *u) {
     u32 k = 1;
     for (i64 i = 0; i < u->text.len; i++) if (u->text.ptr[i] == '\n') ls[k++] = (u32)i + 1;
     u->line_start_count = k;
+    MemoryBarrier();
     u->line_starts = ls;
 }
 
@@ -355,6 +356,8 @@ typedef struct Checker {
     struct IrModule *ir;       // created on first use (lane ir/test/build, or compile-time evaluation)
     bool      lower_all;       // lower every function body after checking it, not only those run at compile time
     struct { char *dir; Str text; } proj_imports[32];   // project.imports files read so far (text.ptr NULL: none)
+    void    (*lowered)(void *ctx, struct Checker *c, u32 fi);   // after each function is lowered (native_par.c)
+    void     *lowered_ctx;
     u32       proj_import_count;
     u32       comptime_depth;
     u32      *diag_owner;      // per diagnostic: the checking pass that reported it (0: none)

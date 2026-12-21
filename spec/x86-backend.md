@@ -406,3 +406,53 @@ SIMD runtime wins intact and speeding up scalar benchmarks 1.3x-2.9x.
    the ray tracer 0.70x, saxpy 1.2x, Mandelbrot 1.17x, gather 1.3x, blur
    4.3x, sum 5x (the kernel walks columns, 256 KB apart; C's AVX2 walks
    rows: a different loop order, not code quality).
+
+## The development pipeline (lane build)
+
+`lane build` compiles for development speed; `lane build --opt` (or `LANE_OPT=1`) runs the
+optimization passes and inlining above, serially, as before.
+
+- **Front end.** A one-output build (`--target`, `--startup`, a parallel build's children) checks
+  only project.lane's module and its imports for the manifest, then the output's own modules,
+  once, lowering each function right after checking it.
+- **Code generation.** No optimization passes and no inlining: selection, liveness, linear scan,
+  emission. Functions compile on one worker per physical core (`native_par.c`). The workers start
+  before the front end: a function is queued when the front end has lowered it *and* compiled code
+  refers to it (the entry, `main`, as soon as it is lowered), so most of code generation overlaps
+  checking. A serial merge appends functions in the order the one-thread backend reaches them;
+  the object file is byte for byte the one-thread backend's (`LANE_SERIAL=1`, compared on the
+  editor over repeated runs). `LANE_THREADS` sets the workers.
+- **Debug info.** A plain build's PDB has each function, its frame and its lines (breakpoints,
+  stepping, call stacks). `--debug` (FastIDE's F5) also describes the locals.
+- **Linking.** lld-link, with the hybrid C runtime (static vcruntime, the Universal CRT from
+  Windows, as lane.exe itself uses: the interpreter and executables run the same math).
+
+### Measurements (2026-12-21, Ryzen 9 5900X, 12 cores / 24 threads)
+
+LaneEngine's editor, 104,707 lines (`lane check editor`), from a clean export
+(`git archive HEAD | tar -x`), `lane build --rebuild --target editor`, wall clock from process
+start to the executable on disk (PowerShell `Measure-Command`), cold (no build cache):
+
+| stage (ms)            | before (3e9a18a) | now  |
+|-----------------------|------------------|------|
+| front (check + lower) | 680              | ~240 |
+| code generation       | 2,640            | ~20 after the front end (most runs during it) |
+| object + PDB records  | 128              | ~25  |
+| link (lld-link)       | 212              | ~125 |
+| wall                  | ~4,000           | ~470 |
+| lines/s               | ~26k             | ~223k |
+
+`LANE_TIME=1` prints the stages, each backend pass (summed over threads) and peak memory;
+`LANE_PROF=1` samples the compiler itself (`LANE_PROF_CALLERS=name`: who calls it);
+`LANE_FN_TIME=1` each function's time. Incremental builds (unchanged outputs) are the build
+cache's and are not counted here.
+
+Run time of the code: LaneEngine's collision benchmark (tools/bench/collision) is 1.94x slower
+on one thread and 1.79x on all threads than `--opt` (geometric mean over its 18 scenarios), with
+identical answers.
+
+What stands between this and 1M lines/s (0.1 s): the front end is one thread (~240 ms:
+read/lex/parse ~50, checking ~100, lowering ~75); lld-link costs ~125 ms (~80 ms even for a tiny
+program with the C runtime; a PE and PDB writer of our own, with the runtime prebuilt, would
+remove most of it); large struct values are copied leaf by leaf (the editor's 12 MB of code;
+renderer `create` alone takes ~100 ms to compile) and would be cheaper kept in memory.

@@ -5,6 +5,7 @@ static void check_stmt(Checker *c, u32 n);
 static void check_block(Checker *c, u32 n);
 static void lower_function(Checker *c, struct IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body);
 static u64 g_time_lower;   // LANE_TIME: lowering (inside checking)
+static u32 ir_fn_for(Checker *c, struct IrModule *m, u32 sym, u32 instance);   // lower.c
 static bool ir_fn_built(Checker *c, u32 sym, u32 instance);   // comptime.c
 static void lower_global_init(Checker *c, struct IrModule *m, u32 sym);
 
@@ -1442,6 +1443,7 @@ static void check_fn_body(Checker *c, u32 sym, u32 instance, bool lower) {
         u64 _tl0 = time_now_ns();
         lower_function(c, c->ir, sym, instance, s->kind == SYM_TEST ? NULL : &sig, body);
         g_time_lower += time_now_ns() - _tl0;
+        if (c->lowered) c->lowered(c->lowered_ctx, c, ir_fn_for(c, c->ir, sym, instance));
     }
     ctx_leave(c, saved);
 }

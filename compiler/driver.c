@@ -331,6 +331,12 @@ static int cmd_check(Arena *arena, int argc, char **argv) {
 
 // Checks the modules under the given paths with lowering on. Returns false
 // (after printing the diagnostics) when the program has errors.
+// An executable's build (lane build, one output, the development backend): code generation's workers
+// start before the front end and compile functions as it lowers them (native_par.c).
+static const char *g_npar_root;
+static bool g_npar_debug;
+static struct NParQueue *g_npar;
+
 static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, PathList *paths) {
     PathList roots = {0};
     for (u32 i = 0; i < paths->count; i++) collect_module_roots(arena, paths->items[i], &roots);
@@ -346,6 +352,7 @@ static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, P
             return false;
         }
     }
+    if (g_npar_root && !diags->error_count) g_npar = npar_start_for(c, ir, g_npar_debug, g_npar_root);
     check_program(c);
     if (diags->count) diags_print(diags, false);
     return diags->error_count == 0;
@@ -1157,6 +1164,12 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         }
         if (!loaded) {
             u64 _tl = time_now_ns();
+            static int serial = -1;
+            if (serial < 0) serial = getenv("LANE_SERIAL") != NULL;
+            if (single && !strcmp(kname, "exe") && !use_llvm && !n2_opt && !serial) {
+                g_npar_root = arena_strdup(arena, full);
+                g_npar_debug = debug;
+            }
             if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
             g_time_load = time_now_ns() - _tl;
             loaded = true;
@@ -1216,7 +1229,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 continue;
             }
             bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, obj, code_obj, &skip)
-                                  : native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip);
+                                  : native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip, g_npar);
             // A pre-coordinator editor can still hold the ordinary executable.
             // Link this build directly in its private directory in that case.
             // Never stamp the old executable as up to date for the new sources.

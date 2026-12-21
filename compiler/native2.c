@@ -2421,11 +2421,18 @@ static bool n2_pick_lane(N2 *N, IrValue v, IrValue a, u32 idx) {
 
 // cpu.dispatch from native code: the kernel's arguments in its slot layout
 // in the call area, the LaneDispatch descriptor at F_SCRATCH, then lane_dispatch.
+static bool npar_is_lowered(struct NParQueue *P, u32 fi);   // native_par.c
+
 static bool n2_dispatch(N2 *N, IrValue v, IrInst *in) {
     (void)v;
     if (!N->G->obj) return n2_no(N, "cpu.dispatch in the JIT");
     if (in->varying) return n2_no(N, "cpu.dispatch from SPMD code");
     IrFunc *f = N->f, *k = N->G->m->fns[in->imm];
+    if (N->G->worker && !npar_is_lowered(N->G->par, in->imm)) {   // (its group and shared memory are not known yet)
+        N->G->par_retry = true;
+        N->G->failed = true;
+        return n2_no(N, "a dispatch of a kernel not lowered yet");
+    }
     u32 *items = ir_list_items(f, in->list);
     u32 n = ir_list_count(f, in->list);
     u32 off = N->call_area;

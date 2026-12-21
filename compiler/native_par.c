@@ -15,6 +15,8 @@
 // backend's, whatever the threads did. The optimizing passes (--opt) and the JIT
 // stay serial.
 
+#pragma comment(lib, "synchronization.lib")   // WaitOnAddress
+
 typedef struct NParResult {
     volatile LONG done;
     bool     failed, gpu_host;
@@ -45,23 +47,69 @@ typedef struct NParResult {
     u32      diag_count;
 } NParResult;
 
+// Tables per IR function (and the queue's slots), in chunks made on first use: functions are
+// still being made while the front end runs (npar_start).
+enum { NPAR_CHUNK = 1024, NPAR_CHUNKS = 4096 };
+enum { NPAR_CLAIMED = 1, NPAR_LOWERED = 2, NPAR_QUEUED = 4 };
+
+typedef struct NParSlot { volatile LONG ready; u32 fi; } NParSlot;
+
 typedef struct NParQueue {
-    u32          *items;
-    volatile u8  *ready;
     volatile LONG head, tail, pending;
-    volatile LONG *claimed;   // per IR function
-    NParResult   *res;        // per IR function
-    u32           fn_count;
+    volatile LONG front_done;            // every function is lowered (or will not be)
+    void *volatile state[NPAR_CHUNKS];   // per function: NPAR_* bits
+    void *volatile res[NPAR_CHUNKS];     // per function: NParResult
+    void *volatile slots[NPAR_CHUNKS];   // the queue
+    u32  *retry;                         // functions to compile again once the front end is done
+    volatile LONG retry_count;
+    u32   retry_cap;
+    u32   entry_fi;                      // the program's entry (main), once known
+    // Starting before the front end (npar_start): the output's directory and the workers.
+    const char *root_key;
+    struct NParWorker *W;
+    HANDLE *threads;
+    u32   nt;
+    u64   t_start, early;                // when the workers started; functions compiled before front_done
 } NParQueue;
 
-static void npar_claim(NParQueue *P, u32 fi) {
-    if (InterlockedCompareExchange(&P->claimed[fi], 1, 0) != 0) return;
+static void *npar_chunk(void *volatile *table, u32 i, u64 item) {
+    void *c = table[i / NPAR_CHUNK];
+    if (!c) {
+        void *n = calloc(NPAR_CHUNK, (size_t)item);
+        c = InterlockedCompareExchangePointer((PVOID volatile *)&table[i / NPAR_CHUNK], n, NULL);
+        if (c) free(n); else c = n;
+    }
+    return (u8 *)c + (u64)(i % NPAR_CHUNK) * item;
+}
+static volatile LONG *npar_state(NParQueue *P, u32 fi) { return npar_chunk(P->state, fi, sizeof(LONG)); }
+static struct NParResult *npar_res(NParQueue *P, u32 fi) { return npar_chunk(P->res, fi, sizeof(NParResult)); }
+static NParSlot *npar_slot(NParQueue *P, u32 i) { return npar_chunk(P->slots, i, sizeof(NParSlot)); }
+
+static void npar_push(NParQueue *P, u32 fi) {
+    if (InterlockedOr(npar_state(P, fi), NPAR_QUEUED) & NPAR_QUEUED) return;
     InterlockedIncrement(&P->pending);
     LONG at = InterlockedIncrement(&P->tail) - 1;
-    P->items[at] = fi;
+    NParSlot *sl = npar_slot(P, (u32)at);
+    sl->fi = fi;
     MemoryBarrier();
-    P->ready[at] = 1;
+    sl->ready = 1;
+    WakeByAddressAll((PVOID)&P->tail);
 }
+
+// A function the program needs: queued now if it is lowered (or nothing more will be), else when it is.
+static void npar_claim(NParQueue *P, u32 fi) {
+    LONG old = InterlockedOr(npar_state(P, fi), NPAR_CLAIMED);
+    if (old & NPAR_CLAIMED) return;
+    if ((old & NPAR_LOWERED) || P->front_done) npar_push(P, fi);
+}
+
+// The front end finished lowering fi (Checker.lowered): queued now if the program needs it.
+static void npar_lowered(NParQueue *P, u32 fi) {
+    LONG old = InterlockedOr(npar_state(P, fi), NPAR_LOWERED);
+    if ((old & NPAR_CLAIMED) && !(old & NPAR_LOWERED)) npar_push(P, fi);
+}
+
+static bool npar_is_lowered(NParQueue *P, u32 fi) { return P->front_done || (*npar_state(P, fi) & NPAR_LOWERED); }
 
 // A copy of n bytes in the keep arena.
 static void *npar_keep(Arena *K, const void *p, u64 n) {
@@ -82,8 +130,10 @@ typedef struct NParWorker {
 // One function on a worker: fresh buffers, compiled, its results kept.
 static void npar_compile(NParWorker *W, u32 fi) {
     NGen *G = &W->G;
-    NParResult *R = &W->P->res[fi];
+    NParResult *R = npar_res(W->P, fi);
     u64 mark = G->arena->used;
+    G->entry_fi = W->P->entry_fi;
+    G->par_retry = false;
     memset(&G->x, 0, sizeof G->x);
     G->x.arena = G->arena;
     G->syms = NULL; G->sym_count = G->sym_cap = 0;
@@ -100,6 +150,23 @@ static void npar_compile(NParWorker *W, u32 fi) {
     G->last_line = 0;
     ng_function(G, fi);   // (code generation reads the checker's tables, not its current module)
     X86 *x = &G->x;
+    if (G->par_retry) {   // it dispatches a kernel the front end has not lowered yet: again, after it
+        arena_reset(G->arena, mark);
+        static SRWLOCK lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&lock);
+        NParQueue *P = W->P;
+        if ((u32)P->retry_count == P->retry_cap) {
+            u32 cap = P->retry_cap ? 2 * P->retry_cap : 64;
+            u32 *r = malloc(sizeof(u32) * cap);
+            if (P->retry_count) memcpy(r, P->retry, sizeof(u32) * (u32)P->retry_count);
+            free(P->retry);
+            P->retry = r;
+            P->retry_cap = cap;
+        }
+        P->retry[P->retry_count++] = fi;
+        ReleaseSRWLockExclusive(&lock);
+        return;
+    }
     R->failed = G->failed;
     R->gpu_host = G->gpu_host;
     R->diag_count = G->pend_count;
@@ -168,25 +235,28 @@ static DWORD WINAPI npar_loop(LPVOID arg) {
     if (W->spawned) prof_register_thread();
     for (;;) {
         LONG idx = InterlockedIncrement(&P->head) - 1;
-        if ((u32)idx >= P->fn_count + 64) break;
+        NParSlot *sl = npar_slot(P, (u32)idx);
         bool got = true;
-        while (!P->ready[idx]) {
-            if (P->pending == 0) {   // nothing in flight: nothing more will be queued
+        while (!sl->ready) {
+            if (P->front_done && P->pending == 0) {   // nothing in flight: nothing more will be queued
                 MemoryBarrier();
-                got = P->ready[idx] != 0;
+                got = sl->ready != 0;
                 break;
             }
-            SwitchToThread();
+            LONG seen = P->tail;
+            if (seen <= idx) WaitOnAddress(&P->tail, &seen, sizeof seen, 1);   // (until a push, or 1 ms)
         }
         if (!got) break;
-        npar_compile(W, P->items[idx]);
+        if (!P->front_done) InterlockedIncrement64((volatile LONG64 *)&P->early);
+        npar_compile(W, sl->fi);
         InterlockedDecrement(&P->pending);
+        WakeByAddressAll((PVOID)&P->tail);
     }
     pt_flush();
     return 0;
 }
 
-static void npar_worker_init(NParWorker *W, NGen *main, NParQueue *P) {
+static void npar_worker_init(NParWorker *W, NGen *main, NParQueue *P) {   // (main: c, m, t, debug_locals)
     W->arena = arena_reserve(GB(32));
     W->keep = arena_reserve(GB(16));
     W->P = P;
@@ -199,7 +269,6 @@ static void npar_worker_init(NParWorker *W, NGen *main, NParQueue *P) {
     G->arena = &W->arena;
     G->keep = &W->keep;
     G->obj = true;
-    G->entry_fi = main->entry_fi;
     G->debug_locals = main->debug_locals;
     G->worker = true;
     G->par = P;
@@ -353,37 +422,81 @@ static u32 npar_threads(void) {
     return cores ? (cores > 64 ? 64 : cores) : 1;
 }
 
-// Compiles everything the entry (and the exports) reach into G, as the serial loop does.
-static void npar_generate(NGen *G, const u32 *roots, u32 nroots) {
-    IrModule *m = G->m;
-    Arena *A = G->arena;
-    NParQueue *P = arena_item(A, NParQueue);
-    P->fn_count = m->fn_count;
-    P->items = arena_array(A, u32, m->fn_count + 64);
-    P->ready = arena_array(A, u8, m->fn_count + 128);
-    P->claimed = arena_array(A, LONG, m->fn_count + 1);
-    P->res = arena_array(A, NParResult, m->fn_count + 1);
-    for (u32 k = 0; k < nroots; k++) npar_claim(P, roots[k]);
-    // (Every IR function's line table before the threads start: they are made on first use.)
-    for (u32 mi = 0; mi < G->c->module_count; mi++) {
-        Module *mod = G->c->modules[mi];
-        for (u32 u = 0; u < mod->unit_count; u++) unit_line_starts(G->arena, &mod->units[u]);
+// The front end lowered a function (Checker.lowered): the program's entry is claimed as soon as it
+// is lowered; any other function waits for a reference to it.
+static void npar_on_lowered(void *ctx, Checker *c, u32 fi) {
+    NParQueue *P = ctx;
+    IrFunc *f = c->ir->fns[fi];
+    if (P->root_key && f->kind == FK_FN && !f->is_comptime && !f->is_init && str_eq(f->name, STR("main"))
+        && _stricmp(c->modules[f->module]->key, P->root_key) == 0 && P->entry_fi == UINT32_MAX) {
+        P->entry_fi = fi;
+        npar_claim(P, fi);
+    }
+    npar_lowered(P, fi);
+}
+
+// Starts the workers before the front end (an executable's build): they compile each function the
+// program needs as soon as the front end has lowered it. root_key: the output's directory (its main
+// is the entry). The NGen fields the workers read are taken from G (c, m, t, debug_locals).
+static NParQueue *npar_start(NGen *G, const char *root_key) {   // (G: c, m, t and debug_locals are read)
+    NParQueue *P = calloc(1, sizeof *P);
+    P->entry_fi = UINT32_MAX;
+    P->root_key = root_key;
+    P->t_start = time_now_ns();
+    P->nt = npar_threads();
+    P->W = calloc(P->nt, sizeof *P->W);
+    P->threads = calloc(P->nt, sizeof *P->threads);
+    for (u32 t = 0; t < P->nt; t++) npar_worker_init(&P->W[t], G, P);
+    for (u32 t = 1; t < P->nt; t++) P->W[t].spawned = true;
+    for (u32 t = 1; t < P->nt; t++) P->threads[t] = CreateThread(NULL, 64u << 20, npar_loop, &P->W[t], 0, NULL);
+    G->c->lowered = npar_on_lowered;
+    G->c->lowered_ctx = P;
+    return P;
+}
+
+// Compiles everything the entry (and the exports) reach into G, as the serial loop does. P: the
+// workers npar_start started before the front end, or NULL (started here).
+static void npar_generate(NGen *G, const u32 *roots, u32 nroots, NParQueue *P) {
+    if (!P) {
+        P = calloc(1, sizeof *P);
+        P->nt = npar_threads();
+        P->W = calloc(P->nt, sizeof *P->W);
+        P->threads = calloc(P->nt, sizeof *P->threads);
+        P->entry_fi = G->entry_fi;
+        P->front_done = 1;
+        for (u32 t = 0; t < P->nt; t++) npar_worker_init(&P->W[t], G, P);
+        for (u32 t = 1; t < P->nt; t++) P->W[t].spawned = true;
+        P->t_start = time_now_ns();
+        for (u32 t = 1; t < P->nt; t++) P->threads[t] = CreateThread(NULL, 64u << 20, npar_loop, &P->W[t], 0, NULL);
     }
     u64 t0 = time_now_ns();
-    u32 nt = npar_threads();
-    NParWorker *W = calloc(nt, sizeof *W);
-    HANDLE *th = calloc(nt, sizeof *th);
-    for (u32 t = 0; t < nt; t++) npar_worker_init(&W[t], G, P);
-    for (u32 t = 1; t < nt; t++) W[t].spawned = true;
-    for (u32 t = 1; t < nt; t++) th[t] = CreateThread(NULL, 64u << 20, npar_loop, &W[t], 0, NULL);
+    G->c->lowered = NULL;
+    // The front end is done: functions claimed but never lowered, and those that waited for a kernel,
+    // are queued now. (pending holds the workers until this is done.)
+    InterlockedIncrement(&P->pending);
+    P->entry_fi = G->entry_fi;
+    MemoryBarrier();
+    P->front_done = 1;
+    for (u32 k = 0; k < nroots; k++) npar_claim(P, roots[k]);
+    for (u32 fi = 0; fi < G->m->fn_count; fi++) {
+        LONG st = *npar_state(P, fi);
+        if ((st & NPAR_CLAIMED) && !(st & NPAR_QUEUED)) npar_push(P, fi);
+    }
+    for (LONG k = 0; k < P->retry_count; k++) {
+        InterlockedAnd(npar_state(P, P->retry[k]), ~NPAR_QUEUED);
+        npar_push(P, P->retry[k]);
+    }
+    InterlockedDecrement(&P->pending);
+    WakeByAddressAll((PVOID)&P->tail);
+    NParWorker *W = P->W;
+    u32 nt = P->nt;
     npar_loop(&W[0]);
-    for (u32 t = 1; t < nt; t++) if (th[t]) { WaitForSingleObject(th[t], INFINITE); CloseHandle(th[t]); }
-    free(th);
+    for (u32 t = 1; t < nt; t++) if (P->threads[t]) { WaitForSingleObject(P->threads[t], INFINITE); CloseHandle(P->threads[t]); }
     u64 t1 = time_now_ns();
     // The merge, in the serial backend's order.
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
         u32 fi = G->queue[q];
-        NParResult *R = &P->res[fi];
+        NParResult *R = npar_res(P, fi);
         if (!R->done) npar_compile(&W[0], fi);   // (never queued by a worker: cannot happen, but compiled here if so)
         for (u32 k = 0; k < R->diag_count; k++) {
             NDiag *d = &R->diags[k];
@@ -394,8 +507,23 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots) {
         if (R->failed) { G->failed = true; break; }
         if (!npar_merge(G, fi, R)) break;
     }
-    pt_add("par:compile (wall)", t1 - t0);
-    if (getenv("LANE_TIME")) { u64 mem = 0; for (u32 t = 0; t < nt; t++) mem += W[t].keep.used; fprintf(stderr, "P par: workers' kept results %.1f MB\n", mem / 1e6); }
+    pt_add("par:compile after the front end (wall)", t1 - t0);
     pt_add("par:merge (wall)", time_now_ns() - t1);
-    free(W);   // (the workers' arenas hold names the program's symbols point to: kept)
+    if (getenv("LANE_TIME")) {
+        u64 mem = 0;
+        for (u32 t = 0; t < nt; t++) mem += W[t].keep.used;
+        fprintf(stderr, "P par: %u workers, %llu functions compiled while the front end ran, kept results %.1f MB, retried %ld\n",
+                nt, (unsigned long long)P->early, mem / 1e6, P->retry_count);
+    }
+    // (The workers' arenas hold names the program's symbols point to: kept.)
+}
+
+// npar_start for the driver, before the front end (load_program): the workers' state from the checker.
+static NParQueue *npar_start_for(Checker *c, IrModule *m, bool debug_locals, const char *root_key) {
+    NGen tmp = { 0 };
+    tmp.c = c;
+    tmp.m = m;
+    tmp.t = &c->types;
+    tmp.debug_locals = debug_locals;
+    return npar_start(&tmp, root_key);
 }

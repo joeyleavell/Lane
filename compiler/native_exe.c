@@ -867,7 +867,7 @@ static u64 g_time_codegen, g_time_obj;
 // main_fi: the entry (lane_main); exports: a library's @export functions, each also
 // given a symbol lane_export_<name> that the link exports as <name>.
 static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *exports, u32 nexports, const char *obj_path,
-                             bool debug, bool *skipped) {
+                             bool debug, bool *skipped, NParQueue *par) {
     u64 t_start = time_now_ns();
     native_lib_count = 0;
     *skipped = false;
@@ -893,7 +893,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     if (!n2_opt && !serial) {   // the development backend: functions in parallel (native_par.c)
         u32 *roots = arena_array(c->arena, u32, G->queue_count + 1);
         memcpy(roots, G->queue, sizeof(u32) * G->queue_count);
-        npar_generate(G, roots, G->queue_count);
+        npar_generate(G, roots, G->queue_count, par);
     } else {
         for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
             IrFunc *f = m->fns[G->queue[q]];

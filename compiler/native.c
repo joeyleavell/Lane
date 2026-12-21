@@ -97,6 +97,7 @@ typedef struct NGen {
     // into its own buffers; the functions it refers to get labels of its own (wl), and
     // diagnostics wait in pend until the merge reports them in the program's order.
     bool      worker;
+    bool      par_retry;     // the function dispatches a kernel not lowered yet: compiled again later
     Arena    *keep;          // a worker's lasting allocations (the leaf cache); arena is reset after each function
     struct NParQueue *par;
     struct NWorkerLabel { u32 fi, label; } *wl;
@@ -169,7 +170,7 @@ typedef struct NFunc {
 // table of line starts per unit (built when the unit changes).
 static u32 ng_line_of(NGen *G, u32 node) {
     Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
-    unit_line_starts(G->arena, u);
+    unit_line_starts(G->keep ? G->keep : G->arena, u);
     u32 line, col;
     unit_line_col(u, u->toks.offset[u->ast.token[node]], &line, &col);
     return line;
@@ -256,7 +257,7 @@ static u32 ng_where(NGen *G, u32 node, const char *what) {
     if (G->f && node) {
         Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
         u32 tok = u->ast.token[node], line, col;
-        unit_line_starts(G->arena, u);
+        unit_line_starts(G->keep ? G->keep : G->arena, u);
         unit_line_col(u, u->toks.offset[tok], &line, &col);
         char path[600];
         u32 pn = 0;
