@@ -5,7 +5,7 @@ Lane has two native backends, and each has one job:
 | build | command | backend | for |
 |---|---|---|---|
 | development | `lane build` | the custom x86 backend (`compiler/native2.c`, [x86-backend.md](x86-backend.md)), no optimization passes, functions compiled in parallel | the edit-build-run loop: LaneEngine's editor builds cold in about half a second |
-| release | `lane build --release` | LLVM (`compiler/llvm.c`): Lane's IR as LLVM IR, optimized by LLVM at `-O3` and compiled by its x86 code generator | shipping: the fastest scalar code (on SPMD gang code `--opt` is still faster: *Where LLVM is slower*) |
+| release | `lane build --release` | LLVM (`compiler/llvm.c`): Lane's IR as LLVM IR, optimized by LLVM at `-O3` and compiled by its x86 code generator | shipping: faster than `--opt` on scalar code, about even on gang code (*Where LLVM is still slower*) |
 
 `lane build --opt` is the x86 backend with its optimization passes and inlining. It is kept,
 for now, as a secondary profile (see *What happens to `--opt`* below). `--backend llvm|x86` is the
@@ -104,40 +104,41 @@ frames (with the callee's lines). Locals are not described in release builds; `l
 
 ## What happens to `--opt`
 
-`--opt` (the x86 backend's ~25 optimization passes and inlining) stays, not deleted, and for now
-it is the better choice for SPMD-heavy code. Reasons:
+`--opt` (the x86 backend's ~25 optimization passes and inlining) stays, not deleted:
 
 - **Run time.** `--release` is faster on scalar (`fn`) code, which is most of LaneEngine (its
-  collision benchmark: 26% faster on one thread), but slower on gang code: on Lane's bench kernels
-  it is 1.1x to 4x slower than `--opt` (see the measurements and *Where LLVM is slower*).
+  collision benchmark: 28% faster than `--opt`), and now about even on gang code: on Lane's bench
+  kernels 1.07x `--opt`'s time over all cells, with a few kernels still well behind (*Where LLVM
+  is still slower*).
 - It is the x86 backend's own quality check: test.bat runs `lane test --native --opt`.
 - It builds 13x faster than `--release` (the editor: 3.8 s against 48 s), and needs no `clang`.
 
-Retiring it (deleting the passes) is a separate decision, for when `--release` is at least as
-fast on gang code; nothing here deletes them.
+Retiring it (deleting the passes) is a separate decision; nothing here deletes them.
 
-## Where LLVM is slower
+## How gang code is made fast
 
-The x86 backend knows things about SPMD code that LLVM, given the IR this backend writes, cannot
-infer, and AVX2 lacks what LLVM's general lowering would want:
+What the x86 backend knows about SPMD code, this backend now tells LLVM, or works around:
 
-- **Masks.** Varying bools are `<8 x i1>`. On AVX2 (no mask registers) LLVM carries a loop's mask
-  in 16-bit lanes and converts it at every blend and compare: about 10 extra instructions per
-  iteration of the Mandelbrot loop (`--opt` 16 ms, `--release` 43 ms). Writing masks as 32-bit lanes
-  does not help (instcombine folds them back); every varying bool would have to be `<8 x i32>`.
-- **Linear indices.** The x86 backend checks bounds and finds a contiguous access's address from
-  lane 0's index. This backend does the same (`ll_lane0`) for global_id.x, local_id.x and lane_id
-  plus or minus uniform values, but not through a widening conversion (`xs[i + k * s]` with a
-  u64 index), where bounds checks and addresses stay 64-bit vector arithmetic.
-- **Gathers.** LLVM scalarizes `masked.gather` for x86-64-v3 (it does not tune it as fast-gather);
-  the x86 backend uses `vpgatherqd`. Emitting AVX2's gather intrinsics directly, or adding
-  `+fast-gather`, makes LLVM 23's code generator hang (minutes of CPU on the collision benchmark):
-  the gather kernel is 4x slower.
-- **Per-gang overhead.** The kernel wrapper passes each gang's ids through the context in memory.
+- **Wide masks.** A varying bool is `<8 x i32>` lanes (0 or -1) where IR values meet (phis,
+  parameters, results, calls) and in and, or, not, select (`blendv`) and any (`movmsk`). As
+  `<8 x i1>`, LLVM kept a loop's mask in 16-bit lanes on AVX2 and converted it at every use.
+- **Plain moves when every lane is on.** A contiguous load or store under a mask is a plain vector
+  move when all lanes are on, a masked one otherwise: masked moves are slow, masked stores very
+  much so on AMD CPUs (they made saxpy 2x and gather 4x slower than `--opt`).
+- **Linear indices** (`ll_lane0`): global_id.x, local_id.x and lane_id plus or minus uniform
+  values are checked against bounds with one scalar compare of lane 0's index, and a contiguous
+  access takes lane 0's address; the vector of 8 addresses is made only on the slow path.
+- **Division by a uniform divisor** through a multiplier made at run time (AVX2 has no vector
+  division), and 32-bit compares of u32 indices against u64 lengths.
 
-Division by a uniform divisor (a run-time multiplier, as the x86 backend does) and 32-bit compares
-of u32 indices against u64 lengths are done here; they took blur from 10x to 5x and saxpy from 4x
-to 2.5x slower than `--opt`.
+## Where LLVM is still slower
+
+On one thread: blur (3.7x, nine bounds and lane checks per gang that LLVM does not merge),
+collatz (2.1x: the varying if/else is two blends in a row, a longer dependency chain than the
+x86 backend's), particles (2x), raytrace and horner (1.4x). Gathers stay lane by lane: AVX2's
+gather instructions are microcoded on this CPU, `vpgather` through inline assembly was no faster,
+and through LLVM's intrinsics (or `+fast-gather`) LLVM 23's code generator hangs. On all threads,
+every kernel but collatz (1.8x), raytrace (1.4x) and mandelbrot (1.2x) is within 12% of `--opt`.
 
 ## Measurements
 
@@ -173,10 +174,27 @@ geometric mean of each scenario's median frame time, relative to `--opt` (lower 
 
 One module is faster than `--opt` in every scenario but moving_rays_1k on all threads (0.19 ms
 against 0.17 ms); characters (1.6x faster) and broad phase (1.4x) gain most. (Three rounds; two
-more with the final compiler of this change gave 0.77 and 0.74.)
+more with the compiler of the first round of this change gave 0.77 and 0.74; two more after the
+gang-code work gave 0.72 and 0.73, answers again identical.)
 
-**Run time, Lane's bench kernels** (bench/lane, one round of 10 samples each), `--release` against
-`--opt`: scalar code 0.4x to 1.4x (grayscale, horner and sum 2-3x faster; matmul 1.6x slower),
-SIMD kernels on one thread: nbody 0.94x, matmul 1.1x, raytrace 1.2x, sum 2.1x, particles 2.2x,
-saxpy 2.6x, mandelbrot 2.6x, horner 3.5x, collatz 3.5x, grayscale 3.6x, gather 4.1x, blur 5.2x;
-on all threads (memory-bound, so closer): 0.9x to 3.4x. Geometric mean over all 35 cells: 1.41x.
+**Run time, Lane's bench kernels** (bench/lane, two rounds of 10 samples), `--release` time over
+`--opt` time:
+
+| kernel | one thread | all threads |
+|---|---|---|
+| nbody | 0.81 | 0.85 |
+| sum | 0.95 | 0.99 |
+| matmul | 1.05 | 1.05 |
+| mandelbrot | 1.27 | 1.20 |
+| saxpy | 1.27 | 1.02 |
+| grayscale | 1.33 | 0.98 |
+| gather | 1.34 | 0.98 |
+| raytrace | 1.41 | 1.36 |
+| horner | 1.46 | 1.02 |
+| particles | 1.97 | 1.00 |
+| collatz | 2.10 | 1.84 |
+| blur | 3.67 | 1.12 |
+
+Scalar (`fn`) code: 0.3x to 1.3x (grayscale, horner and sum 3x faster; matmul 1.3x slower).
+Over all 35 cells: 1.07x (it was 1.41x before wide masks and plain moves, 1.5x before the linear
+index and division work).

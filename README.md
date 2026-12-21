@@ -57,9 +57,9 @@ lane build --release    release build: LLVM, -O3, one module (LANE_LLVM_PARTS=au
 lane test --native --release   every dispatch compiled as release code, compared with the interpreter
 ```
 
-Release code is faster on scalar code (LaneEngine's collision benchmark: 26% faster than `--opt`)
-and, for now, slower on SPMD gang code (Lane's bench kernels: up to 5x); spec/llvm-backend.md says
-where and why. Both write `lane-out/<name>/<name>.exe` (or `.dll`) with a PDB, and each output's build key
+Release code is faster than `--opt` on scalar code (LaneEngine's collision benchmark: 28% faster)
+and about even on SPMD gang code (Lane's bench kernels: 1.07x `--opt`'s time overall, a few
+kernels still 1.5x to 3.7x on one thread); spec/llvm-backend.md says where and why. Both write `lane-out/<name>/<name>.exe` (or `.dll`) with a PDB, and each output's build key
 includes the backend, so switching rebuilds. `--opt` is the x86 backend with its optimization
 passes (a secondary profile; `--backend llvm|x86` is the low-level switch). Release builds need
 LLVM's `clang` as well as `lld-link`, from one LLVM installation: `LANE_LLVM`, `PATH`, the LLVM
