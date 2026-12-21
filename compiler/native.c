@@ -93,7 +93,46 @@ typedef struct NGen {
     u8       *inl_rec;       // per function: part of a recursion (never inlined)
     u32      *inl_callers;   // per function: direct call sites across the module
     u32      *inl_stack, inl_depth;   // the functions being made, innermost last
+    // A worker of the parallel code generator (native_par.c): it compiles one function at a time
+    // into its own buffers; the functions it refers to get labels of its own (wl), and
+    // diagnostics wait in pend until the merge reports them in the program's order.
+    bool      worker;
+    Arena    *keep;          // a worker's lasting allocations (the leaf cache); arena is reset after each function
+    bool      par_serial;    // a worker's function compiled by the merge (alone): it may change the module
+    bool      par_defer;     // the function needs that
+    struct NParQueue *par;
+    struct NWorkerLabel { u32 fi, label; } *wl;
+    u32       wl_count, wl_cap;
+    struct NDiag *pend;
+    u32       pend_count, pend_cap;
 } NGen;
+
+typedef struct NDiag {
+    DiagSeverity sev;
+    u16          code;
+    u32          file, offset, length;
+    char         msg[600];
+} NDiag;
+
+// A diagnostic from code generation: now, or (in a worker) when the merge reaches the function.
+static void ng_diag(NGen *G, DiagSeverity sev, u16 code, u32 file, u32 offset, u32 length, const char *fmt, ...) {
+    char msg[600];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof msg, fmt, args);
+    va_end(args);
+    if (!G->worker) { diag_emit(G->c->diags, sev, code, file, offset, length, "%s", msg); return; }
+    if (G->pend_count == G->pend_cap) {
+        u32 cap = G->pend_cap ? G->pend_cap * 2 : 8;
+        NDiag *d = arena_array(G->arena, NDiag, cap);
+        if (G->pend_count) memcpy(d, G->pend, sizeof(NDiag) * G->pend_count);
+        G->pend = d;
+        G->pend_cap = cap;
+    }
+    NDiag *d = &G->pend[G->pend_count++];
+    d->sev = sev; d->code = code; d->file = file; d->offset = offset; d->length = length;
+    snprintf(d->msg, sizeof d->msg, "%s", msg);
+}
 
 // A named local of a generated function and where it lives over its code.
 typedef struct NVar {
@@ -160,6 +199,10 @@ static void ng_mark_line(NGen *G, u32 node) {
 
 // The data blocks of an object file.
 static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals", NSYM_STRINGS[] = "__lane_strings";
+// (A worker's reference to module variable `addend`, placed in __lane_globals by the merge.)
+static const char NSYM_GLOBAL_REF[] = "__lane_global_ref";
+// (A worker's reference to kernel `addend`'s SPIR-V, placed in __lane_data by the merge.)
+static const char NSYM_SPIRV_REF[] = "__lane_spirv_ref";
 
 // The frame, from rsp: the callee home area (32 bytes) and stack arguments
 // 5 to 20 of extern "C" calls (128), then the frame's own slots.
@@ -179,10 +222,10 @@ static void ng_fail(NGen *G, u32 node, const char *fmt, ...) {
     if (G->f && node) {
         Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
         u32 tok = u->ast.token[node];
-        diag_emit(G->c->diags, DIAG_ERROR, 701, u->file, u->toks.offset[tok], u->toks.length[tok],
-                  "not supported by the x86 backend yet: %s", msg);
+        ng_diag(G, DIAG_ERROR, 701, u->file, u->toks.offset[tok], u->toks.length[tok],
+                "not supported by the x86 backend yet: %s", msg);
     } else {
-        diag_emit(G->c->diags, DIAG_ERROR, 701, 0, 0, 0, "not supported by the x86 backend yet: %s", msg);
+        ng_diag(G, DIAG_ERROR, 701, 0, 0, 0, "not supported by the x86 backend yet: %s", msg);
     }
     G->failed = true;
 }
@@ -310,7 +353,7 @@ static bool leaves_into(NGen *G, TypeId id, NLeaf *out, u32 *n, u32 cap, u32 bas
 static NLeaves *leaves(NGen *G, TypeId id) {
     if (id >= G->leaf_cap) {
         u32 cap = G->t->count + 256;
-        NLeaves *c = arena_array(G->arena, NLeaves, cap);
+        NLeaves *c = arena_array(G->keep ? G->keep : G->arena, NLeaves, cap);
         if (G->leaf_cap) memcpy(c, G->leaf_cache, sizeof(NLeaves) * G->leaf_cap);
         G->leaf_cache = c;
         G->leaf_cap = cap;
@@ -320,7 +363,7 @@ static NLeaves *leaves(NGen *G, TypeId id) {
     NLeaf tmp[4096];
     u32 n = 0;
     e->ok = id != G->t->t_void && leaves_into(G, id, tmp, &n, ARRAY_COUNT(tmp), 0);
-    e->l = arena_array(G->arena, NLeaf, n + 1);
+    e->l = arena_array(G->keep ? G->keep : G->arena, NLeaf, n + 1);
     memcpy(e->l, tmp, sizeof(NLeaf) * n);
     e->n = n;
     if (!e->ok) e->n = 0;

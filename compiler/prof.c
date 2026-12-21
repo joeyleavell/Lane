@@ -139,3 +139,36 @@ static void prof_start(void) {
     SetThreadPriority(prof_sampler, THREAD_PRIORITY_TIME_CRITICAL);
     atexit(prof_report);
 }
+
+// LANE_CRASH=1: an unhandled exception prints its code and the stack (symbolized), for debugging the compiler.
+static LONG WINAPI prof_crash_filter(EXCEPTION_POINTERS *e) {
+    HANDLE proc = GetCurrentProcess();
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    ProfSymInitialize sym_init = dh ? (ProfSymInitialize)(void *)GetProcAddress(dh, "SymInitialize") : NULL;
+    ProfSymFromAddr sym_from = dh ? (ProfSymFromAddr)(void *)GetProcAddress(dh, "SymFromAddr") : NULL;
+    if (sym_init) sym_init(proc, NULL, TRUE);
+    fprintf(stderr, "crash: exception 0x%08lX at %p (thread %lu)\n", e->ExceptionRecord->ExceptionCode,
+            e->ExceptionRecord->ExceptionAddress, GetCurrentThreadId());
+    CONTEXT ctx = *e->ContextRecord;
+    for (u32 d = 0; d < 24 && ctx.Rip; d++) {
+        char buf[sizeof(ProfSymInfo) + 256];
+        ProfSymInfo *si = (ProfSymInfo *)buf;
+        si->SizeOfStruct = sizeof(ProfSymInfo);
+        si->MaxNameLen = 255;
+        DWORD64 disp = 0;
+        if (sym_from && sym_from(proc, ctx.Rip, &disp, si)) fprintf(stderr, "  %s+0x%llx\n", si->Name, (unsigned long long)disp);
+        else fprintf(stderr, "  %p\n", (void *)ctx.Rip);
+        DWORD64 base;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
+        if (!rf) break;
+        void *hd;
+        DWORD64 est;
+        RtlVirtualUnwind(0, base, ctx.Rip, rf, &ctx, &hd, &est, NULL);
+    }
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void prof_crash_handler(void) {
+    if (getenv("LANE_CRASH")) SetUnhandledExceptionFilter(prof_crash_filter);
+}

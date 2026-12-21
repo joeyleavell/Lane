@@ -1512,6 +1512,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
     prof_start();
+    prof_crash_handler();
     Arena arena = arena_reserve(GB(16));   // address space only; committed on demand
     int rc;
     {   // LANE_OPT=1 (or --opt): the x86 backend's optimization passes and inlining (spec/x86-backend.md)

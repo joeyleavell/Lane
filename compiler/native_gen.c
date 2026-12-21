@@ -2,7 +2,23 @@
 // code generator in native2.c, unwind data, debug variables, and the JIT
 // (native.c has the shared state, the slot layout and the C helpers).
 
+static void npar_claim(struct NParQueue *P, u32 fi);
+
 static u32 native_fn_label(NGen *G, u32 fi) {
+    if (G->worker) {   // a label of the worker's own; the function is queued for some worker to compile
+        for (u32 k = 0; k < G->wl_count; k++) if (G->wl[k].fi == fi) return G->wl[k].label;
+        if (G->wl_count == G->wl_cap) {
+            u32 cap = G->wl_cap ? G->wl_cap * 2 : 32;
+            struct NWorkerLabel *w = arena_array(G->arena, struct NWorkerLabel, cap);
+            if (G->wl_count) memcpy(w, G->wl, sizeof *w * G->wl_count);
+            G->wl = w;
+            G->wl_cap = cap;
+        }
+        u32 label = x_label(&G->x);
+        G->wl[G->wl_count++] = (struct NWorkerLabel){ fi, label };
+        npar_claim(G->par, fi);
+        return label;
+    }
     if (!G->fn_labels[fi]) {
         G->fn_labels[fi] = x_label(&G->x) + 1;
         if (G->queue_count < ARRAY_COUNT(G->queue)) G->queue[G->queue_count++] = fi;

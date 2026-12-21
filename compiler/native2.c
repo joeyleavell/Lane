@@ -63,6 +63,7 @@ typedef struct MBlock {
 
 typedef struct N2 {
     NGen    *G;
+    u32      emitted;       // machine instructions made so far (LANE_MIR_HIST)
     IrFunc  *f;
     u32      fi;
     bool     kernel, entry;
@@ -186,6 +187,7 @@ static MInst *n2_emit(N2 *N, u16 op) {
     memset(i, 0, sizeof *i);
     i->op = op;
     i->csr = N->csr_mode;
+    N->emitted++;
     return i;
 }
 
@@ -2462,6 +2464,23 @@ static bool n2_gpu_spirv(N2 *N, IrValue v, IrInst *in) {
     NGen *G = N->G;
     if (!G->obj) return n2_no(N, "gpu.spirv in the JIT");
     IrFunc *k = G->m->fns[in->imm];
+    if (G->worker && !G->par_serial) {   // made here (one thread at a time), placed in the data by the merge
+        static SRWLOCK lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&lock);
+        bool made = kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, N->f->module));
+        ReleaseSRWLockExclusive(&lock);
+        if (!made) {   // (its diagnostics: when the merge compiles this function again, alone)
+            G->par_defer = true;
+            G->failed = true;
+        }
+        u32 *d = n2_parts_new(N, v, 2);
+        u32 r = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_SYM);
+        i->d = r; i->sub = 3; i->imm = in->imm;
+        d[0] = r;
+        d[1] = n2_gp_imm(N, made ? k->spv_count : 0);
+        return true;
+    }
     if (!k->spv_data_at) {
         u32 errors = G->c->diags->error_count;
         if (!kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, N->f->module))) {
@@ -2525,7 +2544,7 @@ static bool n2_texture(N2 *N, IrValue v, IrInst *in) {
                 IrFunc *f = N->f;
                 Unit *u = &G->c->modules[f->module]->units[f->unit];
                 u32 tok = u->ast.token[in->node];
-                diag_emit(G->c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
+                ng_diag(G, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
                           "not built: %s is part of the std.gpu host API, which executables get with roadmap M3",
                           builtin_info[b].name);
             }
@@ -3954,6 +3973,7 @@ static bool n2_select_function(N2 *N) {
             if (in->removed) continue;
             if (!n2_side_effect(in->op) && !N->uses[v] && in->op != IR_ENTRY_MASK) continue;   // dead
             u32 before = N->b[N->cur].n;
+            u32 em_before = N->emitted;
             N->sel_v = v;
             N->csr_mode = n2_csr_of(N, in);
             switch (in->op) {
@@ -4025,7 +4045,11 @@ static bool n2_select_function(N2 *N) {
             for (u32 k = before; k < N->b[N->cur].n; k++) if (!N->b[N->cur].ins[k].node) N->b[N->cur].ins[k].node = in->node;
             N->csr_mode = 0;
             if (!N->why) n2_note_lane0(N, v, in);
+            u32 mid_hist = N->emitted;
             if (N->home[v] && n2_parts(N, v) && !N->why) n2_slot_write(N, v, VR_RSP, (i32)N->home[v]);
+            static int mir_hist = -1;   // LANE_MIR_HIST=1: IR instructions that select to more than 200 machine instructions
+            if (mir_hist < 0) mir_hist = getenv("LANE_MIR_HIST") != NULL;
+            if (mir_hist && N->emitted - em_before > 200) fprintf(stderr, "H %s %u %u\n", ir_op_names[in->op], mid_hist - em_before, N->emitted - mid_hist);
             N->ir_mb[v] = N->cur;   // where its code ends (the debug info's ranges)
             N->ir_n[v] = N->b[N->cur].n;
         }
@@ -9333,7 +9357,7 @@ static bool n2_early(MInst *i) {
     }
 }
 
-static u32 *n2_calls, n2_ncalls, n2_total_pos;   // positions of calls (this function's)
+static _Thread_local u32 *n2_calls, n2_ncalls, n2_total_pos;   // positions of calls (this function's, this thread's)
 
 static inline u32 n2_ctz64(u64 x) {
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -10742,6 +10766,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_SYM:
         if (i->sub == 1) { x_lea_label(x, P(i->d), native_fn_label(G, (u32)i->imm)); break; }
+        if (i->sub == 3) { ng_addr(G, P(i->d), ng_sym(G, NSYM_SPIRV_REF, NULL), i->imm); break; }   // (a worker's: native_par.c)
         if (i->sub == 2) {
             Symbol *sym = G->c->syms[i->imm];
             char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
@@ -11788,6 +11813,10 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_GLOBAL: {   // as the first backend: the globals block (executables) or the JIT's table
         int d = P(i->d);
+        if (G->obj && G->worker) {   // its place in the globals block is given when the code is merged
+            ng_addr(G, d, ng_sym(G, NSYM_GLOBAL_REF, NULL), i->aux);
+            break;
+        }
         G->global_used[i->aux] = 1;
         if (G->obj) {
             if (!G->global_off[i->aux]) {
@@ -12222,13 +12251,30 @@ static void n2_debug_vars(N2 *N) {
 typedef struct PassTime { const char *name; u64 ns; u64 n; } PassTime;
 static PassTime g_pt[64];
 static u32 g_ptn;
+static _Thread_local PassTime t_pt[64];   // (each thread's, added to g_pt by pt_flush)
+static _Thread_local u32 t_ptn;
+static SRWLOCK g_pt_lock = SRWLOCK_INIT;
 static void pt_add(const char *name, u64 ns) {
-    for (u32 i = 0; i < g_ptn; i++) if (g_pt[i].name == name) { g_pt[i].ns += ns; g_pt[i].n++; return; }
-    if (g_ptn < 64) g_pt[g_ptn++] = (PassTime){ name, ns, 1 };
+    for (u32 i = 0; i < t_ptn; i++) if (t_pt[i].name == name) { t_pt[i].ns += ns; t_pt[i].n++; return; }
+    if (t_ptn < 64) t_pt[t_ptn++] = (PassTime){ name, ns, 1 };
+}
+static void pt_flush(void) {
+    AcquireSRWLockExclusive(&g_pt_lock);
+    for (u32 k = 0; k < t_ptn; k++) {
+        u32 i = 0;
+        while (i < g_ptn && g_pt[i].name != t_pt[k].name) i++;
+        if (i == g_ptn) { if (g_ptn == 64) continue; g_pt[g_ptn++] = (PassTime){ t_pt[k].name, 0, 0 }; }
+        g_pt[i].ns += t_pt[k].ns;
+        g_pt[i].n += t_pt[k].n;
+    }
+    t_ptn = 0;
+    ReleaseSRWLockExclusive(&g_pt_lock);
 }
 #define PT_BEGIN _pt0 = time_now_ns()
 #define PT_END(nm) pt_add(nm, time_now_ns() - _pt0)
 static void pt_print(void) {
+    pt_flush();
+    fprintf(stderr, "P (per pass: time summed over threads)\n");
     for (u32 i = 0; i < g_ptn; i++) fprintf(stderr, "P %-22s %9.3f ms  (%llu)\n", g_pt[i].name, g_pt[i].ns / 1e6, (unsigned long long)g_pt[i].n);
 }
 

@@ -887,11 +887,19 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     u32 entry = native_fn_label(G, main_fi);
     u32 *export_labels = arena_array(c->arena, u32, nexports + 1);
     for (u32 k = 0; k < nexports; k++) export_labels[k] = native_fn_label(G, exports[k]);
-    for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
-        IrFunc *f = m->fns[G->queue[q]];
-        SavedCtx saved = ctx_enter(c, f->module, f->unit);
-        ng_function(G, G->queue[q]);
-        ctx_leave(c, saved);
+    static int serial = -1;   // LANE_SERIAL=1: one function after another on this thread
+    if (serial < 0) serial = getenv("LANE_SERIAL") != NULL;
+    if (!n2_opt && !serial) {   // the development backend: functions in parallel (native_par.c)
+        u32 *roots = arena_array(c->arena, u32, G->queue_count + 1);
+        memcpy(roots, G->queue, sizeof(u32) * G->queue_count);
+        npar_generate(G, roots, G->queue_count);
+    } else {
+        for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
+            IrFunc *f = m->fns[G->queue[q]];
+            SavedCtx saved = ctx_enter(c, f->module, f->unit);
+            ng_function(G, G->queue[q]);
+            ctx_leave(c, saved);
+        }
     }
     u64 t_code = time_now_ns();
     g_time_codegen += t_code - t_start;

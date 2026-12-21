@@ -42,6 +42,7 @@
 #include "native_inline.c"
 #include "native2.c"
 #include "native_run.c"
+#include "native_par.c"
 #include "native_exe.c"
 #include "llvm.c"
 #include "fmt.c"
