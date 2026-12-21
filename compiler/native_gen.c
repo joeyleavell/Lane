@@ -158,6 +158,7 @@ typedef struct NativeKernel {
     u32     *globals, global_count;   // the module variables the kernel reaches
     u32      param_off[64];
     u32      args_size;
+    bool     mem_args;   // arguments in memory layout (the LLVM backend's kernels), not slot layout
 } NativeKernel;
 
 static bool native_compile(Checker *c, IrModule *m, u32 kernel_fi, NativeKernel *out) {

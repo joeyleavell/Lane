@@ -439,6 +439,8 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
         if (strcmp(argv[a], "--gpu") == 0) { use_gpu = true; continue; }
         if (strcmp(argv[a], "--native") == 0) { use_native = true; continue; }
         if (strcmp(argv[a], "--opt") == 0) { n2_opt = true; continue; }
+        // --native --release: kernels through LLVM, as lane build --release compiles them.
+        if (strcmp(argv[a], "--release") == 0) { SetEnvironmentVariableA("LANE_BACKEND", "llvm"); continue; }
         if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) {
             nlanes = 0;
             for (char *p = argv[++a]; *p && nlanes < 8;) {

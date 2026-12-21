@@ -17,12 +17,16 @@ typedef struct NativeRunner {
     u64         interp_ns, native_ns;   // time in the interpreter and in native code
 } NativeRunner;
 
+static bool llvm_selected(void);
+static bool llvm_jit_kernel(Checker *c, IrModule *m, u32 fi, NativeKernel *out);
+
 static NativeKernel *native_kernel_for(Interp *I, NativeRunner *R, u32 fi) {
     for (u32 i = 0; i < R->entry_count; i++) if (R->entries[i].fi == fi) return &R->entries[i].kernel;
     if (R->entry_count == ARRAY_COUNT(R->entries)) return NULL;
     NativeEntry *e = &R->entries[R->entry_count];
     u32 errors = I->c->diags->error_count;
-    if (!native_compile(I->c, I->m, fi, &e->kernel)) {
+    // lane test --native --release: through LLVM, as release builds compile kernels.
+    if (!(llvm_selected() ? llvm_jit_kernel(I->c, I->m, fi, &e->kernel) : native_compile(I->c, I->m, fi, &e->kernel))) {
         if (I->c->diags->count) diags_print(I->c->diags, false);   // says which operation
         I->c->diags->count = 0;
         I->c->diags->error_count = errors;
@@ -192,7 +196,7 @@ static void native_dispatch(Interp *I, Frame *fr, IrInst *in) {
     NativeRunner *R = I->native;
     IrFunc *k = I->m->fns[in->imm];
     NativeKernel *nk = native_kernel_for(I, R, in->imm);
-    if (!nk) { interp_fail_at(I, fr->f, in->node, "x86: kernel '%.*s' cannot be compiled yet", (int)k->name.len, k->name.ptr); return; }
+    if (!nk) { interp_fail_at(I, fr->f, in->node, "%s: kernel '%.*s' cannot be compiled yet", llvm_selected() ? "LLVM" : "x86", (int)k->name.len, k->name.ptr); return; }
 
     u32 *args = ir_list_items(fr->f, in->list);
     u32 n = ir_list_count(fr->f, in->list);
@@ -206,7 +210,8 @@ static void native_dispatch(Interp *I, Frame *fr, IrInst *in) {
     Symbol *ks = I->c->syms[k->sym];
     for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
         u8 *value = lane_ptr(vref(fr, args[i + 1]), 0);
-        native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
+        if (nk->mem_args) memcpy(block + nk->param_off[i], value, type_size(I->c, k->param_types[i]));
+        else native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
         native_collect(I, k->param_types[i], value, ks->sig.params[i].name, a);
     }
 
