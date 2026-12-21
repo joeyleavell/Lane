@@ -199,8 +199,9 @@ static void ll_declare(LL *L, const char *name, const char *decl);
 
 // Every function: uwtable for the runtime's backtraces; f32 denormals flush (MXCSR FTZ/DAZ).
 // #1: a function that computes with f64 (ll_strict); #2: calls in one.
-#define LL_ATTRIBUTES "\nattributes #0 = { nounwind uwtable \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n" \
-    "attributes #1 = { nounwind uwtable strictfp \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n" \
+// (target-cpu: so code generated at link time, under LTO, is AVX2 code too.)
+#define LL_ATTRIBUTES "\nattributes #0 = { nounwind uwtable \"target-cpu\"=\"x86-64-v3\" \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n" \
+    "attributes #1 = { nounwind uwtable strictfp \"target-cpu\"=\"x86-64-v3\" \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n" \
     "attributes #2 = { strictfp noinline }\n"
 
 static u32 ll_dbg_loc(LL *L);
@@ -2937,8 +2938,8 @@ static u32 ll_dbg_loc(LL *L) {
 }
 
 // The module's debug metadata: the compile unit, its flags and what the functions made.
-static bool ll_dbg_write(LL *L, FILE *fp, u32 main_fi) {
-    if (!L->dbg) return true;
+static void ll_dbg_header(LL *L, u32 main_fi, LBuf *out) {
+    if (!L->dbg) return;
     IrFunc *f = L->m->fns[main_fi];
     u32 file = ll_dbg_file(L, &L->c->modules[f->module]->units[f->unit]);
     LBuf h = { 0 };
@@ -2947,9 +2948,7 @@ static bool ll_dbg_write(LL *L, FILE *fp, u32 main_fi) {
                   "runtimeVersion: 0, emissionKind: LineTablesOnly)\n", file);
     lb_put(&h, "!2 = !{i32 2, !\"CodeView\", i32 1}\n!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
     lb_put(&h, "!4 = !DISubroutineType(types: !5)\n!5 = !{}\n");
-    bool ok = lb_write(&h, fp) && lb_write(&L->meta, fp);
-    free(h.p);
-    return ok;
+    *out = h;
 }
 
 static void ll_function(LL *L, u32 fi) {
@@ -3231,8 +3230,22 @@ static bool lb_write(LBuf *b, FILE *f) { return !b->n || fwrite(b->p, 1, b->n, f
 // Compiles main and everything it reaches through LLVM: obj_path gets the
 // program's data (as the x86 backend writes it, without code) and code_obj the
 // code clang makes from obj_path's .ll. Both are linked with the CPU runtime.
+static bool llvm_compile(LL *L, Checker *c, const char *clang, LBuf *dbgh, const char *code_obj, char *link_args, u32 link_cap);
+
+static void ll_free(LL *L) {
+    free(L->head.p);
+    free(L->code.p);
+    free(L->entry.p);
+    free(L->meta.p);
+    free(L->dbg_paths);
+    free(L->dbg_files);
+    free(L);
+}
+
+// code_obj: where clang's object goes (or the base name of the partitions'); link_args:
+// what to give the linker for the code (the objects and, for partitions, the LTO options).
 static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *exports, u32 nexports, const char *obj_path,
-                           const char *code_obj, bool *skipped) {
+                           const char *code_obj, char *link_args, u32 link_cap, bool *skipped) {
     u64 t_start = time_now_ns();
     native_lib_count = 0;
     *skipped = false;
@@ -3285,7 +3298,7 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     g_time_codegen += time_now_ns() - t_start;
     if (L->failed) {
         *skipped = G->gpu_host && c->diags->error_count == 0;
-        free(L->head.p); free(L->code.p); free(L->entry.p); free(L->meta.p); free(L->dbg_paths); free(L->dbg_files); free(L);
+        ll_free(L);
         return false;
     }
     native_check_externs(G);
@@ -3313,24 +3326,7 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     free(data);
     if (!ok) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", obj_path); return false; }
 
-    // The code: <obj>.ll, compiled by clang.
-    char ll_path[1600];
-    snprintf(ll_path, sizeof ll_path, "%s.ll", code_obj);
-    FILE *fp = fopen(ll_path, "wb");
-    if (!fp) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
-    // Every function: uwtable for the runtime's backtraces; f32 denormals flush (MXCSR FTZ/DAZ).
-    const char *tail = LL_ATTRIBUTES
-                       "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
-    bool wrote = lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0 &&
-                 ll_dbg_write(L, fp, nexports ? exports[0] : main_fi);
-    if (fclose(fp) || !wrote) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
-    free(L->head.p);
-    free(L->code.p);
-    free(L->entry.p);
-    free(L->meta.p);
-    free(L->dbg_paths);
-    free(L->dbg_files);
-    free(L);
+    // The code: one module, or for a large program several compiled at once (llvm_compile).
     u64 t_obj = time_now_ns();
     char clang[MAX_PATH];
     if (!find_llvm_tool("clang.exe", clang, sizeof clang)) {
@@ -3339,25 +3335,291 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
             diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "the LLVM in %s has no clang.exe, which --release builds need: install all of LLVM, "
                       "or set LANE_LLVM to an installation that has clang", bin);
         else diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "%s", llvm_missing);
+        ll_free(L);
         return false;
     }
+    LBuf dbgh = { 0 };
+    ll_dbg_header(L, nexports ? exports[0] : main_fi, &dbgh);
+    bool built = llvm_compile(L, c, clang, &dbgh, code_obj, link_args, link_cap);
+    free(dbgh.p);
+    ll_free(L);
+    g_time_obj += time_now_ns() - t_obj;
+    return built;
+}
+
+// ---------------------------------------------------------------------------
+// Compiling the module: clang, once or in partitions
+//
+// A small program is one module: <code>.ll, compiled by clang to <code>, linked as
+// is. A large one (LaneEngine's editor is 38 MB of IR; clang takes most of a
+// minute on one thread at any optimization level) is split into partitions of its
+// functions, each compiled by its own clang at once, as ThinLTO bitcode: lld-link
+// then optimizes across them (importing and inlining across partitions, on every
+// core) and keeps each partition's result in <out>\lto, so a rebuild that changes
+// a few functions recompiles only their partitions' code.
+
+typedef struct LChunk {
+    u64 at, end;       // in L->code
+    const char *name;  // the function (or alias) it defines
+    u32 len;
+    i32 target;        // an alias: the chunk of its function
+    u32 part, stamp;
+} LChunk;
+
+static u64 ll_name_hash(const char *s, u32 n) {
+    u64 h = 1469598103934665603ull;
+    for (u32 i = 0; i < n; i++) h = (h ^ (u8)s[i]) * 1099511628211ull;
+    return h;
+}
+
+// The name after '@' at p: quoted ("...") or bare; *n its length.
+static const char *ll_at_name(const char *p, u32 *n) {
+    if (*p == '"') {
+        const char *e = strchr(p + 1, '"');
+        *n = e ? (u32)(e - p - 1) : 0;
+        return p + 1;
+    }
+    const char *e = p;
+    while (*e && *e != '(' && *e != ' ' && *e != ',') e++;
+    *n = (u32)(e - p);
+    return p;
+}
+
+typedef struct LClang {
+    char  cmd[4 * MAX_PATH + 512];
+    char *out;
+    u32   code;
+} LClang;
+
+static DWORD WINAPI ll_clang_thread(void *p) {
+    LClang *job = p;
+    job->code = run_capture(job->cmd, job->out, 65536);
+    return 0;
+}
+
+// The metadata a text refers to (!N), with what those refer to, marked in `want`.
+static void ll_md_refs(const char *s, u64 n, u8 *want, u32 count, u32 *stack, u32 *sp) {
+    for (u64 i = 0; i + 1 < n; i++) {
+        if (s[i] != '!' || s[i + 1] < '0' || s[i + 1] > '9') continue;
+        u32 id = (u32)strtoul(s + i + 1, NULL, 10);
+        if (id < count && !want[id]) { want[id] = 1; stack[(*sp)++] = id; }
+    }
+}
+
+static bool llvm_compile(LL *L, Checker *c, const char *clang, LBuf *dbgh, const char *code_obj, char *link_args, u32 link_cap) {
+    const char *extra = getenv("LANE_LLVM_FLAGS");
     // AVX2 (x86-64-v3, what lane_cpu.c checks for). LLVM scalarizes gathers on CPUs it does
     // not tune as fast-gather; LANE_LLVM_FLAGS="-Xclang -target-feature -Xclang +fast-gather"
     // asks for vpgatherdd (as the x86 backend emits), but clang 23 hangs on some programs then.
-    const char *extra = getenv("LANE_LLVM_FLAGS");
-    char cmd[4 * MAX_PATH + 1024];
-    snprintf(cmd, sizeof cmd, "\"%s\" -c %s -march=x86-64-v3 -Wno-override-module %s -o \"%s\" \"%s\"",
-             clang, llvm_opt_flag(), extra ? extra : "", code_obj, ll_path);
-    char *out = malloc(65536);
-    u32 code = run_capture(cmd, out, 65536);
-    g_time_obj += time_now_ns() - t_obj;
-    if (code != 0) {
-        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang failed on %s:\n%.4000s", ll_path, code == RUN_NOT_STARTED ? "it could not be started" : out);
-        free(out);
-        return false;
+    u32 cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    // (About a partition per MB of IR, up to two per core: the link's ThinLTO backends run a
+    // partition per thread, and the largest functions make some partitions slower.)
+    u32 parts = (u32)(L->code.n / (1u << 20));
+    if (parts > 2 * cores) parts = 2 * cores;
+    if (parts == 1) parts = 0;   // (one module: no LTO for a program this small)
+    const char *pe = getenv("LANE_LLVM_PARTS");
+    if (pe) parts = (u32)strtoul(pe, NULL, 10);
+    if (parts > 64) parts = 64;
+    const char *tail = LL_ATTRIBUTES "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
+
+    if (parts <= 1) {
+        char ll_path[1600];
+        snprintf(ll_path, sizeof ll_path, "%s.ll", code_obj);
+        FILE *fp = fopen(ll_path, "wb");
+        bool wrote = fp && lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0 &&
+                     lb_write(dbgh, fp) && lb_write(&L->meta, fp);
+        if (fp && fclose(fp)) wrote = false;
+        if (!wrote) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
+        LClang job;
+        snprintf(job.cmd, sizeof job.cmd, "\"%s\" -c %s -march=x86-64-v3 -Wno-override-module %s -o \"%s\" \"%s\"",
+                 clang, llvm_opt_flag(), extra ? extra : "", code_obj, ll_path);
+        job.out = malloc(65536);
+        ll_clang_thread(&job);
+        if (job.code != 0) diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang failed on %s:\n%.4000s", ll_path,
+                                     job.code == RUN_NOT_STARTED ? "it could not be started" : job.out);
+        free(job.out);
+        snprintf(link_args, link_cap, "\"%s\"", code_obj);
+        return job.code == 0;
     }
-    free(out);
-    return true;
+
+    // The functions and aliases of the module, in order.
+    const char *code = L->code.p;
+    u64 n = L->code.n;
+    LChunk *ch = NULL;
+    u32 nch = 0, cap = 0;
+    for (u64 at = 0; at < n;) {
+        const char *line = code + at;
+        const char *nl = memchr(line, '\n', n - at);
+        u64 line_end = nl ? (u64)(nl - code) + 1 : n;
+        if (nch == cap) { cap = cap ? cap * 2 : 4096; ch = realloc(ch, sizeof(LChunk) * cap); }
+        if (!strncmp(line, "define ", 7)) {
+            const char *a = strchr(line, '@');
+            u64 end = line_end;
+            while (end < n) {   // to the line "}"
+                const char *l2 = code + end, *nl2 = memchr(l2, '\n', n - end);
+                end = nl2 ? (u64)(nl2 - code) + 1 : n;
+                if (l2[0] == '}' && (l2[1] == '\n' || l2[1] == '\r')) break;
+            }
+            LChunk k = { at, end, NULL, 0, -1, 0, 0 };
+            k.name = ll_at_name(a + 1, &k.len);
+            ch[nch++] = k;
+            at = end;
+        } else if (line[0] == '@') {
+            LChunk k = { at, line_end, NULL, 0, -2, 0, 0 };
+            k.name = ll_at_name(line + 1, &k.len);
+            ch[nch++] = k;
+            at = line_end;
+        } else {
+            at = line_end;   // (blank lines between functions)
+        }
+    }
+    // Names to chunks.
+    u32 hcap = 64;
+    while (hcap < 2 * nch) hcap *= 2;
+    i32 *hash = malloc(sizeof(i32) * hcap);
+    memset(hash, 0xFF, sizeof(i32) * hcap);
+    for (u32 i = 0; i < nch; i++) {
+        u32 h = (u32)ll_name_hash(ch[i].name, ch[i].len) & (hcap - 1);
+        while (hash[h] >= 0) h = (h + 1) & (hcap - 1);
+        hash[h] = (i32)i;
+    }
+    #define LOOKUP(nm, ln, out) do { \
+            out = -1; \
+            u32 h_ = (u32)ll_name_hash(nm, ln) & (hcap - 1); \
+            while (hash[h_] >= 0) { \
+                LChunk *q_ = &ch[hash[h_]]; \
+                if (q_->len == (ln) && !memcmp(q_->name, nm, ln)) { out = hash[h_]; break; } \
+                h_ = (h_ + 1) & (hcap - 1); \
+            } \
+        } while (0)
+    // Partitions: consecutive functions (the order code generation reached them) of about
+    // equal size; an alias goes with its function.
+    u64 total = 0, cum = 0;
+    for (u32 i = 0; i < nch; i++) if (ch[i].target == -1) total += ch[i].end - ch[i].at;
+    for (u32 i = 0; i < nch; i++) {
+        if (ch[i].target != -1) continue;
+        ch[i].part = (u32)(cum * parts / (total ? total : 1));
+        if (ch[i].part >= parts) ch[i].part = parts - 1;
+        cum += ch[i].end - ch[i].at;
+    }
+    for (u32 i = 0; i < nch; i++) {
+        if (ch[i].target != -2) continue;
+        const char *t = strstr(code + ch[i].at, "ptr @");
+        i32 j = -1;
+        if (t && t < code + ch[i].end) { u32 ln; const char *nm = ll_at_name(t + 5, &ln); LOOKUP(nm, ln, j); }
+        ch[i].target = j;
+        ch[i].part = j >= 0 ? ch[j].part : 0;
+    }
+    // Metadata lines by number.
+    u32 mcount = L->md + 1;
+    u64 *moff = calloc(mcount + 1, sizeof(u64)), *mend = calloc(mcount + 1, sizeof(u64));
+    for (u64 at = 0; at < L->meta.n;) {
+        const char *line = L->meta.p + at;
+        const char *nl = memchr(line, '\n', L->meta.n - at);
+        u64 e = nl ? (u64)(nl - L->meta.p) + 1 : L->meta.n;
+        u32 id = (u32)strtoul(line + 1, NULL, 10);
+        if (line[0] == '!' && id < mcount) { moff[id] = at; mend[id] = e; }
+        at = e;
+    }
+    u8 *want = malloc(mcount + 1);
+    u32 *stack = malloc(sizeof(u32) * (mcount + 1));
+    LClang *jobs = calloc(parts, sizeof(LClang));
+    HANDLE *threads = calloc(parts, sizeof(HANDLE));
+    bool ok = true;
+    char *path = malloc(1700);
+    u32 la = (u32)snprintf(link_args, link_cap, "");
+    for (u32 p = 0; p < parts && ok; p++) {
+        LBuf decl = { 0 };
+        memset(want, 0, mcount + 1);
+        u32 sp = 0;
+        ll_md_refs(dbgh->p, dbgh->n, want, mcount, stack, &sp);
+        for (u32 i = 0; i < nch; i++) {
+            if (ch[i].part != p) continue;
+            const char *s = code + ch[i].at, *e = code + ch[i].end;
+            ll_md_refs(s, (u64)(e - s), want, mcount, stack, &sp);
+            if (ch[i].target != -1) continue;
+            // Functions of other partitions it calls or takes the address of: declared.
+            for (const char *q = s; (q = memchr(q, '@', (size_t)(e - q))) != NULL; q++) {
+                if (q[1] != '"') continue;
+                u32 ln;
+                const char *nm = ll_at_name(q + 1, &ln);
+                i32 j;
+                LOOKUP(nm, ln, j);
+                if (j < 0 || ch[j].part == p || ch[j].stamp == p + 1 || ch[j].target != -1) continue;
+                ch[j].stamp = p + 1;
+                const char *d = code + ch[j].at, *open = ch[j].name + ch[j].len + 1;   // (after the quoted name: it may hold parentheses)
+                int depth = 0;
+                const char *close = open;
+                for (; *close; close++) {
+                    if (*close == '(') depth++;
+                    else if (*close == ')' && --depth == 0) break;
+                }
+                const char *body = strncmp(d, "define internal ", 16) ? d + 7 : d + 16;
+                lb_put(&decl, "declare ");
+                lb_printf(&decl, "%.*s\n", (int)(close + 1 - body), body);
+            }
+        }
+        while (sp) {
+            u32 id = stack[--sp];
+            if (mend[id]) ll_md_refs(L->meta.p + moff[id], mend[id] - moff[id], want, mcount, stack, &sp);
+        }
+        snprintf(path, 1700, "%s.%u.ll", code_obj, p);
+        FILE *fp = fopen(path, "wb");
+        bool wrote = fp && lb_write(&L->head, fp) && lb_write(&decl, fp) && fputs("\n", fp) >= 0;
+        for (u32 i = 0; i < nch && wrote; i++) {
+            if (ch[i].part != p) continue;
+            const char *s = code + ch[i].at;
+            u64 len = ch[i].end - ch[i].at;
+            if (!strncmp(s, "define internal ", 16)) {   // (other partitions may call it: external until the link)
+                wrote = fwrite("define ", 1, 7, fp) == 7;
+                s += 16;
+                len -= 16;
+            }
+            wrote = wrote && fwrite(s, 1, len, fp) == len && fputs("\n", fp) >= 0;
+        }
+        wrote = wrote && fputs(tail, fp) >= 0 && lb_write(dbgh, fp);
+        for (u32 id = 0; id < mcount && wrote; id++) if (want[id] && mend[id]) wrote = fwrite(L->meta.p + moff[id], 1, mend[id] - moff[id], fp) == mend[id] - moff[id];
+        if (fp && fclose(fp)) wrote = false;
+        free(decl.p);
+        if (!wrote) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", path); ok = false; break; }
+        char obj[1700];
+        snprintf(obj, sizeof obj, "%s.%u.obj", code_obj, p);
+        snprintf(jobs[p].cmd, sizeof jobs[p].cmd, "\"%s\" -c %s -flto=thin -march=x86-64-v3 -Wno-override-module %s -o \"%s\" \"%s\"",
+                 clang, llvm_opt_flag(), extra ? extra : "", obj, path);
+        jobs[p].out = malloc(65536);
+        threads[p] = CreateThread(NULL, 0, ll_clang_thread, &jobs[p], 0, NULL);
+        if (!threads[p]) ll_clang_thread(&jobs[p]);
+        if ((u64)la + strlen(obj) + 4 < link_cap) la += (u32)snprintf(link_args + la, link_cap - la, "\"%s\" ", obj);
+    }
+    #undef LOOKUP
+    for (u32 p = 0; p < parts; p++) {
+        if (threads[p]) { WaitForSingleObject(threads[p], INFINITE); CloseHandle(threads[p]); }
+        if (jobs[p].out && jobs[p].code != 0 && ok) {
+            diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang failed on %s.%u.ll:\n%.4000s", code_obj, p,
+                      jobs[p].code == RUN_NOT_STARTED ? "it could not be started" : jobs[p].out);
+            ok = false;
+        }
+        free(jobs[p].out);
+    }
+    // The link optimizes across the partitions (ThinLTO, as the clangs' -O level) and caches.
+    char dir[1600];
+    snprintf(dir, sizeof dir, "%s", code_obj);
+    char *slash = strrchr(dir, '\\');
+    if (slash) *slash = 0;
+    const char *o = llvm_opt_flag();
+    char lvl = o[2] == 's' || o[2] == '0' ? '2' : o[2] == '1' ? '1' : o[2];
+    if ((u64)la + strlen(dir) + 96 < link_cap)
+        snprintf(link_args + la, link_cap - la, "/opt:lldlto=%c /opt:lldltojobs=all /lldltocache:\"%s\\lto\"", lvl, dir);
+    free(jobs);
+    free(threads);
+    free(path);
+    free(want);
+    free(stack);
+    free(moff);
+    free(mend);
+    free(hash);
+    free(ch);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------

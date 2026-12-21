@@ -1160,7 +1160,8 @@ static bool find_runtime_obj(char *out, u32 cap) {
 }
 
 // A library (nexports > 0) is linked with /dll and exports each function by its name.
-// extra_obj: a second object of the program (the LLVM backend's code), or NULL.
+// extra_obj: more of the program for the linker, as given (the LLVM backend's objects and
+// options, quoted), or NULL.
 static bool native_link(Checker *c, const char *obj_path, const char *extra_obj, const char *exe_path, IrModule *m, const u32 *exports,
                         u32 nexports) {
     char lld[MAX_PATH], rt[MAX_PATH];
@@ -1184,7 +1185,7 @@ static bool native_link(Checker *c, const char *obj_path, const char *extra_obj,
     // third of the link.
     int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo %s /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\" /nodefaultlib:libucrt.lib ucrt.lib",
                        lld, nexports ? "/dll" : "/subsystem:console /stack:0x1000000", pdb, exe_path, obj_path, rt);
-    if (extra_obj && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " \"%s\"", extra_obj);
+    if (extra_obj && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " %s", extra_obj);
     for (u32 k = 0; k < nexports && len > 0 && (size_t)len < sizeof cmd; k++) {
         Str nm = m->fns[exports[k]]->name;
         len += snprintf(cmd + len, sizeof cmd - (size_t)len, " /export:%.*s=lane_export_%.*s", (int)nm.len, nm.ptr,

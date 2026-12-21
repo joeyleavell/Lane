@@ -1238,9 +1238,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             snprintf(obj, sizeof obj, "%s\\%.*s.obj", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
-            char code_obj[1700];
+            char code_obj[1700], llvm_link[8192];
             snprintf(code_obj, sizeof code_obj, "%s\\%.*s.llvm.obj", out_dir, (int)oname.len, oname.ptr);
-            bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, exports, nexports, obj, code_obj, &skip)
+            bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, exports, nexports, obj, code_obj, llvm_link, sizeof llvm_link, &skip)
                                   : native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip, g_npar);
             // A pre-coordinator editor can still hold the ordinary executable.
             // Link this build directly in its private directory in that case.
@@ -1259,7 +1259,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 }
             }
             u64 tl = time_now_ns();
-            built = built && native_link(&oc, obj, use_llvm ? code_obj : NULL, exe, &oir, exports, nexports);
+            built = built && native_link(&oc, obj, use_llvm ? llvm_link : NULL, exe, &oir, exports, nexports);
             t_link += time_now_ns() - tl;
             if (built) {
                 printf("%.*s -> %s  (avx2%s, %.1f ms)\n", (int)oname.len, oname.ptr, exe, use_llvm ? " through LLVM" : "",
