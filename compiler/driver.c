@@ -908,12 +908,17 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             n2_opt = true;
             SetEnvironmentVariableA("LANE_OPT", "1");
         }
+        else if (strcmp(argv[a], "--release") == 0) {
+            // The release build: native code through LLVM's optimizer (llvm.c), the official
+            // release backend. Plain lane build is the development build (the x86 backend).
+            SetEnvironmentVariableA("LANE_BACKEND", "llvm");
+        }
         else if (strcmp(argv[a], "--rebuild") == 0) rebuild = true;
         else if (strcmp(argv[a], "--startup") == 0) startup = true;
         else if (strcmp(argv[a], "--list-targets") == 0) list_targets = true;
         else if (strcmp(argv[a], "--backend") == 0) {
-            // --backend llvm: executables through LLVM (llvm.c) instead of the x86 backend.
-            // Child builds inherit it through LANE_BACKEND.
+            // The low-level switch: --backend llvm (what --release selects) or x86 (the
+            // development backend, the default). Child builds inherit it through LANE_BACKEND.
             if (++a == argc || (strcmp(argv[a], "llvm") != 0 && strcmp(argv[a], "x86") != 0)) {
                 fprintf(stderr, "error: --backend takes llvm or x86\n");
                 return 1;
@@ -939,7 +944,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         else argv[kept++] = argv[a];
     }
     if (kept > 1 || (list_targets && (target || startup))) {
-        fprintf(stderr, "usage: lane build [--debug] [--opt] [--rebuild] [--list-targets | [--startup] [--target NAME]] [dir]\n");
+        fprintf(stderr, "usage: lane build [--release | --opt] [--debug] [--rebuild] [--list-targets | [--startup] [--target NAME]] [dir]\n");
         return 1;
     }
     argc = kept;
@@ -957,11 +962,14 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     u64 _td = time_now_ns();
     bool identified = build_compiler_digest(compiler);
     pt_add("cache:compiler digest", time_now_ns() - _td);
-    // LLVM builds are not cached (nor marked up to date for the x86 backend).
-    char backend[16];
-    DWORD backend_len = GetEnvironmentVariableA("LANE_BACKEND", backend, sizeof backend);   // (getenv misses SetEnvironmentVariable)
-    bool use_llvm = backend_len && backend_len < sizeof backend && strcmp(backend, "llvm") == 0;
-    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && identified && !use_llvm;
+    // The backend is part of each output's build key (build_key), so a release build and a
+    // development build never take each other's outputs as up to date.
+    bool use_llvm = llvm_selected();
+    if (use_llvm && n2_opt) {
+        fprintf(stderr, "error: --opt selects the x86 backend's optimizer; --release (--backend llvm) builds through LLVM\n");
+        return 1;
+    }
+    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && identified;
     // Native reload hosts must distinguish compilers even across coordinator restarts.
     // The parent writes the identity before spawning workers. Every worker checks it.
     const char *snapshot = getenv("LANE_BUILD_SNAPSHOT");

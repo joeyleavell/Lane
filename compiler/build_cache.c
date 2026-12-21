@@ -146,10 +146,22 @@ static bool build_key(const u8 compiler[32], const char *dir, const char *kind,
     build_hash_bytes(&h, compiler, 32);
     build_hash_string(&h, dir);
     build_hash_string(&h, kind);
-    if (!strcmp(kind, "exe")) {
+    if (!strcmp(kind, "exe") || !strcmp(kind, "dll")) {
         char path[MAX_PATH];
         build_hash_bytes(&h, &debug, sizeof debug);
         build_hash_bytes(&h, &n2_opt, sizeof n2_opt);
+        bool llvm = llvm_selected();
+        build_hash_bytes(&h, &llvm, sizeof llvm);
+        if (llvm) {   // the release backend: which clang, and its flags
+            WIN32_FILE_ATTRIBUTE_DATA fa;   // (its path, size and time: hashing 100 MB of clang each build would be slow)
+            if (find_llvm_tool("clang.exe", path, sizeof path) && GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+                build_hash_string(&h, path);
+                build_hash_bytes(&h, &fa.nFileSizeLow, sizeof fa.nFileSizeLow);
+                build_hash_bytes(&h, &fa.ftLastWriteTime, sizeof fa.ftLastWriteTime);
+            } else h.ok = false;
+            const char *flags = getenv("LANE_LLVM_FLAGS");
+            build_hash_string(&h, flags ? flags : "");
+        }
         build_hash_bytes(&h, targets, target_bytes);
         if (find_runtime_obj(path, sizeof path)) build_hash_file(&h, path);
         else h.ok = false;

@@ -30,6 +30,14 @@
 // here), textures, atomics, threads and C callbacks, std.gpu, libraries
 // (@export), debug info.
 
+// Whether this build goes through LLVM: lane build --release (or --backend llvm), which
+// child builds inherit through LANE_BACKEND. (getenv misses SetEnvironmentVariable.)
+static bool llvm_selected(void) {
+    char b[16];
+    DWORD n = GetEnvironmentVariableA("LANE_BACKEND", b, sizeof b);
+    return n && n < sizeof b && strcmp(b, "llvm") == 0;
+}
+
 typedef struct LBuf {
     char *p;
     u64   n, cap;
@@ -215,7 +223,9 @@ static LSc lsc(LL *L, TypeId id) {
     switch ((TypeKind)ty->kind) {
     case TY_BOOL: return (LSc){ LK_BOOL, 0, 1 };
     case TY_INT: return (LSc){ LK_INT, (ty->flags & TF_SIGNED) != 0, ty->bits };
-    case TY_ENUM: case TY_PACKED: return lsc(L, L->c->syms[ty->decl]->backing);
+    case TY_ENUM: case TY_PACKED:
+        type_size(L->c, id);   // (resolves the declaration: a union's tag enum gets its backing type lazily)
+        return lsc(L, L->c->syms[ty->decl]->backing);
     case TY_FLOAT: return (LSc){ LK_FLOAT, 1, ty->bits };
     case TY_PTR: case TY_FNPTR: return (LSc){ LK_PTR, 0, 64 };
     case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: return (LSc){ LK_INT, 0, 32 };
@@ -1717,6 +1727,7 @@ static bool ll_mem_inst(LL *L, IrValue v) {
     case IR_EXTRACT: {
         if (!ll_mem(L, in->a)) return false;
         TypeId at = lvtype(L, in->a), mt = member_type_ll(L, at, in->imm);
+        if (!type_size(L->c, mt)) { L->vname[v] = "zeroinitializer"; return true; }   // (a void member)
         const char *q = ll_gep(L, lval_mem(L, in->a), ll_member_off(L, at, in->imm));
         if (rm) R = q;   // (a part of a value never written)
         else {
@@ -1730,7 +1741,8 @@ static bool ll_mem_inst(LL *L, IrValue v) {
         R = ll_mem_new(L, in->type);
         ll_memcpy(L, R, lval_mem(L, in->a), type_size(L->c, at));
         const char *q = ll_gep(L, R, ll_member_off(L, at, in->imm));
-        if (ll_big(L, mt)) ll_memcpy(L, q, lval_mem(L, in->b), type_size(L->c, mt));
+        if (!type_size(L->c, mt)) {}   // (a void member)
+        else if (ll_big(L, mt)) ll_memcpy(L, q, lval_mem(L, in->b), type_size(L->c, mt));
         else mem_store(L, q, lval(L, in->b, false), mt);
     } break;
     case IR_MAKE: {
@@ -1742,6 +1754,7 @@ static bool ll_mem_inst(LL *L, IrValue v) {
         for (u32 j = 0; j < n; j++) {
             if (!items[j]) continue;
             TypeId mt = member_type_ll(L, in->type, j);
+            if (!type_size(L->c, mt)) continue;   // (a void member)
             const char *q = ll_gep(L, R, ll_member_off(L, in->type, j));
             if (ll_big(L, mt)) ll_memcpy(L, q, lval_mem(L, items[j]), type_size(L->c, mt));
             else mem_store(L, q, lval(L, items[j], false), mt);
@@ -2722,18 +2735,6 @@ static void ll_main_wrapper(LL *L, u32 fi) {
     lb_put(o, "  ret void\n}\n\n");
 }
 
-// clang: on PATH, else in the default LLVM install location.
-static bool find_clang(char *out, u32 cap) {
-    char buf[MAX_PATH];
-    if (SearchPathA(NULL, "clang.exe", NULL, MAX_PATH, buf, NULL)) { snprintf(out, cap, "%s", buf); return true; }
-    char pf[MAX_PATH];
-    if (GetEnvironmentVariableA("ProgramFiles", pf, MAX_PATH)) {
-        snprintf(buf, sizeof buf, "%s\\LLVM\\bin\\clang.exe", pf);
-        if (GetFileAttributesA(buf) != INVALID_FILE_ATTRIBUTES) { snprintf(out, cap, "%s", buf); return true; }
-    }
-    return false;
-}
-
 static bool lb_write(LBuf *b, FILE *f) { return !b->n || fwrite(b->p, 1, b->n, f) == b->n; }
 
 // Compiles main and everything it reaches through LLVM: obj_path gets the
@@ -2831,8 +2832,12 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     free(L);
     u64 t_obj = time_now_ns();
     char clang[MAX_PATH];
-    if (!find_clang(clang, sizeof clang)) {
-        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang was not found: install LLVM, or put clang.exe on PATH");
+    if (!find_llvm_tool("clang.exe", clang, sizeof clang)) {
+        char bin[MAX_PATH];
+        if (find_llvm_bin(bin, sizeof bin))
+            diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "the LLVM in %s has no clang.exe, which --release builds need: install all of LLVM, "
+                      "or set LANE_LLVM to an installation that has clang", bin);
+        else diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "%s", llvm_missing);
         return false;
     }
     // AVX2 (x86-64-v3, what lane_cpu.c checks for). LLVM scalarizes gathers on CPUs it does

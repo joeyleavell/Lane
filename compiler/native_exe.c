@@ -1016,17 +1016,98 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
 // ---------------------------------------------------------------------------
 // Linking
 
-// lld-link: on PATH, else in the default LLVM install location.
-static bool find_lld_link(char *out, u32 cap) {
-    char buf[MAX_PATH];
-    if (SearchPathA(NULL, "lld-link.exe", NULL, MAX_PATH, buf, NULL)) { snprintf(out, cap, "%s", buf); return true; }
-    char pf[MAX_PATH];
-    if (GetEnvironmentVariableA("ProgramFiles", pf, MAX_PATH)) {
-        snprintf(buf, sizeof buf, "%s\\LLVM\\bin\\lld-link.exe", pf);
-        if (GetFileAttributesA(buf) != INVALID_FILE_ATTRIBUTES) { snprintf(out, cap, "%s", buf); return true; }
-    }
+// LLVM's tools (lld-link links every native output; clang compiles --release builds),
+// looked for in order:
+//   1. LANE_LLVM: an LLVM installation (its folder, or its bin folder)
+//   2. PATH
+//   3. the installation the LLVM installer records (HKLM\SOFTWARE\LLVM\LLVM)
+//   4. %ProgramFiles%\LLVM (the installer's default; winget install LLVM.LLVM)
+//   5. the LLVM that Visual Studio installs (its "C++ Clang tools" component)
+// Every tool comes from the first place that has lld-link, so they match.
+#pragma comment(lib, "advapi32.lib")
+static bool llvm_bin_has(const char *dir, const char *tool) {
+    char p[MAX_PATH + 64];
+    snprintf(p, sizeof p, "%s\\%s", dir, tool);
+    return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool llvm_try_root(const char *root, char *bin, u32 cap) {
+    if (!root || !root[0]) return false;
+    char b[MAX_PATH];
+    snprintf(b, sizeof b, "%s", root);
+    size_t n = strlen(b);
+    while (n && (b[n - 1] == '\\' || b[n - 1] == '/')) b[--n] = 0;
+    if (llvm_bin_has(b, "lld-link.exe")) { snprintf(bin, cap, "%s", b); return true; }
+    char b2[MAX_PATH + 8];
+    snprintf(b2, sizeof b2, "%s\\bin", b);
+    if (llvm_bin_has(b2, "lld-link.exe")) { snprintf(bin, cap, "%s", b2); return true; }
     return false;
 }
+
+static u32 run_capture(char *cmdline, char *out, u32 cap);
+
+// The bin folder of the LLVM to use (looked for once per process).
+static bool find_llvm_bin(char *bin, u32 cap) {
+    static char found[MAX_PATH];
+    static int state;   // 0 not looked, 1 found, 2 not found
+    if (state == 1) { snprintf(bin, cap, "%s", found); return true; }
+    if (state == 2) return false;
+    char buf[MAX_PATH], *file;
+    bool ok = false;
+    DWORD n = GetEnvironmentVariableA("LANE_LLVM", buf, MAX_PATH);
+    if (n && n < MAX_PATH) ok = llvm_try_root(buf, found, sizeof found);
+    if (!ok && SearchPathA(NULL, "lld-link.exe", NULL, MAX_PATH, buf, &file) && file) {
+        file[-1] = 0;
+        ok = llvm_try_root(buf, found, sizeof found);
+    }
+    for (u32 k = 0; k < 2 && !ok; k++) {
+        DWORD size = MAX_PATH;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, k ? "SOFTWARE\\WOW6432Node\\LLVM\\LLVM" : "SOFTWARE\\LLVM\\LLVM", NULL,
+                         RRF_RT_REG_SZ, NULL, buf, &size) == ERROR_SUCCESS) ok = llvm_try_root(buf, found, sizeof found);
+    }
+    const char *pfs[] = { "ProgramFiles", "ProgramW6432" };
+    for (u32 k = 0; k < 2 && !ok; k++) {
+        char pf[MAX_PATH];
+        n = GetEnvironmentVariableA(pfs[k], pf, MAX_PATH);
+        if (!n || n >= MAX_PATH) continue;
+        snprintf(buf, sizeof buf, "%s\\LLVM", pf);
+        ok = llvm_try_root(buf, found, sizeof found);
+    }
+    if (!ok) {   // Visual Studio: <installation>\VC\Tools\Llvm\x64\bin, from vswhere
+        char pf[MAX_PATH];
+        n = GetEnvironmentVariableA("ProgramFiles(x86)", pf, MAX_PATH);
+        char vswhere[MAX_PATH + 64];
+        snprintf(vswhere, sizeof vswhere, "%s\\Microsoft Visual Studio\\Installer\\vswhere.exe", n && n < MAX_PATH ? pf : "C:\\Program Files (x86)");
+        if (GetFileAttributesA(vswhere) != INVALID_FILE_ATTRIBUTES) {
+            char cmd[MAX_PATH + 128], out[4096];
+            snprintf(cmd, sizeof cmd, "\"%s\" -latest -products * -property installationPath", vswhere);
+            if (run_capture(cmd, out, sizeof out) == 0) {
+                char *e = out + strlen(out);
+                while (e > out && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+                snprintf(buf, sizeof buf, "%s\\VC\\Tools\\Llvm\\x64", out);
+                ok = out[0] && llvm_try_root(buf, found, sizeof found);
+            }
+        }
+    }
+    state = ok ? 1 : 2;
+    if (ok) snprintf(bin, cap, "%s", found);
+    return ok;
+}
+
+// One of LLVM's tools (lld-link.exe, clang.exe, llvm-pdbutil.exe ...) by its file name.
+static bool find_llvm_tool(const char *tool, char *out, u32 cap) {
+    char bin[MAX_PATH];
+    if (!find_llvm_bin(bin, sizeof bin) || !llvm_bin_has(bin, tool)) return false;
+    snprintf(out, cap, "%s\\%s", bin, tool);
+    return true;
+}
+
+static const char *llvm_missing =
+    "LLVM was not found. lane build links with LLVM's lld-link and builds --release code with clang:\n"
+    "  install LLVM (https://github.com/llvm/llvm-project/releases, or: winget install LLVM.LLVM),\n"
+    "  or set LANE_LLVM to the folder of an LLVM installation";
+
+static bool find_lld_link(char *out, u32 cap) { return find_llvm_tool("lld-link.exe", out, cap); }
 
 // Runs a command line, capturing its output. Returns the exit code, or -1.
 // The process's exit code, or RUN_NOT_STARTED. (An exit code like 0xC0000005 is a crash, not
@@ -1084,7 +1165,7 @@ static bool native_link(Checker *c, const char *obj_path, const char *extra_obj,
                         u32 nexports) {
     char lld[MAX_PATH], rt[MAX_PATH];
     if (!find_lld_link(lld, sizeof lld)) {
-        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "lld-link was not found: install LLVM, or put lld-link.exe on PATH");
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "%s", llvm_missing);
         return false;
     }
     if (!find_runtime_obj(rt, sizeof rt)) {
