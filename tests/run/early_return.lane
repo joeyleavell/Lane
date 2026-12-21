@@ -1,0 +1,88 @@
+// An early return, under a uniform condition, of a var still holding its uniform start
+// value from a function that returns varying: every lane gets the value, not lane 0 only
+// (the native backend once stored the uniform value's scalar into lane 0 of the return
+// slot). One value and a tuple; 4- and 8-byte leaves; a full gang and a masked one.
+
+import std.mem;
+import std.cpu;
+
+const MISS: f32 = 3.0e38;
+
+spmd fn early_one(x: varying f32) -> varying f32
+{
+    var t = MISS;
+    if (all(x > 0.0)) { return t; }
+    t = select(x > 1000.0, 1.0, t);
+    return t;
+}
+
+spmd fn early_tuple(x: varying f32) -> varying (f32, f32x3)
+{
+    var t = MISS;
+    var n = f32x3(0.0, 2.0, -1.0);
+    if (all(x > 0.0)) { return (t, n); }
+    t = select(x > 1000.0, 1.0, t);
+    return (t, n);
+}
+
+spmd fn early_wide(x: varying f32) -> varying (f64, u64, i32)
+{
+    var d: f64 = 1.0e300;
+    var u: u64 = 0x123456789abcdef0;
+    var k: i32 = -7;
+    if (all(x > 0.0)) { return (d, u, k); }
+    d = select(x > 1000.0, 2.0, d);
+    return (d, u, k);
+}
+
+kernel early(
+    a: []f32,
+    b: []f32,
+    c: []f32,
+    d: []f64,
+    u: []u64,
+    k: []i32,
+    src: []const f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(a))
+    {
+        let x = src[i];
+        a[i] = early_one(x);
+        let (t, n) = early_tuple(x);
+        b[i] = t;
+        c[i] = n.y + n.z;
+        let (dd, uu, kk) = early_wide(x);
+        d[i] = dd;
+        u[i] = uu;
+        k[i] = kk;
+    }
+}
+
+test "early return of a uniform value from a varying function"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let n: u32 = 61;   // the last gang is masked
+    let src = mem.alloc(&arena, f32, 61);
+    for (i in 0..61) { src[i] = f32(i) + 1.0; }
+    src[40] = -1.0;    // the gang of lane 40 takes the late return (the same values)
+    let a = mem.alloc(&arena, f32, 61);
+    let b = mem.alloc(&arena, f32, 61);
+    let c = mem.alloc(&arena, f32, 61);
+    let d = mem.alloc(&arena, f64, 61);
+    let u = mem.alloc(&arena, u64, 61);
+    let k = mem.alloc(&arena, i32, 61);
+    cpu.dispatch(&pool, early, n, a, b, c, d, u, k, src);
+    for (i in 0..61)
+    {
+        expect(a[i] == MISS);
+        expect(b[i] == MISS);
+        expect(c[i] == 1.0);
+        expect(d[i] == 1.0e300);
+        expect(u[i] == 0x123456789abcdef0);
+        expect(k[i] == -7);
+    }
+}

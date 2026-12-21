@@ -1857,6 +1857,16 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
     return true;
 }
 
+// Uniform v into a varying slot: every leaf broadcast to all lanes.
+static void n2_slot_write_bcast(N2 *N, IrValue v, u32 base, i32 off) {
+    NLeaves *ls = leaves(N->G, vt2(N, v));
+    for (u32 li = 0; li < ls->n; li++) {
+        if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, v, li, q); n2_y_store(N, base, off, q[0]); n2_y_store(N, base, off + 32, q[1]); }
+        else n2_y_store(N, base, off, n2_y(N, v, li));
+        off += (i32)(ls->l[li].size * NL);
+    }
+}
+
 // A call to a Lane function: arguments and the mask in the call area (slot
 // layout), the result from the return area; the convention of both backends.
 static bool n2_call(N2 *N, IrValue v, IrInst *in) {
@@ -1872,13 +1882,7 @@ static bool n2_call(N2 *N, IrValue v, IrInst *in) {
         if (pv == vy2(N, a)) {
             n2_slot_write(N, a, VR_RSP, (i32)off);
         } else if (pv) {   // a uniform argument for a varying parameter
-            NLeaves *ls = leaves(N->G, g->param_types[i]);
-            u32 o = off;
-            for (u32 li = 0; li < ls->n; li++) {
-                if (ls->l[li].size == 8) { u32 q[2]; n2_yq(N, a, li, q); n2_y_store(N, VR_RSP, (i32)o, q[0]); n2_y_store(N, VR_RSP, (i32)o + 32, q[1]); }
-                else n2_y_store(N, VR_RSP, (i32)o, n2_y(N, a, li));
-                o += ls->l[li].size * NL;
-            }
+            n2_slot_write_bcast(N, a, VR_RSP, (i32)off);
         } else {
             return n2_no(N, "a varying argument for a uniform parameter");
         }
@@ -4000,7 +4004,10 @@ static bool n2_select_function(N2 *N) {
                 if (N->kernel) { n2_jump(N, N->latch); break; }
                 if (in->a) {
                     if (!n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "returning this type");
-                    n2_slot_write(N, in->a, N->retp, 0);
+                    // A uniform value returned as varying (an early return of a broadcast
+                    // start value, say) goes to every lane, not only lane 0.
+                    if (f->kind != FK_FN && f->ret_varying && !vy2(N, in->a)) n2_slot_write_bcast(N, in->a, N->retp, 0);
+                    else n2_slot_write(N, in->a, N->retp, 0);
                 }
                 n2_emit(N, M_EXIT);
                 break;
