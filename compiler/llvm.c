@@ -1181,13 +1181,18 @@ static const char *ll_contiguous_base(LL *L, const char *ptrs, const char *mask,
     return E(L, "getelementptr i8, ptr %s, i64 %s", p, back);
 }
 
+static const char *mem_gather_at(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous, const char *at);
 static const char *mem_gather(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous) {
+    return mem_gather_at(L, ptrs, mask, type, contiguous, NULL);
+}
+
+static const char *mem_gather_at(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous, const char *at) {
     LLeaves *lv = ll_leaves(L, type);
     if (lv->state != 1) { ll_fail(L, 0, "a varying load of this type"); return "zeroinitializer"; }
     const char *vty = ll_ty(L, type, true);
     const char *r = "zeroinitializer";
     bool scalar = ll_scalar(L, type);
-    const char *base = contiguous && scalar ? ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type))) : NULL;
+    const char *base = at ? at : contiguous && scalar ? ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type))) : NULL;
     for (u32 i = 0; i < lv->n; i++) {
         LSc s = lsc(L, lv->l[i].t);
         const char *mt = mem_ty(L, s);
@@ -1209,12 +1214,17 @@ static const char *mem_gather(LL *L, const char *ptrs, const char *mask, TypeId 
 }
 
 // A varying store: lanes in order, so the last lane wins where addresses meet.
+static void mem_scatter_at(LL *L, const char *ptrs, const char *x, const char *mask, TypeId type, bool contiguous, const char *at);
 static void mem_scatter(LL *L, const char *ptrs, const char *x, const char *mask, TypeId type, bool contiguous) {
+    mem_scatter_at(L, ptrs, x, mask, type, contiguous, NULL);
+}
+
+static void mem_scatter_at(LL *L, const char *ptrs, const char *x, const char *mask, TypeId type, bool contiguous, const char *at) {
     LLeaves *lv = ll_leaves(L, type);
     if (lv->state != 1) { ll_fail(L, 0, "a varying store of this type"); return; }
     const char *vty = ll_ty(L, type, true);
     bool scalar = ll_scalar(L, type);
-    const char *base = contiguous && scalar ? ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type))) : NULL;
+    const char *base = at ? at : contiguous && scalar ? ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type))) : NULL;
     for (u32 i = 0; i < lv->n; i++) {
         LSc s = lsc(L, lv->l[i].t);
         const char *mt = mem_ty(L, s);
@@ -1906,9 +1916,226 @@ static bool ll_dense(LL *L, IrInst *in, TypeId type) {
     return type_size(L->c, type_get(L->t, a->type)->elem) == type_size(L->c, type);
 }
 
+// Varying x / d and x % d for a uniform d (integers of 32 bits or fewer): AVX2 has no vector
+// division (LLVM would divide lane by lane), so as the x86 backend does, by a multiplier made
+// from d at run time (Granlund and Montgomery: for d >= 1, l = ceil(log2 d), m = 2^32 (2^l - d)
+// / d + 1, x / d = (t + ((x - t) >> min(l, 1))) >> max(l - 1, 0) with t = (m x) >> 32).
+// Signed: the same on |x| and |d|, negated when the signs differ. Lane's rules hold: x / 0 is 0,
+// x % 0 is x, MIN / -1 is MIN and x % -1 is 0.
+static const char *ll_div_uniform(LL *L, u8 op, LSc s, const char *x, const char *d) {
+    const char *vt = lvt(L, "i32"), *v64 = lvt(L, "i64"), *st = sc_ty(L, s), *vst = lvt(L, st);
+    bool sg = s.sg;
+    const char *X = s.bits == 32 ? x : E(L, "%s %s %s to %s", sg ? "sext" : "zext", vst, x, vt);
+    const char *D = s.bits == 32 ? d : E(L, "%s %s %s to i32", sg ? "sext" : "zext", st, d);
+    const char *is0 = E(L, "icmp eq i32 %s, 0", D);
+    const char *ux = X, *ud = D, *neg = NULL;
+    if (sg) {   // |x|, |d| as unsigned (|MIN| is 2^31), and whether the quotient is negative
+        ll_declare(L, "@llvm.abs.i32", "declare i32 @llvm.abs.i32(i32, i1 immarg)");
+        ll_declare(L, "@llvm.abs.v8i32", "declare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1 immarg)");
+        ux = E(L, "call %s @llvm.abs.v8i32(%s %s, i1 false)", vt, vt, X);
+        ud = E(L, "call i32 @llvm.abs.i32(i32 %s, i1 false)", D);
+        const char *sx = E(L, "xor %s %s, %s", vt, X, E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
+                                                         E(L, "insertelement %s poison, i32 %s, i64 0", vt, D), vt, NL));
+        neg = E(L, "icmp slt %s %s, zeroinitializer", vt, sx);
+    }
+    // The multiplier and shifts: uniform, made once per gang (or hoisted by LLVM).
+    const char *dd = E(L, "select i1 %s, i32 1, i32 %s", is0, ud);
+    ll_declare(L, "@llvm.ctlz.i32", "declare i32 @llvm.ctlz.i32(i32, i1 immarg)");
+    const char *l = E(L, "sub i32 32, %s", E(L, "call i32 @llvm.ctlz.i32(i32 %s, i1 false)", E(L, "sub i32 %s, 1", dd)));
+    const char *l64 = E(L, "zext i32 %s to i64", l), *d64 = E(L, "zext i32 %s to i64", dd);
+    const char *p = E(L, "sub i64 %s, %s", E(L, "shl i64 1, %s", l64), d64);
+    const char *m = E(L, "trunc i64 %s to i32", E(L, "add i64 %s, 1", E(L, "udiv i64 %s, %s", E(L, "shl i64 %s, 32", p), d64)));
+    const char *sh1 = E(L, "select i1 %s, i32 0, i32 1", E(L, "icmp eq i32 %s, 0", l));
+    const char *sh2 = E(L, "select i1 %s, i32 0, i32 %s", E(L, "icmp eq i32 %s, 0", l), E(L, "sub i32 %s, 1", l));
+    #define SPLAT32(x) E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt, E(L, "insertelement %s poison, i32 %s, i64 0", vt, x), vt, NL)
+    const char *M64 = E(L, "zext %s %s to %s", vt, SPLAT32(m), v64);
+    const char *t = E(L, "trunc %s %s to %s", v64, E(L, "lshr %s %s, splat (i64 32)", v64, E(L, "mul %s %s, %s", v64,
+                      E(L, "zext %s %s to %s", vt, ux, v64), M64)), vt);
+    const char *q = E(L, "lshr %s %s, %s", vt, E(L, "add %s %s, %s", vt, t, E(L, "lshr %s %s, %s", vt, E(L, "sub %s %s, %s", vt, ux, t), SPLAT32(sh1))),
+                      SPLAT32(sh2));
+    if (sg) q = E(L, "select <%u x i1> %s, %s %s, %s %s", NL, neg, vt, E(L, "sub %s zeroinitializer, %s", vt, q), vt, q);
+    const char *Z = SPLAT32(E(L, "zext i1 %s to i32", is0));
+    const char *z = E(L, "icmp ne %s %s, zeroinitializer", vt, Z);
+    const char *r;
+    if (op == IR_DIV) r = E(L, "select <%u x i1> %s, %s zeroinitializer, %s %s", NL, z, vt, vt, q);
+    else r = E(L, "select <%u x i1> %s, %s %s, %s %s", NL, z, vt, X, vt, E(L, "sub %s %s, %s", vt, X, E(L, "mul %s %s, %s", vt, q, SPLAT32(D))));
+    #undef SPLAT32
+    return s.bits == 32 ? r : E(L, "trunc %s %s to %s", vt, r, vst);
+}
+
+// An unsigned value of 32 bits or fewer, widened to 64 (IR_CONVERT): the narrow one, or NULL.
+static IrValue ll_widened_u32(LL *L, IrValue v) {
+    IrInst *c = &L->f->insts[v];
+    if (c->op != IR_CONVERT || !lvy(L, v)) return 0;
+    LSc from = lsc(L, lvtype(L, c->a)), to = lsc(L, c->type);
+    if (from.k != LK_INT || from.sg || from.bits > 32 || to.k != LK_INT || to.bits != 64 || ecount(L, c->type) != 1) return 0;
+    return c->a;
+}
+
+// A narrow value as <8 x i32>.
+static const char *ll_as_v32(LL *L, IrValue v) {
+    LSc s = lsc(L, lvtype(L, v));
+    const char *x = lval(L, v, true);
+    return s.bits == 32 ? x : E(L, "zext %s %s to <%u x i32>", sc_tyv(L, s, true), x, NL);
+}
+
+// Varying i (u32 or narrower, widened) compared with a uniform u64 n, as 32-bit lanes: n is
+// either below 2^32 (compare with its low half) or above every i. (Bounds checks and loop
+// conditions against len(...): one 32-bit compare, not 64-bit ones lane pair by lane pair.)
+static const char *ll_cmp_narrow(LL *L, IrInst *in) {
+    IrValue a = ll_widened_u32(L, in->a);
+    if (!a || lvy(L, in->b) || lsc(L, lvtype(L, in->b)).k != LK_INT || lsc(L, lvtype(L, in->b)).sg) return NULL;
+    const char *vt = lvt(L, "i32"), *bt = lvt(L, "i1");
+    const char *n = lval(L, in->b, false);
+    const char *big = E(L, "icmp ugt i64 %s, 4294967295", n);
+    const char *l32 = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
+                        E(L, "insertelement %s poison, i32 %s, i64 0", vt, E(L, "trunc i64 %s to i32", n)), vt, NL);
+    const char *B = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", bt,
+                      E(L, "insertelement %s poison, i1 %s, i64 0", bt, big), bt, NL);
+    static const char *pred[] = { "eq", "ne", "ult", "ule", "ugt", "uge" };
+    const char *c = E(L, "icmp %s %s %s, %s", pred[in->op - IR_EQ], vt, ll_as_v32(L, a), l32);
+    // i < n, i <= n, i != n hold when n is big; i > n, i >= n, i == n do not.
+    if (in->op == IR_LT || in->op == IR_LE || in->op == IR_NE) return E(L, "or %s %s, %s", bt, c, B);
+    return E(L, "and %s %s, %s", bt, c, E(L, "xor %s %s, splat (i1 true)", bt, B));
+}
+
+// ---------------------------------------------------------------------------
+// Linear indices, as the x86 backend tracks them (n2_note_lane0): lane k of global_id.x
+// (in a workgroup whose x size is a multiple of the gang), local_id.x and lane_id, and of
+// such a value plus or minus a uniform one, or converted to the same or a narrower integer, is
+// lane 0's + k, wrapped to the type. Lane 0's value is a scalar (or NULL: not linear). Code
+// takes a fast path when lane 0 + 7 does not wrap: one compare for a bounds check, lane 0's
+// address for a contiguous access.
+static const char *ll_lane0(LL *L, IrValue v, u32 depth) {
+    IrFunc *f = L->f;
+    IrInst *in = &f->insts[v];
+    if (!v || depth > 8 || !lvy(L, v) || f->kind != FK_KERNEL) return NULL;
+    LSc s = lsc(L, in->type);
+    if (s.k != LK_INT || ecount(L, in->type) != 1) return NULL;
+    switch ((IrOp)in->op) {
+    case IR_LANE_ID: return s.bits == 32 ? "0" : NULL;
+    case IR_EXTRACT: {
+        IrInst *src = &f->insts[in->a];
+        if ((src->op != IR_GLOBAL_ID && src->op != IR_LOCAL_ID) || in->imm != 0 || s.bits != 32) return NULL;
+        if (!f->group[0] || f->group[0] % NL) return NULL;   // (lanes of a gang: consecutive x)
+        i32 base = src->op == IR_GLOBAL_ID ? CTX_OFF(global_id) : CTX_OFF(local_id);
+        return E(L, "load i32, ptr %s, align 4", ll_ctx_field(L, base));
+    }
+    case IR_ADD: case IR_SUB: {
+        bool av = lvy(L, in->a), bv = lvy(L, in->b);
+        if (av == bv || (in->op == IR_SUB && bv)) return NULL;   // exactly one varying; u - i goes down
+        IrValue lin = av ? in->a : in->b, u = av ? in->b : in->a;
+        LSc su = lsc(L, lvtype(L, u));
+        if (su.k != LK_INT || su.bits != s.bits) return NULL;
+        const char *a = ll_lane0(L, lin, depth + 1);
+        if (!a) return NULL;
+        return E(L, "%s %s %s, %s", in->op == IR_ADD ? "add" : "sub", sc_ty(L, s), a, lval(L, u, false));
+    }
+    case IR_CONVERT: case IR_BITCAST: {
+        if (in->op == IR_CONVERT && in->imm == CONV_SAT) return NULL;
+        LSc sa = lsc(L, lvtype(L, in->a));
+        if (sa.k != LK_INT || sa.bits < s.bits || ecount(L, lvtype(L, in->a)) != 1) return NULL;   // (widening: lanes may have wrapped)
+        const char *a = ll_lane0(L, in->a, depth + 1);
+        if (!a) return NULL;
+        return sa.bits == s.bits ? a : E(L, "trunc %s %s to %s", sc_ty(L, sa), a, sc_ty(L, s));
+    }
+    default:
+        return NULL;
+    }
+}
+
+// For a linear index with lane 0's value x: whether lanes 0 to 7 are x to x + 7 without
+// wrapping (and not negative), and x as an i64.
+static const char *ll_lane0_nowrap(LL *L, IrValue idx, const char *x, const char **x64) {
+    LSc s = lsc(L, lvtype(L, idx));
+    const char *t = sc_ty(L, s);
+    *x64 = to_i64(L, x, s, false);
+    if (s.sg) {
+        const char *pos = E(L, "icmp sge %s %s, 0", t, x);
+        return E(L, "and i1 %s, %s", pos, E(L, "icmp sle %s %s, %lld", t, x, (long long)(imax_of(s) - (NL - 1))));
+    }
+    return E(L, "icmp ule %s %s, %llu", t, x, (unsigned long long)((s.bits >= 64 ? UINT64_MAX : (1ull << s.bits) - 1) - (NL - 1)));
+}
+
+// A dense access (ll_dense) through a linear index: lane 0's address from lane 0's index when
+// the lanes do not wrap, else from the first lane on (ll_contiguous_base). NULL: not linear.
+static const char *ll_dense_base(LL *L, IrInst *in, const char *ptrs, const char *mask, TypeId type) {
+    IrInst *ea = &L->f->insts[in->a];
+    if (lvy(L, ea->a)) return NULL;
+    const char *x = ll_lane0(L, ea->b, 0), *x64;
+    if (!x) return NULL;
+    u64 es = type_size(L->c, type_get(L->t, ea->type)->elem);
+    const char *ok = ll_lane0_nowrap(L, ea->b, x, &x64);
+    const char *fast = E(L, "getelementptr [%llu x i8], ptr %s, i64 %s", (unsigned long long)es, lval(L, ea->a, false), x64);
+    const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", ok, yes, no);
+    ll_place(L, no);
+    const char *slow = ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type)));
+    const char *no_end = L->end_label[L->block];
+    EV(L, "br label %%%s", done);
+    ll_place(L, yes);
+    EV(L, "br label %%%s", done);
+    ll_place(L, done);
+    return E(L, "phi ptr [ %s, %%%s ], [ %s, %%%s ]", fast, yes, slow, no_end);
+}
+
 static bool ll_masked_uniform(LL *L, IrInst *in) {
     IrFunc *f = L->f;
     return in->c && f->kind != FK_FN && !(f->kind == FK_KERNEL && f->insts[in->c].op == IR_ENTRY_MASK);
+}
+
+// A bounds check (IR_BOUNDS): fails at the first lane on whose index is not below the length.
+static void ll_bounds(LL *L, IrInst *in) {
+    IrFunc *f = L->f;
+    bool iv = lvy(L, in->a), nv = lvy(L, in->b);
+    bool any_v = iv || nv;
+    LSc si = lsc(L, lvtype(L, in->a));
+    IrValue narrow = !iv || si.k != LK_INT ? 0 : !si.sg && si.bits <= 32 ? in->a : ll_widened_u32(L, in->a);
+    if (narrow && !nv) {
+        // A varying u32 index (or one widened from it), a uniform length: 32-bit lanes (ll_cmp_narrow).
+        const char *n = lval(L, in->b, false), *vt = lvt(L, "i32"), *x = ll_as_v32(L, narrow);
+        const char *l32 = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
+                            E(L, "insertelement %s poison, i32 %s, i64 0", vt, E(L, "trunc i64 %s to i32", n)), vt, NL);
+        const char *small = E(L, "icmp ule i64 %s, 4294967295", n);
+        const char *bad = E(L, "icmp uge %s %s, %s", vt, x, l32);
+        bad = E(L, "and <%u x i1> %s, %s", NL, bad, ll_mask(L, in->c));
+        const char *lane = ll_first_lane(L, bad);
+        const char *any = E(L, "and i1 %s, %s", E(L, "icmp ult i32 %s, %u", lane, NL), small);
+        const char *fl = ll_label(L), *ok = ll_label(L);
+        EV(L, "br i1 %s, label %%%s, label %%%s, !prof !0", any, fl, ok);
+        ll_place(L, fl);
+        const char *ia = E(L, "zext i32 %s to i64", E(L, "extractelement %s %s, i32 %s", vt, x, lane));
+        ll_fail_if(L, "true", LANE_FAIL_BOUNDS, in->node, lane, ia, n);
+        EV(L, "unreachable");
+        ll_place(L, ok);
+        return;
+    }
+    const char *idx = to_i64(L, lval(L, in->a, any_v), si, any_v);
+    const char *len = lval(L, in->b, any_v);
+    const char *it = any_v ? lvt(L, "i64") : "i64";
+    const char *bad = E(L, "icmp uge %s %s, %s", it, idx, len);
+    if (any_v) {
+        bad = E(L, "and <%u x i1> %s, %s", NL, bad, ll_mask(L, in->c));
+        const char *lane = ll_first_lane(L, bad);
+        const char *any = E(L, "icmp ult i32 %s, %u", lane, NL);
+        // The failure block reads the lane's index and length.
+        const char *fl = ll_label(L), *ok = ll_label(L);
+        EV(L, "br i1 %s, label %%%s, label %%%s, !prof !0", any, fl, ok);
+        ll_place(L, fl);
+        const char *ia = E(L, "extractelement <%u x i64> %s, i32 %s", NL, idx, lane);
+        const char *ib = E(L, "extractelement <%u x i64> %s, i32 %s", NL, len, lane);
+        ll_fail_if(L, "true", LANE_FAIL_BOUNDS, in->node, lane, ia, ib);
+        EV(L, "unreachable");
+        ll_place(L, ok);
+    } else {
+        if (in->c && f->kind != FK_FN) bad = E(L, "and i1 %s, %s", bad, ll_any(L, lval(L, in->c, true)));
+        const char *lane = "0";
+        if (in->c && f->kind != FK_FN) {
+            // the first lane on (the interpreter reports the lowest one)
+            lane = ll_first_lane(L, lval(L, in->c, true));
+        }
+        ll_fail_if(L, bad, LANE_FAIL_BOUNDS, in->node, lane, idx, len);
+    }
 }
 
 // Instructions on memory values (ll_mem). True when handled.
@@ -2083,6 +2310,11 @@ static void ll_inst(LL *L, IrValue v) {
         LSc sa = lsc(L, eelem(L, at)), sb = lsc(L, eelem(L, bt));
         u32 n = ecount(L, at);
         bool b_scalar = ecount(L, bt) == 1 && n > 1;
+        if (V && n == 1 && in->op >= IR_EQ && in->op <= IR_GE && (R = ll_cmp_narrow(L, in)) != NULL) break;
+        if (V && (in->op == IR_DIV || in->op == IR_REM) && n == 1 && sa.k == LK_INT && sb.k == LK_INT && sa.bits <= 32 && !lvy(L, in->b)) {
+            R = ll_div_uniform(L, in->op, sa, lval(L, in->a, true), int_resize(L, lval(L, in->b, false), sb, sa, false));
+            break;
+        }
         const char *A = lval(L, in->a, V), *B = lval(L, in->b, V);
         // The second operand as the first's type (shifts may differ): only shifts take it as is.
         R = "zeroinitializer";
@@ -2308,7 +2540,9 @@ static void ll_inst(LL *L, IrValue v) {
             }
             if (V) R = ll_bcast(L, R, in->type);
         } else {
-            R = mem_gather(L, lval(L, in->a, true), ll_mask(L, in->c), in->type, ll_dense(L, in, in->type));
+            bool dense = ll_dense(L, in, in->type);
+            const char *P = lval(L, in->a, true), *M = ll_mask(L, in->c);
+            R = mem_gather_at(L, P, M, in->type, dense, dense ? ll_dense_base(L, in, P, M, in->type) : NULL);
         }
     } break;
     case IR_STORE: {
@@ -2328,7 +2562,9 @@ static void ll_inst(LL *L, IrValue v) {
                 mem_store(L, p, x, xt);
             }
         } else {
-            mem_scatter(L, lval(L, in->a, true), lval(L, in->b, true), ll_mask(L, in->c), xt, lvy(L, in->a) && ll_dense(L, in, xt));
+            bool dense = lvy(L, in->a) && ll_dense(L, in, xt);
+            const char *P = lval(L, in->a, true), *X = lval(L, in->b, true), *M = ll_mask(L, in->c);
+            mem_scatter_at(L, P, X, M, xt, dense, dense ? ll_dense_base(L, in, P, M, xt) : NULL);
         }
     } return;
     case IR_ALLOCA: {
@@ -2373,34 +2609,20 @@ static void ll_inst(LL *L, IrValue v) {
         if (V) R = ll_bcast(L, R, in->type);
         break;
     case IR_BOUNDS: {
-        bool iv = lvy(L, in->a), nv = lvy(L, in->b);
-        bool any_v = iv || nv;
-        LSc si = lsc(L, lvtype(L, in->a));
-        const char *idx = to_i64(L, lval(L, in->a, any_v), si, any_v);
-        const char *len = lval(L, in->b, any_v);
-        const char *it = any_v ? lvt(L, "i64") : "i64";
-        const char *bad = E(L, "icmp uge %s %s, %s", it, idx, len);
-        if (any_v) {
-            bad = E(L, "and <%u x i1> %s, %s", NL, bad, ll_mask(L, in->c));
-            const char *lane = ll_first_lane(L, bad);
-            const char *any = E(L, "icmp ult i32 %s, %u", lane, NL);
-            // The failure block reads the lane's index and length.
-            const char *fl = ll_label(L), *ok = ll_label(L);
-            EV(L, "br i1 %s, label %%%s, label %%%s, !prof !0", any, fl, ok);
-            ll_place(L, fl);
-            const char *ia = E(L, "extractelement <%u x i64> %s, i32 %s", NL, idx, lane);
-            const char *ib = E(L, "extractelement <%u x i64> %s, i32 %s", NL, len, lane);
-            ll_fail_if(L, "true", LANE_FAIL_BOUNDS, in->node, lane, ia, ib);
-            EV(L, "unreachable");
-            ll_place(L, ok);
-        } else {
-            if (in->c && f->kind != FK_FN) bad = E(L, "and i1 %s, %s", bad, ll_any(L, lval(L, in->c, true)));
-            const char *lane = "0";
-            if (in->c && f->kind != FK_FN) {
-                // the first lane on (the interpreter reports the lowest one)
-                lane = ll_first_lane(L, lval(L, in->c, true));
-            }
-            ll_fail_if(L, bad, LANE_FAIL_BOUNDS, in->node, lane, idx, len);
+        // A linear index (ll_lane0) below the length in lane 0 + 7 is in bounds in every lane: one compare.
+        const char *done = NULL, *x = lvy(L, in->a) && !lvy(L, in->b) ? ll_lane0(L, in->a, 0) : NULL;
+        if (x) {
+            const char *x64, *ok = ll_lane0_nowrap(L, in->a, x, &x64);
+            const char *in_range = E(L, "icmp ult i64 %s, %s", E(L, "add i64 %s, %u", x64, NL - 1), lval(L, in->b, false));
+            const char *check = ll_label(L);
+            done = ll_label(L);
+            EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", E(L, "and i1 %s, %s", ok, in_range), done, check);
+            ll_place(L, check);
+        }
+        ll_bounds(L, in);
+        if (done) {
+            EV(L, "br label %%%s", done);
+            ll_place(L, done);
         }
     } return;
     case IR_MATH:
@@ -2873,7 +3095,8 @@ static bool ll_computes_f64(LL *L, IrFunc *f) {
 // Each Lane function is a DISubprogram named as the x86 backend names it
 // (module.function), and every instruction has its source line and column:
 // debuggers break on lines and show call stacks, and the runtime's crash
-// report names Lane functions and lines. (!1 to !9: the compile unit and flags.)
+// report names Lane functions and lines. (!1 to !5: the compile unit and flags; !0 and !6
+// are branch weights; the rest from !10.)
 
 static void ll_md_string(LBuf *b, const char *s, i64 n) {
     lb_put(b, "\"");
@@ -3362,13 +3585,14 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
 // ---------------------------------------------------------------------------
 // Compiling the module: clang, once or in partitions
 //
-// A small program is one module: <code>.ll, compiled by clang to <code>, linked as
-// is. A large one (LaneEngine's editor is 38 MB of IR; clang takes most of a
-// minute on one thread at any optimization level) is split into partitions of its
-// functions, each compiled by its own clang at once, as ThinLTO bitcode: lld-link
-// then optimizes across them (importing and inlining across partitions, on every
-// core) and keeps each partition's result in <out>\lto, so a rebuild that changes
-// a few functions recompiles only their partitions' code.
+// A program is one module: <code>.ll, compiled by clang to <code>, linked as is.
+// LaneEngine's editor is 38 MB of IR and clang takes most of a minute on it, on
+// one thread, at any optimization level; with LANE_LLVM_PARTS it is split into
+// partitions of its functions, each compiled by its own clang at once, as ThinLTO
+// bitcode: lld-link then optimizes across them (importing and inlining across
+// partitions, on every core) and keeps each partition's result in <out>\lto, so a
+// rebuild that changes a few functions recompiles only their partitions' code.
+// That builds about 4x faster, for somewhat slower code.
 
 typedef struct LChunk {
     u64 at, end;       // in L->code
@@ -3424,15 +3648,19 @@ static bool llvm_compile(LL *L, Checker *c, const char *clang, LBuf *dbgh, const
     // not tune as fast-gather; LANE_LLVM_FLAGS="-Xclang -target-feature -Xclang +fast-gather"
     // asks for vpgatherdd (as the x86 backend emits), but clang 23 hangs on some programs then.
     u32 cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    // (About a partition per MB of IR, up to two per core: the link's ThinLTO backends run a
-    // partition per thread, and the largest functions make some partitions slower.)
-    u32 parts = (u32)(L->code.n / (1u << 20));
-    if (parts > 2 * cores) parts = 2 * cores;
-    if (parts == 1) parts = 0;   // (one module: no LTO for a program this small)
+    // One module by default: the best code (on LaneEngine's collision benchmark the
+    // partitions' code was ~15% slower). LANE_LLVM_PARTS=auto: about a partition per MB of IR,
+    // up to two per core (the link's ThinLTO backends run a partition per thread); =N: N.
+    u32 parts = 1;
     const char *pe = getenv("LANE_LLVM_PARTS");
-    if (pe) parts = (u32)strtoul(pe, NULL, 10);
+    if (pe && !strcmp(pe, "auto")) {
+        parts = (u32)(L->code.n / (1u << 20));
+        if (parts > 2 * cores) parts = 2 * cores;
+    } else if (pe) {
+        parts = (u32)strtoul(pe, NULL, 10);
+    }
     if (parts > 64) parts = 64;
-    const char *tail = LL_ATTRIBUTES "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
+    const char *tail = LL_ATTRIBUTES "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n!6 = !{!\"branch_weights\", i32 100000, i32 1}\n";
 
     if (parts <= 1) {
         char ll_path[1600];
@@ -3620,8 +3848,9 @@ static bool llvm_compile(LL *L, Checker *c, const char *clang, LBuf *dbgh, const
     if (slash) *slash = 0;
     const char *o = llvm_opt_flag();
     char lvl = o[2] == 's' || o[2] == '0' ? '2' : o[2] == '1' ? '1' : o[2];
-    if ((u64)la + strlen(dir) + 96 < link_cap)
-        snprintf(link_args + la, link_cap - la, "/opt:lldlto=%c /opt:lldltojobs=all /lldltocache:\"%s\\lto\"", lvl, dir);
+    const char *lto = getenv("LANE_LLVM_LTO_FLAGS");   // (more for lld-link's ThinLTO, e.g. /mllvm:-import-instr-limit=N)
+    if ((u64)la + strlen(dir) + 96 + (lto ? strlen(lto) : 0) < link_cap)
+        snprintf(link_args + la, link_cap - la, "/opt:lldlto=%c /opt:lldltojobs=all /lldltocache:\"%s\\lto\" %s", lvl, dir, lto ? lto : "");
     free(jobs);
     free(threads);
     free(path);
@@ -3859,7 +4088,7 @@ static bool llvm_jit_kernel(Checker *c, IrModule *m, u32 fi, NativeKernel *out) 
     if (ok && (!tn || tn >= MAX_PATH)) ok = false;
     if (ok) {
         const char *tail = LL_ATTRIBUTES
-                           "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
+                           "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n!6 = !{!\"branch_weights\", i32 100000, i32 1}\n";
         FILE *fp = fopen(ll_path, "wb");
         ok = fp && lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0;
         if (fp && fclose(fp)) ok = false;

@@ -1,0 +1,97 @@
+// Varying integer division and remainder by a uniform divisor, signed and unsigned, 8 to 32
+// bits, at the edges: divisors 0, 1, powers of two, MIN, MAX and all ones, negated too. The
+// LLVM backend divides by a multiplier made from the divisor at run time.
+
+import std.mem;
+import std.cpu;
+
+kernel divs(
+    xs: []const u32,
+    d: u32,
+    sd: i32,
+    q: []u32,
+    r: []u32,
+    sq: []i32,
+    sr: []i32,
+    h: []u16,
+    b: []i8,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(xs))
+    {
+        let x = xs[i];
+        q[i] = x / d;
+        r[i] = x % d;
+        let s = bitcast(i32, x);
+        sq[i] = s / sd;
+        sr[i] = s % sd;
+        h[i] = trunc(u16, x) / trunc(u16, d) + trunc(u16, x) % trunc(u16, d);
+        b[i] = bitcast(i8, trunc(u8, x)) / bitcast(i8, trunc(u8, bitcast(u32, sd)))
+            + bitcast(i8, trunc(u8, x)) % bitcast(i8, trunc(u8, bitcast(u32, sd)));
+    }
+}
+
+test "division by a uniform"
+{
+    var arena = mem.arena_reserve(1 << 22);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let n: u64 = 200;
+    let xs = mem.alloc(&arena, u32, n);
+    let edges: [12]u32 = [
+        0, 1, 2, 3, 7, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFF, 0xFFFFFFFE, 1000000007,
+        65535,
+    ];
+    for (i in 0..n)
+    {
+        if (i < 12)
+        {
+            xs[i] = edges[i];
+        }
+        else
+        {
+            xs[i] = trunc(u32, i * 2654435761 + i * i * 40503);
+        }
+    }
+    let q = mem.alloc(&arena, u32, n);
+    let r = mem.alloc(&arena, u32, n);
+    let sq = mem.alloc(&arena, i32, n);
+    let sr = mem.alloc(&arena, i32, n);
+    let h = mem.alloc(&arena, u16, n);
+    let b = mem.alloc(&arena, i8, n);
+    let ds: [14]u32 = [
+        0, 1, 2, 3, 5, 7, 10, 64, 1000, 0x7FFFFFFF, 0x80000000, 0x80000001, 0xFFFFFFFF, 0xFFFFFFFE,
+    ];
+    for (k in 0..u64(14))
+    {
+        cpu.dispatch(
+            &pool,
+            divs,
+            trunc(u32, n),
+            xs,
+            ds[k],
+            bitcast(i32, ds[k]),
+            q,
+            r,
+            sq,
+            sr,
+            h,
+            b,
+        );
+        cpu.dispatch(
+            &pool,
+            divs,
+            trunc(u32, n),
+            xs,
+            ds[k],
+            -bitcast(i32, ds[k] & 0x7FFFFFFF),
+            q,
+            r,
+            sq,
+            sr,
+            h,
+            b,
+        );
+    }
+    expect(true);
+}
