@@ -858,6 +858,19 @@ static int build_outputs_parallel(Arena *arena, Checker *c, const char *proj, Ty
 }
 
 // Evaluate the manifest every time. Lower the program only on a cache miss.
+// dir\.compiler-path: which lane.exe built what is in dir, beside its .compiler identity,
+// so a host that finds a library built by another compiler can rebuild it with its own.
+static bool write_compiler_path(const char *dir) {
+    char self[MAX_PATH], path[1600];
+    DWORD n = GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    snprintf(path, sizeof path, "%s\\.compiler-path", dir);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(self, 1, n, f) == n;
+    return !fclose(f) && ok;
+}
+
 static int cmd_build(Arena *arena, int argc, char **argv) {
     u64 t_build = time_now_ns();
     u64 t_link = 0, t_spirv = 0, t_front = 0;
@@ -918,6 +931,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         bool valid = f && (child ? fread(expected, sizeof expected, 1, f) == 1 && !memcmp(compiler, expected, sizeof expected)
                                  : fwrite(compiler, sizeof compiler, 1, f) == 1);
         if (f && fclose(f)) valid = false;
+        if (valid && !child) valid = write_compiler_path(snapshot);
         if (!valid) {
             fprintf(stderr, "error: cannot verify compiler identity for %s\n", snapshot);
             return 1;
@@ -1184,7 +1198,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                     FILE *f = fopen(identity, "wb");
                     if (!f) return 1;
                     bool saved = fwrite(compiler, sizeof compiler, 1, f) == 1;
-                    if (fclose(f) || !saved) return 1;
+                    if (fclose(f) || !saved || !write_compiler_path(out_dir)) return 1;
                 }
                 if (cacheable && !direct) build_remember(arena, stamp, out_dir, oname, bin, &record);
             } else if (skip) {

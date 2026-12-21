@@ -78,6 +78,17 @@ pub const project = build.Project{
         r = request("wait")
         assert started.is_set() and r["stale"] >= 1 and r["state"] == "ok", r
         assert r["working"] == r["latest"], r
+        # Builds record which compiler made them; a request from another compiler replaces the server.
+        assert (Path(r["working_dir"]) / ".compiler-path").read_text().lower() == str(compiler).lower(), r
+        assert request("status")["compiler"].lower() == str(compiler).lower()
+        other = p / "other-lane.exe"
+        shutil.copyfile(compiler, other)
+        o = subprocess.run([other, "request", "--json", p, "build"], text=True, capture_output=True, env=env)
+        built = json.loads(o.stdout)
+        assert built["state"] == "ok" and built["compiler"].lower() == str(other).lower(), o.stdout + o.stderr
+        assert (Path(built["working_dir"]) / ".compiler-path").read_text().lower() == str(other).lower()
+        r = request("build")   # and back: the first compiler's request replaces it again
+        assert r["state"] == "ok" and r["compiler"].lower() == str(compiler).lower(), r
         # The working build's program runs from its own folder, so a build can replace lane-out's.
         app = subprocess.Popen([Path(r["working_dir"]) / "app" / "app.exe"])
         app.wait()
@@ -120,7 +131,7 @@ pub const project = build.Project{
             r = request("build")
             assert r["state"] == "ok", r
             new = Path(r["working_dir"])
-            assert {x.name for x in new.iterdir()} == {"new", ".compiler"}
+            assert {x.name for x in new.iterdir()} == {"new", ".compiler", ".compiler-path"}
             assert len((new / ".compiler").read_bytes()) == 32
             assert (new / ".compiler").read_bytes() == (old / ".compiler").read_bytes()
             assert {x.name for x in (new / "new").iterdir()} == {"new.dll", "new.pdb"}

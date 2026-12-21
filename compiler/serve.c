@@ -285,21 +285,23 @@ static const char *serve_state_name(int s) { return s == 1 ? "ok" : s == 2 ? "fa
 static char *serve_reply(bool full) {
     char *proj = serve_json_string(S.proj);
     char *wdir = serve_json_string(S.working_dir);
+    char *comp = serve_json_string(S.self);
     const char *diags = full && S.latest_diag ? S.latest_diag : "[]";
     const char *log = full && S.latest_log ? S.latest_log : "\"\"";
-    size_t cap = strlen(proj) + strlen(wdir) + strlen(diags) + strlen(log) + 512;
+    size_t cap = strlen(proj) + strlen(wdir) + strlen(comp) + strlen(diags) + strlen(log) + 512;
     char *out = (char *)malloc(cap);
     if (out) {
         snprintf(out, cap,
-                 "{\"project\":%s,\"building\":%s,\"building_id\":%u,\"pending\":%s,\"latest\":%u,"
+                 "{\"project\":%s,\"compiler\":%s,\"building\":%s,\"building_id\":%u,\"pending\":%s,\"latest\":%u,"
                  "\"state\":\"%s\",\"errors\":%u,\"ms\":%llu,\"working\":%u,\"working_dir\":%s,\"stale\":%u,"
                  "\"diagnostics\":%s,\"log\":%s}\n",
-                 proj, S.building ? "true" : "false", S.building ? S.building_id : 0, S.pending ? "true" : "false",
+                 proj, comp, S.building ? "true" : "false", S.building ? S.building_id : 0, S.pending ? "true" : "false",
                  S.latest_id, serve_state_name(S.latest_state), S.latest_errors, (unsigned long long)S.latest_ms, S.working_id, wdir,
                  S.stale, diags, log);
     }
     free(proj);
     free(wdir);
+    free(comp);
     return out;
 }
 
@@ -535,6 +537,26 @@ static int cmd_request(int argc, char **argv) {
     char line[8192];
     int n = snprintf(line, sizeof line, "%s", op);
     for (; a < argc && n < (int)sizeof line - 2; a++) n += snprintf(line + n, sizeof line - (size_t)n, " %s", argv[a]);
+    // A server that builds with another compiler gives way: a request builds with the
+    // compiler it was made with (a host rebuilding a library for its own compiler).
+    if (start) {
+        char *status = request_send(proj, "status", false);
+        char *theirs = status ? request_string(status, "compiler") : NULL;
+        char self[MAX_PATH];
+        DWORD sl = GetModuleFileNameA(NULL, self, MAX_PATH);
+        // (A server from before servers reported their compiler counts as another one.)
+        if (status && sl && sl < MAX_PATH && (!theirs || _stricmp(theirs, self) != 0)) {
+            free(request_send(proj, "stop", false));
+            for (int k = 0; k < 40; k++) {   // until the old server's pipe is gone
+                char *gone = request_send(proj, "status", false);
+                if (!gone) break;
+                free(gone);
+                Sleep(25);
+            }
+        }
+        free(theirs);
+        free(status);
+    }
     char *reply = request_send(proj, line, start);
     if (!reply) {
         if (!start) { printf("lane request: no server\n"); return 0; }
