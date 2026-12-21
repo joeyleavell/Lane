@@ -1230,12 +1230,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             bool skip = false;
             char code_obj[1700];
             snprintf(code_obj, sizeof code_obj, "%s\\%.*s.llvm.obj", out_dir, (int)oname.len, oname.ptr);
-            if (use_llvm && nexports) {
-                fprintf(stderr, "error: output \"%.*s\": libraries are not built through LLVM yet\n", (int)oname.len, oname.ptr);
-                failed++;
-                continue;
-            }
-            bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, obj, code_obj, &skip)
+            bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, exports, nexports, obj, code_obj, &skip)
                                   : native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip, g_npar);
             // A pre-coordinator editor can still hold the ordinary executable.
             // Link this build directly in its private directory in that case.
