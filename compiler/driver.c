@@ -883,6 +883,15 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         else if (strcmp(argv[a], "--rebuild") == 0) rebuild = true;
         else if (strcmp(argv[a], "--startup") == 0) startup = true;
         else if (strcmp(argv[a], "--list-targets") == 0) list_targets = true;
+        else if (strcmp(argv[a], "--backend") == 0) {
+            // --backend llvm: executables through LLVM (llvm.c) instead of the x86 backend.
+            // Child builds inherit it through LANE_BACKEND.
+            if (++a == argc || (strcmp(argv[a], "llvm") != 0 && strcmp(argv[a], "x86") != 0)) {
+                fprintf(stderr, "error: --backend takes llvm or x86\n");
+                return 1;
+            }
+            SetEnvironmentVariableA("LANE_BACKEND", argv[a]);
+        }
         else if (strcmp(argv[a], "--diagnostics") == 0) {
             // Diagnostics as JSON lines in FILE as well; child builds inherit it.
             if (++a == argc || !argv[a][0]) {
@@ -918,7 +927,11 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     Checker c;
     u8 compiler[32];
     bool identified = build_compiler_digest(compiler);
-    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && identified;
+    // LLVM builds are not cached (nor marked up to date for the x86 backend).
+    char backend[16];
+    DWORD backend_len = GetEnvironmentVariableA("LANE_BACKEND", backend, sizeof backend);   // (getenv misses SetEnvironmentVariable)
+    bool use_llvm = backend_len && backend_len < sizeof backend && strcmp(backend, "llvm") == 0;
+    bool use_cache = !getenv("LANE_MIR_TRACE") && !getenv("LANE_RA_TRACE") && identified && !use_llvm;
     // Native reload hosts must distinguish compilers even across coordinator restarts.
     // The parent writes the identity before spawning workers. Every worker checks it.
     const char *snapshot = getenv("LANE_BUILD_SNAPSHOT");
@@ -1166,7 +1179,15 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             snprintf(obj, sizeof obj, "%s\\%.*s.obj", out_dir, (int)oname.len, oname.ptr);
             u64 t0 = time_now_ns();
             bool skip = false;
-            bool built = native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip);
+            char code_obj[1700];
+            snprintf(code_obj, sizeof code_obj, "%s\\%.*s.llvm.obj", out_dir, (int)oname.len, oname.ptr);
+            if (use_llvm && nexports) {
+                fprintf(stderr, "error: output \"%.*s\": libraries are not built through LLVM yet\n", (int)oname.len, oname.ptr);
+                failed++;
+                continue;
+            }
+            bool built = use_llvm ? llvm_build_obj(&oc, &oir, fi, obj, code_obj, &skip)
+                                  : native_build_obj(&oc, &oir, fi, exports, nexports, obj, debug, &skip);
             // A pre-coordinator editor can still hold the ordinary executable.
             // Link this build directly in its private directory in that case.
             // Never stamp the old executable as up to date for the new sources.
@@ -1184,10 +1205,11 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                 }
             }
             u64 tl = time_now_ns();
-            built = built && native_link(&oc, obj, exe, &oir, exports, nexports);
+            built = built && native_link(&oc, obj, use_llvm ? code_obj : NULL, exe, &oir, exports, nexports);
             t_link += time_now_ns() - tl;
             if (built) {
-                printf("%.*s -> %s  (avx2, %.1f ms)\n", (int)oname.len, oname.ptr, exe, (time_now_ns() - t0) / 1e6);
+                printf("%.*s -> %s  (avx2%s, %.1f ms)\n", (int)oname.len, oname.ptr, exe, use_llvm ? " through LLVM" : "",
+                       (time_now_ns() - t0) / 1e6);
                 if (!direct && !snapshot_pair(proj, oname, oname, bin, "pdb")) return 1;
                 exes++;
                 // A directly launched host also needs its compiler identity

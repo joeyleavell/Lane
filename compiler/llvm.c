@@ -1,0 +1,2508 @@
+// llvm.c: an LLVM IR backend for executables (lane build --backend llvm).
+//
+// The same IR the x86 backend compiles, emitted as LLVM's textual IR and
+// compiled by clang (LLVM's optimizer and its x86 code generator), so the two
+// code generators can be compared with the program held fixed. The program
+// links with the same CPU runtime: lane_main, and kernels that cpu.dispatch
+// hands to the runtime's pools, have the LaneFn signature (lane_cpu.h).
+//
+// Values. A uniform value is its LLVM type: bool i1, an N-bit integer iN,
+// f32 float, f64 double, pointers ptr, a vector or array [n x T], a matrix
+// [columns x [rows x T]], a slice { ptr, i64 }, a struct a named struct, a
+// union its storage words. A varying value has the same shape with every
+// scalar leaf an <8 x T> (AVX2's gang): structure of arrays. Masks are
+// <8 x i1>. A uniform operand of a varying instruction is broadcast where it
+// is used.
+//
+// Functions. A Lane function is an internal LLVM function: its parameters,
+// then the dispatch context (ptr), then (SPMD code) the entry mask. A kernel
+// also gets a LaneFn wrapper that runs its gangs and workgroups as the x86
+// backend's kernels do (ctx->gang_end, ctx->group_end). Failures (bounds,
+// expect, unreachable) are recorded in the context, as native code does, and
+// every function that can fail returns at once; its callers check.
+//
+// Semantics are the interpreter's: integer division by zero gives 0, shifts
+// past the width give 0, float min/max prefer the non-NaN operand, conversions
+// saturate, reductions combine in a fixed tree order. No fast-math: f32 code
+// runs with FTZ/DAZ set (the runtime's MXCSR), as native code does.
+//
+// Not yet: f64 arithmetic under the default MXCSR (it runs flush-to-zero
+// here), textures, atomics, threads and C callbacks, std.gpu, libraries
+// (@export), debug info.
+
+typedef struct LBuf {
+    char *p;
+    u64   n, cap;
+} LBuf;
+
+static void lb_reserve(LBuf *b, u64 extra) {
+    if (b->n + extra + 1 <= b->cap) return;
+    u64 cap = b->cap ? b->cap * 2 : 4096;
+    while (cap < b->n + extra + 1) cap *= 2;
+    b->p = realloc(b->p, cap);
+    b->cap = cap;
+}
+
+static void lb_put(LBuf *b, const char *s) {
+    u64 n = strlen(s);
+    lb_reserve(b, n);
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void lb_vprintf(LBuf *b, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    if (n < 0) return;
+    lb_reserve(b, (u64)n);
+    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
+    b->n += (u64)n;
+}
+
+static void lb_printf(LBuf *b, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    lb_vprintf(b, fmt, ap);
+    va_end(ap);
+}
+
+// A scalar leaf of a type: where it is in the LLVM value (indices) and in memory.
+typedef struct LLeaf {
+    TypeId t;          // the leaf's Lane type (a scalar)
+    u32    off;        // byte offset in memory layout
+    u8     depth;
+    u32    path[12];   // extractvalue indices
+} LLeaf;
+
+typedef struct LLeaves {
+    LLeaf *l;
+    u32    n;
+    u8     state;      // 0 not made, 1 made, 2 cannot be represented
+    u8     plain;      // memory layout is LLVM's layout of the type: one load or store
+} LLeaves;
+
+enum { LK_INT, LK_FLOAT, LK_BOOL, LK_PTR, LK_OTHER };
+
+typedef struct LSc {
+    u8  k;
+    u8  sg;
+    u16 bits;
+} LSc;
+
+typedef struct LL {
+    NGen     *G;           // shared with the x86 backend: strings, module variables, externs
+    Checker  *c;
+    IrModule *m;
+    Types    *t;
+    Arena    *arena;
+    bool      failed;
+    LBuf      head;        // types and declarations
+    LBuf      code;        // functions
+    // Types: LLVM text per Lane type, uniform and varying.
+    const char **ty[2];
+    u32        ty_cap;
+    LLeaves   *lv;
+    u32        lv_cap;
+    // Declarations made (intrinsics, helpers), by name.
+    const char **decls;
+    u32        decl_count, decl_cap;
+    // Functions: which are queued, their LLVM names, whether they can fail.
+    u8        *queued;
+    const char **fname;
+    u32       *queue, queue_count;
+    u8        *may_fail;   // 0 unknown, 1 cannot, 2 can
+    u8        *wrapped;    // kernels: a LaneFn wrapper is made
+    u8        *thunk;      // functions used as values: a LaneFn thunk is made
+    // The function being emitted.
+    IrFunc    *f;
+    u32        fi;
+    u32        tmp;
+    u32        block;      // IR block being emitted
+    LBuf      *blocks;     // per IR block: its code after the phis
+    const char **end_label;   // per IR block: the LLVM block its terminator is in
+    LBuf      *out;        // where instructions go now
+    LBuf       entry;      // allocas, at the start of the entry block
+    const char **vname;    // per value: its LLVM operand (uniform or varying, as the IR says)
+    const char ***phi_in;  // per phi: per predecessor, its incoming operand
+    u8        *reach;      // per block: reachable from the entry
+    const char **bc;       // per value: its broadcast in the current block
+    u32       *bc_block;   // block + 1 the broadcast is valid in
+    bool       need_fret;  // a block that returns after a failure
+    u32        cur_node;
+} LL;
+
+static const char *ls(LL *L, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap2);
+    va_end(ap2);
+    char *s = arena_array(L->arena, char, (u64)(n < 0 ? 0 : n) + 1);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    return s;
+}
+
+static void ll_fail(LL *L, u32 node, const char *fmt, ...) {
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof msg, fmt, args);
+    va_end(args);
+    if (!node) node = L->cur_node;
+    if (L->f && node) {
+        Unit *u = &L->c->modules[L->f->module]->units[L->f->unit];
+        u32 tok = u->ast.token[node];
+        diag_emit(L->c->diags, DIAG_ERROR, 701, u->file, u->toks.offset[tok], u->toks.length[tok],
+                  "not supported by the LLVM backend yet: %s", msg);
+    } else {
+        diag_emit(L->c->diags, DIAG_ERROR, 701, 0, 0, 0, "not supported by the LLVM backend yet: %s", msg);
+    }
+    L->failed = true;
+}
+
+// An instruction with a result: "  %tN = text", returns "%tN".
+static const char *E(LL *L, const char *fmt, ...) {
+    const char *name = ls(L, "%%t%u", L->tmp++);
+    lb_printf(L->out, "  %s = ", name);
+    va_list ap;
+    va_start(ap, fmt);
+    lb_vprintf(L->out, fmt, ap);
+    va_end(ap);
+    lb_put(L->out, "\n");
+    return name;
+}
+
+// An instruction without a result.
+static void EV(LL *L, const char *fmt, ...) {
+    lb_put(L->out, "  ");
+    va_list ap;
+    va_start(ap, fmt);
+    lb_vprintf(L->out, fmt, ap);
+    va_end(ap);
+    lb_put(L->out, "\n");
+}
+
+static const char *ll_label(LL *L) { return ls(L, "x%u", L->tmp++); }
+
+static void ll_place(LL *L, const char *label) {
+    lb_printf(L->out, "%s:\n", label);
+    L->end_label[L->block] = label;
+}
+
+static void ll_declare(LL *L, const char *name, const char *decl) {
+    for (u32 i = 0; i < L->decl_count; i++) if (strcmp(L->decls[i], name) == 0) return;
+    if (L->decl_count == L->decl_cap) {
+        u32 cap = L->decl_cap ? L->decl_cap * 2 : 64;
+        const char **d = arena_array(L->arena, const char *, cap);
+        if (L->decl_count) memcpy(d, L->decls, sizeof(char *) * L->decl_count);
+        L->decls = d;
+        L->decl_cap = cap;
+    }
+    L->decls[L->decl_count++] = name;
+    lb_printf(&L->head, "%s\n", decl);
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+static LSc lsc(LL *L, TypeId id) {
+    const Type *ty = type_get(L->t, id);
+    switch ((TypeKind)ty->kind) {
+    case TY_BOOL: return (LSc){ LK_BOOL, 0, 1 };
+    case TY_INT: return (LSc){ LK_INT, (ty->flags & TF_SIGNED) != 0, ty->bits };
+    case TY_ENUM: case TY_PACKED: return lsc(L, L->c->syms[ty->decl]->backing);
+    case TY_FLOAT: return (LSc){ LK_FLOAT, 1, ty->bits };
+    case TY_PTR: case TY_FNPTR: return (LSc){ LK_PTR, 0, 64 };
+    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: return (LSc){ LK_INT, 0, 32 };
+    default: return (LSc){ LK_OTHER, 0, 0 };
+    }
+}
+
+static const char *sc_ty(LL *L, LSc s) {
+    switch (s.k) {
+    case LK_BOOL: return "i1";
+    case LK_INT: return ls(L, "i%u", s.bits);
+    case LK_FLOAT: return s.bits == 64 ? "double" : "float";
+    case LK_PTR: return "ptr";
+    default: return "void";
+    }
+}
+
+static const char *lvt(LL *L, const char *scalar) { return ls(L, "<%u x %s>", NL, scalar); }
+static const char *sc_tyv(LL *L, LSc s, bool v) { return v ? lvt(L, sc_ty(L, s)) : sc_ty(L, s); }
+
+static u32 mem_bytes(LSc s) {
+    if (s.k == LK_BOOL) return 1;
+    if (s.k == LK_PTR) return 8;
+    if (s.k == LK_FLOAT) return s.bits / 8;
+    return s.bits <= 8 ? 1 : s.bits <= 16 ? 2 : s.bits <= 32 ? 4 : 8;
+}
+
+static const char *ll_ty(LL *L, TypeId id, bool v);
+
+static void ll_grow_types(LL *L, TypeId id) {
+    if (id < L->ty_cap) return;
+    u32 cap = L->t->count + 256;
+    while (cap <= id) cap *= 2;
+    for (u32 k = 0; k < 2; k++) {
+        const char **n = arena_array(L->arena, const char *, cap);
+        if (L->ty_cap) memcpy(n, L->ty[k], sizeof(char *) * L->ty_cap);
+        L->ty[k] = n;
+    }
+    LLeaves *lv = arena_array(L->arena, LLeaves, cap);
+    if (L->ty_cap) memcpy(lv, L->lv, sizeof(LLeaves) * L->ty_cap);
+    L->lv = lv;
+    L->ty_cap = cap;
+}
+
+static const char *ll_ty(LL *L, TypeId id, bool v) {
+    ll_grow_types(L, id);
+    if (L->ty[v][id]) return L->ty[v][id];
+    Types *t = L->t;
+    const Type ty = *type_get(t, id);
+    const char *r = NULL;
+    switch ((TypeKind)ty.kind) {
+    case TY_VOID: r = "void"; break;
+    case TY_BOOL: case TY_INT: case TY_ENUM: case TY_PACKED: case TY_PTR: case TY_FNPTR:
+    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL:
+        r = sc_tyv(L, lsc(L, id), v);
+        break;
+    case TY_FLOAT:
+        if (ty.bits != 32 && ty.bits != 64) { ll_fail(L, 0, "f16 and bf16 values"); r = "float"; break; }
+        r = sc_tyv(L, lsc(L, id), v);
+        break;
+    case TY_VECTOR: case TY_ARRAY:
+        r = ls(L, "[%llu x %s]", (unsigned long long)ty.count, ll_ty(L, ty.elem, v));
+        break;
+    case TY_MATRIX:
+        r = ls(L, "[%llu x [%u x %s]]", (unsigned long long)ty.count, ty.bits, ll_ty(L, ty.elem, v));
+        break;
+    case TY_SLICE:
+        r = v ? ls(L, "{ <%u x ptr>, <%u x i64> }", NL, NL) : "{ ptr, i64 }";
+        break;
+    case TY_TUPLE: {
+        LBuf b = { 0 };
+        lb_put(&b, "{ ");
+        for (u32 i = 0; i < type_tuple_count(t, id); i++) lb_printf(&b, "%s%s", i ? ", " : "", ll_ty(L, type_tuple_elem(t, id, i), v));
+        lb_put(&b, " }");
+        r = ls(L, "%s", b.p);
+        free(b.p);
+    } break;
+    case TY_STRUCT: case TY_RESOURCES: {
+        Symbol *s = L->c->syms[ty.decl];
+        type_size(L->c, id);
+        r = ls(L, "%%S%u%s", id, v ? "v" : "");
+        L->ty[v][id] = r;   // before the fields: a field never contains its struct by value
+        LBuf b = { 0 };
+        lb_printf(&b, "%s = type { ", r);
+        for (u32 i = 0; i < s->field_count; i++) lb_printf(&b, "%s%s", i ? ", " : "", ll_ty(L, s->fields[i].type, v));
+        lb_put(&b, " }\n");
+        lb_put(&L->head, b.p);
+        free(b.p);
+    } break;
+    case TY_UNION:
+        r = ll_ty(L, union_storage(L->c, id), v);
+        break;
+    default:
+        ll_fail(L, 0, "values of this type");
+        r = "i8";
+        break;
+    }
+    ll_grow_types(L, id);
+    L->ty[v][id] = r;
+    return r;
+}
+
+static void ll_leaves_into(LL *L, TypeId id, LLeaf *out, u32 *n, u32 cap, u32 base, u32 *path, u32 depth, bool *ok) {
+    if (!*ok) return;
+    Types *t = L->t;
+    const Type ty = *type_get(t, id);
+    if (depth >= 11) { *ok = false; return; }
+    switch ((TypeKind)ty.kind) {
+    case TY_BOOL: case TY_INT: case TY_ENUM: case TY_PACKED: case TY_PTR: case TY_FNPTR: case TY_FLOAT:
+    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: {
+        if (*n == cap || (ty.kind == TY_FLOAT && ty.bits != 32 && ty.bits != 64)) { *ok = false; return; }
+        LLeaf *l = &out[(*n)++];
+        l->t = id;
+        l->off = base;
+        l->depth = (u8)depth;
+        memcpy(l->path, path, sizeof(u32) * depth);
+        return;
+    }
+    case TY_VECTOR: case TY_ARRAY: {
+        u64 es = type_size(L->c, ty.elem);
+        for (u64 i = 0; i < ty.count; i++) {
+            path[depth] = (u32)i;
+            ll_leaves_into(L, ty.elem, out, n, cap, base + (u32)(es * i), path, depth + 1, ok);
+        }
+        return;
+    }
+    case TY_MATRIX: {
+        u64 es = type_size(L->c, ty.elem);
+        for (u32 c = 0; c < ty.count; c++) {
+            for (u32 r = 0; r < ty.bits; r++) {
+                path[depth] = c;
+                path[depth + 1] = r;
+                ll_leaves_into(L, ty.elem, out, n, cap, base + (u32)(es * (c * ty.bits + r)), path, depth + 2, ok);
+            }
+        }
+        return;
+    }
+    case TY_SLICE:
+        path[depth] = 0;
+        ll_leaves_into(L, type_ptr(t, ty.elem, false), out, n, cap, base, path, depth + 1, ok);
+        path[depth] = 1;
+        ll_leaves_into(L, t->t_u64, out, n, cap, base + 8, path, depth + 1, ok);
+        return;
+    case TY_STRUCT: case TY_RESOURCES: {
+        Symbol *s = L->c->syms[ty.decl];
+        type_size(L->c, id);
+        for (u32 i = 0; i < s->field_count; i++) {
+            path[depth] = i;
+            ll_leaves_into(L, s->fields[i].type, out, n, cap, base + (u32)s->fields[i].offset, path, depth + 1, ok);
+        }
+        return;
+    }
+    case TY_TUPLE:
+        for (u32 i = 0; i < type_tuple_count(t, id); i++) {
+            path[depth] = i;
+            ll_leaves_into(L, type_tuple_elem(t, id, i), out, n, cap, base + (u32)tuple_offset(L->c, id, i), path, depth + 1, ok);
+        }
+        return;
+    case TY_UNION:
+        ll_leaves_into(L, union_storage(L->c, id), out, n, cap, base, path, depth, ok);
+        return;
+    default:
+        *ok = false;
+        return;
+    }
+}
+
+static LLeaves *ll_leaves(LL *L, TypeId id) {
+    ll_grow_types(L, id);
+    LLeaves *e = &L->lv[id];
+    if (e->state) return e;
+    static LLeaf tmp[8192];
+    u32 n = 0, path[12];
+    bool ok = id != L->t->t_void;
+    ll_leaves_into(L, id, tmp, &n, ARRAY_COUNT(tmp), 0, path, 0, &ok);
+    ll_grow_types(L, id);
+    e = &L->lv[id];
+    if (!ok) { e->state = 2; return e; }
+    e->l = arena_array(L->arena, LLeaf, n + 1);
+    memcpy(e->l, tmp, sizeof(LLeaf) * n);
+    e->n = n;
+    e->state = 1;
+    e->plain = 1;
+    for (u32 i = 0; i < n; i++) {
+        LSc s = lsc(L, e->l[i].t);
+        if (s.k == LK_BOOL || (s.k == LK_INT && s.bits != 8 && s.bits != 16 && s.bits != 32 && s.bits != 64)) e->plain = 0;
+    }
+    return e;
+}
+
+static const char *ll_path(LL *L, const LLeaf *l) {
+    char buf[160];
+    u32 n = 0;
+    for (u32 i = 0; i < l->depth; i++) n += (u32)snprintf(buf + n, sizeof buf - n, ", %u", l->path[i]);
+    buf[n] = 0;
+    return ls(L, "%s", buf);
+}
+
+// Whether a value of the type is one scalar (no extractvalue needed).
+static bool ll_scalar(LL *L, TypeId id) { return lsc(L, id).k != LK_OTHER; }
+
+// ---------------------------------------------------------------------------
+// Values
+
+static const char *lit_of(LL *L, TypeId type, u64 bits) {
+    LSc s = lsc(L, type);
+    switch (s.k) {
+    case LK_BOOL: return bits ? "true" : "false";
+    case LK_PTR: return bits ? ls(L, "inttoptr (i64 %llu to ptr)", (unsigned long long)bits) : "null";
+    case LK_FLOAT: {
+        double d;
+        if (s.bits == 32) { float x; u32 b = (u32)bits; memcpy(&x, &b, 4); d = (double)x; }
+        else memcpy(&d, &bits, 8);
+        u64 db;
+        memcpy(&db, &d, 8);
+        return ls(L, "0x%016llX", (unsigned long long)db);
+    }
+    case LK_INT: return ls(L, "%lld", (long long)norm_int(bits, s.bits, s.sg));
+    default: return "zeroinitializer";
+    }
+}
+
+static bool ll_is_literal(IrInst *in) {
+    return in->op == IR_CONST || in->op == IR_UNDEF || in->op == IR_LANE_COUNT || in->op == IR_LANE_ID;
+}
+
+static const char *ll_lane_ids(LL *L) {
+    LBuf b = { 0 };
+    lb_put(&b, "<");
+    for (u32 k = 0; k < NL; k++) lb_printf(&b, "%si32 %u", k ? ", " : "", k);
+    lb_put(&b, ">");
+    const char *r = ls(L, "%s", b.p);
+    free(b.p);
+    return r;
+}
+
+// A uniform value as a varying one: every scalar leaf broadcast.
+static const char *ll_bcast(LL *L, const char *x, TypeId type) {
+    if (strcmp(x, "zeroinitializer") == 0 || strcmp(x, "poison") == 0) return x;
+    if (ll_scalar(L, type)) {
+        const char *st = ll_ty(L, type, false), *vty = ll_ty(L, type, true);
+        const char *a = E(L, "insertelement %s poison, %s %s, i64 0", vty, st, x);
+        return E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vty, a, vty, NL);
+    }
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "broadcasting a value of this type"); return "zeroinitializer"; }
+    const char *ut = ll_ty(L, type, false), *vty = ll_ty(L, type, true);
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        const char *path = ll_path(L, &lv->l[i]);
+        const char *e = E(L, "extractvalue %s %s%s", ut, x, path);
+        const char *b = ll_bcast(L, e, lv->l[i].t);
+        r = E(L, "insertvalue %s %s, %s %s%s", vty, r, ll_ty(L, lv->l[i].t, true), b, path);
+    }
+    return r;
+}
+
+static bool lvy(LL *L, IrValue v) { return v && L->f->insts[v].varying && L->f->kind != FK_FN; }
+static TypeId lvtype(LL *L, IrValue v) { return L->f->insts[v].type; }
+
+// The LLVM operand for IR value v: varying (broadcast if it is uniform) or uniform.
+static const char *lval(LL *L, IrValue v, bool want_varying) {
+    IrInst *in = &L->f->insts[v];
+    bool is_v = lvy(L, v);
+    const char *base;
+    switch (in->op) {
+    case IR_CONST: {
+        const char *lit = lit_of(L, in->type, L->f->consts[in->imm]);
+        if (!want_varying) return lit;
+        if (!strcmp(lit, "zeroinitializer") || !strcmp(lit, "null") || !strcmp(lit, "false")) return "zeroinitializer";
+        return ls(L, "splat (%s %s)", ll_ty(L, in->type, false), lit);
+    }
+    case IR_UNDEF: return "zeroinitializer";
+    case IR_LANE_COUNT: return want_varying ? ls(L, "splat (i32 %u)", NL) : ls(L, "%u", NL);
+    case IR_LANE_ID: return ll_lane_ids(L);
+    case IR_PARAM: base = ls(L, "%%a%u", in->imm); break;
+    case IR_ENTRY_MASK: return L->f->kind == FK_FN ? (want_varying ? "splat (i1 true)" : "true") : "%mask";
+    default:
+        base = L->vname[v];
+        if (!base) { ll_fail(L, in->node, "internal: %%%u is used before it is defined", v); return "poison"; }
+        break;
+    }
+    if (!want_varying || is_v) {
+        if (want_varying != is_v && !want_varying) {   // a varying value where a uniform one is expected
+            ll_fail(L, in->node, "a varying value used as uniform");
+        }
+        return base;
+    }
+    if (L->bc_block[v] == L->block + 1) return L->bc[v];
+    const char *b = ll_bcast(L, base, in->type);
+    L->bc[v] = b;
+    L->bc_block[v] = L->block + 1;
+    return b;
+}
+
+static const char *ll_mask(LL *L, IrValue c) { return c ? lval(L, c, true) : "splat (i1 true)"; }
+
+// The mask's lanes as bits: i8.
+static const char *ll_mask_bits(LL *L, const char *mask) { return E(L, "bitcast <%u x i1> %s to i8", NL, mask); }
+
+static const char *ll_any(LL *L, const char *mask) {
+    if (!strcmp(mask, "splat (i1 true)")) return "true";
+    return E(L, "icmp ne i8 %s, 0", ll_mask_bits(L, mask));
+}
+
+// ---------------------------------------------------------------------------
+// Element access: vectors and matrices element by element (flat, column-major)
+
+static u32 ecount(LL *L, TypeId id) {
+    const Type *ty = type_get(L->t, id);
+    if (ty->kind == TY_VECTOR) return (u32)ty->count;
+    if (ty->kind == TY_MATRIX) return (u32)ty->count * ty->bits;
+    return 1;
+}
+
+static TypeId eelem(LL *L, TypeId id) {
+    TypeKind k = type_kind(L->t, id);
+    return (k == TY_VECTOR || k == TY_MATRIX) ? type_get(L->t, id)->elem : id;
+}
+
+static const char *eidx(LL *L, TypeId id, u32 e) {
+    const Type *ty = type_get(L->t, id);
+    if (ty->kind == TY_MATRIX) return ls(L, ", %u, %u", e / ty->bits, e % ty->bits);
+    return ls(L, ", %u", e);
+}
+
+static const char *eget(LL *L, const char *x, TypeId id, bool v, u32 e) {
+    TypeKind k = type_kind(L->t, id);
+    if (k != TY_VECTOR && k != TY_MATRIX) return x;
+    return E(L, "extractvalue %s %s%s", ll_ty(L, id, v), x, eidx(L, id, e));
+}
+
+static const char *eset(LL *L, const char *agg, TypeId id, bool v, u32 e, const char *x) {
+    TypeKind k = type_kind(L->t, id);
+    if (k != TY_VECTOR && k != TY_MATRIX) return x;
+    return E(L, "insertvalue %s %s, %s %s%s", ll_ty(L, id, v), agg, ll_ty(L, eelem(L, id), v), x, eidx(L, id, e));
+}
+
+// ---------------------------------------------------------------------------
+// Scalars: conversions through i64
+
+static const char *to_i64(LL *L, const char *x, LSc s, bool v) {
+    const char *it = v ? lvt(L, "i64") : "i64";
+    const char *st = sc_tyv(L, s, v);
+    if (s.k == LK_PTR) return E(L, "ptrtoint %s %s to %s", st, x, it);
+    if (s.k == LK_BOOL) return E(L, "zext %s %s to %s", st, x, it);
+    if (s.bits == 64) return x;
+    return E(L, "%s %s %s to %s", s.sg ? "sext" : "zext", st, x, it);
+}
+
+static const char *from_i64(LL *L, const char *x, LSc s, bool v) {
+    const char *it = v ? lvt(L, "i64") : "i64";
+    const char *st = sc_tyv(L, s, v);
+    if (s.k == LK_PTR) return E(L, "inttoptr %s %s to %s", it, x, st);
+    if (s.k == LK_BOOL) return E(L, "icmp ne %s %s, zeroinitializer", it, x);
+    if (s.bits == 64) return x;
+    return E(L, "trunc %s %s to %s", it, x, st);
+}
+
+// An integer (or bool) of one width as another: sign- or zero-extended, or truncated.
+static const char *int_resize(LL *L, const char *x, LSc from, LSc to, bool v) {
+    if (from.k == LK_BOOL && to.k == LK_BOOL) return x;
+    if (to.k == LK_BOOL) return E(L, "icmp ne %s %s, zeroinitializer", sc_tyv(L, from, v), x);
+    u32 fb = from.k == LK_BOOL ? 1 : from.bits, tb = to.bits;
+    if (fb == tb) return x;
+    if (fb > tb) return E(L, "trunc %s %s to %s", sc_tyv(L, from, v), x, sc_tyv(L, to, v));
+    return E(L, "%s %s %s to %s", from.sg && from.k != LK_BOOL ? "sext" : "zext", sc_tyv(L, from, v), x, sc_tyv(L, to, v));
+}
+
+static const char *splat_lit(LL *L, LSc s, bool v, const char *lit) {
+    if (!v) return lit;
+    return ls(L, "splat (%s %s)", sc_ty(L, s), lit);
+}
+
+static const char *int_lit(LL *L, LSc s, bool v, i64 x) { return splat_lit(L, s, v, ls(L, "%lld", (long long)x)); }
+
+static i64 imin_of(LSc s) { return s.sg ? (s.bits >= 64 ? INT64_MIN : -(i64)(1ull << (s.bits - 1))) : 0; }
+static i64 imax_of(LSc s) { return s.sg ? (s.bits >= 64 ? INT64_MAX : (i64)((1ull << (s.bits - 1)) - 1)) : (i64)(s.bits >= 64 ? UINT64_MAX : (1ull << s.bits) - 1); }
+
+static const char *intr_suffix(LL *L, LSc s, bool v) {
+    const char *base = s.k == LK_FLOAT ? (s.bits == 64 ? "f64" : "f32") : ls(L, "i%u", s.bits);
+    return v ? ls(L, "v%u%s", NL, base) : base;
+}
+
+// Calls an LLVM intrinsic over one scalar type: name.suffix(args...).
+static const char *intr(LL *L, const char *name, LSc s, bool v, const char *args) {
+    const char *t = sc_tyv(L, s, v);
+    const char *full = ls(L, "@llvm.%s.%s", name, intr_suffix(L, s, v));
+    // The declaration: every operand of type t (args is "T a, T b"); immarg i1 for ctlz and cttz.
+    u32 nargs = 1;
+    for (const char *p = args; *p; p++) nargs += *p == ',';
+    LBuf d = { 0 };
+    lb_printf(&d, "declare %s %s(", t, full);
+    bool zp = !strcmp(name, "ctlz") || !strcmp(name, "cttz") || !strcmp(name, "abs");
+    for (u32 i = 0; i < nargs; i++) lb_printf(&d, "%s%s", i ? ", " : "", zp && i == nargs - 1 ? "i1 immarg" : t);
+    lb_put(&d, ")");
+    ll_declare(L, full, ls(L, "%s", d.p));
+    free(d.p);
+    return E(L, "call %s %s(%s)", t, full, args);
+}
+
+// The interpreter's binary operation on scalars (or a lane vector of them).
+static const char *ll_binop(LL *L, u8 op, LSc s, LSc sb, bool v, const char *x, const char *y) {
+    const char *t = sc_tyv(L, s, v);
+    if (s.k == LK_FLOAT) {
+        switch (op) {
+        case IR_ADD: return E(L, "fadd %s %s, %s", t, x, y);
+        case IR_SUB: return E(L, "fsub %s %s, %s", t, x, y);
+        case IR_MUL: return E(L, "fmul %s %s, %s", t, x, y);
+        case IR_DIV: return E(L, "fdiv %s %s, %s", t, x, y);
+        case IR_REM: return E(L, "frem %s %s, %s", t, x, y);
+        case IR_EQ: return E(L, "fcmp oeq %s %s, %s", t, x, y);
+        case IR_NE: return E(L, "fcmp une %s %s, %s", t, x, y);
+        case IR_LT: return E(L, "fcmp olt %s %s, %s", t, x, y);
+        case IR_LE: return E(L, "fcmp ole %s %s, %s", t, x, y);
+        case IR_GT: return E(L, "fcmp ogt %s %s, %s", t, x, y);
+        case IR_GE: return E(L, "fcmp oge %s %s, %s", t, x, y);
+        }
+        ll_fail(L, 0, "this float operation");
+        return x;
+    }
+    if (s.k == LK_BOOL) {
+        switch (op) {
+        case IR_AND: return E(L, "and %s %s, %s", t, x, y);
+        case IR_OR: return E(L, "or %s %s, %s", t, x, y);
+        case IR_XOR: case IR_NE: return E(L, "xor %s %s, %s", t, x, y);
+        case IR_EQ: return E(L, "icmp eq %s %s, %s", t, x, y);
+        }
+        return splat_lit(L, s, v, "false");
+    }
+    if (s.k == LK_PTR) {   // pointer comparisons
+        switch (op) {
+        case IR_EQ: return E(L, "icmp eq %s %s, %s", t, x, y);
+        case IR_NE: return E(L, "icmp ne %s %s, %s", t, x, y);
+        case IR_LT: return E(L, "icmp ult %s %s, %s", t, x, y);
+        case IR_LE: return E(L, "icmp ule %s %s, %s", t, x, y);
+        case IR_GT: return E(L, "icmp ugt %s %s, %s", t, x, y);
+        case IR_GE: return E(L, "icmp uge %s %s, %s", t, x, y);
+        }
+        ll_fail(L, 0, "this pointer operation");
+        return x;
+    }
+    bool sg = s.sg;
+    switch (op) {
+    case IR_ADD: return E(L, "add %s %s, %s", t, x, y);
+    case IR_SUB: return E(L, "sub %s %s, %s", t, x, y);
+    case IR_MUL: return E(L, "mul %s %s, %s", t, x, y);
+    case IR_AND: return E(L, "and %s %s, %s", t, x, y);
+    case IR_OR: return E(L, "or %s %s, %s", t, x, y);
+    case IR_XOR: return E(L, "xor %s %s, %s", t, x, y);
+    case IR_EQ: return E(L, "icmp eq %s %s, %s", t, x, y);
+    case IR_NE: return E(L, "icmp ne %s %s, %s", t, x, y);
+    case IR_LT: return E(L, "icmp %s %s %s, %s", sg ? "slt" : "ult", t, x, y);
+    case IR_LE: return E(L, "icmp %s %s %s, %s", sg ? "sle" : "ule", t, x, y);
+    case IR_GT: return E(L, "icmp %s %s %s, %s", sg ? "sgt" : "ugt", t, x, y);
+    case IR_GE: return E(L, "icmp %s %s %s, %s", sg ? "sge" : "uge", t, x, y);
+    case IR_DIV: case IR_REM: {
+        // x / 0 is 0 and x % 0 is x; signed x / -1 is -x (MIN stays MIN) and x % -1 is 0.
+        const char *zero = int_lit(L, s, v, 0), *one = int_lit(L, s, v, 1);
+        const char *bt = v ? lvt(L, "i1") : "i1";
+        const char *is0 = E(L, "icmp eq %s %s, %s", t, y, zero);
+        const char *bad = is0, *isn1 = NULL;
+        if (sg) {
+            isn1 = E(L, "icmp eq %s %s, %s", t, y, int_lit(L, s, v, -1));
+            bad = E(L, "or %s %s, %s", bt, is0, isn1);
+        }
+        const char *d = E(L, "select %s %s, %s %s, %s %s", bt, bad, t, one, t, y);
+        if (op == IR_DIV) {
+            const char *q = E(L, "%s %s %s, %s", sg ? "sdiv" : "udiv", t, x, d);
+            if (sg) q = E(L, "select %s %s, %s %s, %s %s", bt, isn1, t, E(L, "sub %s %s, %s", t, zero, x), t, q);
+            return E(L, "select %s %s, %s %s, %s %s", bt, is0, t, zero, t, q);
+        }
+        const char *r = E(L, "%s %s %s, %s", sg ? "srem" : "urem", t, x, d);   // % 1 and % -1 are 0
+        return E(L, "select %s %s, %s %s, %s %s", bt, is0, t, x, t, r);
+    }
+    case IR_SAT_ADD: return intr(L, sg ? "sadd.sat" : "uadd.sat", s, v, ls(L, "%s %s, %s %s", t, x, t, y));
+    case IR_SAT_SUB: return intr(L, sg ? "ssub.sat" : "usub.sat", s, v, ls(L, "%s %s, %s %s", t, x, t, y));
+    case IR_SAT_MUL: {
+        const char *full = ls(L, "@llvm.%s.%s", sg ? "smul.fix.sat" : "umul.fix.sat", intr_suffix(L, s, v));
+        ll_declare(L, full, ls(L, "declare %s %s(%s, %s, i32 immarg)", t, full, t, t));
+        return E(L, "call %s %s(%s %s, %s %s, i32 0)", t, full, t, x, t, y);
+    }
+    case IR_SHL: case IR_SHR: {
+        // A shift by the width or more (or by a negative amount) gives 0, or the sign for signed >>.
+        const char *it = v ? lvt(L, "i64") : "i64", *bt = v ? lvt(L, "i1") : "i1";
+        const char *amt64 = to_i64(L, y, sb, v);
+        const char *big = E(L, "icmp uge %s %s, %s", it, amt64, splat_lit(L, (LSc){ LK_INT, 0, 64 }, v, ls(L, "%u", s.bits)));
+        const char *amt = E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, it, it, amt64);
+        amt = from_i64(L, amt, s, v);
+        if (op == IR_SHL) {
+            const char *r = E(L, "shl %s %s, %s", t, x, amt);
+            return E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, t, t, r);
+        }
+        if (sg) {
+            const char *full = E(L, "select %s %s, %s %s, %s %s", bt, big, t, int_lit(L, s, v, s.bits - 1), t, amt);
+            return E(L, "ashr %s %s, %s", t, x, full);
+        }
+        const char *r = E(L, "lshr %s %s, %s", t, x, amt);
+        return E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, t, t, r);
+    }
+    }
+    ll_fail(L, 0, "integer operation %s", ir_op_names[op]);
+    return x;
+}
+
+// Converts one scalar as the interpreter's convert_scalar_value does.
+static const char *ll_convert(LL *L, const char *x, LSc fs, LSc ts, u32 mode, bool v) {
+    const char *ft = sc_tyv(L, fs, v), *tt = sc_tyv(L, ts, v);
+    if (ts.k == LK_FLOAT) {
+        if (fs.k == LK_FLOAT) {
+            if (fs.bits == ts.bits) return x;
+            return E(L, "%s %s %s to %s", fs.bits < ts.bits ? "fpext" : "fptrunc", ft, x, tt);
+        }
+        if (fs.k == LK_BOOL) return E(L, "uitofp %s %s to %s", ft, x, tt);
+        if (fs.k == LK_PTR) { x = to_i64(L, x, fs, v); fs = (LSc){ LK_INT, 0, 64 }; ft = sc_tyv(L, fs, v); }
+        // Through f64, as the interpreter: an integer wider than 53 bits is rounded twice.
+        if (ts.bits == 32 && fs.bits > 53) {
+            const char *d = E(L, "%s %s %s to %s", fs.sg ? "sitofp" : "uitofp", ft, x, v ? lvt(L, "double") : "double");
+            return E(L, "fptrunc %s %s to %s", v ? lvt(L, "double") : "double", d, tt);
+        }
+        return E(L, "%s %s %s to %s", fs.sg ? "sitofp" : "uitofp", ft, x, tt);
+    }
+    if (ts.k == LK_BOOL) {
+        if (fs.k == LK_FLOAT) return E(L, "fcmp une %s %s, zeroinitializer", ft, x);
+        if (fs.k == LK_BOOL) return x;
+        return E(L, "icmp ne %s %s, zeroinitializer", ft, x);
+    }
+    if (ts.k == LK_PTR) {
+        if (fs.k == LK_PTR) return x;
+        return from_i64(L, to_i64(L, x, fs, v), ts, v);
+    }
+    if (fs.k == LK_FLOAT) {   // saturating; NaN gives 0
+        const char *name = ts.sg ? "fptosi.sat" : "fptoui.sat";
+        const char *full = ls(L, "@llvm.%s.%s.%s", name, intr_suffix(L, ts, v), intr_suffix(L, fs, v));
+        ll_declare(L, full, ls(L, "declare %s %s(%s)", tt, full, ft));
+        return E(L, "call %s %s(%s %s)", tt, full, ft, x);
+    }
+    if (fs.k == LK_PTR) { x = to_i64(L, x, fs, v); fs = (LSc){ LK_INT, 0, 64 }; }
+    if (mode != CONV_SAT || fs.k == LK_BOOL) return int_resize(L, x, fs, ts, v);
+    // Saturating integer conversion, in i64 as the interpreter.
+    const char *it = v ? lvt(L, "i64") : "i64", *bt = v ? lvt(L, "i1") : "i1";
+    LSc s64 = { LK_INT, fs.sg, 64 };
+    const char *w = to_i64(L, x, fs, v);
+    const char *r;
+    if (ts.sg) {
+        const char *lo = int_lit(L, s64, v, imin_of(ts)), *hi = int_lit(L, s64, v, imax_of(ts));
+        const char *c_lo = E(L, "icmp slt %s %s, %s", it, w, lo);
+        const char *c_hi = E(L, "icmp sgt %s %s, %s", it, w, hi);
+        if (!fs.sg) c_hi = E(L, "icmp ugt %s %s, %s", it, w, hi), c_lo = splat_lit(L, (LSc){ LK_BOOL, 0, 1 }, v, "false");
+        r = E(L, "select %s %s, %s %s, %s %s", bt, c_lo, it, lo, it, w);
+        r = E(L, "select %s %s, %s %s, %s %s", bt, c_hi, it, hi, it, r);
+    } else {
+        const char *hi = int_lit(L, s64, v, imax_of(ts));
+        const char *c_hi = E(L, "icmp ugt %s %s, %s", it, w, hi);
+        r = E(L, "select %s %s, %s %s, %s %s", bt, c_hi, it, hi, it, w);
+        if (fs.sg) {
+            const char *neg = E(L, "icmp slt %s %s, zeroinitializer", it, w);
+            r = E(L, "select %s %s, %s zeroinitializer, %s %s", bt, neg, it, it, r);
+        }
+    }
+    return from_i64(L, r, ts, v);
+}
+
+// A select of whole values; a varying condition selects leaf by leaf.
+static const char *ll_select(LL *L, const char *cond, bool cond_v, const char *x, const char *y, TypeId type, bool v) {
+    const char *ty = ll_ty(L, type, v);
+    if (!cond_v || ll_scalar(L, type)) return E(L, "select %s %s, %s %s, %s %s", cond_v ? lvt(L, "i1") : "i1", cond, ty, x, ty, y);
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a varying select of this type"); return x; }
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        const char *path = ll_path(L, &lv->l[i]);
+        const char *lt = ll_ty(L, lv->l[i].t, true);
+        const char *a = E(L, "extractvalue %s %s%s", ty, x, path);
+        const char *b = E(L, "extractvalue %s %s%s", ty, y, path);
+        const char *s = E(L, "select %s %s, %s %s, %s %s", lvt(L, "i1"), cond, lt, a, lt, b);
+        r = E(L, "insertvalue %s %s, %s %s%s", ty, r, lt, s, path);
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+
+static const char *mem_ty(LL *L, LSc s) {
+    if (s.k == LK_BOOL) return "i8";
+    if (s.k == LK_INT) return ls(L, "i%u", 8 * mem_bytes(s));
+    return sc_ty(L, s);
+}
+
+static const char *leaf_from_mem(LL *L, const char *x, LSc s, bool v) {
+    if (s.k == LK_BOOL) return E(L, "icmp ne %s %s, zeroinitializer", v ? lvt(L, "i8") : "i8", x);
+    if (s.k == LK_INT && s.bits != 8 * mem_bytes(s))
+        return E(L, "trunc %s %s to %s", v ? lvt(L, mem_ty(L, s)) : mem_ty(L, s), x, sc_tyv(L, s, v));
+    return x;
+}
+
+static const char *leaf_to_mem(LL *L, const char *x, LSc s, bool v) {
+    if (s.k == LK_BOOL) return E(L, "zext %s %s to %s", sc_tyv(L, s, v), x, v ? lvt(L, "i8") : "i8");
+    if (s.k == LK_INT && s.bits != 8 * mem_bytes(s))
+        return E(L, "%s %s %s to %s", s.sg ? "sext" : "zext", sc_tyv(L, s, v), x, v ? lvt(L, mem_ty(L, s)) : mem_ty(L, s));
+    return x;
+}
+
+static const char *ll_gep(LL *L, const char *p, u64 off) {
+    if (!off) return p;
+    return E(L, "getelementptr i8, ptr %s, i64 %llu", p, (unsigned long long)off);
+}
+
+// A uniform value of the type from memory at p.
+static const char *mem_load(LL *L, const char *p, TypeId type) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "loading a value of this type"); return "zeroinitializer"; }
+    const char *ty = ll_ty(L, type, false);
+    if (lv->plain) return E(L, "load %s, ptr %s, align 1", ty, p);
+    if (ll_scalar(L, type)) {
+        LSc s = lsc(L, type);
+        return leaf_from_mem(L, E(L, "load %s, ptr %s, align 1", mem_ty(L, s), p), s, false);
+    }
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *x = leaf_from_mem(L, E(L, "load %s, ptr %s, align 1", mem_ty(L, s), ll_gep(L, p, lv->l[i].off)), s, false);
+        r = E(L, "insertvalue %s %s, %s %s%s", ty, r, sc_ty(L, s), x, ll_path(L, &lv->l[i]));
+    }
+    return r;
+}
+
+static void mem_store(LL *L, const char *p, const char *x, TypeId type) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "storing a value of this type"); return; }
+    const char *ty = ll_ty(L, type, false);
+    if (lv->plain) { EV(L, "store %s %s, ptr %s, align 1", ty, x, p); return; }
+    if (ll_scalar(L, type)) {
+        LSc s = lsc(L, type);
+        EV(L, "store %s %s, ptr %s, align 1", mem_ty(L, s), leaf_to_mem(L, x, s, false), p);
+        return;
+    }
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *e = E(L, "extractvalue %s %s%s", ty, x, ll_path(L, &lv->l[i]));
+        EV(L, "store %s %s, ptr %s, align 1", mem_ty(L, s), leaf_to_mem(L, e, s, false), ll_gep(L, p, lv->l[i].off));
+    }
+}
+
+static const char *masked_name(LL *L, const char *kind, const char *mt) {
+    // mt: the memory element type (i32, float, ptr, ...)
+    const char *suffix = !strcmp(mt, "float") ? "f32" : !strcmp(mt, "double") ? "f64" : !strcmp(mt, "ptr") ? "p0" : mt;
+    const char *vmt = lvt(L, mt);
+    if (!strcmp(kind, "gather")) {
+        const char *n = ls(L, "@llvm.masked.gather.v%u%s.v%up0", NL, suffix, NL);
+        ll_declare(L, n, ls(L, "declare %s %s(<%u x ptr>, i32 immarg, <%u x i1>, %s)", vmt, n, NL, NL, vmt));
+        return n;
+    }
+    if (!strcmp(kind, "scatter")) {
+        const char *n = ls(L, "@llvm.masked.scatter.v%u%s.v%up0", NL, suffix, NL);
+        ll_declare(L, n, ls(L, "declare void %s(%s, <%u x ptr>, i32 immarg, <%u x i1>)", n, vmt, NL, NL));
+        return n;
+    }
+    if (!strcmp(kind, "load")) {
+        const char *n = ls(L, "@llvm.masked.load.v%u%s.p0", NL, suffix);
+        ll_declare(L, n, ls(L, "declare %s %s(ptr, i32 immarg, <%u x i1>, %s)", vmt, n, NL, vmt));
+        return n;
+    }
+    const char *n = ls(L, "@llvm.masked.store.v%u%s.p0", NL, suffix);
+    ll_declare(L, n, ls(L, "declare void %s(%s, ptr, i32 immarg, <%u x i1>)", n, vmt, NL));
+    return n;
+}
+
+// A varying load: each lane from its own address (addresses: <8 x ptr>), lanes off read 0.
+static const char *mem_gather(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a varying load of this type"); return "zeroinitializer"; }
+    const char *vty = ll_ty(L, type, true);
+    const char *r = "zeroinitializer";
+    bool scalar = ll_scalar(L, type);
+    const char *base = contiguous && scalar ? E(L, "extractelement <%u x ptr> %s, i64 0", NL, ptrs) : NULL;
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *mt = mem_ty(L, s);
+        u32 al = mem_bytes(s);
+        const char *x;
+        if (base) {
+            x = E(L, "call %s %s(ptr %s, i32 %u, <%u x i1> %s, %s zeroinitializer)", lvt(L, mt), masked_name(L, "load", mt), base, al, NL,
+                  mask, lvt(L, mt));
+        } else {
+            const char *p = lv->l[i].off ? E(L, "getelementptr i8, <%u x ptr> %s, i64 %u", NL, ptrs, lv->l[i].off) : ptrs;
+            x = E(L, "call %s %s(<%u x ptr> %s, i32 %u, <%u x i1> %s, %s zeroinitializer)", lvt(L, mt), masked_name(L, "gather", mt), NL,
+                  p, al, NL, mask, lvt(L, mt));
+        }
+        x = leaf_from_mem(L, x, s, true);
+        if (scalar) return x;
+        r = E(L, "insertvalue %s %s, %s %s%s", vty, r, lvt(L, sc_ty(L, s)), x, ll_path(L, &lv->l[i]));
+    }
+    return r;
+}
+
+// A varying store: lanes in order, so the last lane wins where addresses meet.
+static void mem_scatter(LL *L, const char *ptrs, const char *x, const char *mask, TypeId type, bool contiguous) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a varying store of this type"); return; }
+    const char *vty = ll_ty(L, type, true);
+    bool scalar = ll_scalar(L, type);
+    const char *base = contiguous && scalar ? E(L, "extractelement <%u x ptr> %s, i64 0", NL, ptrs) : NULL;
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *mt = mem_ty(L, s);
+        u32 al = mem_bytes(s);
+        const char *e = scalar ? x : E(L, "extractvalue %s %s%s", vty, x, ll_path(L, &lv->l[i]));
+        e = leaf_to_mem(L, e, s, true);
+        if (base) {
+            EV(L, "call void %s(%s %s, ptr %s, i32 %u, <%u x i1> %s)", masked_name(L, "store", mt), lvt(L, mt), e, base, al, NL, mask);
+        } else {
+            const char *p = lv->l[i].off ? E(L, "getelementptr i8, <%u x ptr> %s, i64 %u", NL, ptrs, lv->l[i].off) : ptrs;
+            EV(L, "call void %s(%s %s, <%u x ptr> %s, i32 %u, <%u x i1> %s)", masked_name(L, "scatter", mt), lvt(L, mt), e, NL, p, al,
+               NL, mask);
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Slot layout (native.c): how function values (LaneFn) take arguments and give
+// results: leaf after leaf, 4 bytes (8 for 64-bit integers, f64 and pointers);
+// integers extended from their width, bools 0 or -1.
+
+static u32 slot_bytes(LSc s) { return s.k == LK_PTR || (s.k != LK_BOOL && s.bits > 32) ? 8 : 4; }
+
+static u32 ll_slot_size(LL *L, TypeId t) {
+    LLeaves *lv = ll_leaves(L, t);
+    u32 n = 0;
+    for (u32 i = 0; i < lv->n; i++) n += slot_bytes(lsc(L, lv->l[i].t));
+    return n;
+}
+
+static void ll_slot_store(LL *L, const char *p, const char *x, TypeId type) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a value of this type through a function value"); return; }
+    bool scalar = ll_scalar(L, type);
+    u32 off = 0;
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *e = scalar ? x : E(L, "extractvalue %s %s%s", ll_ty(L, type, false), x, ll_path(L, &lv->l[i]));
+        u32 sb = slot_bytes(s);
+        const char *q = ll_gep(L, p, off);
+        if (s.k == LK_FLOAT || s.k == LK_PTR) EV(L, "store %s %s, ptr %s, align 4", sc_ty(L, s), e, q);
+        else if (s.k == LK_BOOL) EV(L, "store i32 %s, ptr %s, align 4", E(L, "sext i1 %s to i32", e), q);
+        else EV(L, "store i%u %s, ptr %s, align 4", 8 * sb, int_resize(L, e, s, (LSc){ LK_INT, s.sg, (u16)(8 * sb) }, false), q);
+        off += sb;
+    }
+}
+
+static const char *ll_slot_load(LL *L, const char *p, TypeId type) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a value of this type through a function value"); return "zeroinitializer"; }
+    bool scalar = ll_scalar(L, type);
+    u32 off = 0;
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        u32 sb = slot_bytes(s);
+        const char *q = ll_gep(L, p, off), *x;
+        if (s.k == LK_FLOAT || s.k == LK_PTR) x = E(L, "load %s, ptr %s, align 4", sc_ty(L, s), q);
+        else if (s.k == LK_BOOL) x = E(L, "icmp ne i32 %s, 0", E(L, "load i32, ptr %s, align 4", q));
+        else x = int_resize(L, E(L, "load i%u, ptr %s, align 4", 8 * sb, q), (LSc){ LK_INT, s.sg, (u16)(8 * sb) }, s, false);
+        off += sb;
+        if (scalar) return x;
+        r = E(L, "insertvalue %s %s, %s %s%s", ll_ty(L, type, false), r, sc_ty(L, s), x, ll_path(L, &lv->l[i]));
+    }
+    return r;
+}
+
+static const char *ll_mask(LL *L, IrValue c);
+
+// ---------------------------------------------------------------------------
+// Failures: recorded in the context, then the function returns.
+
+static const char *ll_ctx_field(LL *L, i32 off) { return ll_gep(L, "%ctx", (u64)off); }
+
+static const char *ll_zero_ret(LL *L) {
+    IrFunc *f = L->f;
+    if (!f->ret || f->ret == L->t->t_void) return "void";
+    return ls(L, "%s zeroinitializer", ll_ty(L, f->ret, f->kind != FK_FN && f->ret_varying));
+}
+
+// Branches to a new failure block when `bad` (i1); returns there, with the failure recorded,
+// and goes on in a new block. lane, a, b: i32, i64, i64 operands.
+static void ll_fail_if(LL *L, const char *bad, u32 kind, u32 node, const char *lane, const char *a, const char *b) {
+    const char *fl = ll_label(L), *ok = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !0", bad, fl, ok);
+    ll_place(L, fl);
+    L->G->f = L->f;
+    u32 at = ng_fail_message(L->G, kind, node);
+    EV(L, "store ptr getelementptr (i8, ptr @__lane_strings, i64 %u), ptr %s, align 8", at, ll_ctx_field(L, CTX_OFF(fail_where)));
+    EV(L, "store i32 %u, ptr %s, align 4", kind, ll_ctx_field(L, CTX_OFF(failed)));
+    EV(L, "store i32 %u, ptr %s, align 4", L->fi, ll_ctx_field(L, CTX_OFF(fail_fn)));
+    EV(L, "store i32 %u, ptr %s, align 4", node, ll_ctx_field(L, CTX_OFF(fail_node)));
+    EV(L, "store i32 %s, ptr %s, align 4", lane, ll_ctx_field(L, CTX_OFF(fail_lane)));
+    if (a) EV(L, "store i64 %s, ptr %s, align 8", a, ll_ctx_field(L, CTX_OFF(fail_a)));
+    if (b) EV(L, "store i64 %s, ptr %s, align 8", b, ll_ctx_field(L, CTX_OFF(fail_b)));
+    EV(L, "ret %s", ll_zero_ret(L));
+    ll_place(L, ok);
+}
+
+// After a call or dispatch that can fail: return if the context records a failure.
+static void ll_check_failed(LL *L) {
+    const char *f = E(L, "load i32, ptr %s, align 4", ll_ctx_field(L, CTX_OFF(failed)));
+    const char *bad = E(L, "icmp ne i32 %s, 0", f);
+    const char *ok = ll_label(L);
+    EV(L, "br i1 %s, label %%fret, label %%%s, !prof !0", bad, ok);
+    L->need_fret = true;
+    ll_place(L, ok);
+}
+
+// The first lane on in a varying i1 (8 when none): i32.
+static const char *ll_first_lane(LL *L, const char *bits_vec) {
+    const char *b = E(L, "zext i8 %s to i32", ll_mask_bits(L, bits_vec));
+    b = E(L, "or i32 %s, 256", b);
+    ll_declare(L, "@llvm.cttz.i32", "declare i32 @llvm.cttz.i32(i32, i1 immarg)");
+    return E(L, "call i32 @llvm.cttz.i32(i32 %s, i1 true)", b);
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+
+static bool ll_queue(LL *L, u32 fi) {
+    if (!L->queued[fi]) {
+        L->queued[fi] = 1;
+        L->queue[L->queue_count++] = fi;
+        IrFunc *f = L->m->fns[fi];
+        char name[512];
+        cv_name(L->G, f, name, sizeof name);
+        bool clash = false;
+        for (u32 q = 0; q + 1 < L->queue_count; q++) if (!strcmp(L->fname[L->queue[q]], ls(L, "@\"%s\"", name))) clash = true;
+        L->fname[fi] = clash ? ls(L, "@\"%s#%u\"", name, fi) : ls(L, "@\"%s\"", name);
+    }
+    return true;
+}
+
+// Whether a function can fail (bounds, expect, unreachable, a dispatch, a call that can).
+static bool ll_can_fail(LL *L, u32 fi) {
+    if (L->may_fail[fi]) return L->may_fail[fi] == 2;
+    L->may_fail[fi] = 1;   // a recursion assumes not; the rest of the cycle decides
+    IrFunc *f = L->m->fns[fi];
+    bool can = false;
+    for (IrValue v = 1; v < f->inst_count && !can; v++) {
+        IrInst *in = &f->insts[v];
+        if (in->removed) continue;
+        switch (in->op) {
+        case IR_BOUNDS: case IR_EXPECT: case IR_UNREACHABLE: case IR_DISPATCH: case IR_CALL_PTR: can = true; break;
+        case IR_CALL: can = ll_can_fail(L, in->imm); break;
+        default: break;
+        }
+    }
+    if (can) L->may_fail[fi] = 2;
+    return can;
+}
+
+static const char *ll_sig_params(LL *L, IrFunc *g) {
+    LBuf b = { 0 };
+    for (u32 i = 0; i < g->param_count; i++) {
+        lb_printf(&b, "%s %%a%u, ", ll_ty(L, g->param_types[i], g->kind != FK_FN && g->param_varying[i]), i);
+    }
+    lb_put(&b, "ptr %ctx");
+    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i1> %%mask", NL);
+    const char *r = ls(L, "%s", b.p ? b.p : "");
+    free(b.p);
+    return r;
+}
+
+static const char *ll_ret_ty(LL *L, IrFunc *g) {
+    if (!g->ret || g->ret == L->t->t_void) return "void";
+    return ll_ty(L, g->ret, g->kind != FK_FN && g->ret_varying);
+}
+
+// Calls Lane function fi with IR arguments `args` under `mask` (0: all lanes).
+static const char *ll_call(LL *L, u32 fi, const u32 *args, u32 n, IrValue mask) {
+    IrFunc *g = L->m->fns[fi];
+    ll_queue(L, fi);
+    LBuf b = { 0 };
+    for (u32 i = 0; i < n && i < g->param_count; i++) {
+        bool pv = g->kind != FK_FN && g->param_varying[i];
+        const char *a = lval(L, args[i], pv);
+        lb_printf(&b, "%s %s, ", ll_ty(L, g->param_types[i], pv), a);
+    }
+    lb_put(&b, "ptr %ctx");
+    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i1> %s", NL, ll_mask(L, mask));
+    const char *rt = ll_ret_ty(L, g);
+    const char *r = NULL;
+    if (!strcmp(rt, "void")) EV(L, "call fastcc void %s(%s)", L->fname[fi], b.p);
+    else r = E(L, "call fastcc %s %s(%s)", rt, L->fname[fi], b.p);
+    free(b.p);
+    if (ll_can_fail(L, fi)) ll_check_failed(L);
+    return r;
+}
+
+// Windows x64 C calls: a value of 1, 2, 4 or 8 bytes in a register (floats in xmm), else a
+// pointer to a copy; a result of another size through a pointer the caller passes first.
+static const char *ll_c_arg_ty(LL *L, TypeId t) {
+    LSc s = lsc(L, t);
+    if (s.k == LK_FLOAT) return sc_ty(L, s);
+    if (s.k == LK_PTR) return "ptr";
+    u64 size = type_size(L->c, t);
+    if (size == 1 || size == 2 || size == 4 || size == 8) return ls(L, "i%llu", (unsigned long long)size * 8);
+    return "ptr";
+}
+
+static const char *ll_entry_alloca(LL *L, u64 size, u32 align) {
+    const char *name = ls(L, "%%m%u", L->tmp++);
+    lb_printf(&L->entry, "  %s = alloca [%llu x i8], align %u\n", name, (unsigned long long)(size ? size : 1), align);
+    return name;
+}
+
+// A value as C receives it (ll_c_arg_ty).
+static const char *ll_to_c(LL *L, const char *x, TypeId t) {
+    LSc s = lsc(L, t);
+    if (s.k == LK_FLOAT || s.k == LK_PTR) return x;
+    u64 size = type_size(L->c, t);
+    const char *ct = ll_c_arg_ty(L, t);
+    if (s.k == LK_INT && 8 * size == s.bits) return x;
+    // Through memory: the value's memory layout, read as the register or passed by address.
+    const char *tmp = ll_entry_alloca(L, size + 8, 16);
+    EV(L, "store i64 0, ptr %s, align 8", tmp);
+    mem_store(L, tmp, x, t);
+    if (!strcmp(ct, "ptr")) return tmp;
+    return E(L, "load %s, ptr %s, align 8", ct, tmp);
+}
+
+static const char *ll_call_c(LL *L, const char *target, IrInst *in) {
+    u32 *items = ir_list_items(L->f, in->list);
+    u32 n = ir_list_count(L->f, in->list);
+    TypeId rt = in->type;
+    bool has_ret = rt && rt != L->t->t_void;
+    u64 rsize = has_ret ? type_size(L->c, rt) : 0;
+    LSc rs = has_ret ? lsc(L, rt) : (LSc){ LK_OTHER, 0, 0 };
+    bool fret = rs.k == LK_FLOAT;
+    bool big_ret = has_ret && !fret && rs.k != LK_PTR && rsize != 1 && rsize != 2 && rsize != 4 && rsize != 8;
+    LBuf b = { 0 };
+    const char *ret_mem = NULL;
+    if (big_ret) {
+        ret_mem = ll_entry_alloca(L, rsize, 16);
+        lb_printf(&b, "ptr %s", ret_mem);
+    }
+    for (u32 i = 0; i < n; i++) {
+        if (lvy(L, items[i])) { ll_fail(L, in->node, "a varying argument to a C function"); free(b.p); return NULL; }
+        TypeId t = lvtype(L, items[i]);
+        lb_printf(&b, "%s%s %s", b.n ? ", " : "", ll_c_arg_ty(L, t), ll_to_c(L, lval(L, items[i], false), t));
+    }
+    const char *crt = !has_ret || big_ret ? "void" : ll_c_arg_ty(L, rt);
+    const char *r = NULL;
+    if (!strcmp(crt, "void")) EV(L, "call void %s(%s)", target, b.p ? b.p : "");
+    else r = E(L, "call %s %s(%s)", crt, target, b.p ? b.p : "");
+    free(b.p);
+    if (!has_ret) return NULL;
+    if (big_ret) return mem_load(L, ret_mem, rt);
+    if (fret || rs.k == LK_PTR || (rs.k == LK_INT && 8 * rsize == rs.bits)) return r;
+    const char *tmp = ll_entry_alloca(L, 8, 8);
+    EV(L, "store %s %s, ptr %s, align 8", crt, r, tmp);
+    return mem_load(L, tmp, rt);
+}
+
+static const char *ll_extern_decl(LL *L, Symbol *s, IrInst *in) {
+    const char *name = ls(L, "@%.*s", (int)s->name.len, s->name.ptr);
+    u32 *items = ir_list_items(L->f, in->list);
+    u32 n = ir_list_count(L->f, in->list);
+    TypeId rt = in->type;
+    bool has_ret = rt && rt != L->t->t_void;
+    u64 rsize = has_ret ? type_size(L->c, rt) : 0;
+    LSc rs = has_ret ? lsc(L, rt) : (LSc){ LK_OTHER, 0, 0 };
+    bool big_ret = has_ret && rs.k != LK_FLOAT && rs.k != LK_PTR && rsize != 1 && rsize != 2 && rsize != 4 && rsize != 8;
+    LBuf b = { 0 };
+    if (big_ret) lb_put(&b, "ptr");
+    for (u32 i = 0; i < n; i++) lb_printf(&b, "%s%s", b.n ? ", " : "", ll_c_arg_ty(L, lvtype(L, items[i])));
+    const char *crt = !has_ret || big_ret ? "void" : ll_c_arg_ty(L, rt);
+    ll_declare(L, name, ls(L, "declare %s %s(%s)", crt, name, b.p ? b.p : ""));
+    free(b.p);
+    return name;
+}
+
+static void ll_record_extern(LL *L, u32 sym) {
+    NGen *G = L->G;
+    for (u32 k = 0; k < G->extern_count; k++) if (G->externs[k] == sym) return;
+    if (G->extern_count < ARRAY_COUNT(G->externs)) G->externs[G->extern_count++] = sym;
+}
+
+static const char *ll_helper1(LL *L, const char *name, LSc s, const char *x, bool v) {
+    const char *t = sc_ty(L, s);
+    const char *fn = ls(L, "@%s", name);
+    ll_declare(L, fn, ls(L, "declare %s %s(%s)", t, fn, t));
+    if (!v) return E(L, "call %s %s(%s %s)", t, fn, t, x);
+    const char *r = "zeroinitializer";
+    for (u32 k = 0; k < NL; k++) {
+        const char *e = E(L, "extractelement %s %s, i64 %u", lvt(L, t), x, k);
+        const char *y = E(L, "call %s %s(%s %s)", t, fn, t, e);
+        r = E(L, "insertelement %s %s, %s %s, i64 %u", lvt(L, t), r, t, y, k);
+    }
+    return r;
+}
+
+static const char *ll_helper2(LL *L, const char *name, LSc s, const char *x, const char *y, bool v) {
+    const char *t = sc_ty(L, s);
+    const char *fn = ls(L, "@%s", name);
+    ll_declare(L, fn, ls(L, "declare %s %s(%s, %s)", t, fn, t, t));
+    if (!v) return E(L, "call %s %s(%s %s, %s %s)", t, fn, t, x, t, y);
+    const char *r = "zeroinitializer";
+    for (u32 k = 0; k < NL; k++) {
+        const char *a = E(L, "extractelement %s %s, i64 %u", lvt(L, t), x, k);
+        const char *b = E(L, "extractelement %s %s, i64 %u", lvt(L, t), y, k);
+        const char *z = E(L, "call %s %s(%s %s, %s %s)", t, fn, t, a, t, b);
+        r = E(L, "insertelement %s %s, %s %s, i64 %u", lvt(L, t), r, t, z, k);
+    }
+    return r;
+}
+
+// min and max as the interpreter: a NaN x gives y; otherwise y if it is smaller (larger), else x.
+static const char *fminmax(LL *L, bool is_min, LSc s, bool v, const char *x, const char *y) {
+    const char *t = sc_tyv(L, s, v), *bt = v ? lvt(L, "i1") : "i1";
+    const char *nan = E(L, "fcmp uno %s %s, %s", t, x, x);
+    const char *c = E(L, "fcmp %s %s %s, %s", is_min ? "olt" : "ogt", t, y, x);
+    const char *m = E(L, "select %s %s, %s %s, %s %s", bt, c, t, y, t, x);
+    return E(L, "select %s %s, %s %s, %s %s", bt, nan, t, y, t, m);
+}
+
+static const char *ll_math(LL *L, IrInst *in, bool v) {
+    IrFunc *f = L->f;
+    TypeId at = lvtype(L, in->a);
+    LSc s = lsc(L, eelem(L, at)), sr = lsc(L, eelem(L, in->type));
+    u32 E_ = ecount(L, at);
+    const char *A = lval(L, in->a, v), *B = in->b ? lval(L, in->b, v) : NULL, *C = in->c ? lval(L, in->c, v) : NULL;
+    const char *t = sc_tyv(L, s, v);
+    u32 kind = in->imm;
+    if (kind == MATH_DOT || kind == MATH_LENGTH || kind == MATH_NORMALIZE) {
+        // The first product, then a fused multiply-add per element, in order.
+        const char *acc = NULL;
+        const char *fma = ls(L, "@llvm.fma.%s", intr_suffix(L, s, v));
+        ll_declare(L, fma, ls(L, "declare %s %s(%s, %s, %s)", t, fma, t, t, t));
+        for (u32 e = 0; e < E_; e++) {
+            const char *x = eget(L, A, at, v, e), *y = kind == MATH_DOT ? eget(L, B, at, v, e) : x;
+            acc = !e ? E(L, "fmul %s %s, %s", t, x, y) : E(L, "call %s %s(%s %s, %s %s, %s %s)", t, fma, t, x, t, y, t, acc);
+        }
+        if (kind == MATH_DOT) return acc;
+        const char *len = intr(L, "sqrt", s, v, ls(L, "%s %s", t, acc));
+        if (kind == MATH_LENGTH) return len;
+        const char *r = "zeroinitializer";
+        for (u32 e = 0; e < E_; e++) r = eset(L, r, at, v, e, E(L, "fdiv %s %s, %s", t, eget(L, A, at, v, e), len));
+        return r;
+    }
+    if (kind == MATH_CROSS) {
+        const char *a[3], *b[3], *r = "zeroinitializer";
+        for (u32 e = 0; e < 3; e++) { a[e] = eget(L, A, at, v, e); b[e] = eget(L, B, at, v, e); }
+        for (u32 e = 0; e < 3; e++) {
+            u32 j = (e + 1) % 3, k = (e + 2) % 3;
+            const char *p = E(L, "fmul %s %s, %s", t, a[j], b[k]), *q = E(L, "fmul %s %s, %s", t, a[k], b[j]);
+            r = eset(L, r, at, v, e, E(L, "fsub %s %s, %s", t, p, q));
+        }
+        return r;
+    }
+    (void)f;
+    const char *r = "zeroinitializer";
+    TypeId bt_type = in->b ? lvtype(L, in->b) : 0;
+    LSc sb = in->b ? lsc(L, eelem(L, bt_type)) : s;
+    for (u32 e = 0; e < E_; e++) {
+        const char *x = eget(L, A, at, v, e);
+        const char *y = B ? (ecount(L, bt_type) > 1 ? eget(L, B, bt_type, v, e) : B) : NULL;
+        const char *z = C ? (ecount(L, lvtype(L, in->c)) > 1 ? eget(L, C, lvtype(L, in->c), v, e) : C) : NULL;
+        const char *res = NULL;
+        if (kind >= MATH_POPCOUNT) {
+            const char *st = sc_tyv(L, s, v);
+            switch (kind) {
+            case MATH_POPCOUNT: res = intr(L, "ctpop", s, v, ls(L, "%s %s", st, x)); break;
+            case MATH_CLZ: res = intr(L, "ctlz", s, v, ls(L, "%s %s, i1 false", st, x)); break;
+            case MATH_CTZ: res = intr(L, "cttz", s, v, ls(L, "%s %s, i1 false", st, x)); break;
+            case MATH_BIT_REVERSE: res = intr(L, "bitreverse", s, v, ls(L, "%s %s", st, x)); break;
+            case MATH_BYTE_SWAP: {
+                u32 bytes = (s.bits + 7) / 8;
+                if (bytes == 1) { res = x; break; }
+                LSc s64 = { LK_INT, 0, 64 };
+                const char *w = to_i64(L, x, (LSc){ LK_INT, 0, s.bits }, v);
+                w = intr(L, "bswap", s64, v, ls(L, "%s %s", sc_tyv(L, s64, v), w));
+                w = E(L, "lshr %s %s, %s", sc_tyv(L, s64, v), w, int_lit(L, s64, v, 64 - 8 * bytes));
+                res = from_i64(L, w, s, v);
+            } break;
+            case MATH_ROTL: case MATH_ROTR: {
+                LSc s32 = { LK_INT, 0, 32 };
+                const char *amt = int_resize(L, y, (LSc){ LK_INT, 0, sb.bits }, s32, v);
+                amt = E(L, "urem %s %s, %s", sc_tyv(L, s32, v), amt, int_lit(L, s32, v, s.bits));
+                amt = int_resize(L, amt, s32, (LSc){ LK_INT, 0, s.bits }, v);
+                res = intr(L, kind == MATH_ROTL ? "fshl" : "fshr", s, v, ls(L, "%s %s, %s %s, %s %s", st, x, st, x, st, amt));
+            } break;
+            }
+            res = int_resize(L, res, (LSc){ LK_INT, 0, s.bits }, sr, v);
+        } else if (s.k == LK_FLOAT) {
+            bool f32 = s.bits == 32;
+            switch (kind) {
+            case MATH_ABS: res = intr(L, "fabs", s, v, ls(L, "%s %s", t, x)); break;
+            case MATH_SQRT: res = intr(L, "sqrt", s, v, ls(L, "%s %s", t, x)); break;
+            case MATH_FLOOR: res = intr(L, "floor", s, v, ls(L, "%s %s", t, x)); break;
+            case MATH_CEIL: res = intr(L, "ceil", s, v, ls(L, "%s %s", t, x)); break;
+            case MATH_ROUND: res = intr(L, "roundeven", s, v, ls(L, "%s %s", t, x)); break;
+            case MATH_FMA: res = intr(L, "fma", s, v, ls(L, "%s %s, %s %s, %s %s", t, x, t, y, t, z)); break;
+            case MATH_MIN: res = fminmax(L, true, s, v, x, y); break;
+            case MATH_MAX: res = fminmax(L, false, s, v, x, y); break;
+            case MATH_CLAMP: res = fminmax(L, true, s, v, fminmax(L, false, s, v, x, y), z); break;
+            case MATH_SIN: res = ll_helper1(L, f32 ? "nh_sinf" : "nh_sin", s, x, v); break;
+            case MATH_COS: res = ll_helper1(L, f32 ? "nh_cosf" : "nh_cos", s, x, v); break;
+            case MATH_TAN: res = ll_helper1(L, f32 ? "nh_tanf" : "nh_tan", s, x, v); break;
+            case MATH_EXP: res = ll_helper1(L, f32 ? "nh_expf" : "nh_exp", s, x, v); break;
+            case MATH_LOG: res = ll_helper1(L, f32 ? "nh_logf" : "nh_log", s, x, v); break;
+            case MATH_POW: res = ll_helper2(L, f32 ? "nh_powf" : "nh_pow", s, x, y, v); break;
+            default: ll_fail(L, in->node, "math function %s", ir_math_names[kind]); return A;
+            }
+        } else {
+            const char *st = sc_tyv(L, s, v), *bt = v ? lvt(L, "i1") : "i1";
+            switch (kind) {
+            case MATH_ABS: res = s.sg ? intr(L, "abs", s, v, ls(L, "%s %s, i1 false", st, x)) : x; break;
+            case MATH_MIN: res = intr(L, s.sg ? "smin" : "umin", s, v, ls(L, "%s %s, %s %s", st, x, st, y)); break;
+            case MATH_MAX: res = intr(L, s.sg ? "smax" : "umax", s, v, ls(L, "%s %s, %s %s", st, x, st, y)); break;
+            case MATH_CLAMP: {
+                const char *lo = E(L, "icmp %s %s %s, %s", s.sg ? "slt" : "ult", st, x, y);
+                const char *hi = E(L, "icmp %s %s %s, %s", s.sg ? "sgt" : "ugt", st, x, z);
+                res = E(L, "select %s %s, %s %s, %s %s", bt, hi, st, z, st, x);
+                res = E(L, "select %s %s, %s %s, %s %s", bt, lo, st, y, st, res);
+            } break;
+            default: ll_fail(L, in->node, "math function %s on integers", ir_math_names[kind]); return A;
+            }
+        }
+        r = E_ > 1 ? eset(L, r, in->type, v, e, res) : res;
+    }
+    return r;
+}
+
+// Cross-lane reductions in the interpreter's tree order: pairs, then pairs of pairs.
+static const char *ll_combine(LL *L, u32 kind, LSc s, const char *a, const char *b) {
+    const char *t = lvt(L, sc_ty(L, s));
+    if (s.k == LK_FLOAT) {
+        if (kind == RED_ADD) return E(L, "fadd %s %s, %s", t, a, b);
+        return fminmax(L, kind == RED_MIN, s, true, a, b);
+    }
+    if (s.k == LK_BOOL) return E(L, "%s %s %s, %s", kind == RED_AND ? "and" : "or", t, a, b);
+    switch (kind) {
+    case RED_ADD: return E(L, "add %s %s, %s", t, a, b);
+    case RED_AND: return E(L, "and %s %s, %s", t, a, b);
+    case RED_OR: return E(L, "or %s %s, %s", t, a, b);
+    case RED_MIN: return intr(L, s.sg ? "smin" : "umin", s, true, ls(L, "%s %s, %s %s", t, a, t, b));
+    default: return intr(L, s.sg ? "smax" : "umax", s, true, ls(L, "%s %s, %s %s", t, a, t, b));
+    }
+}
+
+static const char *ll_identity(LL *L, u32 kind, LSc s) {
+    if (s.k == LK_FLOAT) {
+        double d = kind == RED_ADD ? 0.0 : kind == RED_MIN ? INFINITY : -INFINITY;
+        u64 b;
+        memcpy(&b, &d, 8);
+        return ls(L, "0x%016llX", (unsigned long long)b);
+    }
+    if (s.k == LK_BOOL) return kind == RED_AND ? "true" : "false";
+    i64 v = kind == RED_ADD || kind == RED_OR ? 0 : kind == RED_AND ? -1 : kind == RED_MIN ? imax_of(s) : imin_of(s);
+    return ls(L, "%lld", (long long)v);
+}
+
+static const char *ll_reduce_vec(LL *L, u32 kind, LSc s, const char *x, const char *mask) {
+    const char *t = lvt(L, sc_ty(L, s));
+    const char *id = ls(L, "splat (%s %s)", sc_ty(L, s), ll_identity(L, kind, s));
+    const char *cur = E(L, "select <%u x i1> %s, %s %s, %s %s", NL, mask, t, x, t, id);
+    for (u32 stride = 1; stride < NL; stride *= 2) {
+        LBuf b = { 0 };
+        lb_put(&b, "<");
+        for (u32 k = 0; k < NL; k++) {
+            if (k) lb_put(&b, ", ");
+            if (k % (2 * stride) == 0 && k + stride < NL) lb_printf(&b, "i32 %u", k + stride);
+            else lb_put(&b, "i32 poison");
+        }
+        lb_put(&b, ">");
+        const char *sh = E(L, "shufflevector %s %s, %s poison, <%u x i32> %s", t, cur, t, NL, b.p);
+        free(b.p);
+        cur = ll_combine(L, kind, s, cur, sh);
+    }
+    return E(L, "extractelement %s %s, i64 0", t, cur);
+}
+
+// The value in lane `lane` (an i32 operand) of a varying value of the type.
+static const char *ll_lane_of(LL *L, const char *x, TypeId type, const char *lane) {
+    if (ll_scalar(L, type)) return E(L, "extractelement %s %s, i32 %s", ll_ty(L, type, true), x, lane);
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a lane of a value of this type"); return "zeroinitializer"; }
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        const char *path = ll_path(L, &lv->l[i]);
+        const char *e = E(L, "extractvalue %s %s%s", ll_ty(L, type, true), x, path);
+        e = E(L, "extractelement %s %s, i32 %s", ll_ty(L, lv->l[i].t, true), e, lane);
+        r = E(L, "insertvalue %s %s, %s %s%s", ll_ty(L, type, false), r, ll_ty(L, lv->l[i].t, false), e, path);
+    }
+    return r;
+}
+
+// A varying value with lanes taken from lanes idx (<8 x i32>, each 0..7).
+static const char *ll_permute(LL *L, const char *x, TypeId type, const char *idx) {
+    LLeaves *lv = ll_leaves(L, type);
+    if (lv->state != 1) { ll_fail(L, 0, "a shuffle of a value of this type"); return x; }
+    bool scalar = ll_scalar(L, type);
+    const char *r = "zeroinitializer";
+    for (u32 i = 0; i < lv->n; i++) {
+        LSc s = lsc(L, lv->l[i].t);
+        const char *lt = lvt(L, sc_ty(L, s));
+        const char *path = scalar ? "" : ll_path(L, &lv->l[i]);
+        const char *e = scalar ? x : E(L, "extractvalue %s %s%s", ll_ty(L, type, true), x, path);
+        const char *p;
+        if (mem_bytes(s) == 4 && s.k != LK_BOOL) {
+            ll_declare(L, "@llvm.x86.avx2.permd", "declare <8 x i32> @llvm.x86.avx2.permd(<8 x i32>, <8 x i32>)");
+            const char *w = s.k == LK_FLOAT || s.bits != 32 ? E(L, "bitcast %s %s to <8 x i32>", lt, s.k == LK_FLOAT ? e : E(L, "zext %s %s to <8 x i32>", lt, e)) : e;
+            if (s.k == LK_INT && s.bits != 32) w = E(L, "zext %s %s to <8 x i32>", lt, e);
+            else if (s.k == LK_FLOAT) w = E(L, "bitcast %s %s to <8 x i32>", lt, e);
+            else w = e;
+            p = E(L, "call <8 x i32> @llvm.x86.avx2.permd(<8 x i32> %s, <8 x i32> %s)", w, idx);
+            if (s.k == LK_FLOAT) p = E(L, "bitcast <8 x i32> %s to %s", p, lt);
+            else if (s.bits != 32) p = E(L, "trunc <8 x i32> %s to %s", p, lt);
+        } else {
+            p = "poison";
+            for (u32 k = 0; k < NL; k++) {
+                const char *j = E(L, "extractelement <%u x i32> %s, i64 %u", NL, idx, k);
+                const char *y = E(L, "extractelement %s %s, i32 %s", lt, e, j);
+                p = E(L, "insertelement %s %s, %s %s, i64 %u", lt, p, sc_ty(L, s), y, k);
+            }
+        }
+        if (scalar) return p;
+        r = E(L, "insertvalue %s %s, %s %s%s", ll_ty(L, type, true), r, lt, p, path);
+    }
+    return r;
+}
+
+// An aggregate's member index for EXTRACT/INSERT/MAKE: LLVM's index of member i.
+static u32 member_count_ll(LL *L, TypeId agg) {
+    const Type *ty = type_get(L->t, agg);
+    switch ((TypeKind)ty->kind) {
+    case TY_STRUCT: case TY_RESOURCES: return L->c->syms[ty->decl]->field_count;
+    case TY_TUPLE: return type_tuple_count(L->t, agg);
+    case TY_ARRAY: case TY_VECTOR: case TY_MATRIX: return (u32)ty->count;
+    default: return 0;
+    }
+}
+
+static TypeId member_type_ll(LL *L, TypeId agg, u32 i) {
+    const Type *ty = type_get(L->t, agg);
+    switch ((TypeKind)ty->kind) {
+    case TY_STRUCT: case TY_RESOURCES: type_size(L->c, agg); return L->c->syms[ty->decl]->fields[i].type;
+    case TY_TUPLE: return type_tuple_elem(L->t, agg, i);
+    case TY_ARRAY: case TY_VECTOR: return ty->elem;
+    case TY_MATRIX: return type_vector(L->t, ty->elem, ty->bits);
+    default: return agg;
+    }
+}
+
+static const char *ll_kernel_id(LL *L, IrInst *in, bool v) {
+    i32 off = in->op == IR_GLOBAL_ID ? CTX_OFF(global_id) : in->op == IR_LOCAL_ID ? CTX_OFF(local_id)
+            : in->op == IR_GROUP_ID ? CTX_OFF(group_id) : CTX_OFF(group_count);
+    bool per_lane = in->op == IR_GLOBAL_ID || in->op == IR_LOCAL_ID;
+    u32 dims = ecount(L, in->type);
+    const char *ty = ll_ty(L, in->type, v);
+    const char *r = "zeroinitializer";
+    for (u32 d = 0; d < dims && d < 3; d++) {
+        const char *p = ll_ctx_field(L, off + (i32)(per_lane ? 4 * NL * d : 4 * d));
+        const char *x;
+        if (per_lane && v) x = E(L, "load <%u x i32>, ptr %s, align 4", NL, p);
+        else {
+            x = E(L, "load i32, ptr %s, align 4", p);
+            if (v) x = ll_bcast(L, x, L->t->t_u32);
+        }
+        r = dims > 1 ? E(L, "insertvalue %s %s, %s %s, %u", ty, r, v ? lvt(L, "i32") : "i32", x, d) : x;
+    }
+    return r;
+}
+
+static const char *ll_bitcast(LL *L, IrInst *in, bool v) {
+    TypeId at = lvtype(L, in->a);
+    LSc fs = lsc(L, at), ts = lsc(L, in->type);
+    const char *x = lval(L, in->a, v);
+    bool int_like = (fs.k == LK_INT || fs.k == LK_BOOL || fs.k == LK_PTR) && (ts.k == LK_INT || ts.k == LK_BOOL || ts.k == LK_PTR);
+    if (int_like) {
+        // The source's bits, zero-extended, as the target (normalized to its width).
+        const char *w = to_i64(L, x, (LSc){ fs.k == LK_PTR ? LK_PTR : fs.k, 0, fs.bits }, v);
+        if (ts.k == LK_BOOL) return E(L, "icmp ne %s %s, zeroinitializer", v ? lvt(L, "i64") : "i64", w);
+        return from_i64(L, w, ts, v);
+    }
+    if (fs.k != LK_OTHER && ts.k != LK_OTHER && mem_bytes(fs) == mem_bytes(ts) && fs.k != LK_BOOL && ts.k != LK_BOOL) {
+        const char *ft = sc_tyv(L, fs, v), *tt = sc_tyv(L, ts, v);
+        if (fs.k == LK_INT && fs.bits != 8 * mem_bytes(fs)) x = int_resize(L, x, fs, (LSc){ LK_INT, 0, (u16)(8 * mem_bytes(fs)) }, v), ft = sc_tyv(L, (LSc){ LK_INT, 0, (u16)(8 * mem_bytes(fs)) }, v);
+        if (ts.k == LK_INT && ts.bits != 8 * mem_bytes(ts)) {
+            LSc w = { LK_INT, 0, (u16)(8 * mem_bytes(ts)) };
+            const char *y = E(L, "bitcast %s %s to %s", ft, x, sc_tyv(L, w, v));
+            return int_resize(L, y, w, ts, v);
+        }
+        return E(L, "bitcast %s %s to %s", ft, x, tt);
+    }
+    // Vectors of equal element size and count: element by element.
+    const Type *fa = type_get(L->t, at), *ta = type_get(L->t, in->type);
+    if (fa->kind == TY_VECTOR && ta->kind == TY_VECTOR && fa->count == ta->count) {
+        LSc fe = lsc(L, fa->elem), te = lsc(L, ta->elem);
+        if (fe.k != LK_OTHER && te.k != LK_OTHER && fe.k != LK_BOOL && te.k != LK_BOOL && mem_bytes(fe) == mem_bytes(te) &&
+            (fe.k != LK_INT || fe.bits == 8 * mem_bytes(fe)) && (te.k != LK_INT || te.bits == 8 * mem_bytes(te))) {
+            const char *r = "zeroinitializer";
+            for (u32 e = 0; e < fa->count; e++) {
+                const char *y = E(L, "bitcast %s %s to %s", sc_tyv(L, fe, v), eget(L, x, at, v, e), sc_tyv(L, te, v));
+                r = eset(L, r, in->type, v, e, y);
+            }
+            return r;
+        }
+    }
+    if (v) { ll_fail(L, in->node, "a varying bitcast between these types"); return "zeroinitializer"; }
+    // Through memory: the source's bytes, zero-filled to the target's size.
+    u64 fsz = type_size(L->c, at), tsz = type_size(L->c, in->type);
+    const char *tmp = ll_entry_alloca(L, (fsz > tsz ? fsz : tsz) + 8, 16);
+    EV(L, "call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %llu, i1 false)", tmp, (unsigned long long)tsz);
+    mem_store(L, tmp, x, at);
+    return mem_load(L, tmp, in->type);
+}
+
+// One IR instruction. Returns false if the block ended (a terminator).
+static void ll_inst(LL *L, IrValue v) {
+    IrFunc *f = L->f;
+    IrInst *in = &f->insts[v];
+    L->cur_node = in->node;
+    bool V = lvy(L, v);
+    const char *R = NULL;   // the result
+    const char *rty = in->type && in->type != L->t->t_void ? ll_ty(L, in->type, V) : "void";
+    switch ((IrOp)in->op) {
+    case IR_NOP: case IR_CONST: case IR_UNDEF: case IR_PARAM: case IR_ENTRY_MASK: case IR_LANE_ID: case IR_LANE_COUNT:
+    case IR_PHI:
+        return;
+    case IR_GLOBAL_ID: case IR_LOCAL_ID: case IR_GROUP_ID: case IR_GROUP_COUNT:
+        R = ll_kernel_id(L, in, V);
+        break;
+    case IR_SUBGROUP_ID:
+        R = E(L, "load i32, ptr %s, align 4", ll_ctx_field(L, CTX_OFF(subgroup)));
+        if (V) R = ll_bcast(L, R, in->type);
+        break;
+    case IR_STAGE_IN: case IR_DEMOTE:
+        ll_fail(L, in->node, "vertex and fragment stages");
+        return;
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_SAT_ADD: case IR_SAT_SUB: case IR_SAT_MUL:
+    case IR_AND: case IR_OR: case IR_XOR: case IR_SHL: case IR_SHR: case IR_EQ: case IR_NE: case IR_LT: case IR_LE:
+    case IR_GT: case IR_GE: {
+        TypeId at = lvtype(L, in->a), bt = lvtype(L, in->b);
+        LSc sa = lsc(L, eelem(L, at)), sb = lsc(L, eelem(L, bt));
+        u32 n = ecount(L, at);
+        bool b_scalar = ecount(L, bt) == 1 && n > 1;
+        const char *A = lval(L, in->a, V), *B = lval(L, in->b, V);
+        // The second operand as the first's type (shifts may differ): only shifts take it as is.
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) {
+            const char *x = eget(L, A, at, V, e);
+            const char *y = b_scalar ? B : eget(L, B, bt, V, e);
+            if (in->op != IR_SHL && in->op != IR_SHR && sb.k == LK_INT && sa.k == LK_INT && sb.bits != sa.bits) y = int_resize(L, y, sb, sa, V);
+            const char *r = ll_binop(L, in->op, sa, sb, V, x, y);
+            R = n > 1 ? eset(L, R, in->type, V, e, r) : r;
+        }
+    } break;
+    case IR_NEG: case IR_NOT: {
+        TypeId at = lvtype(L, in->a);
+        LSc s = lsc(L, eelem(L, at));
+        u32 n = ecount(L, at);
+        const char *A = lval(L, in->a, V), *t = sc_tyv(L, s, V);
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) {
+            const char *x = eget(L, A, at, V, e), *r;
+            if (s.k == LK_FLOAT) r = E(L, "fneg %s %s", t, x);
+            else if (s.k == LK_BOOL) r = E(L, "xor %s %s, %s", t, x, splat_lit(L, s, V, "true"));
+            else if (in->op == IR_NEG) r = E(L, "sub %s zeroinitializer, %s", t, x);
+            else r = E(L, "xor %s %s, %s", t, x, int_lit(L, s, V, -1));
+            R = n > 1 ? eset(L, R, in->type, V, e, r) : r;
+        }
+    } break;
+    case IR_MATMUL: {
+        TypeId at = lvtype(L, in->a), bt = lvtype(L, in->b);
+        const Type ta = *type_get(L->t, at), tb = *type_get(L->t, bt);
+        LSc s = lsc(L, ta.elem);
+        const char *t = sc_tyv(L, s, V);
+        u32 a_rows = ta.kind == TY_MATRIX ? ta.bits : 1, a_cols = (u32)ta.count;
+        u32 b_rows = tb.kind == TY_MATRIX ? tb.bits : (u32)tb.count, b_cols = tb.kind == TY_MATRIX ? (u32)tb.count : 1;
+        const char *A = lval(L, in->a, V), *B = lval(L, in->b, V);
+        R = "zeroinitializer";
+        TypeId rt = in->type;
+        for (u32 c = 0; c < b_cols; c++) {
+            for (u32 r = 0; r < a_rows; r++) {
+                const char *acc = NULL;
+                for (u32 j = 0; j < a_cols; j++) {
+                    const char *x = eget(L, A, at, V, j * a_rows + r), *y = eget(L, B, bt, V, c * b_rows + j);
+                    const char *p = E(L, "fmul %s %s, %s", t, x, y);
+                    acc = acc ? E(L, "fadd %s %s, %s", t, acc, p) : E(L, "fadd %s 0x0000000000000000, %s", t, p);
+                }
+                if (V && acc && !strncmp(acc, "%", 1)) {}
+                R = ecount(L, rt) > 1 ? eset(L, R, rt, V, c * a_rows + r, acc) : acc;
+            }
+        }
+    } break;
+    case IR_CONVERT: {
+        TypeId at = lvtype(L, in->a);
+        LSc fs = lsc(L, eelem(L, at)), ts = lsc(L, eelem(L, in->type));
+        u32 n = ecount(L, in->type);
+        const char *A = lval(L, in->a, V);
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) {
+            const char *r = ll_convert(L, eget(L, A, at, V, e), fs, ts, in->imm, V);
+            R = n > 1 ? eset(L, R, in->type, V, e, r) : r;
+        }
+    } break;
+    case IR_BITCAST:
+        R = ll_bitcast(L, in, V);
+        break;
+    case IR_SPLAT: {
+        const char *A = lval(L, in->a, V);
+        u32 n = ecount(L, in->type);
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) R = eset(L, R, in->type, V, e, A);
+    } break;
+    case IR_BITS_GET: case IR_BITS_SET: {
+        LSc sb = lsc(L, lvtype(L, in->a));
+        IrValue offv = in->op == IR_BITS_GET ? in->b : in->c;
+        LSc so = lsc(L, lvtype(L, offv));
+        LSc sr = lsc(L, in->type), s64 = { LK_INT, 0, 64 };
+        const char *it = sc_tyv(L, s64, V), *bt = V ? lvt(L, "i1") : "i1";
+        u64 wmask = in->imm >= 64 ? UINT64_MAX : (1ull << in->imm) - 1;
+        const char *wm = int_lit(L, s64, V, (i64)wmask);
+        const char *base = to_i64(L, lval(L, in->a, V), (LSc){ sb.k, 0, sb.bits }, V);
+        const char *off = to_i64(L, lval(L, offv, V), so, V);
+        const char *big = E(L, "icmp uge %s %s, %s", it, off, int_lit(L, s64, V, 64));
+        const char *sh = E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, it, it, off);
+        if (in->op == IR_BITS_GET) {
+            const char *r = E(L, "and %s %s, %s", it, E(L, "lshr %s %s, %s", it, base, sh), wm);
+            r = E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, it, it, r);
+            R = from_i64(L, r, sr, V);
+        } else {
+            LSc sx = lsc(L, lvtype(L, in->b));
+            const char *x = E(L, "and %s %s, %s", it, to_i64(L, lval(L, in->b, V), sx, V), wm);
+            const char *m = E(L, "select %s %s, %s zeroinitializer, %s %s", bt, big, it, it, E(L, "shl %s %s, %s", it, wm, sh));
+            const char *xs = E(L, "and %s %s, %s", it, E(L, "shl %s %s, %s", it, x, sh), m);
+            const char *nm = E(L, "xor %s %s, %s", it, m, int_lit(L, s64, V, -1));
+            R = from_i64(L, E(L, "or %s %s, %s", it, E(L, "and %s %s, %s", it, base, nm), xs), sr, V);
+        }
+    } break;
+    case IR_CONCAT: {
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        LSc s64 = { LK_INT, 0, 64 };
+        const char *it = sc_tyv(L, s64, V);
+        const char *r = int_lit(L, s64, V, 0);
+        for (u32 j = 0; j < n; j++) {
+            LSc s = lsc(L, lvtype(L, items[j]));
+            const char *x = to_i64(L, lval(L, items[j], V), (LSc){ s.k, 0, s.bits }, V);
+            r = s.bits >= 64 ? x : E(L, "or %s %s, %s", it, E(L, "shl %s %s, %s", it, r, int_lit(L, s64, V, s.bits)), x);
+        }
+        R = from_i64(L, r, lsc(L, in->type), V);
+    } break;
+    case IR_EXTRACT:
+        R = E(L, "extractvalue %s %s, %u", ll_ty(L, lvtype(L, in->a), V), lval(L, in->a, V), in->imm);
+        break;
+    case IR_INSERT: {
+        TypeId at = lvtype(L, in->a);
+        R = E(L, "insertvalue %s %s, %s %s, %u", ll_ty(L, at, V), lval(L, in->a, V), ll_ty(L, member_type_ll(L, at, in->imm), V),
+              lval(L, in->b, V), in->imm);
+    } break;
+    case IR_EXTRACT_DYN: case IR_INSERT_DYN: {
+        // A run-time index: out of range reads zeros and writes nothing. A chain of selects.
+        TypeId at = lvtype(L, in->a);
+        u32 n = member_count_ll(L, at);
+        TypeId mt = member_type_ll(L, at, 0);
+        LSc si = lsc(L, lvtype(L, in->b));
+        bool iv = lvy(L, in->b);
+        const char *A = lval(L, in->a, V), *aty = ll_ty(L, at, V);
+        const char *idx = to_i64(L, lval(L, in->b, iv), si, iv);
+        const char *it = iv ? lvt(L, "i64") : "i64";
+        if (n > 64) { ll_fail(L, in->node, "a run-time index into more than 64 elements"); return; }
+        if (in->op == IR_EXTRACT_DYN) {
+            R = "zeroinitializer";
+            for (u32 i = 0; i < n; i++) {
+                const char *c = E(L, "icmp eq %s %s, %s", it, idx, int_lit(L, (LSc){ LK_INT, 0, 64 }, iv, i));
+                const char *e = E(L, "extractvalue %s %s, %u", aty, A, i);
+                R = ll_select(L, c, iv, e, R, mt, V);
+            }
+        } else {
+            const char *X = lval(L, in->c, V);
+            R = A;
+            for (u32 i = 0; i < n; i++) {
+                const char *c = E(L, "icmp eq %s %s, %s", it, idx, int_lit(L, (LSc){ LK_INT, 0, 64 }, iv, i));
+                const char *e = E(L, "extractvalue %s %s, %u", aty, A, i);
+                const char *s = ll_select(L, c, iv, X, e, mt, V);
+                R = E(L, "insertvalue %s %s, %s %s, %u", aty, R, ll_ty(L, mt, V), s, i);
+            }
+        }
+    } break;
+    case IR_MAKE: {
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        R = "zeroinitializer";
+        for (u32 j = 0; j < n; j++) {
+            if (!items[j]) continue;
+            TypeId mt = member_type_ll(L, in->type, j);
+            R = E(L, "insertvalue %s %s, %s %s, %u", rty, R, ll_ty(L, mt, V), lval(L, items[j], V), j);
+        }
+    } break;
+    case IR_SWIZZLE: {
+        TypeId at = lvtype(L, in->a);
+        const char *A = lval(L, in->a, V);
+        u32 count = in->imm & 15;
+        bool vec = type_kind(L->t, in->type) == TY_VECTOR;
+        R = "zeroinitializer";
+        for (u32 j = 0; j < count; j++) {
+            u32 comp = (in->imm >> (4 + 2 * j)) & 3;
+            const char *x = E(L, "extractvalue %s %s, %u", ll_ty(L, at, V), A, comp);
+            R = vec ? E(L, "insertvalue %s %s, %s %s, %u", rty, R, ll_ty(L, type_get(L->t, at)->elem, V), x, j) : x;
+        }
+    } break;
+    case IR_SELECT: {
+        TypeId mt = lvtype(L, in->a);
+        bool mv = lvy(L, in->a);
+        if (type_kind(L->t, mt) == TY_VECTOR) {
+            u32 n = ecount(L, mt);
+            const char *M = lval(L, in->a, V), *X = lval(L, in->b, V), *Y = lval(L, in->c, V);
+            R = "zeroinitializer";
+            TypeId et = eelem(L, in->type);
+            for (u32 e = 0; e < n; e++) {
+                const char *s = ll_select(L, eget(L, M, mt, V, e), V, eget(L, X, in->type, V, e), eget(L, Y, in->type, V, e), et, V);
+                R = eset(L, R, in->type, V, e, s);
+            }
+        } else {
+            R = ll_select(L, lval(L, in->a, mv), mv, lval(L, in->b, V), lval(L, in->c, V), in->type, V);
+        }
+    } break;
+    case IR_SLICE_MAKE: {
+        const char *p = lval(L, in->a, V), *n = lval(L, in->b, V);
+        const char *pt = V ? lvt(L, "ptr") : "ptr", *nt = V ? lvt(L, "i64") : "i64";
+        R = E(L, "insertvalue %s zeroinitializer, %s %s, 0", rty, pt, p);
+        R = E(L, "insertvalue %s %s, %s %s, 1", rty, R, nt, n);
+    } break;
+    case IR_SLICE_PTR: case IR_SLICE_LEN:
+        R = E(L, "extractvalue %s %s, %u", ll_ty(L, lvtype(L, in->a), V), lval(L, in->a, V), in->op == IR_SLICE_LEN ? 1 : 0);
+        break;
+    case IR_ELEM_ADDR: {
+        u64 es = type_size(L->c, type_get(L->t, in->type)->elem);
+        bool iv = lvy(L, in->b), pv = lvy(L, in->a);
+        LSc si = lsc(L, lvtype(L, in->b));
+        const char *idx = to_i64(L, lval(L, in->b, iv), si, iv);
+        const char *p = lval(L, in->a, pv);
+        R = E(L, "getelementptr [%llu x i8], %s %s, %s %s", (unsigned long long)es, pv ? lvt(L, "ptr") : "ptr", p, iv ? lvt(L, "i64") : "i64", idx);
+        if (V && !pv && !iv) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_FIELD_ADDR: {
+        bool pv = lvy(L, in->a);
+        R = E(L, "getelementptr i8, %s %s, i64 %u", pv ? lvt(L, "ptr") : "ptr", lval(L, in->a, pv), in->imm);
+        if (V && !pv) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_LOAD: {
+        bool pv = lvy(L, in->a);
+        if (!V || !pv) {
+            // One address: a load when any lane is on (0 under an empty mask).
+            const char *p = lval(L, in->a, false);
+            if (in->c && f->kind != FK_FN && !(f->kind == FK_KERNEL && f->insts[in->c].op == IR_ENTRY_MASK)) {
+                const char *any = ll_any(L, lval(L, in->c, true));
+                const char *yes = ll_label(L), *done = ll_label(L), *from = L->end_label[L->block];
+                EV(L, "br i1 %s, label %%%s, label %%%s", any, yes, done);
+                ll_place(L, yes);
+                const char *x = mem_load(L, p, in->type);
+                const char *yes_end = L->end_label[L->block];
+                EV(L, "br label %%%s", done);
+                ll_place(L, done);
+                R = E(L, "phi %s [ %s, %%%s ], [ zeroinitializer, %%%s ]", ll_ty(L, in->type, false), x, yes_end, from);
+            } else {
+                R = mem_load(L, p, in->type);
+            }
+            if (V) R = ll_bcast(L, R, in->type);
+        } else {
+            R = mem_gather(L, lval(L, in->a, true), ll_mask(L, in->c), in->type, in->flags == ACC_CONTIGUOUS);
+        }
+    } break;
+    case IR_STORE: {
+        TypeId xt = lvtype(L, in->b);
+        bool per_lane = lvy(L, in->a) || lvy(L, in->b);
+        if (!per_lane) {
+            const char *p = lval(L, in->a, false), *x = lval(L, in->b, false);
+            if (in->c && f->kind != FK_FN && !(f->kind == FK_KERNEL && f->insts[in->c].op == IR_ENTRY_MASK)) {
+                const char *any = ll_any(L, lval(L, in->c, true));
+                const char *yes = ll_label(L), *done = ll_label(L);
+                EV(L, "br i1 %s, label %%%s, label %%%s", any, yes, done);
+                ll_place(L, yes);
+                mem_store(L, p, x, xt);
+                EV(L, "br label %%%s", done);
+                ll_place(L, done);
+            } else {
+                mem_store(L, p, x, xt);
+            }
+        } else {
+            mem_scatter(L, lval(L, in->a, true), lval(L, in->b, true), ll_mask(L, in->c), xt, in->flags == ACC_CONTIGUOUS && lvy(L, in->a));
+        }
+    } return;
+    case IR_ALLOCA: {
+        // Frame memory, zeroed at entry (the interpreter's frames start zeroed); varying: one per lane.
+        u64 es = type_size(L->c, type_get(L->t, in->type)->elem);
+        u64 n = V ? NL : 1;
+        const char *mem = ll_entry_alloca(L, es * n + 16, 16);
+        lb_printf(&L->entry, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %llu, i1 false)\n", mem, (unsigned long long)(es * n));
+        L->vname[v] = ls(L, "%%v%u", v);
+        if (!V) { lb_printf(&L->entry, "  %%v%u = getelementptr i8, ptr %s, i64 0\n", v, mem); return; }
+        LBuf b = { 0 };
+        lb_put(&b, "<");
+        for (u32 k = 0; k < NL; k++) lb_printf(&b, "%si64 %llu", k ? ", " : "", (unsigned long long)(es * k));
+        lb_put(&b, ">");
+        lb_printf(&L->entry, "  %%v%u = getelementptr i8, ptr %s, <%u x i64> %s\n", v, mem, NL, b.p);
+        free(b.p);
+    } return;
+    case IR_GLOBAL_ADDR: {
+        NGen *G = L->G;
+        u32 g = in->imm;
+        if (!G->global_off[g]) {
+            u64 size = type_size(L->c, L->m->globals[g].type);
+            G->global_off[g] = G->globals_size + 1;
+            G->globals_size += (u32)((size + 15) & ~15ull);
+        }
+        R = E(L, "getelementptr i8, ptr @__lane_globals, i64 %u", G->global_off[g] - 1);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_DATA_ADDR:
+        R = E(L, "getelementptr i8, ptr @__lane_data, i64 %u", in->imm);
+        if (V) R = ll_bcast(L, R, in->type);
+        break;
+    case IR_SHARED_ADDR:
+        R = E(L, "load ptr, ptr %s, align 8", ll_ctx_field(L, CTX_OFF(shared)));
+        R = ll_gep(L, R, in->imm);
+        if (V) R = ll_bcast(L, R, in->type);
+        break;
+    case IR_BOUNDS: {
+        bool iv = lvy(L, in->a), nv = lvy(L, in->b);
+        bool any_v = iv || nv;
+        LSc si = lsc(L, lvtype(L, in->a));
+        const char *idx = to_i64(L, lval(L, in->a, any_v), si, any_v);
+        const char *len = lval(L, in->b, any_v);
+        const char *it = any_v ? lvt(L, "i64") : "i64";
+        const char *bad = E(L, "icmp uge %s %s, %s", it, idx, len);
+        if (any_v) {
+            bad = E(L, "and <%u x i1> %s, %s", NL, bad, ll_mask(L, in->c));
+            const char *lane = ll_first_lane(L, bad);
+            const char *any = E(L, "icmp ult i32 %s, %u", lane, NL);
+            // The failure block reads the lane's index and length.
+            const char *fl = ll_label(L), *ok = ll_label(L);
+            EV(L, "br i1 %s, label %%%s, label %%%s, !prof !0", any, fl, ok);
+            ll_place(L, fl);
+            const char *ia = E(L, "extractelement <%u x i64> %s, i32 %s", NL, idx, lane);
+            const char *ib = E(L, "extractelement <%u x i64> %s, i32 %s", NL, len, lane);
+            ll_fail_if(L, "true", LANE_FAIL_BOUNDS, in->node, lane, ia, ib);
+            EV(L, "unreachable");
+            ll_place(L, ok);
+        } else {
+            if (in->c && f->kind != FK_FN) bad = E(L, "and i1 %s, %s", bad, ll_any(L, lval(L, in->c, true)));
+            const char *lane = "0";
+            if (in->c && f->kind != FK_FN) {
+                // the first lane on (the interpreter reports the lowest one)
+                lane = ll_first_lane(L, lval(L, in->c, true));
+            }
+            ll_fail_if(L, bad, LANE_FAIL_BOUNDS, in->node, lane, idx, len);
+        }
+    } return;
+    case IR_MATH:
+        R = ll_math(L, in, V);
+        break;
+    case IR_ANY: case IR_ALL: case IR_NONE: case IR_BALLOT: {
+        const char *A = lval(L, in->a, true), *M = ll_mask(L, in->c);
+        const char *on = E(L, "and <%u x i1> %s, %s", NL, A, M);
+        const char *bits = ll_mask_bits(L, on);
+        if (in->op == IR_BALLOT) R = int_resize(L, bits, (LSc){ LK_INT, 0, 8 }, lsc(L, in->type), false);
+        else if (in->op == IR_ANY) R = E(L, "icmp ne i8 %s, 0", bits);
+        else if (in->op == IR_NONE) R = E(L, "icmp eq i8 %s, 0", bits);
+        else {
+            const char *off = E(L, "xor <%u x i1> %s, splat (i1 true)", NL, M);
+            R = E(L, "icmp eq i8 %s, -1", ll_mask_bits(L, E(L, "or <%u x i1> %s, %s", NL, A, off)));
+        }
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_REDUCE: {
+        TypeId t = in->type;
+        LSc s = lsc(L, eelem(L, t));
+        u32 n = ecount(L, t);
+        const char *A = lval(L, in->a, true), *M = ll_mask(L, in->c);
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) {
+            const char *r = ll_reduce_vec(L, in->imm, s, eget(L, A, t, true, e), M);
+            R = n > 1 ? eset(L, R, t, false, e, r) : r;
+        }
+        if (V) R = ll_bcast(L, R, t);
+    } break;
+    case IR_PREFIX_ADD: {
+        TypeId t = in->type;
+        LSc s = lsc(L, eelem(L, t));
+        u32 n = ecount(L, t);
+        const char *A = lval(L, in->a, true), *M = ll_mask(L, in->c);
+        const char *st = sc_ty(L, s), *vtt = lvt(L, st);
+        R = "zeroinitializer";
+        for (u32 e = 0; e < n; e++) {
+            const char *x = eget(L, A, t, true, e);
+            const char *id = ls(L, "splat (%s %s)", st, ll_identity(L, RED_ADD, s));
+            x = E(L, "select <%u x i1> %s, %s %s, %s %s", NL, M, vtt, x, vtt, id);
+            const char *run = ll_identity(L, RED_ADD, s), *out = "poison";
+            for (u32 k = 0; k < NL; k++) {
+                out = E(L, "insertelement %s %s, %s %s, i64 %u", vtt, out, st, run, k);
+                const char *xk = E(L, "extractelement %s %s, i64 %u", vtt, x, k);
+                run = s.k == LK_FLOAT ? E(L, "fadd %s %s, %s", st, run, xk) : E(L, "add %s %s, %s", st, run, xk);
+            }
+            R = n > 1 ? eset(L, R, t, true, e, out) : out;
+        }
+    } break;
+    case IR_BROADCAST_FIRST: {
+        if (!lvy(L, in->a)) { R = lval(L, in->a, false); if (V) R = ll_bcast(L, R, in->type); break; }
+        const char *lane = ll_first_lane(L, ll_mask(L, in->c));
+        lane = E(L, "and i32 %s, %u", lane, NL - 1);   // none on: lane 0
+        R = ll_lane_of(L, lval(L, in->a, true), in->type, lane);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_EXTRACT_LANE: {
+        LSc sb = lsc(L, lvtype(L, in->b));
+        const char *lane = int_resize(L, lval(L, in->b, false), sb, (LSc){ LK_INT, 0, 32 }, false);
+        lane = E(L, "and i32 %s, %u", lane, NL - 1);
+        if (!lvy(L, in->a)) R = lval(L, in->a, false);
+        else R = ll_lane_of(L, lval(L, in->a, true), in->type, lane);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_SHUFFLE: case IR_ROTATE: {
+        LSc sb = lsc(L, lvtype(L, in->b));
+        const char *x = int_resize(L, lval(L, in->b, true), sb, (LSc){ LK_INT, 0, 32 }, true);
+        if (in->op == IR_ROTATE) x = E(L, "add <%u x i32> %s, %s", NL, x, ll_lane_ids(L));
+        x = E(L, "and <%u x i32> %s, splat (i32 %u)", NL, x, NL - 1);
+        R = ll_permute(L, lval(L, in->a, true), in->type, x);
+    } break;
+    case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: {
+        const char *M = ll_mask(L, in->c);
+        if (in->op == IR_FIRST_ACTIVE) R = ll_first_lane(L, M);
+        else {
+            const char *b = E(L, "zext i8 %s to i32", ll_mask_bits(L, M));
+            ll_declare(L, "@llvm.ctpop.i32", "declare i32 @llvm.ctpop.i32(i32)");
+            R = E(L, "call i32 @llvm.ctpop.i32(i32 %s)", b);
+        }
+        R = int_resize(L, R, (LSc){ LK_INT, 0, 32 }, lsc(L, in->type), false);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_CALL: {
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        IrFunc *g = L->m->fns[in->imm];
+        R = ll_call(L, in->imm, items, n, in->c);
+        if (!R) return;
+        bool rv = g->kind != FK_FN && g->ret_varying;
+        if (V && !rv) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_CALL_EXTERN: {
+        Symbol *s = L->c->syms[in->imm];
+        ll_record_extern(L, in->imm);
+        if (s->link.len) native_add_lib(s->link);
+        const char *fn = ll_extern_decl(L, s, in);
+        R = ll_call_c(L, fn, in);
+        if (!R) return;
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_FN_ADDR:
+        // A function value is LaneFn code (as the x86 backend's): the runtime calls it for
+        // cpu.spawn and C callbacks. A thunk takes the arguments in slot layout.
+        ll_queue(L, in->imm);
+        L->thunk[in->imm] = 1;
+        R = ls(L, "@\"lane_fn#%u\"", in->imm);
+        if (V) R = ll_bcast(L, R, in->type);
+        break;
+    case IR_EXTERN_ADDR: {
+        Symbol *s = L->c->syms[in->imm];
+        ll_record_extern(L, in->imm);
+        if (s->link.len) native_add_lib(s->link);
+        R = ls(L, "@%.*s", (int)s->name.len, s->name.ptr);
+        ll_declare(L, R, ls(L, "declare void %s()", R));
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_CALL_C: {
+        R = ll_call_c(L, lval(L, in->a, false), in);
+        if (!R) return;
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_CALL_PTR: {
+        // A Lane fn through a function value (LaneFn): arguments and result in slot layout.
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        u32 size = 0;
+        for (u32 i = 0; i < n; i++) size += ll_slot_size(L, lvtype(L, items[i]));
+        const char *args = ll_entry_alloca(L, size + 8, 16);
+        u32 off = 0;
+        for (u32 i = 0; i < n; i++) {
+            if (lvy(L, items[i])) { ll_fail(L, in->node, "a varying argument through a function value"); return; }
+            ll_slot_store(L, ll_gep(L, args, off), lval(L, items[i], false), lvtype(L, items[i]));
+            off += ll_slot_size(L, lvtype(L, items[i]));
+        }
+        bool has_ret = in->type && in->type != L->t->t_void;
+        const char *ret = has_ret ? ll_entry_alloca(L, ll_slot_size(L, in->type) + 8, 16) : "null";
+        EV(L, "call void %s(ptr %s, ptr %s, ptr %%ctx, ptr null)", lval(L, in->a, false), args, ret);
+        ll_check_failed(L);
+        if (!has_ret) return;
+        R = ll_slot_load(L, ret, in->type);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_DISPATCH: {
+        IrFunc *k = L->m->fns[in->imm];
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        if (V) { ll_fail(L, in->node, "cpu.dispatch from SPMD code"); return; }
+        ll_queue(L, in->imm);
+        L->wrapped[in->imm] = 1;
+        // The arguments in memory layout, each 16-byte aligned (the wrapper reads them back).
+        u64 off = 0;
+        u64 offs[64];
+        for (u32 i = 0; i + 1 < n && i < k->param_count && i < 64; i++) {
+            offs[i] = off;
+            off += (type_size(L->c, k->param_types[i]) + 15) & ~15ull;
+        }
+        const char *args = ll_entry_alloca(L, off + 16, 16);
+        for (u32 i = 0; i + 1 < n && i < k->param_count && i < 64; i++) {
+            if (lvy(L, items[i + 1])) { ll_fail(L, in->node, "a varying dispatch argument"); return; }
+            mem_store(L, ll_gep(L, args, offs[i]), lval(L, items[i + 1], false), k->param_types[i]);
+        }
+        const char *d = ll_entry_alloca(L, sizeof(LaneDispatch), 16);
+        EV(L, "store ptr @\"lane_kernel#%u\", ptr %s, align 8", in->imm, ll_gep(L, d, offsetof(LaneDispatch, fn)));
+        EV(L, "store ptr %s, ptr %s, align 8", args, ll_gep(L, d, offsetof(LaneDispatch, args)));
+        TypeId ct = lvtype(L, items[0]);
+        u32 dims = ecount(L, ct);
+        const char *cnt = lval(L, items[0], false);
+        for (u32 dd = 0; dd < 3; dd++) {
+            const char *c = dd < dims ? (dims > 1 ? E(L, "extractvalue %s %s, %u", ll_ty(L, ct, false), cnt, dd) : cnt) : "1";
+            EV(L, "store i32 %s, ptr %s, align 4", c, ll_gep(L, d, offsetof(LaneDispatch, count) + 4 * dd));
+            EV(L, "store i32 %u, ptr %s, align 4", k->group[dd] ? k->group[dd] : 1, ll_gep(L, d, offsetof(LaneDispatch, group) + 4 * dd));
+        }
+        EV(L, "store i32 %llu, ptr %s, align 4", (unsigned long long)k->shared_size, ll_gep(L, d, offsetof(LaneDispatch, shared_size)));
+        EV(L, "store i32 %u, ptr %s, align 4", kernel_uses_barrier(k) ? 1 : 0, ll_gep(L, d, offsetof(LaneDispatch, barrier)));
+        const char *pool = "null";
+        if (in->a) pool = E(L, "load ptr, ptr %s, align 8", lval(L, in->a, false));   // a cpu.Pool: its handle first
+        EV(L, "store ptr %s, ptr %s, align 8", pool, ll_gep(L, d, offsetof(LaneDispatch, pool)));
+        ll_declare(L, "@lane_dispatch", "declare void @lane_dispatch(ptr, ptr)");
+        EV(L, "call void @lane_dispatch(ptr %%ctx, ptr %s)", d);
+        ll_check_failed(L);
+    } return;
+    case IR_GPU_SPIRV: {
+        // The kernel's SPIR-V words, once in the program's constant data (as the x86 backend).
+        IrFunc *k = L->m->fns[in->imm];
+        if (!k->spv_data_at) {
+            u32 errors = L->c->diags->error_count;
+            if (!kernel_spirv(L->c, L->m, in->imm, module_gpu_lanes(L->c, f->module))) {
+                if (L->c->diags->error_count == errors) ll_fail(L, in->node, "this kernel as SPIR-V");
+                L->failed = true;
+                return;
+            }
+            u64 at = data_reserve(L->m, (u64)k->spv_count * 4, 4);
+            memcpy(L->m->data + at, k->spv_words, (size_t)k->spv_count * 4);
+            k->spv_data_at = (u32)at + 1;
+        }
+        const char *p = E(L, "getelementptr i8, ptr @__lane_data, i64 %u", k->spv_data_at - 1);
+        R = E(L, "insertvalue { ptr, i64 } zeroinitializer, ptr %s, 0", p);
+        R = E(L, "insertvalue { ptr, i64 } %s, i64 %u, 1", R, k->spv_count);
+        if (V) R = ll_bcast(L, R, in->type);
+    } break;
+    case IR_INTRINSIC:
+        ll_fail(L, in->node, "%s", builtin_info[in->imm].name);
+        return;
+    case IR_EXPECT: {
+        const char *A = lval(L, in->a, true);
+        const char *bad = E(L, "and <%u x i1> %s, %s", NL, E(L, "xor <%u x i1> %s, splat (i1 true)", NL, A), ll_mask(L, in->c));
+        const char *lane = ll_first_lane(L, bad);
+        ll_fail_if(L, E(L, "icmp ult i32 %s, %u", lane, NL), LANE_FAIL_EXPECT, in->node, lane, NULL, NULL);
+    } return;
+    case IR_BARRIER:
+        ll_declare(L, "@lane_gang_yield", "declare void @lane_gang_yield()");
+        EV(L, "call void @lane_gang_yield()");
+        return;
+    case IR_ATOMIC:
+        ll_fail(L, in->node, "atomics");
+        return;
+    case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
+        return;   // terminators: ll_terminator
+    }
+    if (R) L->vname[v] = R;
+}
+
+// The operands a block's successors' phis take from it (broadcasts are made here).
+static void ll_phi_edges(LL *L, u32 bi, u32 succ) {
+    IrFunc *f = L->f;
+    IrBlock *s = &f->blocks[succ];
+    for (u32 k = 0; k < s->pred_count; k++) {
+        if (s->preds[k] != bi) continue;
+        for (u32 i = 0; i < s->phi_count; i++) {
+            IrValue p = s->insts[i];
+            IrValue x = ir_list_items(f, f->insts[p].list)[k];
+            L->phi_in[p][k] = lval(L, x, lvy(L, p));
+        }
+    }
+}
+
+static void ll_terminator(LL *L, u32 bi, IrInst *in) {
+    IrFunc *f = L->f;
+    switch (in->op) {
+    case IR_JUMP:
+        ll_phi_edges(L, bi, in->imm);
+        EV(L, "br label %%b%u", in->imm);
+        return;
+    case IR_BRANCH: {
+        ll_phi_edges(L, bi, in->imm);
+        if (in->imm2 != in->imm) ll_phi_edges(L, bi, in->imm2);
+        const char *c = lval(L, in->a, false);
+        EV(L, "br i1 %s, label %%b%u, label %%b%u", c, in->imm, in->imm2);
+        return;
+    }
+    case IR_RETURN: {
+        const char *rt = ll_ret_ty(L, f);
+        if (!strcmp(rt, "void")) { EV(L, "ret void"); return; }
+        bool rv = f->kind != FK_FN && f->ret_varying;
+        EV(L, "ret %s %s", rt, in->a ? lval(L, in->a, rv) : "zeroinitializer");
+        return;
+    }
+    case IR_UNREACHABLE:
+        ll_fail_if(L, "true", LANE_FAIL_UNREACHABLE, in->node, "0", NULL, NULL);
+        EV(L, "unreachable");
+        return;
+    default:
+        EV(L, "unreachable");
+        return;
+    }
+}
+
+// Blocks in reverse post-order from the entry: every block after the blocks that dominate it,
+// so each value is named before its uses. Unreachable blocks are left out.
+static u32 ll_rpo(LL *L, u32 *order) {
+    IrFunc *f = L->f;
+    u32 n = f->block_count;
+    u32 *stack = calloc(n + 1, sizeof(u32)), *next = calloc(n + 1, sizeof(u32));
+    u32 *post = calloc(n + 1, sizeof(u32));
+    u32 sp = 0, np = 0;
+    memset(L->reach, 0, n);
+    stack[sp++] = 0;
+    L->reach[0] = 1;
+    while (sp) {
+        u32 b = stack[sp - 1];
+        IrBlock *bl = &f->blocks[b];
+        u32 succ[2], ns = 0;
+        if (bl->count) {
+            IrInst *t = &f->insts[bl->insts[bl->count - 1]];
+            if (t->op == IR_JUMP) succ[ns++] = t->imm;
+            if (t->op == IR_BRANCH) { succ[ns++] = t->imm; succ[ns++] = t->imm2; }
+        }
+        if (next[b] < ns) {
+            u32 s = succ[next[b]++];
+            if (!L->reach[s]) { L->reach[s] = 1; stack[sp++] = s; }
+        } else {
+            post[np++] = b;
+            sp--;
+        }
+    }
+    for (u32 i = 0; i < np; i++) order[i] = post[np - 1 - i];
+    free(stack);
+    free(next);
+    free(post);
+    return np;
+}
+
+static void ll_function(LL *L, u32 fi) {
+    IrFunc *f = L->m->fns[fi];
+    L->f = f;
+    L->fi = fi;
+    L->G->f = f;
+    L->G->fi = fi;
+    if (!f->built || f->broken) { ll_fail(L, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr); return; }
+    if (f->kind == FK_VERTEX || f->kind == FK_FRAGMENT) { ll_fail(L, 0, "vertex and fragment stages"); return; }
+    SavedCtx saved = ctx_enter(L->c, f->module, f->unit);
+    L->tmp = 0;
+    L->need_fret = false;
+    L->entry.n = 0;
+    if (L->entry.p) L->entry.p[0] = 0;
+    L->blocks = calloc(f->block_count + 1, sizeof(LBuf));
+    L->end_label = arena_array(L->arena, const char *, f->block_count + 1);
+    L->bc = arena_array(L->arena, const char *, f->inst_count + 1);
+    L->bc_block = arena_array(L->arena, u32, f->inst_count + 1);
+    L->vname = arena_array(L->arena, const char *, f->inst_count + 1);
+    L->phi_in = arena_array(L->arena, const char **, f->inst_count + 1);
+    L->reach = arena_array(L->arena, u8, f->block_count + 1);
+    u32 *order = arena_array(L->arena, u32, f->block_count + 1);
+    u32 norder = ll_rpo(L, order);
+    for (u32 bi = 0; bi < f->block_count; bi++) {
+        IrBlock *b = &f->blocks[bi];
+        for (u32 i = 0; i < b->phi_count; i++) {
+            IrValue p = b->insts[i];
+            L->vname[p] = ls(L, "%%v%u", p);
+            L->phi_in[p] = arena_array(L->arena, const char *, b->pred_count + 1);
+        }
+    }
+    for (u32 oi = 0; oi < norder && !L->failed; oi++) {
+        u32 bi = order[oi];
+        IrBlock *b = &f->blocks[bi];
+        L->block = bi;
+        L->out = &L->blocks[bi];
+        L->end_label[bi] = ls(L, "b%u", bi);
+        bool terminated = false;
+        for (u32 i = b->phi_count; i < b->count && !L->failed; i++) {
+            IrInst *in = &f->insts[b->insts[i]];
+            if (in->op == IR_JUMP || in->op == IR_BRANCH || in->op == IR_RETURN || in->op == IR_UNREACHABLE) {
+                L->cur_node = in->node;
+                ll_terminator(L, bi, in);
+                terminated = true;
+                break;
+            }
+            ll_inst(L, b->insts[i]);
+        }
+        if (!terminated) EV(L, "unreachable");
+    }
+    // Assemble: the signature, the entry block's allocas, then each block with its phis.
+    LBuf *o = &L->code;
+    if (!L->failed) {
+        lb_printf(o, "define internal fastcc %s %s(%s) #0 {\n", ll_ret_ty(L, f), L->fname[fi], ll_sig_params(L, f));
+        lb_put(o, "entry:\n");
+        if (L->entry.n) lb_put(o, L->entry.p);
+        lb_put(o, "  br label %b0\n");
+        for (u32 oi = 0; oi < norder; oi++) {
+            u32 bi = order[oi];
+            IrBlock *b = &f->blocks[bi];
+            lb_printf(o, "b%u:\n", bi);
+            for (u32 i = 0; i < b->phi_count; i++) {
+                IrValue p = b->insts[i];
+                IrInst *in = &f->insts[p];
+                lb_printf(o, "  %%v%u = phi %s ", p, ll_ty(L, in->type, lvy(L, p)));
+                bool first = true;
+                for (u32 k = 0; k < b->pred_count; k++) {
+                    u32 pb = b->preds[k];
+                    if (!L->reach[pb]) continue;
+                    const char *xv = L->phi_in[p][k] ? L->phi_in[p][k] : "zeroinitializer";
+                    lb_printf(o, "%s[ %s, %%%s ]", first ? "" : ", ", xv, L->end_label[pb]);
+                    first = false;
+                }
+                lb_put(o, "\n");
+            }
+            if (L->blocks[bi].n) lb_put(o, L->blocks[bi].p);
+        }
+        if (L->need_fret) lb_printf(o, "fret:\n  ret %s\n", ll_zero_ret(L));
+        lb_put(o, "}\n\n");
+    }
+    for (u32 bi = 0; bi < f->block_count; bi++) free(L->blocks[bi].p);
+    free(L->blocks);
+    L->blocks = NULL;
+    ctx_leave(L->c, saved);
+}
+
+// A kernel's LaneFn wrapper: its arguments from the dispatch's block, then the
+// workgroup's gangs (ctx->gang_end) and further workgroups (ctx->group_end), as
+// lane_cpu.c's run_group and run_groups expect of a kernel.
+static void ll_kernel_wrapper(LL *L, u32 fi) {
+    IrFunc *k = L->m->fns[fi];
+    L->f = k;
+    L->fi = fi;
+    L->tmp = 0;
+    LBuf body = { 0 };
+    L->out = &body;
+    L->block = 0;
+    const char *labels[1] = { "entry" };
+    L->end_label = labels;
+    u64 off = 0;
+    LBuf args = { 0 };
+    for (u32 i = 0; i < k->param_count; i++) {
+        const char *x = mem_load(L, ll_gep(L, "%args", off), k->param_types[i]);
+        if (k->param_varying[i]) x = ll_bcast(L, x, k->param_types[i]);
+        lb_printf(&args, "%s %s, ", ll_ty(L, k->param_types[i], k->param_varying[i]), x);
+        off += (type_size(L->c, k->param_types[i]) + 15) & ~15ull;
+    }
+    lb_put(&args, "ptr %ctx");
+    u32 gsize = k->group[0] ? k->group[0] : 1;
+    LBuf *o = &L->code;
+    #define CF(field) ll_ctx_field(L, CTX_OFF(field))
+    L->out = &body;
+    const char *f_sub = CF(subgroup), *f_gend = CF(gang_end), *f_gid = CF(group_id), *f_grend = CF(group_end);
+    const char *f_gbase = CF(group_base), *f_tl = CF(gang_local), *f_tm = CF(gang_mask), *f_failed = CF(failed);
+    const char *f_local[3], *f_global[3], *f_gb[3];
+    for (u32 d = 0; d < 3; d++) {
+        f_local[d] = ll_ctx_field(L, CTX_OFF(local_id) + (i32)(4 * NL * d));
+        f_global[d] = ll_ctx_field(L, CTX_OFF(global_id) + (i32)(4 * NL * d));
+        f_gb[d] = ll_ctx_field(L, CTX_OFF(group_base) + (i32)(4 * d));
+    }
+    #undef CF
+    lb_printf(o, "define internal void @\"lane_kernel#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0 {\n", fi);
+    lb_put(o, "entry:\n");
+    if (body.p) lb_put(o, body.p);
+    lb_printf(o, "  %%mw0 = load <%u x i32>, ptr %%maskp, align 4\n", NL);
+    lb_printf(o, "  %%m0 = icmp ne <%u x i32> %%mw0, zeroinitializer\n  br label %%gang\n", NL);
+    lb_printf(o, "gang:\n  %%mask = phi <%u x i1> [ %%m0, %%entry ], [ %%mn, %%setids ]\n", NL);
+    lb_printf(o, "  call fastcc void %s(%s, <%u x i1> %%mask)\n", L->fname[fi], args.p, NL);
+    lb_printf(o, "  %%failed = load i32, ptr %s, align 4\n", f_failed);
+    lb_put(o, "  %isfailed = icmp ne i32 %failed, 0\n  br i1 %isfailed, label %done, label %more\n");
+    lb_printf(o, "more:\n  %%sg = load i32, ptr %s, align 4\n  %%sg1 = add i32 %%sg, 1\n", f_sub);
+    lb_printf(o, "  %%ge = load i32, ptr %s, align 4\n", f_gend);
+    lb_put(o, "  %moregang = icmp ult i32 %sg1, %ge\n  br i1 %moregang, label %next, label %groups\n");
+    lb_printf(o, "next:\n  store i32 %%sg1, ptr %s, align 4\n  br label %%setids\n", f_sub);
+    lb_printf(o, "groups:\n  %%gid = load i32, ptr %s, align 4\n  %%gid1 = add i32 %%gid, 1\n", f_gid);
+    lb_printf(o, "  %%grend = load i32, ptr %s, align 4\n", f_grend);
+    lb_put(o, "  %moregroup = icmp ult i32 %gid1, %grend\n  br i1 %moregroup, label %group, label %done\n");
+    lb_printf(o, "group:\n  store i32 %%gid1, ptr %s, align 4\n", f_gid);
+    lb_printf(o, "  %%gb = load i32, ptr %s, align 4\n  %%gb1 = add i32 %%gb, %u\n  store i32 %%gb1, ptr %s, align 4\n", f_gbase, gsize, f_gbase);
+    lb_printf(o, "  store i32 0, ptr %s, align 4\n  br label %%setids\n", f_sub);
+    lb_printf(o, "setids:\n  %%g = load i32, ptr %s, align 4\n  %%g64 = zext i32 %%g to i64\n", f_sub);
+    lb_printf(o, "  %%tl = load ptr, ptr %s, align 8\n  %%tm = load ptr, ptr %s, align 8\n", f_tl, f_tm);
+    for (u32 d = 0; d < 3; d++) {
+        lb_printf(o, "  %%lp%u = getelementptr [3 x [%u x i32]], ptr %%tl, i64 %%g64, i64 %u\n", d, NL, d);
+        lb_printf(o, "  %%l%u = load <%u x i32>, ptr %%lp%u, align 4\n", d, NL, d);
+        lb_printf(o, "  store <%u x i32> %%l%u, ptr %s, align 4\n", NL, d, f_local[d]);
+        lb_printf(o, "  %%b%u = load i32, ptr %s, align 4\n", d, f_gb[d]);
+        lb_printf(o, "  %%bi%u = insertelement <%u x i32> poison, i32 %%b%u, i64 0\n", d, NL, d);
+        lb_printf(o, "  %%bs%u = shufflevector <%u x i32> %%bi%u, <%u x i32> poison, <%u x i32> zeroinitializer\n", d, NL, d, NL, NL);
+        lb_printf(o, "  %%gl%u = add <%u x i32> %%l%u, %%bs%u\n", d, NL, d, d);
+        lb_printf(o, "  store <%u x i32> %%gl%u, ptr %s, align 4\n", NL, d, f_global[d]);
+    }
+    lb_printf(o, "  %%mp = getelementptr [%u x i32], ptr %%tm, i64 %%g64\n  %%mw = load <%u x i32>, ptr %%mp, align 4\n", NL, NL);
+    lb_printf(o, "  %%mn = icmp ne <%u x i32> %%mw, zeroinitializer\n  br label %%gang\n", NL);
+    lb_put(o, "done:\n  ret void\n}\n\n");
+    free(body.p);
+    free(args.p);
+}
+
+
+// A function value's code: LaneFn, arguments and result in slot layout.
+static void ll_fn_thunk(LL *L, u32 fi) {
+    IrFunc *g = L->m->fns[fi];
+    L->f = g;
+    L->fi = fi;
+    L->tmp = 0;
+    LBuf body = { 0 }, args = { 0 };
+    L->out = &body;
+    L->block = 0;
+    const char *labels[1] = { "entry" };
+    L->end_label = labels;
+    if (g->kind != FK_FN) { ll_fail(L, 0, "an spmd fn as a value"); return; }
+    u32 off = 0;
+    for (u32 i = 0; i < g->param_count; i++) {
+        const char *x = ll_slot_load(L, ll_gep(L, "%args", off), g->param_types[i]);
+        lb_printf(&args, "%s %s, ", ll_ty(L, g->param_types[i], false), x);
+        off += ll_slot_size(L, g->param_types[i]);
+    }
+    lb_put(&args, "ptr %ctx");
+    const char *rt = ll_ret_ty(L, g);
+    if (!strcmp(rt, "void")) EV(L, "call fastcc void %s(%s)", L->fname[fi], args.p);
+    else {
+        const char *r = E(L, "call fastcc %s %s(%s)", rt, L->fname[fi], args.p);
+        const char *has = E(L, "icmp ne ptr %%ret, null");
+        EV(L, "br i1 %s, label %%store, label %%done", has);
+        lb_put(&body, "store:\n");
+        ll_slot_store(L, "%ret", r, g->ret);
+        EV(L, "br label %%done");
+        lb_put(&body, "done:\n");
+    }
+    EV(L, "ret void");
+    lb_printf(&L->code, "define internal void @\"lane_fn#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0 {\nentry:\n%s}\n\n", fi, body.p);
+    free(body.p);
+    free(args.p);
+}
+
+// lane_main: the runtime's entry (lane_cpu.c's main) calls it with a LaneFn's arguments.
+static void ll_main_wrapper(LL *L, u32 fi) {
+    IrFunc *f = L->m->fns[fi];
+    LBuf *o = &L->code;
+    lb_put(o, "define void @lane_main(ptr %args, ptr %ret, ptr %ctx, ptr %maskp) #0 {\n");
+    const char *rt = ll_ret_ty(L, f);
+    if (!strcmp(rt, "void")) lb_printf(o, "  call fastcc void %s(ptr %%ctx)\n", L->fname[fi]);
+    else {
+        lb_printf(o, "  %%r = call fastcc %s %s(ptr %%ctx)\n", rt, L->fname[fi]);
+        LSc s = lsc(L, f->ret);
+        if (s.k == LK_INT && s.bits <= 32) {
+            if (s.bits < 32) lb_printf(o, "  %%r32 = %s %s %%r to i32\n  store i32 %%r32, ptr %%ret, align 4\n", s.sg ? "sext" : "zext", rt);
+            else lb_put(o, "  store i32 %r, ptr %ret, align 4\n");
+        }
+    }
+    lb_put(o, "  ret void\n}\n\n");
+}
+
+// clang: on PATH, else in the default LLVM install location.
+static bool find_clang(char *out, u32 cap) {
+    char buf[MAX_PATH];
+    if (SearchPathA(NULL, "clang.exe", NULL, MAX_PATH, buf, NULL)) { snprintf(out, cap, "%s", buf); return true; }
+    char pf[MAX_PATH];
+    if (GetEnvironmentVariableA("ProgramFiles", pf, MAX_PATH)) {
+        snprintf(buf, sizeof buf, "%s\\LLVM\\bin\\clang.exe", pf);
+        if (GetFileAttributesA(buf) != INVALID_FILE_ATTRIBUTES) { snprintf(out, cap, "%s", buf); return true; }
+    }
+    return false;
+}
+
+static bool lb_write(LBuf *b, FILE *f) { return !b->n || fwrite(b->p, 1, b->n, f) == b->n; }
+
+// Compiles main and everything it reaches through LLVM: obj_path gets the
+// program's data (as the x86 backend writes it, without code) and code_obj the
+// code clang makes from obj_path's .ll. Both are linked with the CPU runtime.
+static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const char *obj_path, const char *code_obj, bool *skipped) {
+    u64 t_start = time_now_ns();
+    native_lib_count = 0;
+    *skipped = false;
+    NGen *G = arena_item(c->arena, NGen);
+    G->c = c;
+    G->m = m;
+    G->t = &c->types;
+    G->arena = c->arena;
+    G->obj = true;
+    G->entry_fi = main_fi;
+    G->global_off = arena_array(c->arena, u32, m->global_count + 1);
+    ng_sym(G, NSYM_DATA, NULL);
+    ng_sym(G, NSYM_GLOBALS, NULL);
+    ng_sym(G, NSYM_STRINGS, NULL);
+    LL *L = calloc(1, sizeof *L);
+    L->G = G;
+    L->c = c;
+    L->m = m;
+    L->t = &c->types;
+    L->arena = c->arena;
+    L->queued = arena_array(c->arena, u8, m->fn_count + 1);
+    L->fname = arena_array(c->arena, const char *, m->fn_count + 1);
+    L->queue = arena_array(c->arena, u32, m->fn_count + 1);
+    L->may_fail = arena_array(c->arena, u8, m->fn_count + 1);
+    L->wrapped = arena_array(c->arena, u8, m->fn_count + 1);
+    L->thunk = arena_array(c->arena, u8, m->fn_count + 1);
+    lb_put(&L->head, "target triple = \"x86_64-pc-windows-msvc\"\n\n");
+    lb_put(&L->head, "@__lane_data = external global [0 x i8]\n@__lane_globals = external global [0 x i8]\n"
+                     "@__lane_strings = external constant [0 x i8]\n");
+    ll_declare(L, "@llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)");
+    ll_queue(L, main_fi);
+    for (u32 q = 0; q < L->queue_count && !L->failed; q++) ll_function(L, L->queue[q]);
+    for (u32 q = 0; q < L->queue_count && !L->failed; q++) if (L->wrapped[L->queue[q]]) ll_kernel_wrapper(L, L->queue[q]);
+    for (u32 q = 0; q < L->queue_count && !L->failed; q++) if (L->thunk[L->queue[q]]) ll_fn_thunk(L, L->queue[q]);
+    if (!L->failed) ll_main_wrapper(L, main_fi);
+    g_time_codegen += time_now_ns() - t_start;
+    if (L->failed) { free(L->head.p); free(L->code.p); free(L->entry.p); free(L); return false; }
+    native_check_externs(G);
+    if (G->failed) { *skipped = G->gpu_host && c->diags->error_count == 0; return false; }
+
+    // The data object: .data (constant data, module variables) and .rdata (failure messages).
+    u8 *data;
+    u32 data_total, globals_base, ndrel;
+    CoffReloc *drel;
+    if (!native_data_section(G, main_fi, &data, &data_total, &globals_base, &drel, &ndrel)) return false;
+    CoffSymbol *syms = arena_array(c->arena, CoffSymbol, G->sym_count + 1);
+    for (u32 i = 0; i < G->sym_count; i++) {
+        const char *n = G->syms[i].name;
+        if (strcmp(n, NSYM_DATA) == 0) syms[i] = (CoffSymbol){ n, 0, 1, 1, 0 };
+        else if (strcmp(n, NSYM_GLOBALS) == 0) syms[i] = (CoffSymbol){ n, globals_base, 1, 1, 0 };
+        else if (strcmp(n, NSYM_STRINGS) == 0) syms[i] = (CoffSymbol){ n, 0, 2, 1, 0 };
+        else syms[i] = (CoffSymbol){ n, 0, 0, 1, 0 };
+    }
+    const char nul = 0;
+    CoffSection secs[2] = {
+        { ".data", data, data_total ? data_total : 16, drel, ndrel, 0xC0500040u, 0, 0 },
+        { ".rdata", G->strings_n ? (const u8 *)G->strings : (const u8 *)&nul, G->strings_n ? G->strings_n : 1, NULL, 0, 0x40500040u, 0, 0 },
+    };
+    bool ok = coff_write(obj_path, secs, 2, syms, G->sym_count);
+    free(data);
+    if (!ok) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", obj_path); return false; }
+
+    // The code: <obj>.ll, compiled by clang.
+    char ll_path[1600];
+    snprintf(ll_path, sizeof ll_path, "%s.ll", code_obj);
+    FILE *fp = fopen(ll_path, "wb");
+    if (!fp) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
+    // Every function: uwtable for the runtime's backtraces; f32 denormals flush (MXCSR FTZ/DAZ).
+    const char *tail = "\nattributes #0 = { nounwind uwtable \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n"
+                       "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
+    bool wrote = lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0;
+    if (fclose(fp) || !wrote) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
+    free(L->head.p);
+    free(L->code.p);
+    free(L->entry.p);
+    free(L);
+    u64 t_obj = time_now_ns();
+    char clang[MAX_PATH];
+    if (!find_clang(clang, sizeof clang)) {
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang was not found: install LLVM, or put clang.exe on PATH");
+        return false;
+    }
+    // AVX2 (x86-64-v3, what lane_cpu.c checks for). LLVM scalarizes gathers on CPUs it does
+    // not tune as fast-gather; LANE_LLVM_FLAGS="-Xclang -target-feature -Xclang +fast-gather"
+    // asks for vpgatherdd (as the x86 backend emits), but clang 23 hangs on some programs then.
+    const char *extra = getenv("LANE_LLVM_FLAGS");
+    char cmd[4 * MAX_PATH + 1024];
+    snprintf(cmd, sizeof cmd, "\"%s\" -c -O2 -march=x86-64-v3 -Wno-override-module %s -o \"%s\" \"%s\"",
+             clang, extra ? extra : "", code_obj, ll_path);
+    char *out = malloc(65536);
+    u32 code = run_capture(cmd, out, 65536);
+    g_time_obj += time_now_ns() - t_obj;
+    if (code != 0) {
+        diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "clang failed on %s:\n%.4000s", ll_path, code == RUN_NOT_STARTED ? "it could not be started" : out);
+        free(out);
+        return false;
+    }
+    free(out);
+    return true;
+}

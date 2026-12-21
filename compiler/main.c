@@ -42,5 +42,6 @@
 #include "native2.c"
 #include "native_run.c"
 #include "native_exe.c"
+#include "llvm.c"
 #include "fmt.c"
 #include "driver.c"
