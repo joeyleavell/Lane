@@ -362,7 +362,7 @@ static const char *ll_strict(LL *L, const char *t) {
         };
         static const char *plain[] = {   // not floating point, or not affected by the mode
             "experimental.", "x86.sse.ldmxcsr", "memcpy", "memset", "memmove", "masked.", "fabs", "copysign", "ctpop", "cttz",
-            "ctlz", "x86.avx2", "vector.reduce.add", "vector.reduce.and", "vector.reduce.or", "vector.reduce.xor", "vector.reduce.umin",
+            "ctlz", "x86.avx2", "x86.avx.", "vector.reduce.add", "vector.reduce.and", "vector.reduce.or", "vector.reduce.xor", "vector.reduce.umin",
             "vector.reduce.umax", "vector.reduce.smin", "vector.reduce.smax", "umin", "umax", "smin", "smax", "abs", "fshl", "fshr",
             "bitreverse", "bswap", "sadd", "uadd", "ssub", "usub", "umul", "smul", "fptosi.sat", "fptoui.sat",
         };
@@ -690,6 +690,29 @@ static const char *ll_bcast(LL *L, const char *x, TypeId type) {
 static bool lvy(LL *L, IrValue v) { return v && L->f->insts[v].varying && L->f->kind != FK_FN; }
 static TypeId lvtype(LL *L, IrValue v) { return L->f->insts[v].type; }
 
+// Wide masks. A varying bool (a scalar: masks, conditions) is held as <8 x i32> lanes, 0 or -1,
+// as AVX2's compares make them and its blends and movmsk read them: where IR values meet (phis,
+// parameters, results, calls), and in the operations masks go through in loops (and, or, not,
+// select, any). On AVX2, LLVM keeps a loop-carried <8 x i1> in 16-bit lanes and converts it at
+// every use (about 10 instructions an iteration in a Mandelbrot loop). Other operations take
+// the <8 x i1> lval gives (icmp slt, which LLVM folds into its use).
+static bool ll_wide_ty(LL *L, TypeId t, bool v) { return v && t && type_kind(L->t, t) == TY_BOOL; }
+static bool ll_wide(LL *L, IrValue v) { return v && lvy(L, v) && ll_wide_ty(L, lvtype(L, v), true); }
+static const char *ll_ty(LL *L, TypeId id, bool v);
+// The LLVM type of an IR value of this type: ll_ty, but wide for a varying bool.
+static const char *ll_vty(LL *L, TypeId t, bool v) { return ll_wide_ty(L, t, v) ? "<8 x i32>" : ll_ty(L, t, v); }
+static const char *E(LL *L, const char *fmt, ...);
+static const char *ll_w2b(LL *L, const char *w) {
+    if (!strcmp(w, "splat (i32 -1)")) return "splat (i1 true)";
+    if (!strcmp(w, "zeroinitializer")) return w;
+    return E(L, "icmp slt <8 x i32> %s, zeroinitializer", w);
+}
+static const char *ll_b2w(LL *L, const char *b) {
+    if (!strcmp(b, "splat (i1 true)")) return "splat (i32 -1)";
+    if (!strcmp(b, "zeroinitializer") || !strcmp(b, "splat (i1 false)")) return "zeroinitializer";
+    return E(L, "sext <8 x i1> %s to <8 x i32>", b);
+}
+
 // Memory values. A uniform struct, tuple, array or union of more than 64 bytes is not an
 // LLVM aggregate value (LLVM handles large first-class aggregates very slowly): it is a
 // pointer to a copy in Lane's memory layout, in the frame, never written once made. Such
@@ -763,7 +786,10 @@ static const char *lval(LL *L, IrValue v, bool want_varying) {
     case IR_LANE_COUNT: return want_varying ? ls(L, "splat (i32 %u)", NL) : ls(L, "%u", NL);
     case IR_LANE_ID: return ll_lane_ids(L);
     case IR_PARAM: base = ls(L, "%%a%u", in->imm); break;
-    case IR_ENTRY_MASK: return L->f->kind == FK_FN ? (want_varying ? "splat (i1 true)" : "true") : "%mask";
+    case IR_ENTRY_MASK:
+        if (L->f->kind == FK_FN) return want_varying ? "splat (i1 true)" : "true";
+        base = "%mask";
+        break;
     default:
         base = L->vname[v];
         if (!base) { ll_fail(L, in->node, "internal: %%%u is used before it is defined", v); return "poison"; }
@@ -774,6 +800,7 @@ static const char *lval(LL *L, IrValue v, bool want_varying) {
         const char *x = mem_load(L, base, in->type);
         return want_varying ? ll_bcast(L, x, in->type) : x;
     }
+    if (is_v && want_varying && ll_wide(L, v)) return ll_w2b(L, base);
     if (!want_varying || is_v) {
         if (want_varying != is_v && !want_varying) {   // a varying value where a uniform one is expected
             ll_fail(L, in->node, "a varying value used as uniform");
@@ -788,6 +815,42 @@ static const char *lval(LL *L, IrValue v, bool want_varying) {
 }
 
 static const char *ll_mask(LL *L, IrValue c) { return c ? lval(L, c, true) : "splat (i1 true)"; }
+
+// A bool IR value as a wide mask (varying, or a uniform one broadcast).
+static const char *lval_w(LL *L, IrValue v) {
+    IrInst *in = &L->f->insts[v];
+    if (!lvy(L, v)) {
+        const char *x = lval(L, v, false);
+        if (!strcmp(x, "true")) return "splat (i32 -1)";
+        if (!strcmp(x, "false") || !strcmp(x, "zeroinitializer")) return "zeroinitializer";
+        x = E(L, "select i1 %s, i32 -1, i32 0", x);
+        return E(L, "shufflevector <8 x i32> %s, <8 x i32> poison, <8 x i32> zeroinitializer",
+                 E(L, "insertelement <8 x i32> poison, i32 %s, i64 0", x));
+    }
+    if (in->op == IR_ENTRY_MASK) return "%mask";
+    if (in->op == IR_PARAM) return ls(L, "%%a%u", in->imm);
+    if (!L->vname[v]) { ll_fail(L, in->node, "internal: %%%u is used before it is defined", v); return "zeroinitializer"; }
+    return L->vname[v];
+}
+static const char *ll_mask_w(LL *L, IrValue c) { return c ? lval_w(L, c) : "splat (i32 -1)"; }
+
+// A wide mask's lanes as bits (movmsk): i32.
+static const char *ll_bits_w(LL *L, const char *w) {
+    ll_declare(L, "@llvm.x86.avx.movmsk.ps.256", "declare i32 @llvm.x86.avx.movmsk.ps.256(<8 x float>)");
+    return E(L, "call i32 @llvm.x86.avx.movmsk.ps.256(<8 x float> %s)", E(L, "bitcast <8 x i32> %s to <8 x float>", w));
+}
+// Lanes where the wide mask is on take x, the others y (blendv for 32-bit lanes).
+static const char *ll_blend_w(LL *L, const char *w, const char *x, const char *y, const char *vt) {
+    if (!strcmp(vt, "<8 x float>") || !strcmp(vt, "<8 x i32>")) {
+        ll_declare(L, "@llvm.x86.avx.blendv.ps.256", "declare <8 x float> @llvm.x86.avx.blendv.ps.256(<8 x float>, <8 x float>, <8 x float>)");
+        bool f = !strcmp(vt, "<8 x float>");
+        const char *xf = f ? x : E(L, "bitcast <8 x i32> %s to <8 x float>", x), *yf = f ? y : E(L, "bitcast <8 x i32> %s to <8 x float>", y);
+        const char *r = E(L, "call <8 x float> @llvm.x86.avx.blendv.ps.256(<8 x float> %s, <8 x float> %s, <8 x float> %s)", yf, xf,
+                          E(L, "bitcast <8 x i32> %s to <8 x float>", w));
+        return f ? r : E(L, "bitcast <8 x float> %s to <8 x i32>", r);
+    }
+    return E(L, "select <8 x i1> %s, %s %s, %s %s", ll_w2b(L, w), vt, x, vt, y);
+}
 
 // A uniform value of a memory type as a pointer to it.
 static const char *lval_mem(LL *L, IrValue v) {
@@ -1303,7 +1366,7 @@ static const char *ll_ctx_field(LL *L, i32 off) { return ll_gep(L, "%ctx", (u64)
 static const char *ll_zero_ret(LL *L) {
     IrFunc *f = L->f;
     if (!f->ret || f->ret == L->t->t_void || ll_ret_mem(L, f)) return "void";
-    return ls(L, "%s zeroinitializer", ll_ty(L, f->ret, f->kind != FK_FN && f->ret_varying));
+    return ls(L, "%s zeroinitializer", ll_vty(L, f->ret, f->kind != FK_FN && f->ret_varying));
 }
 
 // Branches to a new failure block when `bad` (i1); returns there, with the failure recorded,
@@ -1385,10 +1448,10 @@ static const char *ll_sig_params(LL *L, IrFunc *g) {
     if (ll_ret_mem(L, g)) lb_put(&b, "ptr noalias %sret, ");
     for (u32 i = 0; i < g->param_count; i++) {
         if (ll_param_mem(L, g, i)) { lb_printf(&b, "ptr noalias readonly %%a%u, ", i); continue; }
-        lb_printf(&b, "%s %%a%u, ", ll_ty(L, g->param_types[i], g->kind != FK_FN && g->param_varying[i]), i);
+        lb_printf(&b, "%s %%a%u, ", ll_vty(L, g->param_types[i], g->kind != FK_FN && g->param_varying[i]), i);
     }
     lb_put(&b, "ptr %ctx");
-    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i1> %%mask", NL);
+    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i32> %%mask", NL);
     const char *r = ls(L, "%s", b.p ? b.p : "");
     free(b.p);
     return r;
@@ -1396,7 +1459,7 @@ static const char *ll_sig_params(LL *L, IrFunc *g) {
 
 static const char *ll_ret_ty(LL *L, IrFunc *g) {
     if (!g->ret || g->ret == L->t->t_void || ll_ret_mem(L, g)) return "void";
-    return ll_ty(L, g->ret, g->kind != FK_FN && g->ret_varying);
+    return ll_vty(L, g->ret, g->kind != FK_FN && g->ret_varying);
 }
 
 // Calls Lane function fi with IR arguments `args` under `mask` (0: all lanes).
@@ -1412,11 +1475,11 @@ static const char *ll_call(LL *L, u32 fi, const u32 *args, u32 n, IrValue mask) 
     for (u32 i = 0; i < n && i < g->param_count; i++) {
         if (ll_param_mem(L, g, i)) { lb_printf(&b, "ptr %s, ", lval_mem(L, args[i])); continue; }
         bool pv = g->kind != FK_FN && g->param_varying[i];
-        const char *a = lval(L, args[i], pv);
-        lb_printf(&b, "%s %s, ", ll_ty(L, g->param_types[i], pv), a);
+        const char *a = ll_wide_ty(L, g->param_types[i], pv) ? lval_w(L, args[i]) : lval(L, args[i], pv);
+        lb_printf(&b, "%s %s, ", ll_vty(L, g->param_types[i], pv), a);
     }
     lb_put(&b, "ptr %ctx");
-    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i1> %s", NL, ll_mask(L, mask));
+    if (g->kind != FK_FN) lb_printf(&b, ", <%u x i32> %s", NL, ll_mask_w(L, mask));
     const char *rt = ll_ret_ty(L, g);
     const char *r = NULL;
     if (!strcmp(rt, "void")) EV(L, "call fastcc void %s(%s)", L->fname[fi], b.p);
@@ -2287,6 +2350,7 @@ static void ll_inst(LL *L, IrValue v) {
     bool V = lvy(L, v);
     const char *R = NULL;   // the result
     bool rmem = false;      // R is already a memory value's pointer
+    bool rw = false;        // R is already a wide mask (ll_wide)
     if (ll_mem_inst(L, v)) return;
     const char *rty = in->type && in->type != L->t->t_void ? ll_ty(L, in->type, V) : "void";
     switch ((IrOp)in->op) {
@@ -2310,6 +2374,14 @@ static void ll_inst(LL *L, IrValue v) {
         LSc sa = lsc(L, eelem(L, at)), sb = lsc(L, eelem(L, bt));
         u32 n = ecount(L, at);
         bool b_scalar = ecount(L, bt) == 1 && n > 1;
+        if (V && n == 1 && sa.k == LK_BOOL && (in->op == IR_AND || in->op == IR_OR || in->op == IR_XOR || in->op == IR_EQ || in->op == IR_NE)) {
+            const char *A = lval_w(L, in->a), *B = lval_w(L, in->b);
+            const char *op = in->op == IR_AND ? "and" : in->op == IR_OR ? "or" : "xor";
+            R = E(L, "%s <8 x i32> %s, %s", op, A, B);
+            if (in->op == IR_EQ) R = E(L, "xor <8 x i32> %s, splat (i32 -1)", R);
+            rw = true;
+            break;
+        }
         if (V && n == 1 && in->op >= IR_EQ && in->op <= IR_GE && (R = ll_cmp_narrow(L, in)) != NULL) break;
         if (V && (in->op == IR_DIV || in->op == IR_REM) && n == 1 && sa.k == LK_INT && sb.k == LK_INT && sa.bits <= 32 && !lvy(L, in->b)) {
             R = ll_div_uniform(L, in->op, sa, lval(L, in->a, true), int_resize(L, lval(L, in->b, false), sb, sa, false));
@@ -2330,6 +2402,11 @@ static void ll_inst(LL *L, IrValue v) {
         TypeId at = lvtype(L, in->a);
         LSc s = lsc(L, eelem(L, at));
         u32 n = ecount(L, at);
+        if (V && n == 1 && s.k == LK_BOOL) {
+            R = E(L, "xor <8 x i32> %s, splat (i32 -1)", lval_w(L, in->a));
+            rw = true;
+            break;
+        }
         const char *A = lval(L, in->a, V), *t = sc_tyv(L, s, V);
         R = "zeroinitializer";
         for (u32 e = 0; e < n; e++) {
@@ -2493,6 +2570,14 @@ static void ll_inst(LL *L, IrValue v) {
                 const char *s = ll_select(L, eget(L, M, mt, V, e), V, eget(L, X, in->type, V, e), eget(L, Y, in->type, V, e), et, V);
                 R = eset(L, R, in->type, V, e, s);
             }
+        } else if (mv && ll_scalar(L, in->type)) {
+            const char *W = lval_w(L, in->a);
+            if (ll_wide(L, v)) {
+                R = ll_blend_w(L, W, lval_w(L, in->b), lval_w(L, in->c), "<8 x i32>");
+                rw = true;
+            } else {
+                R = ll_blend_w(L, W, lval(L, in->b, true), lval(L, in->c, true), ll_ty(L, in->type, true));
+            }
         } else {
             R = ll_select(L, lval(L, in->a, mv), mv, lval(L, in->b, V), lval(L, in->c, V), in->type, V);
         }
@@ -2629,15 +2714,15 @@ static void ll_inst(LL *L, IrValue v) {
         R = ll_math(L, in, V);
         break;
     case IR_ANY: case IR_ALL: case IR_NONE: case IR_BALLOT: {
-        const char *A = lval(L, in->a, true), *M = ll_mask(L, in->c);
-        const char *on = E(L, "and <%u x i1> %s, %s", NL, A, M);
-        const char *bits = ll_mask_bits(L, on);
-        if (in->op == IR_BALLOT) R = int_resize(L, bits, (LSc){ LK_INT, 0, 8 }, lsc(L, in->type), false);
-        else if (in->op == IR_ANY) R = E(L, "icmp ne i8 %s, 0", bits);
-        else if (in->op == IR_NONE) R = E(L, "icmp eq i8 %s, 0", bits);
+        const char *A = lval_w(L, in->a), *M = ll_mask_w(L, in->c);
+        const char *on = !strcmp(M, "splat (i32 -1)") ? A : E(L, "and <8 x i32> %s, %s", A, M);
+        const char *bits = ll_bits_w(L, on);
+        if (in->op == IR_BALLOT) R = int_resize(L, bits, (LSc){ LK_INT, 0, 32 }, lsc(L, in->type), false);
+        else if (in->op == IR_ANY) R = E(L, "icmp ne i32 %s, 0", bits);
+        else if (in->op == IR_NONE) R = E(L, "icmp eq i32 %s, 0", bits);
         else {
-            const char *off = E(L, "xor <%u x i1> %s, splat (i1 true)", NL, M);
-            R = E(L, "icmp eq i8 %s, -1", ll_mask_bits(L, E(L, "or <%u x i1> %s, %s", NL, A, off)));
+            const char *off = E(L, "xor <8 x i32> %s, splat (i32 -1)", M);
+            R = E(L, "icmp eq i32 %s, 255", ll_bits_w(L, E(L, "or <8 x i32> %s, %s", A, off)));
         }
         if (V) R = ll_bcast(L, R, in->type);
     } break;
@@ -2717,6 +2802,7 @@ static void ll_inst(LL *L, IrValue v) {
             if (V) R = ll_bcast(L, mem_load(L, R, in->type), in->type);
             else rmem = true;
         } else if (V && !rv) R = ll_bcast(L, R, in->type);
+        else if (V && ll_wide(L, v)) rw = true;   // (the callee returns a wide mask)
     } break;
     case IR_CALL_EXTERN: {
         Symbol *s = L->c->syms[in->imm];
@@ -2963,6 +3049,7 @@ static void ll_inst(LL *L, IrValue v) {
         return;   // terminators: ll_terminator
     }
     if (R && !rmem && ll_mem(L, v)) R = ll_to_mem(L, R, in->type);
+    if (R && !rw && ll_wide(L, v)) R = ll_b2w(L, R);
     if (R) L->vname[v] = R;
 }
 
@@ -2979,7 +3066,7 @@ static void ll_phi_edges(LL *L, u32 bi, u32 succ) {
                 if (x) ll_memcpy(L, L->phi_tmp[p], lval_mem(L, x), type_size(L->c, f->insts[p].type));
                 continue;
             }
-            L->phi_in[p][k] = lval(L, x, lvy(L, p));
+            L->phi_in[p][k] = ll_wide(L, p) ? lval_w(L, x) : lval(L, x, lvy(L, p));
         }
     }
 }
@@ -3008,7 +3095,7 @@ static void ll_terminator(LL *L, u32 bi, IrInst *in) {
         const char *rt = ll_ret_ty(L, f);
         if (!strcmp(rt, "void")) { EV(L, "ret void"); return; }
         bool rv = f->kind != FK_FN && f->ret_varying;
-        EV(L, "ret %s %s", rt, in->a ? lval(L, in->a, rv) : "zeroinitializer");
+        EV(L, "ret %s %s", rt, !in->a ? "zeroinitializer" : ll_wide_ty(L, f->ret, rv) ? lval_w(L, in->a) : lval(L, in->a, rv));
         return;
     }
     case IR_UNREACHABLE:
@@ -3266,7 +3353,7 @@ static void ll_function(LL *L, u32 fi) {
                 IrValue p = b->insts[i];
                 IrInst *in = &f->insts[p];
                 if (L->phi_tmp[p]) continue;
-                lb_printf(o, "  %%v%u = phi %s ", p, ll_ty(L, in->type, lvy(L, p)));
+                lb_printf(o, "  %%v%u = phi %s ", p, ll_vty(L, in->type, lvy(L, p)));
                 bool first = true;
                 for (u32 k = 0; k < b->pred_count; k++) {
                     u32 pb = b->preds[k];
@@ -3321,7 +3408,8 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
         }
         const char *x = mem_load(L, ll_gep(L, "%args", off), k->param_types[i]);
         if (k->param_varying[i]) x = ll_bcast(L, x, k->param_types[i]);
-        lb_printf(&args, "%s %s, ", ll_ty(L, k->param_types[i], k->param_varying[i]), x);
+        if (ll_wide_ty(L, k->param_types[i], k->param_varying[i])) x = ll_b2w(L, x);
+        lb_printf(&args, "%s %s, ", ll_vty(L, k->param_types[i], k->param_varying[i]), x);
         off += (type_size(L->c, k->param_types[i]) + 15) & ~15ull;
     }
     lb_put(&args, "ptr %ctx");
@@ -3345,9 +3433,10 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
     lb_put(o, "entry:\n");
     if (body.p) lb_put(o, body.p);
     lb_printf(o, "  %%mw0 = load <%u x i32>, ptr %%maskp, align 4\n", NL);
-    lb_printf(o, "  %%m0 = icmp ne <%u x i32> %%mw0, zeroinitializer\n  br label %%gang\n", NL);
-    lb_printf(o, "gang:\n  %%mask = phi <%u x i1> [ %%m0, %%entry ], [ %%mn, %%setids ]\n", NL);
-    lb_printf(o, "  call fastcc void %s(%s, <%u x i1> %%mask)%s\n", L->fname[fi], args.p, NL, dl);
+    lb_put(o, "  br label %gang\n");
+    // (The runtime's lane masks are 0 or -1: wide masks, passed as they are.)
+    lb_printf(o, "gang:\n  %%mask = phi <%u x i32> [ %%mw0, %%entry ], [ %%mw, %%setids ]\n", NL);
+    lb_printf(o, "  call fastcc void %s(%s, <%u x i32> %%mask)%s\n", L->fname[fi], args.p, NL, dl);
     lb_printf(o, "  %%failed = load i32, ptr %s, align 4\n", f_failed);
     lb_put(o, "  %isfailed = icmp ne i32 %failed, 0\n  br i1 %isfailed, label %done, label %more\n");
     lb_printf(o, "more:\n  %%sg = load i32, ptr %s, align 4\n  %%sg1 = add i32 %%sg, 1\n", f_sub);
@@ -3373,7 +3462,7 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
         lb_printf(o, "  store <%u x i32> %%gl%u, ptr %s, align 4\n", NL, d, f_global[d]);
     }
     lb_printf(o, "  %%mp = getelementptr [%u x i32], ptr %%tm, i64 %%g64\n  %%mw = load <%u x i32>, ptr %%mp, align 4\n", NL, NL);
-    lb_printf(o, "  %%mn = icmp ne <%u x i32> %%mw, zeroinitializer\n  br label %%gang\n", NL);
+    lb_put(o, "  br label %gang\n");
     lb_put(o, "done:\n  ret void\n}\n\n");
     L->dbg_sp = 0;
     free(body.p);
