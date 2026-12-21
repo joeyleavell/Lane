@@ -2588,9 +2588,85 @@ static void ll_inst(LL *L, IrValue v) {
         R = E(L, "insertvalue { ptr, i64 } %s, i64 %u, 1", R, k->spv_count);
         if (V) R = ll_bcast(L, R, in->type);
     } break;
-    case IR_INTRINSIC:
-        ll_fail(L, in->node, "%s", builtin_info[in->imm].name);
-        return;
+    case IR_INTRINSIC: {
+        u16 b = (u16)in->imm;
+        bool sampled = b == B_SAMPLE_LOD || b == B_SAMPLE_CMP_LOD || b == B_GATHER4 || b == B_GATHER4_CMP;
+        if (!L->jit || (b != B_LOAD && b != B_STORE && !sampled)) {
+            // As the x86 backend: textures run under lane test only; the GPU host API skips the output.
+            if (!L->jit && !strncmp(builtin_info[b].name, "gpu.", 4)) {
+                if (!L->G->gpu_host) {
+                    Unit *u = &L->c->modules[f->module]->units[f->unit];
+                    u32 tok = u->ast.token[in->node];
+                    diag_emit(L->c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
+                              "not built: %s is part of the std.gpu host API, which executables get with roadmap M3", builtin_info[b].name);
+                }
+                L->G->gpu_host = true;
+                L->failed = true;
+                return;
+            }
+            ll_fail(L, in->node, "%s%s", builtin_info[b].name, L->jit ? "" : " in executables");
+            return;
+        }
+        // Lane by lane (once when nothing varies), through the compiler's texture helpers:
+        // coordinates at S (i64 each, or f32 when sampled), the texel at S + 32 in memory layout,
+        // a compare reference or component at S + 12 and the builtin at S + 16.
+        u32 *args = ir_list_items(f, in->list);
+        IrValue coord = sampled ? args[2] : args[1];
+        TypeId ct = lvtype(L, coord), tt = b == B_STORE ? lvtype(L, args[2]) : in->type;
+        LLeaves *cl = ll_leaves(L, ct);
+        if (cl->state != 1 || cl->n > 3) { ll_fail(L, in->node, "these texture coordinates"); return; }
+        bool any_vary = false;
+        for (u32 j = 0; j < ir_list_count(f, in->list); j++) any_vary |= lvy(L, args[j]);
+        if (in->c && lvy(L, in->c)) any_vary = true;
+        u32 lanes = b == B_STORE ? (any_vary ? NL : 1) : (V ? NL : 1);
+        const char *S = ll_entry_alloca(L, 64, 16);
+        const char *texel = ll_gep(L, S, 32);
+        const char *fn = b == B_LOAD ? "@nh_tex_load" : b == B_STORE ? "@nh_tex_store" : b == B_SAMPLE_LOD ? "@nh_tex_sample" : "@nh_tex_sample_ext";
+        ll_declare(L, fn, ls(L, "declare void %s(i32, %s)", fn, sampled ? "i32, ptr, ptr" : "ptr, ptr"));
+        const char *M = b == B_STORE && in->c ? ll_mask(L, in->c) : NULL;
+        R = V ? "zeroinitializer" : NULL;
+        for (u32 k = 0; k < lanes; k++) {
+            const char *done = NULL, *from = NULL;
+            if (M) {
+                const char *yes = ll_label(L);
+                done = ll_label(L);
+                from = L->end_label[L->block];
+                EV(L, "br i1 %s, label %%%s, label %%%s", E(L, "extractelement <%u x i1> %s, i32 %u", NL, M, k), yes, done);
+                ll_place(L, yes);
+            }
+            const char *lane = ls(L, "%u", k);
+            #define LANE_OF(x) (lvy(L, x) ? ll_lane_of(L, lval(L, x, true), lvtype(L, x), lane) : lval(L, x, false))
+            ll_memzero(L, S, 64);
+            const char *c = LANE_OF(coord);
+            bool cs = ll_scalar(L, ct);
+            for (u32 d = 0; d < cl->n; d++) {
+                LSc sc = lsc(L, cl->l[d].t);
+                const char *x = cs ? c : E(L, "extractvalue %s %s%s", ll_ty(L, ct, false), c, ll_path(L, &cl->l[d]));
+                if (sampled) EV(L, "store float %s, ptr %s, align 4", x, ll_gep(L, S, 4 * d));
+                else EV(L, "store i64 %s, ptr %s, align 8", int_resize(L, x, sc, (LSc){ LK_INT, sc.sg, 64 }, false), ll_gep(L, S, 8 * d));
+            }
+            if (b == B_STORE) mem_store(L, texel, LANE_OF(args[2]), tt);
+            const char *tex = LANE_OF(args[0]);
+            if (b == B_SAMPLE_CMP_LOD || b == B_GATHER4 || b == B_GATHER4_CMP) {
+                TypeId rt3 = lvtype(L, args[3]);
+                mem_store(L, ll_gep(L, S, 12), LANE_OF(args[3]), rt3);
+                EV(L, "store i32 %u, ptr %s, align 4", b, ll_gep(L, S, 16));
+            }
+            if (sampled) EV(L, "call void %s(i32 %s, i32 %s, ptr %s, ptr %s)", fn, tex, LANE_OF(args[1]), S, texel);
+            else EV(L, "call void %s(i32 %s, ptr %s, ptr %s)", fn, tex, S, texel);
+            #undef LANE_OF
+            if (b != B_STORE) {
+                const char *x = mem_load(L, texel, tt);
+                R = V ? ll_set_lane(L, R, tt, k, x) : x;
+            }
+            if (M) {
+                EV(L, "br label %%%s", done);
+                ll_place(L, done);
+                (void)from;
+            }
+        }
+        if (b == B_STORE) return;
+    } break;
     case IR_EXPECT: {
         const char *A = lval(L, in->a, true);
         const char *bad = E(L, "and <%u x i1> %s, %s", NL, E(L, "xor <%u x i1> %s, splat (i1 true)", NL, A), ll_mask(L, in->c));
@@ -2601,9 +2677,48 @@ static void ll_inst(LL *L, IrValue v) {
         ll_declare(L, "@lane_gang_yield", "declare void @lane_gang_yield()");
         EV(L, "call void @lane_gang_yield()");
         return;
-    case IR_ATOMIC:
-        ll_fail(L, in->node, "atomics");
-        return;
+    case IR_ATOMIC: {
+        // One read-modify-write per lane that is on, in lane order; each lane gets its old value
+        // (seq_cst, as the interpreter's). CAS: items are the expected value, then the new one.
+        u32 *items = ir_list_items(f, in->list);
+        u32 n = ir_list_count(f, in->list);
+        LSc s = lsc(L, in->type);
+        const char *st = sc_ty(L, s);
+        static const char *ops[] = { "add", "min", "max", "and", "or", "xor", "xchg" };
+        const char *op = in->imm < ATOM_CAS ? ops[in->imm] : NULL;
+        if (op && !s.sg && (in->imm == ATOM_MIN || in->imm == ATOM_MAX)) op = in->imm == ATOM_MIN ? "umin" : "umax";
+        if (!V) {
+            const char *p = lval(L, in->a, false), *x = lval(L, items[0], false);
+            if (op) R = E(L, "atomicrmw %s ptr %s, %s %s seq_cst, align %u", op, p, st, x, mem_bytes(s));
+            else {
+                const char *y = n > 1 ? lval(L, items[1], false) : x;
+                R = E(L, "extractvalue { %s, i1 } %s, 0", st, E(L, "cmpxchg ptr %s, %s %s, %s %s seq_cst seq_cst, align %u", p, st, x, st, y, mem_bytes(s)));
+            }
+            break;
+        }
+        const char *P = lval(L, in->a, true), *X = lval(L, items[0], true), *Y = n > 1 ? lval(L, items[1], true) : X;
+        const char *M = ll_mask(L, in->c);
+        R = "zeroinitializer";
+        for (u32 k = 0; k < NL; k++) {
+            const char *on = E(L, "extractelement <%u x i1> %s, i32 %u", NL, M, k);
+            const char *yes = ll_label(L), *done = ll_label(L), *from = L->end_label[L->block];
+            EV(L, "br i1 %s, label %%%s, label %%%s", on, yes, done);
+            ll_place(L, yes);
+            const char *p = E(L, "extractelement <%u x ptr> %s, i32 %u", NL, P, k);
+            const char *x = E(L, "extractelement <%u x %s> %s, i32 %u", NL, st, X, k);
+            const char *old;
+            if (op) old = E(L, "atomicrmw %s ptr %s, %s %s seq_cst, align %u", op, p, st, x, mem_bytes(s));
+            else {
+                const char *y = E(L, "extractelement <%u x %s> %s, i32 %u", NL, st, Y, k);
+                old = E(L, "extractvalue { %s, i1 } %s, 0", st, E(L, "cmpxchg ptr %s, %s %s, %s %s seq_cst seq_cst, align %u", p, st, x, st, y, mem_bytes(s)));
+            }
+            const char *yes_end = L->end_label[L->block];
+            EV(L, "br label %%%s", done);
+            ll_place(L, done);
+            const char *r = E(L, "phi %s [ %s, %%%s ], [ 0, %%%s ]", st, old, yes_end, from);
+            R = E(L, "insertelement <%u x %s> %s, %s %s, i32 %u", NL, st, R, st, r, k);
+        }
+    } break;
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
         return;   // terminators: ll_terminator
     }
@@ -3047,7 +3162,11 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
         if (k == 0) lb_printf(&L->code, "@lane_main = alias void (ptr, ptr, ptr, ptr), ptr @\"lane_fn#%u\"\n", exports[k]);
     }
     g_time_codegen += time_now_ns() - t_start;
-    if (L->failed) { free(L->head.p); free(L->code.p); free(L->entry.p); free(L); return false; }
+    if (L->failed) {
+        *skipped = G->gpu_host && c->diags->error_count == 0;
+        free(L->head.p); free(L->code.p); free(L->entry.p); free(L);
+        return false;
+    }
     native_check_externs(G);
     if (G->failed) { *skipped = G->gpu_host && c->diags->error_count == 0; return false; }
 
