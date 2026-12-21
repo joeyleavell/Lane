@@ -462,8 +462,7 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots, NParQueue *P) {
         P->nt = npar_threads();
         P->W = calloc(P->nt, sizeof *P->W);
         P->threads = calloc(P->nt, sizeof *P->threads);
-        P->entry_fi = G->entry_fi;
-        P->front_done = 1;
+        P->entry_fi = G->entry_fi;   // (front_done is set below, with pending held: the workers wait for the roots)
         for (u32 t = 0; t < P->nt; t++) npar_worker_init(&P->W[t], G, P);
         for (u32 t = 1; t < P->nt; t++) P->W[t].spawned = true;
         P->t_start = time_now_ns();
