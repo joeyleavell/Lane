@@ -357,6 +357,7 @@ typedef struct Checker {
     bool      lower_all;       // lower every function body after checking it, not only those run at compile time
     struct { char *dir; Str text; } proj_imports[32];   // project.imports files read so far (text.ptr NULL: none)
     void    (*lowered)(void *ctx, struct Checker *c, u32 fi);   // after each function is lowered (native_par.c)
+    struct Prefetch *prefetch;   // modules read, lexed and parsed ahead (prefetch.c), or NULL
     void     *lowered_ctx;
     u32       proj_import_count;
     u32       comptime_depth;
@@ -670,12 +671,24 @@ static int compare_names(const void *a, const void *b) {
 
 // Finds an already-loaded module by path, or loads it: reads, lexes and
 // parses its files. Returns the module index, or UINT32_MAX if it has no files.
+static bool prefetch_take(Checker *c, Module *m, const char *path);   // prefetch.c
+
 static u32 load_module(Checker *c, const char *raw_path, const char *display) {
     char path[1024];
     DWORD plen = GetFullPathNameA(raw_path, sizeof path, path, NULL);
     if (plen == 0 || plen >= sizeof path) snprintf(path, sizeof path, "%s", raw_path);
     for (u32 i = 0; i < c->module_count; i++) {
         if (_stricmp(c->modules[i]->key, path) == 0) return i;
+    }
+    if (c->prefetch) {   // read, lexed and parsed already (prefetch.c)
+        Module *m = arena_item(c->arena, Module);
+        if (prefetch_take(c, m, path)) {
+            m->key = arena_strdup(c->arena, path);
+            m->display = arena_strdup(c->arena, display);
+            GROW(c, c->modules, c->module_count, c->module_cap);
+            c->modules[c->module_count] = m;
+            return c->module_count++;
+        }
     }
 
     char *files[512];

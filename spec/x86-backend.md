@@ -414,7 +414,10 @@ optimization passes and inlining above, serially, as before.
 
 - **Front end.** A one-output build (`--target`, `--startup`, a parallel build's children) checks
   only project.lane's module and its imports for the manifest, then the output's own modules,
-  once, lowering each function right after checking it.
+  once, lowering each function right after checking it. Before checking, the modules the roots
+  reach are read, lexed and parsed on every core, following the imports (`prefetch.c`); the
+  checker takes them in its own order and replays their diagnostics, so files and diagnostics
+  are numbered as in a serial load (`LANE_NO_PREFETCH=1` turns it off).
 - **Code generation.** No optimization passes and no inlining: selection, liveness, linear scan,
   emission. Functions compile on one worker per physical core (`native_par.c`). The workers start
   before the front end: a function is queued when the front end has lowered it *and* compiled code
@@ -451,8 +454,12 @@ Run time of the code: LaneEngine's collision benchmark (tools/bench/collision) i
 on one thread and 1.79x on all threads than `--opt` (geometric mean over its 18 scenarios), with
 identical answers.
 
-What stands between this and 1M lines/s (0.1 s): the front end is one thread (~240 ms:
-read/lex/parse ~50, checking ~100, lowering ~75); lld-link costs ~125 ms (~80 ms even for a tiny
+The prefetch (read, lex and parse in parallel, ~50 -> ~19 ms) came after the table: measured
+against `LANE_NO_PREFETCH=1`, interleaved under the same background load, it saves 60-80 ms
+(564 vs 642 ms median on a busy machine).
+
+What stands between this and 1M lines/s (0.1 s): checking (~100 ms) and lowering (~75 ms) run
+on one thread; lld-link costs ~125 ms (~80 ms even for a tiny
 program with the C runtime; a PE and PDB writer of our own, with the runtime prebuilt, would
 remove most of it); large struct values are copied leaf by leaf (the editor's 12 MB of code;
 renderer `create` alone takes ~100 ms to compile) and would be cheaper kept in memory.

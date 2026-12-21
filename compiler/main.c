@@ -15,6 +15,7 @@
 #include "parse.c"
 #include "types.c"
 #include "check.c"
+#include "prefetch.c"
 #include "check_expr.c"
 #include "fstring.c"
 #include "meta.c"

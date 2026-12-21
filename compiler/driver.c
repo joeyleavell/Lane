@@ -346,6 +346,13 @@ static bool load_program(Arena *arena, Diags *diags, Checker *c, IrModule *ir, P
     ir->arena = arena;
     c->ir = ir;
     c->lower_all = true;
+    {   // the modules read, lexed and parsed on every core first (prefetch.c)
+        u64 _tp = time_now_ns();
+        static int serial = -1;
+        if (serial < 0) serial = getenv("LANE_SERIAL") != NULL;
+        if (!serial && !getenv("LANE_NO_PREFETCH")) prefetch_program(c, roots.items, roots.count);
+        pt_add("front:prefetch (read, lex, parse)", time_now_ns() - _tp);
+    }
     for (u32 r = 0; r < roots.count; r++) {
         if (!checker_add_root(c, roots.items[r])) {
             fprintf(stderr, "error: no .lane files in '%s'\n", roots.items[r]);
