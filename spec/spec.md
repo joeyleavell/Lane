@@ -875,8 +875,8 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - compiles changed `build.exe` outputs to `lane-out/<name>/<name>.exe`.
 
   `lane build` is the development build: Lane's own x86 backend, compiling for speed of building.
-  `lane build --release` is the release build: the same program through LLVM (`-O3`, large programs
-  in partitions optimized together by ThinLTO), which needs LLVM's `clang` besides `lld-link`.
+  `lane build --release` is the release build: the same program through LLVM (`-O3`), which needs
+  LLVM's `clang` besides `lld-link`.
   Both produce the same outputs with the same behaviour, bit for bit; each output's build key
   includes the backend. `--opt` runs the x86 backend's own optimization passes; `--backend
   llvm|x86` is the switch underneath. (spec/llvm-backend.md, spec/x86-backend.md.)

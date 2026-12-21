@@ -5,7 +5,7 @@ Lane has two native backends, and each has one job:
 | build | command | backend | for |
 |---|---|---|---|
 | development | `lane build` | the custom x86 backend (`compiler/native2.c`, [x86-backend.md](x86-backend.md)), no optimization passes, functions compiled in parallel | the edit-build-run loop: LaneEngine's editor builds cold in about half a second |
-| release | `lane build --release` | LLVM (`compiler/llvm.c`): Lane's IR as LLVM IR, optimized by LLVM at `-O3` and compiled by its x86 code generator | shipping: the fastest code |
+| release | `lane build --release` | LLVM (`compiler/llvm.c`): Lane's IR as LLVM IR, optimized by LLVM at `-O3` and compiled by its x86 code generator | shipping: the fastest scalar code (on SPMD gang code `--opt` is still faster: *Where LLVM is slower*) |
 
 `lane build --opt` is the x86 backend with its optimization passes and inlining. It is kept,
 for now, as a secondary profile (see *What happens to `--opt`* below). `--backend llvm|x86` is the
@@ -63,16 +63,22 @@ Every native build already links with LLVM's `lld-link`; release builds also run
 - **Not yet:** the built-in textures in executables (as in the x86 backend: they run under
   `lane test`), vertex and fragment stages on the CPU.
 
-## Compile time: partitions and ThinLTO
+## Compile time: one module, or partitions and ThinLTO
 
-A program of more than a megabyte of LLVM IR is compiled in partitions: its functions, in the
-order code generation reached them, split into pieces of about equal size (about one per MB, at
-most two per core), each compiled by its own `clang -O3 -flto=thin` at once. `lld-link` then runs
-ThinLTO: it imports and inlines across partitions and generates code on every core, and keeps
-each partition's result in `lane-out/<name>/lto`, so a rebuild in which a few functions changed
-regenerates only their partitions. A smaller program is one module, compiled by one clang,
-without LTO. `LANE_LLVM_PARTS=N` sets the number of partitions (1: one module);
-`LANE_LLVM_OPT=0|1|2|3|s` the optimization level (3 by default).
+A release build is one LLVM module, compiled by one `clang -O3` (and linked as is): the best
+code, but on one thread. LaneEngine's editor is 38 MB of LLVM IR, and clang takes about 47 s on it
+at any optimization level (`-O1` 32 s, `-O2` 40 s).
+
+`LANE_LLVM_PARTS=auto` (or `=N`) compiles in partitions instead: the program's functions, in the
+order code generation reached them, split into pieces of about equal size (`auto`: about one per
+MB of IR, at most two per core), each compiled by its own `clang -O3 -flto=thin` at once.
+`lld-link` then runs ThinLTO: it imports and inlines across partitions and generates code on
+every core, and keeps each partition's result in `lane-out/<name>/lto`, so a rebuild in which a
+few functions changed regenerates only their partitions. This builds the editor 4.5x faster cold
+and 13x faster with the cache warm, for code that measured about 15% slower than one module's on
+the collision benchmark (cross-partition inlining is not complete), so it is not the default.
+`LANE_LLVM_OPT=0|1|2|3|s` sets the optimization level (3 by default); `LANE_LLVM_FLAGS` adds clang
+options, `LANE_LLVM_LTO_FLAGS` lld-link options for ThinLTO.
 
 ## Debug info
 
@@ -98,19 +104,78 @@ frames (with the callee's lines). Locals are not described in release builds; `l
 
 ## What happens to `--opt`
 
-`--opt` (the x86 backend's ~25 optimization passes and inlining) stays, as a secondary profile,
-not deleted. Reasons:
+`--opt` (the x86 backend's ~25 optimization passes and inlining) stays, not deleted, and for now
+it is the better choice for SPMD-heavy code. Reasons:
 
-- It is the x86 backend's own quality check: test.bat runs `lane test --native --opt`, and the
-  passes are what the development backend will draw on.
-- It builds several times faster than `--release` (see the measurements), and with no `clang`.
-- Measured run time is below; where `--release` is not faster than `--opt`, `--opt` stays useful
-  until the gap is closed.
+- **Run time.** `--release` is faster on scalar (`fn`) code, which is most of LaneEngine (its
+  collision benchmark: 26% faster on one thread), but slower on gang code: on Lane's bench kernels
+  it is 1.1x to 4x slower than `--opt` (see the measurements and *Where LLVM is slower*).
+- It is the x86 backend's own quality check: test.bat runs `lane test --native --opt`.
+- It builds 13x faster than `--release` (the editor: 3.8 s against 48 s), and needs no `clang`.
 
-Retiring it (deleting the passes) is a separate decision to take once `--release` is at least as
-fast everywhere that matters; nothing here deletes them.
+Retiring it (deleting the passes) is a separate decision, for when `--release` is at least as
+fast on gang code; nothing here deletes them.
+
+## Where LLVM is slower
+
+The x86 backend knows things about SPMD code that LLVM, given the IR this backend writes, cannot
+infer, and AVX2 lacks what LLVM's general lowering would want:
+
+- **Masks.** Varying bools are `<8 x i1>`. On AVX2 (no mask registers) LLVM carries a loop's mask
+  in 16-bit lanes and converts it at every blend and compare: about 10 extra instructions per
+  iteration of the Mandelbrot loop (`--opt` 16 ms, `--release` 43 ms). Writing masks as 32-bit lanes
+  does not help (instcombine folds them back); every varying bool would have to be `<8 x i32>`.
+- **Linear indices.** The x86 backend checks bounds and finds a contiguous access's address from
+  lane 0's index. This backend does the same (`ll_lane0`) for global_id.x, local_id.x and lane_id
+  plus or minus uniform values, but not through a widening conversion (`xs[i + k * s]` with a
+  u64 index), where bounds checks and addresses stay 64-bit vector arithmetic.
+- **Gathers.** LLVM scalarizes `masked.gather` for x86-64-v3 (it does not tune it as fast-gather);
+  the x86 backend uses `vpgatherqd`. Emitting AVX2's gather intrinsics directly, or adding
+  `+fast-gather`, makes LLVM 23's code generator hang (minutes of CPU on the collision benchmark):
+  the gather kernel is 4x slower.
+- **Per-gang overhead.** The kernel wrapper passes each gang's ids through the context in memory.
+
+Division by a uniform divisor (a run-time multiplier, as the x86 backend does) and 32-bit compares
+of u32 indices against u64 lengths are done here; they took blur from 10x to 5x and saxpy from 4x
+to 2.5x slower than `--opt`.
 
 ## Measurements
 
-See *Measurements* in the README of this change's commit and below (filled in by the session
-that made LLVM the release backend).
+2026-12-21, Ryzen 9 5900X (12 cores, 24 threads), LLVM 23.1.7, Windows 11; LaneEngine 5a6aa05
+from a clean `git archive` export. Medians; runs interleaved; other sessions shared the machine.
+
+**Correctness.** `test.bat release` passes with step 9. All 19 LaneEngine outputs, every game and
+sample project (8 more, their DLLs included) build with `--release`. `lane test --native --release`
+matches the interpreter bit for bit on `eng/asset` (129 dispatches) and `eng/audio` (170). The
+collision benchmark's answers are identical across the three builds.
+
+**Compile time**, the editor (118,000 lines), cold `lane build --rebuild --target editor`, wall:
+
+| build | time |
+|---|---|
+| development (`lane build`) | 0.66 s |
+| `--opt` | 3.8 s |
+| `--release` (one module) | 48 s |
+| `--release`, `LANE_LLVM_PARTS=auto`, cold | 10.7 s |
+| `--release`, `LANE_LLVM_PARTS=auto`, LTO cache warm | 3.6 s |
+
+The whole project (19 outputs, built in parallel) with `--release` and partitions took 28 s.
+
+**Run time, LaneEngine's collision benchmark** (tools/bench/collision, 18 scenarios on Sponza),
+geometric mean of each scenario's median frame time, relative to `--opt` (lower is faster):
+
+| build | one thread | all threads |
+|---|---|---|
+| development | 1.73 | 1.73 |
+| `--opt` | 1.00 | 1.00 |
+| `--release` (one module) | 0.74 | 0.81 |
+| `--release`, partitions (ThinLTO) | 0.88 | 0.90 |
+
+One module is faster than `--opt` in every scenario but moving_rays_1k on all threads (0.19 ms
+against 0.17 ms); characters (1.6x faster) and broad phase (1.4x) gain most.
+
+**Run time, Lane's bench kernels** (bench/lane, one round of 10 samples each), `--release` against
+`--opt`: scalar code 0.4x to 1.4x (grayscale, horner and sum 2-3x faster; matmul 1.6x slower),
+SIMD kernels on one thread: nbody 0.94x, matmul 1.1x, raytrace 1.2x, sum 2.1x, particles 2.2x,
+saxpy 2.6x, mandelbrot 2.6x, horner 3.5x, collatz 3.5x, grayscale 3.6x, gather 4.1x, blur 5.2x;
+on all threads (memory-bound, so closer): 0.9x to 3.4x. Geometric mean over all 35 cells: 1.41x.
