@@ -17,7 +17,7 @@
 
 typedef struct NParResult {
     volatile LONG done;
-    bool     failed, gpu_host, deferred;
+    bool     failed, gpu_host;
     u8      *code;
     u32      n;
     u32      own_at;                    // where the function's own label is
@@ -72,11 +72,9 @@ static void *npar_keep(Arena *K, const void *p, u64 n) {
 
 typedef struct NParWorker {
     NGen      G;
-    Checker   c;
     Arena     arena;      // scratch: reset after each function
     Arena     keep;       // what lasts until the merge: each function's results, the leaf cache
     NParQueue *P;
-    Diags      diags;     // the checker's diagnostics on this thread (SPIR-V of a kernel): dropped
     NGen      *main;
     bool       spawned;   // a thread of its own (not the main thread)
 } NParWorker;
@@ -99,14 +97,9 @@ static void npar_compile(NParWorker *W, u32 fi) {
     G->extern_count = 0;
     G->failed = false;
     G->gpu_host = false;
-    G->par_defer = false;
     G->last_line = 0;
-    IrFunc *f = G->m->fns[fi];
-    SavedCtx saved = ctx_enter(G->c, f->module, f->unit);
-    ng_function(G, fi);
-    ctx_leave(G->c, saved);
+    ng_function(G, fi);   // (code generation reads the checker's tables, not its current module)
     X86 *x = &G->x;
-    R->deferred = G->par_defer;
     R->failed = G->failed;
     R->gpu_host = G->gpu_host;
     R->diag_count = G->pend_count;
@@ -145,7 +138,7 @@ static void npar_compile(NParWorker *W, u32 fi) {
         R->sym_count = G->sym_count;
         for (u32 k = 0; k < G->sym_count; k++) {   // (extern names were made on the scratch arena)
             const char *nm = R->syms[k].name;
-            if (nm == NSYM_DATA || nm == NSYM_GLOBALS || nm == NSYM_STRINGS || nm == NSYM_GLOBAL_REF || nm == NSYM_SPIRV_REF) continue;
+            if (nm == NSYM_DATA || nm == NSYM_GLOBALS || nm == NSYM_STRINGS || nm == NSYM_GLOBAL_REF || nm == NSYM_SPIRV_REF || nm == NSYM_SPIRV_COUNT) continue;
             R->syms[k].name = KEEP(nm, strlen(nm) + 1);
         }
         R->strings = KEEP(G->strings, G->strings_n);
@@ -196,15 +189,11 @@ static DWORD WINAPI npar_loop(LPVOID arg) {
 static void npar_worker_init(NParWorker *W, NGen *main, NParQueue *P) {
     W->arena = arena_reserve(GB(32));
     W->keep = arena_reserve(GB(16));
-    W->c = *main->c;   // (ctx_enter changes its current module; the tables it points to are only read)
-    W->c.arena = &W->keep;   // (a kernel's SPIR-V words last)
-    W->diags = (Diags){ .arena = &W->keep };
-    W->c.diags = &W->diags;
     W->P = P;
     W->main = main;
     NGen *G = &W->G;
     memset(G, 0, sizeof *G);
-    G->c = &W->c;
+    G->c = main->c;
     G->m = main->m;
     G->t = main->t;
     G->arena = &W->arena;
@@ -241,8 +230,26 @@ static void npar_bytes(X86 *x, const u8 *p, u32 n) {
         } \
     } while (0)
 
-// Appends a compiled function to the program (G, the serial generator's state).
-static void npar_merge(NGen *G, u32 fi, NParResult *R) {
+// Kernel fi's SPIR-V at `lanes`, made (as n2_gpu_spirv does) and placed in the module's data;
+// NULL (reported) if it cannot be made.
+static IrFunc *npar_spirv(NGen *G, u32 fi, u32 lanes) {
+    IrFunc *k = G->m->fns[fi];
+    if (k->spv_data_at) return k;
+    u32 errors = G->c->diags->error_count;
+    if (!kernel_spirv(G->c, G->m, fi, lanes)) {
+        if (G->c->diags->error_count == errors) ng_fail(G, 0, "this kernel as SPIR-V");
+        G->failed = true;
+        return NULL;
+    }
+    u64 at = data_reserve(G->m, (u64)k->spv_count * 4, 4);
+    memcpy(G->m->data + at, k->spv_words, (size_t)k->spv_count * 4);
+    k->spv_data_at = (u32)at + 1;
+    return k;
+}
+
+// Appends a compiled function to the program (G, the serial generator's state). False: it failed
+// (a kernel's SPIR-V, reported).
+static bool npar_merge(NGen *G, u32 fi, NParResult *R) {
     X86 *x = &G->x;
     while (x->n % 64) x_byte(x, 0xCC);   // functions 64-byte aligned, as nx_function places them
     u32 base = x->n;
@@ -257,7 +264,7 @@ static void npar_merge(NGen *G, u32 fi, NParResult *R) {
     u32 strings_base = G->strings_n;
     for (u32 k = 0; k < R->sym_count; k++) {
         const char *n = R->syms[k].name;
-        gsym[k] = n == NSYM_SPIRV_REF ? ng_sym(G, NSYM_DATA, G->m->data)
+        gsym[k] = n == NSYM_SPIRV_COUNT ? UINT32_MAX : n == NSYM_SPIRV_REF ? ng_sym(G, NSYM_DATA, G->m->data)
                 : ng_sym(G, n == NSYM_GLOBAL_REF ? NSYM_GLOBALS : n, R->syms[k].jit);   // (in the serial backend's order)
     }
     NPAR_GROW(G->arena, x->relocs, x->reloc_count, x->reloc_cap, R->reloc_count);
@@ -274,12 +281,13 @@ static void npar_merge(NGen *G, u32 fi, NParResult *R) {
                 G->globals_size += (u32)((size + 15) & ~15ull);
             }
             r.addend = G->global_off[g] - 1;
-        } else if (n == NSYM_SPIRV_REF) {   // kernel r.addend's SPIR-V words: placed in the data the first time
-            IrFunc *k = G->m->fns[r.addend];
-            if (!k->spv_data_at) {
-                u64 at = data_reserve(G->m, (u64)k->spv_count * 4, 4);
-                memcpy(G->m->data + at, k->spv_words, (size_t)k->spv_count * 4);
-                k->spv_data_at = (u32)at + 1;
+        } else if (n == NSYM_SPIRV_REF || n == NSYM_SPIRV_COUNT) {   // a kernel's SPIR-V: made and placed the first time
+            IrFunc *k = npar_spirv(G, (u32)r.addend, (u32)((u64)r.addend >> 32));
+            if (!k) return false;
+            if (n == NSYM_SPIRV_COUNT) {   // its length, written into the code (no relocation)
+                u64 count = k->spv_count;
+                memcpy(x->code + base + r.at, &count, 8);
+                continue;
             }
             r.addend = k->spv_data_at - 1;
         } else if (n == NSYM_STRINGS || strcmp(n, NSYM_STRINGS) == 0) {
@@ -321,6 +329,7 @@ static void npar_merge(NGen *G, u32 fi, NParResult *R) {
         v.loc_first += loc_base;
         G->vars[G->var_count++] = v;
     }
+    return true;
 }
 
 // How many threads compile: LANE_THREADS, else one per physical core (a second thread on a core
@@ -375,13 +384,7 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots) {
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
         u32 fi = G->queue[q];
         NParResult *R = &P->res[fi];
-        if (!R->done || R->deferred) {   // deferred (it changes the module), or never queued: compiled here, alone
-            W[0].G.par_serial = true;
-            W[0].c.diags = G->c->diags;
-            npar_compile(&W[0], fi);
-            W[0].c.diags = &W[0].diags;
-            W[0].G.par_serial = false;
-        }
+        if (!R->done) npar_compile(&W[0], fi);   // (never queued by a worker: cannot happen, but compiled here if so)
         for (u32 k = 0; k < R->diag_count; k++) {
             NDiag *d = &R->diags[k];
             if (d->code == 705 && G->gpu_host) continue;   // (the GPU host API is reported once)
@@ -389,7 +392,7 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots) {
         }
         G->gpu_host |= R->gpu_host;
         if (R->failed) { G->failed = true; break; }
-        npar_merge(G, fi, R);
+        if (!npar_merge(G, fi, R)) break;
     }
     pt_add("par:compile (wall)", t1 - t0);
     if (getenv("LANE_TIME")) { u64 mem = 0; for (u32 t = 0; t < nt; t++) mem += W[t].keep.used; fprintf(stderr, "P par: workers' kept results %.1f MB\n", mem / 1e6); }

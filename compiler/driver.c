@@ -940,7 +940,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     Diags diags = { .arena = arena };
     Checker c;
     u8 compiler[32];
+    u64 _td = time_now_ns();
     bool identified = build_compiler_digest(compiler);
+    pt_add("cache:compiler digest", time_now_ns() - _td);
     // LLVM builds are not cached (nor marked up to date for the x86 backend).
     char backend[16];
     DWORD backend_len = GetEnvironmentVariableA("LANE_BACKEND", backend, sizeof backend);   // (getenv misses SetEnvironmentVariable)
@@ -1249,7 +1251,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
                     bool saved = fwrite(compiler, sizeof compiler, 1, f) == 1;
                     if (fclose(f) || !saved || !write_compiler_path(out_dir)) return 1;
                 }
+                u64 _tr = time_now_ns();
                 if (cacheable && !direct) build_remember(arena, stamp, out_dir, oname, bin, &record);
+                pt_add("cache:remember", time_now_ns() - _tr);
             } else if (skip) {
                 printf("%.*s: skipped (it needs the GPU host API)\n", (int)oname.len, oname.ptr);
                 skipped++;
@@ -1284,6 +1288,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         fprintf(stderr, "T lines %llu front %.3f codegen %.3f object %.3f link %.3f spirv %.3f total %.3f\n", (unsigned long long)lines,
                 t_front / 1e6, g_time_codegen / 1e6, g_time_obj / 1e6, t_link / 1e6, t_spirv / 1e6, (time_now_ns() - t_build) / 1e6);
         pt_print();
+        PROCESS_MEMORY_COUNTERS pmc;
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+            fprintf(stderr, "P memory: peak working set %.0f MB, peak commit %.0f MB\n", pmc.PeakWorkingSetSize / 1e6, pmc.PeakPagefileUsage / 1e6);
         fprintf(stderr, "P lowering (in front)    %9.3f ms\n", g_time_lower / 1e6);
         fprintf(stderr, "P manifest %.3f load_program %.3f read %.3f lex %.3f parse %.3f\n", g_time_manifest / 1e6, g_time_load / 1e6,
                 g_time_read / 1e6, g_time_lex / 1e6, g_time_parse / 1e6);

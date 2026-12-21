@@ -2464,24 +2464,9 @@ static bool n2_gpu_spirv(N2 *N, IrValue v, IrInst *in) {
     NGen *G = N->G;
     if (!G->obj) return n2_no(N, "gpu.spirv in the JIT");
     IrFunc *k = G->m->fns[in->imm];
-    if (G->worker && !G->par_serial) {   // made here (one thread at a time), placed in the data by the merge
-        static SRWLOCK lock = SRWLOCK_INIT;
-        AcquireSRWLockExclusive(&lock);
-        bool made = kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, N->f->module));
-        ReleaseSRWLockExclusive(&lock);
-        if (!made) {   // (its diagnostics: when the merge compiles this function again, alone)
-            G->par_defer = true;
-            G->failed = true;
-        }
-        u32 *d = n2_parts_new(N, v, 2);
-        u32 r = n2_vreg(N, RC_GP);
-        MInst *i = n2_emit(N, M_SYM);
-        i->d = r; i->sub = 3; i->imm = in->imm;
-        d[0] = r;
-        d[1] = n2_gp_imm(N, made ? k->spv_count : 0);
-        return true;
-    }
-    if (!k->spv_data_at) {
+    // A worker leaves the kernel to the merge (one thread), which makes its SPIR-V, places it in the data
+    // and fills in the address and length (native_par.c); the one-thread backend makes it here.
+    if (!G->worker && !k->spv_data_at) {
         u32 errors = G->c->diags->error_count;
         if (!kernel_spirv(G->c, G->m, in->imm, module_gpu_lanes(G->c, N->f->module))) {
             if (G->c->diags->error_count == errors) ng_fail(G, in->node, "this kernel as SPIR-V");
@@ -2492,13 +2477,18 @@ static bool n2_gpu_spirv(N2 *N, IrValue v, IrInst *in) {
             k->spv_data_at = (u32)at + 1;
         }
     }
-    u32 *d = n2_parts_new(N, v, 2);
-    u32 r = n2_vreg(N, RC_GP);
-    MInst *i = n2_emit(N, M_SYM);
-    i->d = r; i->imm = k->spv_data_at ? (i64)(k->spv_data_at - 1) : 0;
-    d[0] = r;
-    d[1] = n2_gp_imm(N, k->spv_data_at ? k->spv_count : 0);
-    return true;
+    {
+        u32 lanes = module_gpu_lanes(G->c, N->f->module);
+        u32 *d = n2_parts_new(N, v, 2);
+        u32 r = n2_vreg(N, RC_GP), q = n2_vreg(N, RC_GP);
+        MInst *i = n2_emit(N, M_SYM);
+        i->d = r; i->sub = 3; i->imm = (i64)in->imm | (i64)lanes << 32;
+        MInst *j = n2_emit(N, M_SYM);
+        j->d = q; j->sub = 4; j->imm = (i64)in->imm | (i64)lanes << 32;
+        d[0] = r;
+        d[1] = q;
+        return true;
+    }
 }
 
 // A uniform aggregate's element at a run-time index, read or replaced, as
@@ -10766,7 +10756,17 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_SYM:
         if (i->sub == 1) { x_lea_label(x, P(i->d), native_fn_label(G, (u32)i->imm)); break; }
-        if (i->sub == 3) { ng_addr(G, P(i->d), ng_sym(G, NSYM_SPIRV_REF, NULL), i->imm); break; }   // (a worker's: native_par.c)
+        if (i->sub == 3 || i->sub == 4) {   // a kernel's SPIR-V words (3) and their count (4): n2_gpu_spirv
+            if (G->worker) { ng_addr(G, P(i->d), ng_sym(G, i->sub == 3 ? NSYM_SPIRV_REF : NSYM_SPIRV_COUNT, NULL), i->imm); break; }
+            IrFunc *k = G->m->fns[(u32)i->imm];
+            if (i->sub == 3) ng_addr(G, P(i->d), ng_sym(G, NSYM_DATA, G->m->data), k->spv_data_at ? (i64)(k->spv_data_at - 1) : 0);
+            else {   // (the 10-byte form a worker's placeholder has)
+                x_rex(x, true, 0, -1, P(i->d), false);
+                x_byte(x, (u8)(0xB8 + (P(i->d) & 7)));
+                x_u64(x, k->spv_data_at ? k->spv_count : 0);
+            }
+            break;
+        }
         if (i->sub == 2) {
             Symbol *sym = G->c->syms[i->imm];
             char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);

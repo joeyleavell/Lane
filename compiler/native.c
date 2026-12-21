@@ -98,8 +98,6 @@ typedef struct NGen {
     // diagnostics wait in pend until the merge reports them in the program's order.
     bool      worker;
     Arena    *keep;          // a worker's lasting allocations (the leaf cache); arena is reset after each function
-    bool      par_serial;    // a worker's function compiled by the merge (alone): it may change the module
-    bool      par_defer;     // the function needs that
     struct NParQueue *par;
     struct NWorkerLabel { u32 fi, label; } *wl;
     u32       wl_count, wl_cap;
@@ -203,6 +201,8 @@ static const char NSYM_DATA[] = "__lane_data", NSYM_GLOBALS[] = "__lane_globals"
 static const char NSYM_GLOBAL_REF[] = "__lane_global_ref";
 // (A worker's reference to kernel `addend`'s SPIR-V, placed in __lane_data by the merge.)
 static const char NSYM_SPIRV_REF[] = "__lane_spirv_ref";
+// (Its length in words: the merge writes it into the code; not a relocation.)
+static const char NSYM_SPIRV_COUNT[] = "__lane_spirv_count";
 
 // The frame, from rsp: the callee home area (32 bytes) and stack arguments
 // 5 to 20 of extern "C" calls (128), then the frame's own slots.

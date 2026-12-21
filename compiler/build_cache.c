@@ -50,6 +50,38 @@ static void build_hash_file(BuildHash *h, const char *path) {
     CloseHandle(f);
 }
 
+// A file's contents through a fast 256-bit hash (four multiply-mix lanes), then its digest into h:
+// for build outputs (tens of MB each build), where SHA-256 took 26 ms of the editor's build.
+// It only tells changed outputs apart; nothing adversarial reaches it.
+static u64 fast_mix(u64 x) { x ^= x >> 32; x *= 0xD6E8FEB86659FD93ull; x ^= x >> 32; x *= 0xD6E8FEB86659FD93ull; return x ^ (x >> 32); }
+static void build_hash_file_fast(BuildHash *h, const char *path) {
+    build_hash_string(h, path);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f == INVALID_HANDLE_VALUE) { h->ok = false; return; }
+    static u8 buf[1 << 20];   // (one build thread hashes)
+    u64 lane[4] = { 0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull }, total = 0;
+    DWORD n;
+    while (h->ok) {
+        if (!ReadFile(f, buf, sizeof buf, &n, NULL)) { h->ok = false; break; }
+        if (!n) break;
+        DWORD whole = n & ~31u;
+        for (DWORD i = 0; i < whole; i += 32) {
+            for (u32 k = 0; k < 4; k++) {
+                u64 w;
+                memcpy(&w, buf + i + 8 * k, 8);
+                lane[k] = (lane[k] ^ w) * 0x9E3779B97F4A7C15ull;
+                lane[k] ^= lane[k] >> 29;
+            }
+        }
+        for (DWORD i = whole; i < n; i++) lane[i & 3] = (lane[i & 3] ^ buf[i]) * 0x100000001B3ull;
+        total += n;
+    }
+    CloseHandle(f);
+    u64 out[4];
+    for (u32 k = 0; k < 4; k++) out[k] = fast_mix(lane[k] ^ total ^ (u64)k << 56);
+    build_hash_bytes(h, out, sizeof out);
+}
+
 // Both caches use the same dependency graph. std.fmt itself declares sinks.
 static bool next_dependency(Checker *c, u32 index, u32 *cursor, u32 *dep) {
     Module *m = c->modules[index];
@@ -141,11 +173,11 @@ static bool build_artifacts(Arena *arena, const char *dir, Str name, const char 
     char path[1600];
     if (bin) {
         snprintf(path, sizeof path, "%s\\.compiler", dir);
-        build_hash_file(&h, path);
+        build_hash_file_fast(&h, path);
         const char *ext[] = {"obj", bin, "pdb"};
         for (u32 i = 0; i < ARRAY_COUNT(ext); i++) {
             snprintf(path, sizeof path, "%s\\%.*s.%s", dir, (int)name.len, name.ptr, ext[i]);
-            build_hash_file(&h, path);
+            build_hash_file_fast(&h, path);
         }
     } else {
         PathList files = {0};
@@ -165,7 +197,7 @@ static bool build_artifacts(Arena *arena, const char *dir, Str name, const char 
         if (files.count) qsort(files.items, files.count, sizeof(char *), compare_cstr);
         for (u32 i = 0; i < files.count; i++) {
             snprintf(path, sizeof path, "%s\\%s", dir, files.items[i]);
-            build_hash_file(&h, path);
+            build_hash_file_fast(&h, path);
         }
     }
     return build_hash_end(&h, digest);

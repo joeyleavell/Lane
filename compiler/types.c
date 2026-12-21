@@ -49,7 +49,8 @@ typedef struct Type {
 } Type;
 
 typedef struct Types {
-    Arena  *arena;
+    Arena  *arena;      // own: types_add may run on code generation's threads (under types_lock)
+    Arena   own;
     Type   *items;
     u32     count, capacity;
     u32    *table;      // open-addressed: TypeId, 0 = empty
@@ -104,7 +105,18 @@ static void types_rehash(Types *t, u32 new_cap) {
     }
 }
 
+// One thread at a time: code generation's workers (native_par.c) find types here too (a union's
+// storage words) while other threads read the table. Old arrays stay valid for readers (arena).
+static SRWLOCK types_lock = SRWLOCK_INIT;
+static TypeId types_add_locked(Types *t, Type ty);
 static TypeId types_add(Types *t, Type ty) {
+    AcquireSRWLockExclusive(&types_lock);
+    TypeId id = types_add_locked(t, ty);
+    ReleaseSRWLockExclusive(&types_lock);
+    return id;
+}
+
+static TypeId types_add_locked(Types *t, Type ty) {
     if ((t->count + 1) * 2 > t->table_cap) types_rehash(t, t->table_cap * 2);
     u32 mask = t->table_cap - 1;
     u32 i = (u32)type_hash(t, &ty) & mask;
@@ -199,7 +211,9 @@ static TypeId type_tuple_elem(const Types *t, TypeId id, u32 i) { return t->extr
 
 static void types_init(Types *t, Arena *arena) {
     memset(t, 0, sizeof(*t));
-    t->arena = arena;
+    (void)arena;
+    t->own = arena_reserve(GB(1));
+    t->arena = arena = &t->own;
     t->capacity = 1024;
     t->items = arena_array(arena, Type, t->capacity);
     t->count = 1;   // TypeId 0 = none

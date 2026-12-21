@@ -1078,6 +1078,8 @@ static void const_print(ConstVal v, char *buf, size_t size) {
 
 static void resolve_symbol(Checker *c, u32 sym);
 
+static void type_layout_decl(Checker *c, Symbol *s, Type ty, u64 *size, u64 *align);
+
 static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
     Types *t = &c->types;
     const Type ty = *type_get(t, id);
@@ -1116,6 +1118,30 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
     }
     case TY_STRUCT: case TY_PACKED: case TY_ENUM: case TY_RESOURCES: case TY_UNION: {
         Symbol *s = c->syms[ty.decl];
+        if (s->layout_state == RES_DONE && s->state == RES_DONE) { *size = s->size; *align = s->align; return; }
+        // A first layout (rare after checking) takes the lock: code generation's threads size types too
+        // (native_par.c), and resolving or laying out a declaration writes it. Recursive: a layout
+        // lays out its fields.
+        static CRITICAL_SECTION lock;
+        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+        BOOL pending;
+        if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending) {
+            InitializeCriticalSection(&lock);
+            InitOnceComplete(&once, 0, NULL);
+        }
+        EnterCriticalSection(&lock);
+        type_layout_decl(c, s, ty, size, align);
+        LeaveCriticalSection(&lock);
+        return;
+    }
+    default:
+        *size = 0; *align = 1;
+        return;
+    }
+}
+
+static void type_layout_decl(Checker *c, Symbol *s, Type ty, u64 *size, u64 *align) {
+    {
         resolve_symbol(c, ty.decl);
         if (s->layout_state == RES_DONE) { *size = s->size; *align = s->align; return; }
         if (s->layout_state == RES_ACTIVE) {
@@ -1161,12 +1187,10 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
             }
             sz = (sz + al - 1) & ~(al - 1);
         }
-        s->size = sz; s->align = al; s->layout_state = RES_DONE;
+        s->size = sz; s->align = al;
+        MemoryBarrier();   // (size and align before the state other threads read without the lock)
+        s->layout_state = RES_DONE;
         *size = sz; *align = al;
-        return;
-    }
-    default:
-        *size = 0; *align = 1;
         return;
     }
 }
