@@ -1,8 +1,7 @@
-// llvm.c: an LLVM IR backend for executables (lane build --backend llvm).
+// llvm.c: the release backend (lane build --release; spec/llvm-backend.md).
 //
 // The same IR the x86 backend compiles, emitted as LLVM's textual IR and
-// compiled by clang (LLVM's optimizer and its x86 code generator), so the two
-// code generators can be compared with the program held fixed. The program
+// compiled by clang (LLVM's optimizer and its x86 code generator). The program
 // links with the same CPU runtime: lane_main, and kernels that cpu.dispatch
 // hands to the runtime's pools, have the LaneFn signature (lane_cpu.h).
 //
@@ -12,7 +11,8 @@
 // union its storage words. A varying value has the same shape with every
 // scalar leaf an <8 x T> (AVX2's gang): structure of arrays. Masks are
 // <8 x i1>. A uniform operand of a varying instruction is broadcast where it
-// is used.
+// is used. A uniform aggregate of more than 64 bytes is held in memory instead
+// (ll_mem: "memory values").
 //
 // Functions. A Lane function is an internal LLVM function: its parameters,
 // then the dispatch context (ptr), then (SPMD code) the entry mask. A kernel
@@ -21,14 +21,16 @@
 // expect, unreachable) are recorded in the context, as native code does, and
 // every function that can fail returns at once; its callers check.
 //
-// Semantics are the interpreter's: integer division by zero gives 0, shifts
-// past the width give 0, float min/max prefer the non-NaN operand, conversions
+// Semantics are the interpreter's: integer division by zero gives 0, shifts past
+// the width give 0, float min/max prefer the non-NaN operand, conversions
 // saturate, reductions combine in a fixed tree order. No fast-math: f32 code
-// runs with FTZ/DAZ set (the runtime's MXCSR), as native code does.
+// runs with FTZ/DAZ set (the runtime's MXCSR), and f64 code under the default
+// MXCSR (ll_strict), as native code does.
 //
-// Not yet: f64 arithmetic under the default MXCSR (it runs flush-to-zero
-// here), textures, atomics, threads and C callbacks, std.gpu, libraries
-// (@export), debug info.
+// Also here: debug info (CodeView, ll_dbg_*), compiling in partitions with
+// ThinLTO (llvm_compile), and kernels loaded into the compiler for
+// lane test --native --release (llvm_jit_kernel). Not yet: the built-in
+// textures in executables (as in the x86 backend), vertex and fragment stages.
 
 // Whether this build goes through LLVM: lane build --release (or --backend llvm), which
 // child builds inherit through LANE_BACKEND. (getenv misses SetEnvironmentVariable.)

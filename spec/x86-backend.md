@@ -409,8 +409,13 @@ SIMD runtime wins intact and speeding up scalar benchmarks 1.3x-2.9x.
 
 ## The development pipeline (lane build)
 
+Lane's official pipeline: **development = this backend** (`lane build`), **release = LLVM**
+(`lane build --release`, [llvm-backend.md](llvm-backend.md)). Both are checked against the
+interpreter bit for bit by test.bat.
+
 `lane build` compiles for development speed; `lane build --opt` (or `LANE_OPT=1`) runs the
-optimization passes and inlining above, serially, as before.
+optimization passes and inlining above, serially, as before (a secondary profile now that release
+builds go through LLVM).
 
 - **Front end.** A one-output build (`--target`, `--startup`, a parallel build's children) checks
   only project.lane's module and its imports for the manifest, then the output's own modules,

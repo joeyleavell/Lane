@@ -20,7 +20,7 @@ It is built around one execution model, SPMD (single program, multiple data). A 
 | Target | Status |
 |---|---|
 | SPIR-V (Vulkan 1.3) | kernels run on the GPU (`lane test --gpu`) |
-| Windows x86-64: AVX2 | executables (`lane build`), and in process (`lane test --native`) |
+| Windows x86-64: AVX2 | executables and DLLs (`lane build`: development; `lane build --release`: release, through LLVM), and in process (`lane test --native [--release]`) |
 | Windows x86-64: SSE4.2, AVX-512, AVX10 | planned |
 | Other CPUs and OSes | later |
 
@@ -44,6 +44,26 @@ Requires `clang-cl` (LLVM) or MSVC `cl`. `build.bat` finds LLVM in its default i
 build.bat            debug build -> bin\lane.exe
 build.bat release    optimized build
 ```
+
+### Development and release builds
+
+Lane has two native backends, one for each job:
+
+```
+lane build              development build: Lane's own x86 backend, no optimization passes,
+                        functions compiled on every core (LaneEngine's editor: ~0.5 s cold)
+lane build --release    release build: LLVM, -O3, partitions optimized together by ThinLTO
+lane test --native --release   every dispatch compiled as release code, compared with the interpreter
+```
+
+Both write `lane-out/<name>/<name>.exe` (or `.dll`) with a PDB, and each output's build key
+includes the backend, so switching rebuilds. `--opt` is the x86 backend with its optimization
+passes (a secondary profile; `--backend llvm|x86` is the low-level switch). Release builds need
+LLVM's `clang` as well as `lld-link`, from one LLVM installation: `LANE_LLVM`, `PATH`, the LLVM
+installer's registry entry, `%ProgramFiles%\LLVM` (`winget install LLVM.LLVM`) or Visual Studio's
+Clang tools, in that order. [spec/llvm-backend.md](spec/llvm-backend.md) describes the release
+pipeline, what it checks and how it compares; [spec/x86-backend.md](spec/x86-backend.md) the
+development one.
 
 ### Incremental project builds
 

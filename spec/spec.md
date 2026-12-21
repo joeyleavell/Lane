@@ -874,8 +874,15 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - writes changed `build.spirv` outputs to `lane-out/<name>/` (§9.1);
   - compiles changed `build.exe` outputs to `lane-out/<name>/<name>.exe`.
 
+  `lane build` is the development build: Lane's own x86 backend, compiling for speed of building.
+  `lane build --release` is the release build: the same program through LLVM (`-O3`, large programs
+  in partitions optimized together by ThinLTO), which needs LLVM's `clang` besides `lld-link`.
+  Both produce the same outputs with the same behaviour, bit for bit; each output's build key
+  includes the backend. `--opt` runs the x86 backend's own optimization passes; `--backend
+  llvm|x86` is the switch underneath. (spec/llvm-backend.md, spec/x86-backend.md.)
+
   Manifest errors are L05xx.
-- **Executables.** A `build.exe` output's module must have `pub fn main() -> i32` (its result is the exit code). `main` and every function and kernel it reaches compile to AVX2 code (lane count 8, so `cpu_targets` must include `build.avx2`) in a COFF object file, linked by `lld-link` with the CPU runtime (`runtime/cpu`).
+- **Executables.** A `build.exe` output's module must have `pub fn main() -> i32` (its result is the exit code). `main` and every function and kernel it reaches compile to AVX2 code (by either backend) (lane count 8, so `cpu_targets` must include `build.avx2`) in a COFF object file, linked by `lld-link` with the CPU runtime (`runtime/cpu`).
   - The runtime checks for AVX2 at startup, runs `cpu.dispatch` on the pool's threads (one physical core each; the gangs of a workgroup that calls `group_barrier` run as fibers), and provides `std.mem`, `std.io` and `std.time`.
   - When kernels fail in several workgroups, the failure reported is the lowest workgroup's, as in `lane run`, however the threads were scheduled.
   - Debug info: each object carries CodeView (a symbol, a type and a line table per function, named `module.function`), and `lane-out/<name>/<name>.pdb` is linked next to the executable. Debuggers (Visual Studio, WinDbg, lldb) set breakpoints on Lane lines, step, show call stacks, and show locals and parameters:
@@ -883,6 +890,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
     - a varying local shows as its 8 lanes (`n: u32[8]`; a vector as `x`, `y`, ... of 8 lanes each), a uniform one as itself, a local in memory (an array) with its type;
     - `lane build --debug` keeps named locals in slots for debuggers that cannot read CodeView ymm registers. It disables function inlining to preserve call sites and stack frames;
     - a local after its last use, or a uniform value assigned to a varying local, shows as not available.
+    - A release build (`--release`) has functions, frames and lines (breakpoints, stepping, call stacks, the crash report) but no locals; functions LLVM inlined show as part of their callers.
   - A crash (a stack overflow from runaway recursion, or a fault) prints the Lane frames of the crashed thread with their lines, from the PDB, and exits with 101.
   - A module variable starts with the value its initializer has at build time: the compiler runs the initializer in the interpreter (L0703 if it cannot, or if the value holds a pointer known only at run time).
   - A failed bounds check, `expect` or `unreachable` prints the same message as `lane run` and exits with code 101.
@@ -895,6 +903,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - A library has its own copy of the runtime and its own module variables. It shares memory with the host (arenas, pointers), and a failed bounds check, `expect` or crash in it is reported as in the host, with the library's source lines.
   - A Lane program loads one with `std.lib`: `lib.open(path)`, `lib.symbol(F, &lib, name)` for an export as a function value of the type `F` the caller names (it must match the declaration; nothing checks it), `lib.close(&lib)`. Values that point into the library (its strings, function values) are invalid after `close`. A function type is a type argument like any other: `lib.symbol(fn (u32) -> u32, &l, "add")`.
   - Calls into a library work in executables. `lane run` loads libraries but refuses to call their exports.
+  - Both backends export the same convention: a development host loads a release library and the other way round.
 - Custom steps are `fn` code run by the interpreter.
 - The cache is content-addressed. No timestamps and no globbing.
 - `lane build` talks to a resident daemon, `lane serve`, which also serves the language server and pushes hot-reloaded kernels.
@@ -994,7 +1003,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0303 | write through `[]const` or `*const` |
   | L0601 | not supported by the SPIR-V backend yet |
   | L0602 | a kernel's workgroup x size is not a multiple of the GPU lane count |
-  | L0701 | not supported by the x86 backend yet |
+  | L0701 | not supported by the native backend yet (x86, or LLVM with `--release`) |
   | L0702 | an extern function the CPU runtime does not provide |
   | L0703 | a module variable's initial value cannot be computed at build time |
   | L0704 | the object file could not be written or linked (`lld-link` missing, a link error) |
@@ -1015,7 +1024,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   - A kernel that uses an atomic's old value, or exchanges or compare-and-swaps (§10.1), is compared buffer by buffer as a multiset: the same elements in any order. The summary counts these apart.
   - In this mode `std.mem` arenas allocate from the GPU heap, so slices have device addresses.
   - `lane gpu` shows the device it would use.
-- `lane test --native <dirs>` does the same with native x86-64 code: each dispatch runs in the interpreter at lane count 8 and as AVX2 code compiled in process, from the same memory, and every buffer and texture must match bit for bit. Native f32 code flushes denormals like the interpreter. Operations the x86 backend cannot compile yet are L0701.
+- `lane test --native <dirs>` does the same with native x86-64 code: each dispatch runs in the interpreter at lane count 8 and as AVX2 code compiled in process, from the same memory, and every buffer and texture must match bit for bit. Native f32 code flushes denormals like the interpreter (and f64 code does not). Operations the backend cannot compile yet are L0701. `--release` compiles each kernel as release builds do, through LLVM (clang's object, loaded in process); `--opt` with the x86 backend's optimization passes.
 - A workgroup of several gangs that calls `group_barrier` runs its gangs as fibers on one thread, in the interpreter and in native code: at a barrier, every gang runs up to it before any continues.
 - `lane explain <dir> [fn ...]` prints each `spmd fn` and kernel (or the functions named; `--all` adds `fn` code) with every source line annotated:
   - uniform (`U`) or varying (`V`) values;
