@@ -1,0 +1,13 @@
+// A native library and a host that loads it with std.lib: exports with scalars,
+// f64, bools, a struct passed and returned by value (more than 64 bytes), a
+// string from the library's data and a function value from the host. test.bat
+// runs the host against the library built by each backend, mixed too.
+
+import std.build;
+
+pub const project = build.Project{
+    name = "library",
+    outputs = [build.dll("plugin", "plugin"), build.exe("library", "host")],
+    cpu_targets = [build.avx2],
+    gpu_lane_count = 32,
+};

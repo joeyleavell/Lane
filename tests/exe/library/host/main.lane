@@ -1,0 +1,40 @@
+// Loads the library named by its argument and calls each export.
+
+import std.io;
+import std.lib;
+import std.mem;
+import std.os;
+
+pub struct Big
+{
+    values: [24]u32,
+    scale: f32,
+    tag: u8,
+}
+
+fn triple(x: u32) -> u32 { return x * 3; }
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 20);
+    let args = os.args(&arena);
+    if (len(args) < 1) { io.print("usage: library PLUGIN.dll\n"); return 2; }
+    var (plugin, opened) = lib.open(args[0]);
+    if (!opened) { io.print("cannot load the library\n"); return 1; }
+    let (add, ok1) = lib.symbol(fn (i32, i32) -> i32, &plugin, "add");
+    let (mix, ok2) = lib.symbol(fn (f64, f32, bool) -> f64, &plugin, "mix");
+    let (make_big, ok3) = lib.symbol(fn (u32) -> Big, &plugin, "make_big");
+    let (sum_big, ok4) = lib.symbol(fn (Big) -> u64, &plugin, "sum_big");
+    let (greeting, ok5) = lib.symbol(fn () -> []const u8, &plugin, "greeting");
+    let (apply, ok6) = lib.symbol(fn (fn (u32) -> u32, u32) -> u32, &plugin, "apply");
+    if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok6)) { io.print("an export is missing\n"); return 1; }
+    io.print(f"add: {add(40, 2)}\n");
+    io.print(f"mix: {mix(1.5, 2.0, false)} {mix(-0.25, 8.0, true)} {mix(0.0, 1.0, false)}\n");
+    let b = make_big(5);
+    io.print(f"make_big: {b.values[0]} {b.values[23]} {b.scale} {b.tag}\n");
+    io.print(f"sum_big: {sum_big(b)}\n");
+    io.print(f"greeting: {greeting()}\n");
+    io.print(f"apply: {apply(triple, 10)}\n");
+    lib.close(&plugin);
+    return 0;
+}
