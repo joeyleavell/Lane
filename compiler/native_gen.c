@@ -124,7 +124,11 @@ static void ng_function(NGen *G, u32 fi) {
     G->f = f;
     G->fi = fi;
     if (!f->built || f->broken) { ng_fail(G, 0, "function '%.*s' has no IR", (int)f->name.len, f->name.ptr); return; }
+    u64 t0 = time_now_ns();
     nx_function(G, fi);   // native2.c; it reports what it cannot compile
+    static int fn_time = -1;   // LANE_FN_TIME=1: each function's time (ms), IR size and name
+    if (fn_time < 0) fn_time = getenv("LANE_FN_TIME") != NULL;
+    if (fn_time) fprintf(stderr, "F %9.3f %6u %.*s\n", (time_now_ns() - t0) / 1e6, f->inst_count, (int)f->name.len, f->name.ptr);
 }
 
 // ---------------------------------------------------------------------------

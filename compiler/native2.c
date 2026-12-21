@@ -12218,8 +12218,26 @@ static void n2_debug_vars(N2 *N) {
     }
 }
 
+// LANE_TIME: time per backend pass, summed over the functions (lane build prints them).
+typedef struct PassTime { const char *name; u64 ns; u64 n; } PassTime;
+static PassTime g_pt[64];
+static u32 g_ptn;
+static void pt_add(const char *name, u64 ns) {
+    for (u32 i = 0; i < g_ptn; i++) if (g_pt[i].name == name) { g_pt[i].ns += ns; g_pt[i].n++; return; }
+    if (g_ptn < 64) g_pt[g_ptn++] = (PassTime){ name, ns, 1 };
+}
+#define PT_BEGIN _pt0 = time_now_ns()
+#define PT_END(nm) pt_add(nm, time_now_ns() - _pt0)
+static void pt_print(void) {
+    for (u32 i = 0; i < g_ptn; i++) fprintf(stderr, "P %-22s %9.3f ms  (%llu)\n", g_pt[i].name, g_pt[i].ns / 1e6, (unsigned long long)g_pt[i].n);
+}
+
+// Optimization passes and inlining (lane build --opt); off: the development backend.
+static bool n2_opt;
+
 static bool nx_function(NGen *G, u32 fi) {
-    IrFunc *f = ninl_func(G, fi);   // small callees inlined (a private copy)
+    u64 _pt0;
+    PT_BEGIN; IrFunc *f = n2_opt ? ninl_func(G, fi) : G->m->fns[fi]; PT_END("inline");
     N2 *N = arena_item(G->arena, N2);
     N->G = G;
     N->f = f;
@@ -12227,7 +12245,7 @@ static bool nx_function(NGen *G, u32 fi) {
     N->kernel = f->kind == FK_KERNEL;
     N->entry = N->kernel || fi == G->entry_fi;
     for (u32 i = 0; i < f->param_count; i++) if (!n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
-    if (!N->why) n2_select_function(N);
+    PT_BEGIN; if (!N->why) n2_select_function(N); PT_END("select");
     if (N->why) {
         // What it cannot compile: the IR instruction, its type (and builtin).
         char tb[128] = "";
@@ -12241,38 +12259,40 @@ static bool nx_function(NGen *G, u32 fi) {
         }
         return false;
     }
-    n2_lvn(N);
-    n2_known_any(N);
-    if (n2_thread(N)) n2_dce_live(N);   // (what threading left dead)
-    n2_if_convert(N);
-    n2_dump(N, "after if-conversion");
-    n2_dump(N, "after if-conversion");
-    n2_dump(N, "after threading");
-    n2_hoist(N);
-    n2_group_checks(N);
-    n2_step_div(N);
-    n2_licm(N);
-    n2_lvn(N);   // again: what code motion moved side by side (blur's guards' limits are one)
-    n2_bounds_facts(N);
-    for (u32 k = 0; k < 4; k++) { u32 before = N->nb; n2_version_loops(N); if (N->nb == before) break; }
-    n2_vpeep(N);
-    n2_reassoc(N);
-    n2_dce(N);
-    n2_gang_fast(N);
-    n2_merge_blocks(N);
-    n2_scalar_loop_cnt(N);
-    n2_rotate(N);
-    n2_merge_blocks(N);
-    n2_skip_masked(N);
-    n2_sink_rare(N);
-    n2_mul_lea(N);
-    n2_bool01(N);
-    n2_fold_lea(N);
-    n2_fold_loads(N);
-    n2_narrow32(N);
-    n2_mark_remat(N);
-    n2_intervals(N);
-    n2_allocate(N);
+    if (n2_opt) {
+        PT_BEGIN; n2_lvn(N); PT_END("n2_lvn");
+        PT_BEGIN; n2_known_any(N); PT_END("n2_known_any");
+        PT_BEGIN; if (n2_thread(N)) n2_dce_live(N); PT_END("thread");
+        PT_BEGIN; n2_if_convert(N); PT_END("n2_if_convert");
+        n2_dump(N, "after if-conversion");
+        n2_dump(N, "after if-conversion");
+        n2_dump(N, "after threading");
+        PT_BEGIN; n2_hoist(N); PT_END("n2_hoist");
+        PT_BEGIN; n2_group_checks(N); PT_END("n2_group_checks");
+        PT_BEGIN; n2_step_div(N); PT_END("n2_step_div");
+        PT_BEGIN; n2_licm(N); PT_END("n2_licm");
+        PT_BEGIN; n2_lvn(N); PT_END("n2_lvn");
+        PT_BEGIN; n2_bounds_facts(N); PT_END("n2_bounds_facts");
+        PT_BEGIN; for (u32 k = 0; k < 4; k++) { u32 before = N->nb; n2_version_loops(N); if (N->nb == before) break; } PT_END("version_loops");
+        PT_BEGIN; n2_vpeep(N); PT_END("n2_vpeep");
+        PT_BEGIN; n2_reassoc(N); PT_END("n2_reassoc");
+        PT_BEGIN; n2_dce(N); PT_END("n2_dce");
+        PT_BEGIN; n2_gang_fast(N); PT_END("n2_gang_fast");
+        PT_BEGIN; n2_merge_blocks(N); PT_END("n2_merge_blocks");
+        PT_BEGIN; n2_scalar_loop_cnt(N); PT_END("n2_scalar_loop_cnt");
+        PT_BEGIN; n2_rotate(N); PT_END("n2_rotate");
+        PT_BEGIN; n2_merge_blocks(N); PT_END("n2_merge_blocks");
+        PT_BEGIN; n2_skip_masked(N); PT_END("n2_skip_masked");
+        PT_BEGIN; n2_sink_rare(N); PT_END("n2_sink_rare");
+        PT_BEGIN; n2_mul_lea(N); PT_END("n2_mul_lea");
+        PT_BEGIN; n2_bool01(N); PT_END("n2_bool01");
+        PT_BEGIN; n2_fold_lea(N); PT_END("n2_fold_lea");
+        PT_BEGIN; n2_fold_loads(N); PT_END("n2_fold_loads");
+        PT_BEGIN; n2_narrow32(N); PT_END("n2_narrow32");
+    }
+    PT_BEGIN; n2_mark_remat(N); PT_END("n2_mark_remat");
+    PT_BEGIN; n2_intervals(N); PT_END("n2_intervals");
+    PT_BEGIN; n2_allocate(N); PT_END("n2_allocate");
     if (N->why) { ng_fail(G, 0, "%s in '%.*s'", N->why, (int)f->name.len, f->name.ptr); return false; }
 
     // The frame: the first backend's fixed slots and scratch, spills, saved registers.
@@ -12296,6 +12316,7 @@ static bool nx_function(NGen *G, u32 fi) {
     }
 
     X86 *x = &G->x;
+    PT_BEGIN;
     G->f = f;
     G->fi = fi;
     while (x->n % 64) x_byte(x, 0xCC);   // functions 64-byte aligned (their loops are aligned from it)
@@ -12464,6 +12485,7 @@ static bool nx_function(NGen *G, u32 fi) {
     if (N->entry) for (int r = 6; r < 16; r++) if (xmm_saved >> r & 1) xmms |= 1u << r;
     G->funcs[G->func_count++] = (NFunc){ fn_start, prolog_end, x->n, G->frame, G->save_area, G->used_gprs, xmms,
                                           fi, line_first, G->line_count - line_first };
-    if (G->obj) n2_debug_vars(N);
+    PT_END("emit");
+    PT_BEGIN; if (G->obj) n2_debug_vars(N); PT_END("debugvars");
     return true;
 }

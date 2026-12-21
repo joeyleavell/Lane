@@ -82,8 +82,6 @@ typedef struct NGen {
     struct NLine *lines;
     u32       line_count, line_cap;
     u32       last_line;
-    const void *lines_unit;  // the unit line_starts belongs to
-    u32      *line_starts, line_start_count;
     // Variables (debug info): each named local and its locations.
     struct NVar *vars;
     u32       var_count, var_cap;
@@ -134,20 +132,10 @@ typedef struct NFunc {
 // table of line starts per unit (built when the unit changes).
 static u32 ng_line_of(NGen *G, u32 node) {
     Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
-    if (G->lines_unit != u) {
-        u32 n = 1;
-        for (i64 i = 0; i < u->text.len; i++) n += u->text.ptr[i] == '\n';
-        G->line_starts = arena_array(G->arena, u32, n + 1);
-        G->line_starts[0] = 0;
-        u32 k = 1;
-        for (i64 i = 0; i < u->text.len; i++) if (u->text.ptr[i] == '\n') G->line_starts[k++] = (u32)i + 1;
-        G->line_start_count = k;
-        G->lines_unit = u;
-    }
-    u32 off = u->toks.offset[u->ast.token[node]];
-    u32 lo = 0, hi = G->line_start_count;   // the last line start <= off
-    while (hi - lo > 1) { u32 mid = (lo + hi) / 2; if (G->line_starts[mid] <= off) lo = mid; else hi = mid; }
-    return lo + 1;
+    unit_line_starts(G->arena, u);
+    u32 line, col;
+    unit_line_col(u, u->toks.offset[u->ast.token[node]], &line, &col);
+    return line;
 }
 
 static void ng_add_line(NGen *G, u32 at, u32 line) {
@@ -225,7 +213,8 @@ static u32 ng_where(NGen *G, u32 node, const char *what) {
     if (G->f && node) {
         Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
         u32 tok = u->ast.token[node], line, col;
-        offset_to_line_col(u->text, u->toks.offset[tok], &line, &col);
+        unit_line_starts(G->arena, u);
+        unit_line_col(u, u->toks.offset[tok], &line, &col);
         char path[600];
         u32 pn = 0;
         for (const char *c = u->path; *c && pn + 2 < sizeof path; c++) {   // the message is a printf format

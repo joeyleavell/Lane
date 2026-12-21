@@ -2532,9 +2532,38 @@ static Str instance_name(Checker *c, Symbol *s, u32 instance) {
 }
 
 // The IR function for a declaration (and generic instance), created on first use.
+static u32 ir_fn_hash(u32 sym, u32 instance) { return (u32)(((u64)sym * 0x9E3779B97F4A7C15ull ^ (u64)instance * 0xC2B2AE3D27D4EB4Full) >> 32); }
+
+// The function of (sym, instance): found in the module's table, else made and entered in it.
 static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance) {
-    for (u32 i = 0; i < m->fn_count; i++) {
-        if (m->fns[i]->sym == sym && m->fns[i]->instance == instance && !m->fns[i]->is_init) return i;
+    if (m->fn_map_cap) {
+        u32 h = ir_fn_hash(sym, instance) & (m->fn_map_cap - 1);
+        while (m->fn_map[h]) {
+            IrFunc *g = m->fns[m->fn_map[h] - 1];
+            if (g->sym == sym && g->instance == instance) return m->fn_map[h] - 1;
+            h = (h + 1) & (m->fn_map_cap - 1);
+        }
+    }
+    if (2 * (m->fn_map_count + 1) > m->fn_map_cap) {   // grow, re-entering every function with a symbol
+        u32 cap = m->fn_map_cap ? 2 * m->fn_map_cap : 1024;
+        while (cap < 2 * (m->fn_count + 1)) cap *= 2;
+        m->fn_map = arena_array(m->arena, u32, cap);
+        m->fn_map_cap = cap;
+        m->fn_map_count = 0;
+        for (u32 i = 0; i < m->fn_count; i++) {
+            IrFunc *g = m->fns[i];
+            if (g->sym == UINT32_MAX || g->is_init) continue;
+            u32 h = ir_fn_hash(g->sym, g->instance) & (cap - 1);
+            bool dup = false;
+            while (m->fn_map[h]) { IrFunc *o = m->fns[m->fn_map[h] - 1]; if (o->sym == g->sym && o->instance == g->instance) { dup = true; break; } h = (h + 1) & (cap - 1); }
+            if (!dup) { m->fn_map[h] = i + 1; m->fn_map_count++; }   // (the first, as the search found)
+        }
+        u32 h = ir_fn_hash(sym, instance) & (cap - 1);
+        while (m->fn_map[h]) {
+            IrFunc *g = m->fns[m->fn_map[h] - 1];
+            if (g->sym == sym && g->instance == instance) return m->fn_map[h] - 1;
+            h = (h + 1) & (cap - 1);
+        }
     }
     Symbol *s = c->syms[sym];
     IrFunc *f = ir_new_func(m, s->kind == SYM_TEST ? s->name : instance_name(c, s, instance));
@@ -2560,6 +2589,10 @@ static u32 ir_fn_for(Checker *c, IrModule *m, u32 sym, u32 instance) {
     } else {
         f->ret = c->types.t_void;
     }
+    u32 h = ir_fn_hash(sym, instance) & (m->fn_map_cap - 1);
+    while (m->fn_map[h]) h = (h + 1) & (m->fn_map_cap - 1);
+    m->fn_map[h] = m->fn_count;
+    m->fn_map_count++;
     return m->fn_count - 1;
 }
 

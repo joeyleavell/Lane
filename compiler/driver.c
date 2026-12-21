@@ -21,6 +21,7 @@ static void print_usage(void) {
         "  lane test --gpu <files|dirs>        also run every dispatch on the GPU; results must match bit for bit\n"
         "  lane gpu                            show the GPU lane test --gpu uses\n"
         "  lane test --native <files|dirs>     also run every dispatch as native AVX2 code; results must match\n"
+        "                                      (--opt: through the optimizing x86 backend)\n"
         "  lane eval <file|dir> <const>        print a constant's value, computed at compile time\n"
         "  lane explain [--json] <file|dir> [fn]  per line: uniform/varying, IR ops, masking, memory patterns\n"
         "  lane explain --expect <files|dirs>  check '// explain: V contiguous-load' comments\n"
@@ -29,6 +30,7 @@ static void print_usage(void) {
         "                                      --startup selects an executable (default: last declared)\n"
         "                                      --list-targets lists output kinds and names without building\n"
         "                                      --debug keeps locals visible and disables function inlining\n"
+        "                                      --opt runs the x86 backend's optimization passes and inlining (slower to build)\n"
         "                                      --rebuild ignores cached outputs and refreshes them\n"
         "                                      --diagnostics FILE also writes diagnostics there, a JSON object per line\n"
         "  lane serve [dir]                    coordinate the project's builds (see lane request)\n"
@@ -422,6 +424,7 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
     for (int a = 0; a < argc; a++) {
         if (strcmp(argv[a], "--gpu") == 0) { use_gpu = true; continue; }
         if (strcmp(argv[a], "--native") == 0) { use_native = true; continue; }
+        if (strcmp(argv[a], "--opt") == 0) { n2_opt = true; continue; }
         if (strcmp(argv[a], "--lanes") == 0 && a + 1 < argc) {
             nlanes = 0;
             for (char *p = argv[++a]; *p && nlanes < 8;) {
@@ -524,9 +527,12 @@ static int cmd_test(Arena *arena, int argc, char **argv) {
 
 // Checks the modules under `paths` (without lowering every function) and
 // returns the checker. Prints diagnostics; false when there are errors.
-static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print, ModuleCache *cache) {
+static bool check_paths_roots(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print, ModuleCache *cache, bool recurse) {
     PathList roots = {0};
-    for (u32 i = 0; i < paths->count; i++) collect_module_roots(arena, paths->items[i], &roots);
+    for (u32 i = 0; i < paths->count; i++) {
+        if (recurse) collect_module_roots(arena, paths->items[i], &roots);
+        else path_list_add(arena, &roots, paths->items[i]);
+    }
     qsort(roots.items, roots.count, sizeof(char *), compare_cstr);
     checker_init(c, arena, diags);
     for (u32 r = 0; r < roots.count; r++) {
@@ -540,6 +546,10 @@ static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths,
     if (cache && !diags->error_count && !getenv("LANE_BUILD_CHILD")) module_cache_save(c, cache);   // (one writer: not parallel builds' children)
     if (print && diags->count) diags_print(diags, false);
     return diags->error_count == 0;
+}
+
+static bool check_paths(Arena *arena, Diags *diags, Checker *c, PathList *paths, bool print, ModuleCache *cache) {
+    return check_paths_roots(arena, diags, c, paths, print, cache, true);
 }
 
 static Symbol *find_root_symbol(Checker *c, const char *name) {
@@ -880,6 +890,10 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     int kept = 0;
     for (int a = 0; a < argc; a++) {
         if (strcmp(argv[a], "--debug") == 0) debug = true;
+        else if (strcmp(argv[a], "--opt") == 0) {   // the optimizing x86 backend (child builds inherit it)
+            n2_opt = true;
+            SetEnvironmentVariableA("LANE_OPT", "1");
+        }
         else if (strcmp(argv[a], "--rebuild") == 0) rebuild = true;
         else if (strcmp(argv[a], "--startup") == 0) startup = true;
         else if (strcmp(argv[a], "--list-targets") == 0) list_targets = true;
@@ -911,7 +925,7 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         else argv[kept++] = argv[a];
     }
     if (kept > 1 || (list_targets && (target || startup))) {
-        fprintf(stderr, "usage: lane build [--debug] [--rebuild] [--list-targets | [--startup] [--target NAME]] [dir]\n");
+        fprintf(stderr, "usage: lane build [--debug] [--opt] [--rebuild] [--list-targets | [--startup] [--target NAME]] [dir]\n");
         return 1;
     }
     argc = kept;
@@ -952,7 +966,18 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
     }
     ModuleCache cache = { .compiler = compiler, .rebuild = rebuild };
     snprintf(cache.path, sizeof cache.path, "%s\\lane-out\\.lane-modules", proj);
-    bool ok = check_paths(arena, &diags, &c, &paths, false, use_cache ? &cache : NULL);
+    // The manifest: a build of every output checks the whole project first (so an error anywhere
+    // fails it); a build of one output (--target, --startup, and each child of a parallel build)
+    // only project.lane and what it imports: the output's own modules are checked when it builds.
+    // (Unless the output's build record may still hold: telling needs the whole project's sources.)
+    bool whole = !target && !startup && !list_targets;
+    if (!whole && use_cache && !rebuild) {
+        char rec[1400];
+        if (target) snprintf(rec, sizeof rec, "%s\\lane-out\\%s\\.lane-cache", proj, target);
+        whole = !target || GetFileAttributesA(rec) != INVALID_FILE_ATTRIBUTES;
+    }
+    bool ok = check_paths_roots(arena, &diags, &c, &paths, false, use_cache && whole ? &cache : NULL, whole);
+    g_time_manifest = time_now_ns() - t_build;
     Symbol *ps = find_root_symbol(&c, "project");
     Types *t = &c.types;
     u32 errors = 0;
@@ -1129,7 +1154,9 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
             continue;
         }
         if (!loaded) {
+            u64 _tl = time_now_ns();
             if (!load_program(arena, &out_diags, &oc, &oir, &out_roots)) return 1;
+            g_time_load = time_now_ns() - _tl;
             loaded = true;
         }
         t_front += time_now_ns() - lookup;
@@ -1256,6 +1283,10 @@ static int cmd_build(Arena *arena, int argc, char **argv) {
         }
         fprintf(stderr, "T lines %llu front %.3f codegen %.3f object %.3f link %.3f spirv %.3f total %.3f\n", (unsigned long long)lines,
                 t_front / 1e6, g_time_codegen / 1e6, g_time_obj / 1e6, t_link / 1e6, t_spirv / 1e6, (time_now_ns() - t_build) / 1e6);
+        pt_print();
+        fprintf(stderr, "P lowering (in front)    %9.3f ms\n", g_time_lower / 1e6);
+        fprintf(stderr, "P manifest %.3f load_program %.3f read %.3f lex %.3f parse %.3f\n", g_time_manifest / 1e6, g_time_load / 1e6,
+                g_time_read / 1e6, g_time_lex / 1e6, g_time_parse / 1e6);
     }
     printf("%u kernel(s) and %u executable(s) written", written, exes);
     if (failed) printf(", %u failed", failed);
@@ -1480,8 +1511,14 @@ static int cmd_gpu(void) {
 int main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 2; }
 
+    prof_start();
     Arena arena = arena_reserve(GB(16));   // address space only; committed on demand
     int rc;
+    {   // LANE_OPT=1 (or --opt): the x86 backend's optimization passes and inlining (spec/x86-backend.md)
+        char o[8];
+        DWORD n = GetEnvironmentVariableA("LANE_OPT", o, sizeof o);
+        n2_opt = n && n < sizeof o && strcmp(o, "0") != 0;
+    }
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {

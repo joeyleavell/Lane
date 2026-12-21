@@ -117,6 +117,7 @@ static bool build_key(const u8 compiler[32], const char *dir, const char *kind,
     if (!strcmp(kind, "exe")) {
         char path[MAX_PATH];
         build_hash_bytes(&h, &debug, sizeof debug);
+        build_hash_bytes(&h, &n2_opt, sizeof n2_opt);
         build_hash_bytes(&h, targets, target_bytes);
         if (find_runtime_obj(path, sizeof path)) build_hash_file(&h, path);
         else h.ok = false;

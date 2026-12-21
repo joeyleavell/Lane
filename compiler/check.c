@@ -221,7 +221,31 @@ typedef struct Unit {
     u8         *node_varying;  // uniformity inference results, one byte per node
     u32         info_committed, varying_committed;   // nodes the two tables have pages for
     NodeInfo   *info;          // one per node, filled by checking
+    u32        *line_starts;   // offsets of line starts (unit_line_starts), for code generation's line tables
+    u32         line_start_count;
 } Unit;
+
+// The unit's table of line starts (made on first use; not thread safe: made before code generation's threads start).
+static void unit_line_starts(Arena *arena, Unit *u) {
+    if (u->line_starts) return;
+    u32 n = 1;
+    for (i64 i = 0; i < u->text.len; i++) n += u->text.ptr[i] == '\n';
+    u32 *ls = arena_array(arena, u32, n + 1);
+    ls[0] = 0;
+    u32 k = 1;
+    for (i64 i = 0; i < u->text.len; i++) if (u->text.ptr[i] == '\n') ls[k++] = (u32)i + 1;
+    u->line_start_count = k;
+    u->line_starts = ls;
+}
+
+// Line and column (1-based) of a byte offset, by the unit's line table.
+static void unit_line_col(Unit *u, u32 off, u32 *line, u32 *col) {
+    if (off > (u32)u->text.len) off = (u32)u->text.len;
+    u32 lo = 0, hi = u->line_start_count;   // the last line start <= off
+    while (hi - lo > 1) { u32 mid = (lo + hi) / 2; if (u->line_starts[mid] <= off) lo = mid; else hi = mid; }
+    *line = lo + 1;
+    *col = off - u->line_starts[lo] + 1;
+}
 
 enum { MOD_NEW, MOD_COLLECTING, MOD_READY };
 
@@ -242,6 +266,8 @@ typedef struct Module {
     u32    table_cap;
     u32   *syms;               // every symbol, in declaration order
     u32    sym_count, sym_cap;
+    char  *import_root;        // import_path's base for non-std imports (found once): the project directory, or ""
+    bool   import_project;     // import_root holds project.lane
 } Module;
 
 typedef struct Binding {
@@ -328,6 +354,8 @@ typedef struct Checker {
     char      std_root[1024];
     struct IrModule *ir;       // created on first use (lane ir/test/build, or compile-time evaluation)
     bool      lower_all;       // lower every function body after checking it, not only those run at compile time
+    struct { char *dir; Str text; } proj_imports[32];   // project.imports files read so far (text.ptr NULL: none)
+    u32       proj_import_count;
     u32       comptime_depth;
     u32      *diag_owner;      // per diagnostic: the checking pass that reported it (0: none)
     u32       diag_owner_count, diag_owner_cap;
@@ -677,14 +705,21 @@ static u32 load_module(Checker *c, const char *raw_path, const char *display) {
     for (u32 i = 0; i < nfiles; i++) {
         Unit *u = &m->units[m->unit_count];
         u->path = files[i];
-        if (!read_entire_file(c->arena, files[i], &u->text)) {
+        u64 _tr = time_now_ns();
+        bool _read = read_entire_file(c->arena, files[i], &u->text);
+        g_time_read += time_now_ns() - _tr;
+        if (!_read) {
             fprintf(stderr, "error: cannot read '%s'\n", files[i]);
             m->broken = true;
             continue;
         }
         u->file = diags_add_file(c->diags, files[i], u->text);
+        u64 _tp = time_now_ns();
         u32 errs = lex_file(c->arena, c->diags, u->file, u->text, &u->toks);
+        u64 _tq = time_now_ns();
+        g_time_lex += _tq - _tp;
         errs += parse_file(c->arena, c->diags, u->file, u->text, &u->toks, &u->ast);
+        g_time_parse += time_now_ns() - _tq;
         if (errs) m->broken = true;
         m->unit_count++;
     }
@@ -696,15 +731,34 @@ static u32 load_module(Checker *c, const char *raw_path, const char *display) {
 
 // project.imports maps a leading module name to its directory. Resolve
 // relative paths against the declaring project, never the process cwd.
-static void project_import(char *base, size_t cap, const char **rest, i64 *len) {
-    char path[1100];
-    snprintf(path, sizeof path, "%s\\project.imports", base);
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
+static bool read_entire_file(Arena *arena, const char *path, Str *out);
+
+static void project_import(Checker *c, char *base, size_t cap, const char **rest, i64 *len) {
+    Str text = { 0 };
+    u32 k = 0;
+    while (k < c->proj_import_count && _stricmp(c->proj_imports[k].dir, base) != 0) k++;
+    if (k < c->proj_import_count) text = c->proj_imports[k].text;
+    else {   // read once per project directory
+        char path[1100];
+        snprintf(path, sizeof path, "%s\\project.imports", base);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES || !read_entire_file(c->arena, path, &text)) text = (Str){ 0 };
+        if (c->proj_import_count < ARRAY_COUNT(c->proj_imports)) {
+            c->proj_imports[c->proj_import_count].dir = arena_strdup(c->arena, base);
+            c->proj_imports[c->proj_import_count++].text = text;
+        }
+    }
+    if (!text.ptr) return;
     i64 prefix = 0;
     while (prefix < *len && (*rest)[prefix] != '.') prefix++;
     char line[2048];
-    while (fgets(line, sizeof line, f)) {
+    i64 at = 0;
+    while (at < text.len) {
+        i64 e = at;
+        while (e < text.len && text.ptr[e] != '\n') e++;
+        i64 ln = e - at < (i64)sizeof line - 1 ? e - at : (i64)sizeof line - 1;
+        memcpy(line, text.ptr + at, (size_t)ln);
+        line[ln] = 0;
+        at = e + 1;
         line[strcspn(line, "\r\n")] = 0;
         char *eq = strchr(line, '=');
         if (!eq || eq - line != prefix || memcmp(line, *rest, (size_t)prefix)) continue;
@@ -720,7 +774,6 @@ static void project_import(char *base, size_t cap, const char **rest, i64 *len) 
         *len -= prefix;
         break;
     }
-    fclose(f);
 }
 
 // std.a.b -> <std_root>\a\b; other imports resolve against the project root:
@@ -737,25 +790,30 @@ static void import_path(Checker *c, Module *from, Str dotted, char *out, size_t 
         rest += 4;
         rest_len -= 4;
     } else {
-        snprintf(base, sizeof base, "%s", from->key);
-        if (!path_is_dir(base)) {                       // single-file module: its folder
-            char *slash = strrchr(base, '\\');
-            if (slash) *slash = 0;
-        }
-        char probe[1100];
-        char dir[1024];
-        snprintf(dir, sizeof dir, "%s", base);
-        for (;;) {
-            snprintf(probe, sizeof probe, "%s\\project.lane", dir);
-            if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
-                snprintf(base, sizeof base, "%s", dir);
-                project_import(base, sizeof base, &rest, &rest_len);
-                break;
+        if (!from->import_root) {   // (the same for every import of the module: probed once)
+            snprintf(base, sizeof base, "%s", from->key);
+            if (!path_is_dir(base)) {                       // single-file module: its folder
+                char *slash = strrchr(base, '\\');
+                if (slash) *slash = 0;
             }
-            char *slash = strrchr(dir, '\\');
-            if (!slash) break;
-            *slash = 0;
+            char probe[1100];
+            char dir[1024];
+            snprintf(dir, sizeof dir, "%s", base);
+            for (;;) {
+                snprintf(probe, sizeof probe, "%s\\project.lane", dir);
+                if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+                    snprintf(base, sizeof base, "%s", dir);
+                    from->import_project = true;
+                    break;
+                }
+                char *slash = strrchr(dir, '\\');
+                if (!slash) break;
+                *slash = 0;
+            }
+            from->import_root = arena_strdup(c->arena, base);
         }
+        snprintf(base, sizeof base, "%s", from->import_root);
+        if (from->import_project) project_import(c, base, sizeof base, &rest, &rest_len);
     }
     if (!base[0] || strlen(base) + 1 + (size_t)rest_len >= size) {
         snprintf(out, size, "<invalid import path>");

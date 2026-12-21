@@ -29,6 +29,7 @@ call "%ROOT%build.bat" %1 || exit /b 1
 "%ROOT%bin\lane.exe" check "%ROOT%examples" "%ROOT%std" || exit /b 1
 "%ROOT%bin\lane.exe" test "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" || exit /b 1
 "%ROOT%bin\lane.exe" test --native "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" || exit /b 1
+"%ROOT%bin\lane.exe" test --native --opt "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" >nul || (echo lane test --native fails through the optimizing backend ^(--opt^) & exit /b 1)
 set "LANE_NO_REGALLOC=1"
 "%ROOT%bin\lane.exe" test --native "%ROOT%tests\run" "%ROOT%tests\spirv" "%ROOT%examples" >nul || (echo lane test --native fails without register allocation & exit /b 1)
 set "LANE_NO_REGALLOC="

@@ -290,6 +290,8 @@ typedef struct IrModule {
     u32       global_count, global_cap;
     u8       *data;          // constant data: string literals
     u64       data_size, data_cap;
+    u32      *fn_map;        // ir_fn_for's table: function index + 1 by (sym, instance), open addressing
+    u32       fn_map_cap, fn_map_count;
 } IrModule;
 
 // ---------------------------------------------------------------------------

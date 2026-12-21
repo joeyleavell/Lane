@@ -898,6 +898,8 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     if (G->failed) { *skipped = G->gpu_host; return false; }
     if (!x_finish(&G->x)) { diag_emit(c->diags, DIAG_ERROR, 701, 0, 0, 0, "internal: a native label was never placed"); return false; }
 
+    u64 _pt0;
+    PT_BEGIN;
     native_check_externs(G);
     if (G->failed) { *skipped = G->gpu_host && c->diags->error_count == 0; return false; }
 
@@ -905,6 +907,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     u32 data_total, globals_base, ndrel;
     CoffReloc *drel;
     if (!native_data_section(G, main_fi, &data, &data_total, &globals_base, &drel, &ndrel)) return false;
+    PT_END("obj:data"); PT_BEGIN;
 
     // Unwind data: .xdata holds each function's UNWIND_INFO, .pdata its
     // RUNTIME_FUNCTION (start, end, info), relative to the image (ADDR32NB).
@@ -924,6 +927,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
         prel[3 * i + 2] = (CoffReloc){ 12 * i + 8, sym_xdata, 3 };
     }
 
+    PT_END("obj:unwind"); PT_BEGIN;
     // Symbols: the backend's (data blocks and called functions), then
     // lane_main and the section starts the unwind data refers to, then one
     // per function (named module.function, so debuggers and profilers name
@@ -940,18 +944,28 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     syms[G->sym_count] = (CoffSymbol){ "lane_main", G->x.labels[entry], 1, 1, 1 };
     syms[sym_text] = (CoffSymbol){ "__lane_text", 0, 1, 0, 0 };
     syms[sym_xdata] = (CoffSymbol){ "__lane_xdata", 0, 4, 0, 0 };
+    // (Names counted in a hash table: how many functions before this one have its name.)
+    u32 name_cap = 64;
+    while (name_cap < 2 * G->func_count) name_cap *= 2;
+    const char **name_keys = arena_array(c->arena, const char *, name_cap);
+    u32 *name_seen = arena_array(c->arena, u32, name_cap);
     for (u32 i = 0; i < G->func_count; i++) {
         char name[512];
         cv_name(G, G->m->fns[G->funcs[i].fi], name, sizeof name);
-        u32 same = 0;
-        for (u32 k = 0; k < i; k++) {
-            char other[512];
-            cv_name(G, G->m->fns[G->funcs[k].fi], other, sizeof other);
-            same += strcmp(other, name) == 0;
+        size_t len = strlen(name);
+        char *copy = arena_array(c->arena, char, len + 1);
+        memcpy(copy, name, len + 1);
+        u32 h = 2166136261u;
+        for (size_t k = 0; k < len; k++) h = (h ^ (u8)name[k]) * 16777619u;
+        u32 slot = h & (name_cap - 1);
+        while (name_keys[slot] && strcmp(name_keys[slot], copy) != 0) slot = (slot + 1) & (name_cap - 1);
+        if (!name_keys[slot]) name_keys[slot] = copy;
+        u32 same = name_seen[slot]++;
+        if (same) {
+            snprintf(name + len, sizeof name - len, "#%u", same + 1);
+            copy = arena_array(c->arena, char, strlen(name) + 1);
+            memcpy(copy, name, strlen(name) + 1);
         }
-        if (same) snprintf(name + strlen(name), sizeof name - strlen(name), "#%u", same + 1);
-        char *copy = arena_array(c->arena, char, strlen(name) + 1);
-        memcpy(copy, name, strlen(name) + 1);
         syms[G->sym_count + 3 + i] = (CoffSymbol){ copy, G->funcs[i].start, 1, 1, 1 };
     }
     for (u32 k = 0; k < nexports; k++) {
@@ -961,6 +975,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
         syms[G->sym_count + 3 + G->func_count + k] = (CoffSymbol){ name, G->x.labels[export_labels[k]], 1, 1, 1 };
     }
 
+    PT_END("obj:symbols"); PT_BEGIN;
     CoffReloc *trel = arena_array(c->arena, CoffReloc, G->x.reloc_count + 1);
     for (u32 i = 0; i < G->x.reloc_count; i++) trel[i] = (CoffReloc){ G->x.relocs[i].at, G->x.relocs[i].sym, 0 };
     CoffBuf dbg = { 0 };
@@ -969,6 +984,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     CvTypes types = { G, { 0 }, 0x1000, NULL, NULL, NULL, 0 };
     cb_u32(&types.b, 4);   // CV_SIGNATURE_C13
     cv_debug(G, &types, obj_path, sym_text, &dbg, &drel_dbg, &ndrel_dbg);
+    PT_END("obj:codeview"); PT_BEGIN;
     CoffSection secs[7] = {
         { ".text", G->x.code, G->x.n, trel, G->x.reloc_count, 0x60700020u, 0, 0 },    // code, execute, read, align 64 (loops are)
         { ".data", data, data_total, drel, ndrel, 0xC0500040u, 0, 0 },                // data, read, write, align 16
@@ -979,6 +995,7 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
         { ".debug$T", types.b.p, (u32)types.b.n, NULL, 0, 0x42100040u, 0, 0 },
     };
     bool ok = coff_write(obj_path, secs, 7, syms, nsym);
+    PT_END("obj:write");
     g_time_obj += time_now_ns() - t_code;
     free(dbg.p);
     free(types.b.p);

@@ -7,6 +7,7 @@
 #include "base.h"
 #include "base.c"
 #include "diag.c"
+#include "prof.c"
 #define LANE_HELPER static
 #include "../runtime/cpu/lane_os.h"
 #include "lex.c"
