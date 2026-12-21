@@ -120,6 +120,13 @@ typedef struct LL {
     bool      failed;
     bool      jit;         // lane test --native: code loaded into the compiler (llvm_jit_kernel)
     bool      strict;      // the function computes with f64: strictfp, MXCSR switched (ll_strict)
+    // Debug info (ll_dbg_*): metadata after the code; the function's DISubprogram; the last location.
+    bool      dbg;
+    LBuf      meta;
+    u32       md;          // the next metadata number
+    u32       dbg_sp, dbg_node, dbg_loc;
+    const char **dbg_paths;
+    u32       *dbg_files, dbg_file_count;
     u8        csr;         // in a strict function: the MXCSR mode here (0 unknown, 1 default, 2 flush-to-zero)
     LBuf      head;        // types and declarations
     LBuf      code;        // functions
@@ -196,23 +203,28 @@ static void ll_declare(LL *L, const char *name, const char *decl);
     "attributes #1 = { nounwind uwtable strictfp \"denormal-fp-math-f32\"=\"preserve-sign,preserve-sign\" }\n" \
     "attributes #2 = { strictfp noinline }\n"
 
+static u32 ll_dbg_loc(LL *L);
+
+// One instruction: through ll_strict in a strict function, with its source location.
+static void ll_emit(LL *L, const char *name, const char *text) {
+    const char *x = L->strict ? ll_strict(L, text) : text;
+    u32 loc = L->dbg_sp ? ll_dbg_loc(L) : 0;
+    if (name) lb_printf(L->out, "  %s = %s", name, x);
+    else lb_printf(L->out, "  %s", x);
+    if (loc) lb_printf(L->out, ", !dbg !%u", loc);
+    lb_put(L->out, "\n");
+}
+
 // An instruction with a result: "  %tN = text", returns "%tN".
 static const char *E(LL *L, const char *fmt, ...) {
     const char *name = ls(L, "%%t%u", L->tmp++);
     va_list ap;
     va_start(ap, fmt);
-    if (L->strict) {
-        LBuf t = { 0 };
-        lb_vprintf(&t, fmt, ap);
-        const char *x = ll_strict(L, t.p);
-        lb_printf(L->out, "  %s = %s\n", name, x);
-        free(t.p);
-    } else {
-        lb_printf(L->out, "  %s = ", name);
-        lb_vprintf(L->out, fmt, ap);
-        lb_put(L->out, "\n");
-    }
+    LBuf t = { 0 };
+    lb_vprintf(&t, fmt, ap);
     va_end(ap);
+    ll_emit(L, name, t.p ? t.p : "");
+    free(t.p);
     return name;
 }
 
@@ -220,18 +232,11 @@ static const char *E(LL *L, const char *fmt, ...) {
 static void EV(LL *L, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    if (L->strict) {
-        LBuf t = { 0 };
-        lb_vprintf(&t, fmt, ap);
-        const char *x = ll_strict(L, t.p);
-        lb_printf(L->out, "  %s\n", x);
-        free(t.p);
-    } else {
-        lb_put(L->out, "  ");
-        lb_vprintf(L->out, fmt, ap);
-        lb_put(L->out, "\n");
-    }
+    LBuf t = { 0 };
+    lb_vprintf(&t, fmt, ap);
     va_end(ap);
+    ll_emit(L, NULL, t.p ? t.p : "");
+    free(t.p);
 }
 
 // ---------------------------------------------------------------------------
@@ -2850,6 +2855,103 @@ static bool ll_computes_f64(LL *L, IrFunc *f) {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Debug info: CodeView through LLVM's metadata (lld-link makes the PDB from it).
+// Each Lane function is a DISubprogram named as the x86 backend names it
+// (module.function), and every instruction has its source line and column:
+// debuggers break on lines and show call stacks, and the runtime's crash
+// report names Lane functions and lines. (!1 to !9: the compile unit and flags.)
+
+static void ll_md_string(LBuf *b, const char *s, i64 n) {
+    lb_put(b, "\"");
+    for (i64 i = 0; i < n && s[i]; i++) {
+        u8 ch = (u8)s[i];
+        if (ch == '\\' || ch == '"' || ch < 32 || ch >= 127) lb_printf(b, "\\%02X", ch);
+        else { char t[2] = { (char)ch, 0 }; lb_put(b, t); }
+    }
+    lb_put(b, "\"");
+}
+
+static bool lb_write(LBuf *b, FILE *f);
+
+static u32 ll_dbg_file(LL *L, Unit *u) {
+    for (u32 i = 0; i < L->dbg_file_count; i++) if (L->dbg_paths[i] == u->path) return L->dbg_files[i];
+    if (!(L->dbg_file_count & (L->dbg_file_count - 1)) || !L->dbg_file_count) {
+        u32 cap = L->dbg_file_count ? L->dbg_file_count * 2 : 16;
+        L->dbg_paths = realloc(L->dbg_paths, sizeof(char *) * cap);
+        L->dbg_files = realloc(L->dbg_files, sizeof(u32) * cap);
+    }
+    u32 id = L->md++;
+    char full[1024];
+    if (!GetFullPathNameA(u->path, sizeof full, full, NULL)) snprintf(full, sizeof full, "%s", u->path);
+    const char *slash = strrchr(full, '\\');
+    lb_printf(&L->meta, "!%u = !DIFile(filename: ", id);
+    ll_md_string(&L->meta, slash ? slash + 1 : full, (i64)strlen(slash ? slash + 1 : full));
+    lb_put(&L->meta, ", directory: ");
+    ll_md_string(&L->meta, full, slash ? (i64)(slash - full) : 0);
+    lb_put(&L->meta, ")\n");
+    L->dbg_paths[L->dbg_file_count] = u->path;
+    L->dbg_files[L->dbg_file_count++] = id;
+    return id;
+}
+
+static u32 ll_dbg_line(LL *L, IrFunc *f, u32 node, u32 *col) {
+    Unit *u = &L->c->modules[f->module]->units[f->unit];
+    unit_line_starts(L->arena, u);
+    u32 line = 0, c = 0;
+    if (node) unit_line_col(u, u->toks.offset[u->ast.token[node]], &line, &c);
+    if (col) *col = c;
+    return line;
+}
+
+// The function's DISubprogram, made the current scope (0 without debug info).
+static void ll_dbg_function(LL *L, IrFunc *f) {
+    L->dbg_sp = L->dbg_node = L->dbg_loc = 0;
+    if (!L->dbg) return;
+    Unit *u = &L->c->modules[f->module]->units[f->unit];
+    u32 file = ll_dbg_file(L, u);
+    u32 node = f->sym != UINT32_MAX ? L->c->syms[f->sym]->node : 0;
+    if (!node) for (u32 v = 1; v < f->inst_count && !node; v++) node = f->insts[v].node;
+    u32 line = ll_dbg_line(L, f, node, NULL);
+    char name[512];
+    cv_name(L->G, f, name, sizeof name);
+    L->dbg_sp = L->md++;
+    lb_printf(&L->meta, "!%u = distinct !DISubprogram(name: ", L->dbg_sp);
+    ll_md_string(&L->meta, name, (i64)strlen(name));
+    lb_printf(&L->meta, ", scope: !%u, file: !%u, line: %u, type: !4, scopeLine: %u, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)\n",
+              file, file, line, line);
+}
+
+static u32 ll_dbg_loc(LL *L) {
+    u32 node = L->cur_node;
+    if (L->dbg_loc && node == L->dbg_node) return L->dbg_loc;
+    u32 col = 0, line = node ? ll_dbg_line(L, L->f, node, &col) : 0;
+    if (!line) {   // (code from no node: the function's own line)
+        if (L->dbg_loc) return L->dbg_loc;
+        line = ll_dbg_line(L, L->f, L->f->sym != UINT32_MAX ? L->c->syms[L->f->sym]->node : 0, &col);
+    }
+    L->dbg_node = node;
+    L->dbg_loc = L->md++;
+    lb_printf(&L->meta, "!%u = !DILocation(line: %u, column: %u, scope: !%u)\n", L->dbg_loc, line, col, L->dbg_sp);
+    return L->dbg_loc;
+}
+
+// The module's debug metadata: the compile unit, its flags and what the functions made.
+static bool ll_dbg_write(LL *L, FILE *fp, u32 main_fi) {
+    if (!L->dbg) return true;
+    IrFunc *f = L->m->fns[main_fi];
+    u32 file = ll_dbg_file(L, &L->c->modules[f->module]->units[f->unit]);
+    LBuf h = { 0 };
+    lb_put(&h, "!llvm.dbg.cu = !{!1}\n!llvm.module.flags = !{!2, !3}\n");
+    lb_printf(&h, "!1 = distinct !DICompileUnit(language: DW_LANG_C99, file: !%u, producer: \"lane\", isOptimized: true, "
+                  "runtimeVersion: 0, emissionKind: LineTablesOnly)\n", file);
+    lb_put(&h, "!2 = !{i32 2, !\"CodeView\", i32 1}\n!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
+    lb_put(&h, "!4 = !DISubroutineType(types: !5)\n!5 = !{}\n");
+    bool ok = lb_write(&h, fp) && lb_write(&L->meta, fp);
+    free(h.p);
+    return ok;
+}
+
 static void ll_function(LL *L, u32 fi) {
     IrFunc *f = L->m->fns[fi];
     L->f = f;
@@ -2863,6 +2965,7 @@ static void ll_function(LL *L, u32 fi) {
     L->need_fret = false;
     L->strict = getenv("LANE_LLVM_LOOSE_F64") == NULL && ll_computes_f64(L, f);
     L->csr = 0;
+    ll_dbg_function(L, f);
     L->entry.n = 0;
     if (L->entry.p) L->entry.p[0] = 0;
     L->blocks = calloc(f->block_count + 1, sizeof(LBuf));
@@ -2913,7 +3016,11 @@ static void ll_function(LL *L, u32 fi) {
     // Assemble: the signature, the entry block's allocas, then each block with its phis.
     LBuf *o = &L->code;
     if (!L->failed) {
-        lb_printf(o, "define internal fastcc %s %s(%s) #%u {\n", ll_ret_ty(L, f), L->fname[fi], ll_sig_params(L, f), L->strict ? 1 : 0);
+        // (The program's main stays out of line: lane_main has no debug info, and a crash report ends at main.)
+        lb_printf(o, "define internal fastcc %s %s(%s)%s #%u", ll_ret_ty(L, f), L->fname[fi], ll_sig_params(L, f),
+                  fi == L->G->entry_fi ? " noinline" : "", L->strict ? 1 : 0);
+        if (L->dbg_sp) lb_printf(o, " !dbg !%u", L->dbg_sp);
+        lb_put(o, " {\n");
         lb_put(o, "entry:\n");
         if (L->entry.n) lb_put(o, L->entry.p);
         lb_put(o, "  br label %b0\n");
@@ -2950,6 +3057,7 @@ static void ll_function(LL *L, u32 fi) {
     for (u32 bi = 0; bi < f->block_count; bi++) free(L->blocks[bi].p);
     free(L->blocks);
     L->blocks = NULL;
+    L->dbg_sp = 0;   // (wrappers and thunks have no debug info)
     ctx_leave(L->c, saved);
 }
 
@@ -2967,6 +3075,8 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
     L->block = 0;
     const char *labels[1] = { "entry" };
     L->end_label = labels;
+    L->cur_node = 0;
+    ll_dbg_function(L, k);   // (named as the kernel: the kernel's code is inlined here)
     u64 off = 0;
     LBuf args = { 0 };
     for (u32 i = 0; i < k->param_count; i++) {
@@ -2994,13 +3104,16 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
         f_gb[d] = ll_ctx_field(L, CTX_OFF(group_base) + (i32)(4 * d));
     }
     #undef CF
-    lb_printf(o, "define internal void @\"lane_kernel#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0 {\n", fi);
+    lb_printf(o, "define internal void @\"lane_kernel#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0", fi);
+    if (L->dbg_sp) lb_printf(o, " !dbg !%u", L->dbg_sp);
+    lb_put(o, " {\n");
+    const char *dl = L->dbg_sp ? ls(L, ", !dbg !%u", ll_dbg_loc(L)) : "";
     lb_put(o, "entry:\n");
     if (body.p) lb_put(o, body.p);
     lb_printf(o, "  %%mw0 = load <%u x i32>, ptr %%maskp, align 4\n", NL);
     lb_printf(o, "  %%m0 = icmp ne <%u x i32> %%mw0, zeroinitializer\n  br label %%gang\n", NL);
     lb_printf(o, "gang:\n  %%mask = phi <%u x i1> [ %%m0, %%entry ], [ %%mn, %%setids ]\n", NL);
-    lb_printf(o, "  call fastcc void %s(%s, <%u x i1> %%mask)\n", L->fname[fi], args.p, NL);
+    lb_printf(o, "  call fastcc void %s(%s, <%u x i1> %%mask)%s\n", L->fname[fi], args.p, NL, dl);
     lb_printf(o, "  %%failed = load i32, ptr %s, align 4\n", f_failed);
     lb_put(o, "  %isfailed = icmp ne i32 %failed, 0\n  br i1 %isfailed, label %done, label %more\n");
     lb_printf(o, "more:\n  %%sg = load i32, ptr %s, align 4\n  %%sg1 = add i32 %%sg, 1\n", f_sub);
@@ -3028,6 +3141,7 @@ static void ll_kernel_wrapper(LL *L, u32 fi) {
     lb_printf(o, "  %%mp = getelementptr [%u x i32], ptr %%tm, i64 %%g64\n  %%mw = load <%u x i32>, ptr %%mp, align 4\n", NL, NL);
     lb_printf(o, "  %%mn = icmp ne <%u x i32> %%mw, zeroinitializer\n  br label %%gang\n", NL);
     lb_put(o, "done:\n  ret void\n}\n\n");
+    L->dbg_sp = 0;
     free(body.p);
     free(args.p);
 }
@@ -3045,6 +3159,8 @@ static void ll_fn_thunk(LL *L, u32 fi) {
     L->block = 0;
     const char *labels[1] = { "entry" };
     L->end_label = labels;
+    L->cur_node = 0;
+    ll_dbg_function(L, g);   // (named as the function: its code may be inlined here)
     if (g->kind != FK_FN) { ll_fail(L, 0, "an spmd fn as a value"); return; }
     u32 off = 0;
     const char *sret = NULL;
@@ -3084,7 +3200,10 @@ static void ll_fn_thunk(LL *L, u32 fi) {
         lb_put(&body, "done:\n");
     }
     EV(L, "ret void");
-    lb_printf(&L->code, "define internal void @\"lane_fn#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0 {\nentry:\n%s}\n\n", fi, body.p);
+    lb_printf(&L->code, "define internal void @\"lane_fn#%u\"(ptr %%args, ptr %%ret, ptr %%ctx, ptr %%maskp) #0", fi);
+    if (L->dbg_sp) lb_printf(&L->code, " !dbg !%u", L->dbg_sp);
+    lb_printf(&L->code, " {\nentry:\n%s}\n\n", body.p);
+    L->dbg_sp = 0;
     free(body.p);
     free(args.p);
 }
@@ -3140,6 +3259,8 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     L->may_fail = arena_array(c->arena, u8, m->fn_count + 1);
     L->wrapped = arena_array(c->arena, u8, m->fn_count + 1);
     L->thunk = arena_array(c->arena, u8, m->fn_count + 1);
+    L->dbg = true;
+    L->md = 10;
     lb_put(&L->head, "target triple = \"x86_64-pc-windows-msvc\"\n\n");
     lb_put(&L->head, "@__lane_data = external global [0 x i8]\n@__lane_globals = external global [0 x i8]\n"
                      "@__lane_strings = external constant [0 x i8]\n");
@@ -3164,7 +3285,7 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     g_time_codegen += time_now_ns() - t_start;
     if (L->failed) {
         *skipped = G->gpu_host && c->diags->error_count == 0;
-        free(L->head.p); free(L->code.p); free(L->entry.p); free(L);
+        free(L->head.p); free(L->code.p); free(L->entry.p); free(L->meta.p); free(L->dbg_paths); free(L->dbg_files); free(L);
         return false;
     }
     native_check_externs(G);
@@ -3200,11 +3321,15 @@ static bool llvm_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *expo
     // Every function: uwtable for the runtime's backtraces; f32 denormals flush (MXCSR FTZ/DAZ).
     const char *tail = LL_ATTRIBUTES
                        "!0 = !{!\"branch_weights\", i32 1, i32 100000}\n";
-    bool wrote = lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0;
+    bool wrote = lb_write(&L->head, fp) && fputs("\n", fp) >= 0 && lb_write(&L->code, fp) && fputs(tail, fp) >= 0 &&
+                 ll_dbg_write(L, fp, nexports ? exports[0] : main_fi);
     if (fclose(fp) || !wrote) { diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "cannot write %s", ll_path); return false; }
     free(L->head.p);
     free(L->code.p);
     free(L->entry.p);
+    free(L->meta.p);
+    free(L->dbg_paths);
+    free(L->dbg_files);
     free(L);
     u64 t_obj = time_now_ns();
     char clang[MAX_PATH];
@@ -3522,6 +3647,9 @@ static bool llvm_jit_kernel(Checker *c, IrModule *m, u32 fi, NativeKernel *out) 
     free(L->head.p);
     free(L->code.p);
     free(L->entry.p);
+    free(L->meta.p);
+    free(L->dbg_paths);
+    free(L->dbg_files);
     free(L);
     return ok;
 }
