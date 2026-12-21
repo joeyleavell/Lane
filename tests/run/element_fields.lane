@@ -1,0 +1,52 @@
+// A field of each element by a linear index (global_id.x): the lanes read and
+// write one element apart, not one field apart, though the index is linear.
+// The LLVM backend once loaded such fields as consecutive values (lane 1 read
+// element 0's next field).
+
+import std.mem;
+import std.cpu;
+
+struct Pair
+{
+    first: u32,
+    second: u32,
+}
+
+struct Wide
+{
+    tag: u8,
+    value: f32,
+    rest: [3]u16,
+}
+
+kernel fields(pairs: []Pair, wides: []Wide, firsts: []u32, values: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(pairs))
+    {
+        firsts[i] = pairs[i].first;
+        values[i] = wides[i].value;
+        pairs[i].second = pairs[i].first * 3 + i;
+        wides[i].rest[1] = trunc(u16, i);
+        wides[i].tag = trunc(u8, pairs[i].first);
+    }
+}
+
+test "a field of each element by a linear index"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let n: u64 = 75;
+    let pairs = mem.alloc(&arena, Pair, n);
+    let wides = mem.alloc(&arena, Wide, n);
+    let firsts = mem.alloc(&arena, u32, n);
+    let values = mem.alloc(&arena, f32, n);
+    for (i in 0..n)
+    {
+        pairs[i].first = trunc(u32, i * 7 + 1);
+        pairs[i].second = 1000;
+        wides[i].value = f32(i) * 0.5;
+    }
+    cpu.dispatch(&pool, fields, trunc(u32, n), pairs, wides, firsts, values);
+    expect(firsts[1] == 8 && values[3] == 1.5 && pairs[2].second == 47 && wides[5].rest[1] == 5);
+}

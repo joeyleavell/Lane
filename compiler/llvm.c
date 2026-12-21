@@ -1894,6 +1894,16 @@ static const char *ll_bitcast(LL *L, IrInst *in, bool v) {
 // The program's constant data: a symbol of the executable, or (JIT) the module's own memory.
 static const char *ll_data_base(LL *L) { return L->jit ? E(L, "load ptr, ptr @__lane_data_p, align 8") : "@__lane_data"; }
 
+// Whether a varying access's lanes are consecutive values of its type: a linear index
+// (ACC_CONTIGUOUS) straight into elements of that size. (Not a field of each element: then
+// the lanes are an element apart, and the access is a gather.)
+static bool ll_dense(LL *L, IrInst *in, TypeId type) {
+    if (in->flags != ACC_CONTIGUOUS || !ll_scalar(L, type)) return false;
+    IrInst *a = &L->f->insts[in->a];
+    if (a->op != IR_ELEM_ADDR) return false;
+    return type_size(L->c, type_get(L->t, a->type)->elem) == type_size(L->c, type);
+}
+
 static bool ll_masked_uniform(LL *L, IrInst *in) {
     IrFunc *f = L->f;
     return in->c && f->kind != FK_FN && !(f->kind == FK_KERNEL && f->insts[in->c].op == IR_ENTRY_MASK);
@@ -2296,7 +2306,7 @@ static void ll_inst(LL *L, IrValue v) {
             }
             if (V) R = ll_bcast(L, R, in->type);
         } else {
-            R = mem_gather(L, lval(L, in->a, true), ll_mask(L, in->c), in->type, in->flags == ACC_CONTIGUOUS);
+            R = mem_gather(L, lval(L, in->a, true), ll_mask(L, in->c), in->type, ll_dense(L, in, in->type));
         }
     } break;
     case IR_STORE: {
@@ -2316,7 +2326,7 @@ static void ll_inst(LL *L, IrValue v) {
                 mem_store(L, p, x, xt);
             }
         } else {
-            mem_scatter(L, lval(L, in->a, true), lval(L, in->b, true), ll_mask(L, in->c), xt, in->flags == ACC_CONTIGUOUS && lvy(L, in->a));
+            mem_scatter(L, lval(L, in->a, true), lval(L, in->b, true), ll_mask(L, in->c), xt, lvy(L, in->a) && ll_dense(L, in, xt));
         }
     } return;
     case IR_ALLOCA: {
