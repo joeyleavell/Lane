@@ -159,6 +159,7 @@ typedef struct LL {
     const char **vname;    // per value: its LLVM operand (uniform or varying, as the IR says)
     const char ***phi_in;  // per phi: per predecessor, its incoming operand
     const char **phi_tmp;  // per phi held in memory: where its predecessors copy their operands
+    u8        *lazy_ea;    // per IR_ELEM_ADDR: only dense accesses through a linear index use it (ll_lazy_ea)
     u8        *reach;      // per block: reachable from the entry
     const char **bc;       // per value: its broadcast in the current block
     u32       *bc_block;   // block + 1 the broadcast is valid in
@@ -1244,6 +1245,40 @@ static const char *ll_contiguous_base(LL *L, const char *ptrs, const char *mask,
     return E(L, "getelementptr i8, ptr %s, i64 %s", p, back);
 }
 
+// Consecutive lanes at base under a mask: when every lane is on (most gangs), a plain vector
+// load or store, as the x86 backend does: masked moves are slow (on AMD CPUs, masked stores
+// very much so).
+static const char *ll_dense_load(LL *L, const char *base, const char *mask, const char *mt, u32 al) {
+    const char *vt = lvt(L, mt);
+    if (!strcmp(mask, "splat (i1 true)")) return E(L, "load %s, ptr %s, align %u", vt, base, al);
+    const char *all = E(L, "icmp eq i8 %s, -1", ll_mask_bits(L, mask));
+    const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", all, yes, no);
+    ll_place(L, yes);
+    const char *a = E(L, "load %s, ptr %s, align %u", vt, base, al);
+    EV(L, "br label %%%s", done);
+    ll_place(L, no);
+    const char *b = E(L, "call %s %s(ptr %s, i32 %u, <%u x i1> %s, %s zeroinitializer)", vt, masked_name(L, "load", mt), base, al, NL, mask, vt);
+    EV(L, "br label %%%s", done);
+    ll_place(L, done);
+    return E(L, "phi %s [ %s, %%%s ], [ %s, %%%s ]", vt, a, yes, b, no);
+}
+
+static void ll_dense_store(LL *L, const char *base, const char *mask, const char *mt, u32 al, const char *x) {
+    const char *vt = lvt(L, mt);
+    if (!strcmp(mask, "splat (i1 true)")) { EV(L, "store %s %s, ptr %s, align %u", vt, x, base, al); return; }
+    const char *all = E(L, "icmp eq i8 %s, -1", ll_mask_bits(L, mask));
+    const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", all, yes, no);
+    ll_place(L, yes);
+    EV(L, "store %s %s, ptr %s, align %u", vt, x, base, al);
+    EV(L, "br label %%%s", done);
+    ll_place(L, no);
+    EV(L, "call void %s(%s %s, ptr %s, i32 %u, <%u x i1> %s)", masked_name(L, "store", mt), vt, x, base, al, NL, mask);
+    EV(L, "br label %%%s", done);
+    ll_place(L, done);
+}
+
 static const char *mem_gather_at(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous, const char *at);
 static const char *mem_gather(LL *L, const char *ptrs, const char *mask, TypeId type, bool contiguous) {
     return mem_gather_at(L, ptrs, mask, type, contiguous, NULL);
@@ -1262,8 +1297,7 @@ static const char *mem_gather_at(LL *L, const char *ptrs, const char *mask, Type
         u32 al = mem_bytes(s);
         const char *x;
         if (base) {
-            x = E(L, "call %s %s(ptr %s, i32 %u, <%u x i1> %s, %s zeroinitializer)", lvt(L, mt), masked_name(L, "load", mt), base, al, NL,
-                  mask, lvt(L, mt));
+            x = ll_dense_load(L, base, mask, mt, al);
         } else {
             const char *p = lv->l[i].off ? E(L, "getelementptr i8, <%u x ptr> %s, i64 %u", NL, ptrs, lv->l[i].off) : ptrs;
             x = E(L, "call %s %s(<%u x ptr> %s, i32 %u, <%u x i1> %s, %s zeroinitializer)", lvt(L, mt), masked_name(L, "gather", mt), NL,
@@ -1295,7 +1329,7 @@ static void mem_scatter_at(LL *L, const char *ptrs, const char *x, const char *m
         const char *e = scalar ? x : E(L, "extractvalue %s %s%s", vty, x, ll_path(L, &lv->l[i]));
         e = leaf_to_mem(L, e, s, true);
         if (base) {
-            EV(L, "call void %s(%s %s, ptr %s, i32 %u, <%u x i1> %s)", masked_name(L, "store", mt), lvt(L, mt), e, base, al, NL, mask);
+            ll_dense_store(L, base, mask, mt, al, e);
         } else {
             const char *p = lv->l[i].off ? E(L, "getelementptr i8, <%u x ptr> %s, i64 %u", NL, ptrs, lv->l[i].off) : ptrs;
             EV(L, "call void %s(%s %s, <%u x ptr> %s, i32 %u, <%u x i1> %s)", masked_name(L, "scatter", mt), lvt(L, mt), e, NL, p, al,
@@ -2053,13 +2087,15 @@ static const char *ll_cmp_narrow(LL *L, IrInst *in) {
     const char *big = E(L, "icmp ugt i64 %s, 4294967295", n);
     const char *l32 = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
                         E(L, "insertelement %s poison, i32 %s, i64 0", vt, E(L, "trunc i64 %s to i32", n)), vt, NL);
-    const char *B = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", bt,
-                      E(L, "insertelement %s poison, i1 %s, i64 0", bt, big), bt, NL);
+    (void)bt;
+    // A wide mask (ll_wide): the caller takes it as such.
+    const char *B = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
+                      E(L, "insertelement %s poison, i32 %s, i64 0", vt, E(L, "select i1 %s, i32 -1, i32 0", big)), vt, NL);
     static const char *pred[] = { "eq", "ne", "ult", "ule", "ugt", "uge" };
-    const char *c = E(L, "icmp %s %s %s, %s", pred[in->op - IR_EQ], vt, ll_as_v32(L, a), l32);
+    const char *c = E(L, "sext <%u x i1> %s to %s", NL, E(L, "icmp %s %s %s, %s", pred[in->op - IR_EQ], vt, ll_as_v32(L, a), l32), vt);
     // i < n, i <= n, i != n hold when n is big; i > n, i >= n, i == n do not.
-    if (in->op == IR_LT || in->op == IR_LE || in->op == IR_NE) return E(L, "or %s %s, %s", bt, c, B);
-    return E(L, "and %s %s, %s", bt, c, E(L, "xor %s %s, splat (i1 true)", bt, B));
+    if (in->op == IR_LT || in->op == IR_LE || in->op == IR_NE) return E(L, "or %s %s, %s", vt, c, B);
+    return E(L, "and %s %s, %s", vt, c, E(L, "xor %s %s, splat (i32 -1)", vt, B));
 }
 
 // ---------------------------------------------------------------------------
@@ -2107,6 +2143,36 @@ static const char *ll_lane0(LL *L, IrValue v, u32 depth) {
     }
 }
 
+// Whether ll_lane0 would find lane 0's value (without emitting anything).
+static bool ll_linear(LL *L, IrValue v, u32 depth) {
+    IrFunc *f = L->f;
+    IrInst *in = &f->insts[v];
+    if (!v || depth > 8 || !lvy(L, v) || f->kind != FK_KERNEL) return false;
+    LSc s = lsc(L, in->type);
+    if (s.k != LK_INT || ecount(L, in->type) != 1) return false;
+    switch ((IrOp)in->op) {
+    case IR_LANE_ID: return s.bits == 32;
+    case IR_EXTRACT: {
+        IrInst *src = &f->insts[in->a];
+        return (src->op == IR_GLOBAL_ID || src->op == IR_LOCAL_ID) && in->imm == 0 && s.bits == 32 && f->group[0] && f->group[0] % NL == 0;
+    }
+    case IR_ADD: case IR_SUB: {
+        bool av = lvy(L, in->a), bv = lvy(L, in->b);
+        if (av == bv || (in->op == IR_SUB && bv)) return false;
+        IrValue lin = av ? in->a : in->b, u = av ? in->b : in->a;
+        LSc su = lsc(L, lvtype(L, u));
+        return su.k == LK_INT && su.bits == s.bits && ll_linear(L, lin, depth + 1);
+    }
+    case IR_CONVERT: case IR_BITCAST: {
+        if (in->op == IR_CONVERT && in->imm == CONV_SAT) return false;
+        LSc sa = lsc(L, lvtype(L, in->a));
+        return sa.k == LK_INT && sa.bits >= s.bits && ecount(L, lvtype(L, in->a)) == 1 && ll_linear(L, in->a, depth + 1);
+    }
+    default:
+        return false;
+    }
+}
+
 // For a linear index with lane 0's value x: whether lanes 0 to 7 are x to x + 7 without
 // wrapping (and not negative), and x as an i64.
 static const char *ll_lane0_nowrap(LL *L, IrValue idx, const char *x, const char **x64) {
@@ -2133,6 +2199,11 @@ static const char *ll_dense_base(LL *L, IrInst *in, const char *ptrs, const char
     const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
     EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", ok, yes, no);
     ll_place(L, no);
+    if (!ptrs) {   // (a lazy element address: its 8 addresses, here only)
+        LSc si = lsc(L, lvtype(L, ea->b));
+        ptrs = E(L, "getelementptr [%llu x i8], ptr %s, <%u x i64> %s", (unsigned long long)es, lval(L, ea->a, false), NL,
+                 to_i64(L, lval(L, ea->b, true), si, true));
+    }
     const char *slow = ll_contiguous_base(L, ptrs, mask, mem_bytes(lsc(L, type)));
     const char *no_end = L->end_label[L->block];
     EV(L, "br label %%%s", done);
@@ -2382,7 +2453,7 @@ static void ll_inst(LL *L, IrValue v) {
             rw = true;
             break;
         }
-        if (V && n == 1 && in->op >= IR_EQ && in->op <= IR_GE && (R = ll_cmp_narrow(L, in)) != NULL) break;
+        if (V && n == 1 && in->op >= IR_EQ && in->op <= IR_GE && (R = ll_cmp_narrow(L, in)) != NULL) { rw = true; break; }
         if (V && (in->op == IR_DIV || in->op == IR_REM) && n == 1 && sa.k == LK_INT && sb.k == LK_INT && sa.bits <= 32 && !lvy(L, in->b)) {
             R = ll_div_uniform(L, in->op, sa, lval(L, in->a, true), int_resize(L, lval(L, in->b, false), sb, sa, false));
             break;
@@ -2592,6 +2663,7 @@ static void ll_inst(LL *L, IrValue v) {
         R = E(L, "extractvalue %s %s, %u", ll_ty(L, lvtype(L, in->a), V), lval(L, in->a, V), in->op == IR_SLICE_LEN ? 1 : 0);
         break;
     case IR_ELEM_ADDR: {
+        if (L->lazy_ea && L->lazy_ea[v]) return;   // (made where needed: ll_dense_base)
         u64 es = type_size(L->c, type_get(L->t, in->type)->elem);
         bool iv = lvy(L, in->b), pv = lvy(L, in->a);
         LSc si = lsc(L, lvtype(L, in->b));
@@ -2626,7 +2698,8 @@ static void ll_inst(LL *L, IrValue v) {
             if (V) R = ll_bcast(L, R, in->type);
         } else {
             bool dense = ll_dense(L, in, in->type);
-            const char *P = lval(L, in->a, true), *M = ll_mask(L, in->c);
+            bool lazy = L->lazy_ea[in->a];
+            const char *P = lazy ? NULL : lval(L, in->a, true), *M = ll_mask(L, in->c);
             R = mem_gather_at(L, P, M, in->type, dense, dense ? ll_dense_base(L, in, P, M, in->type) : NULL);
         }
     } break;
@@ -2648,7 +2721,8 @@ static void ll_inst(LL *L, IrValue v) {
             }
         } else {
             bool dense = lvy(L, in->a) && ll_dense(L, in, xt);
-            const char *P = lval(L, in->a, true), *X = lval(L, in->b, true), *M = ll_mask(L, in->c);
+            bool lazy = L->lazy_ea[in->a];
+            const char *P = lazy ? NULL : lval(L, in->a, true), *X = lval(L, in->b, true), *M = ll_mask(L, in->c);
             mem_scatter_at(L, P, X, M, xt, dense, dense ? ll_dense_base(L, in, P, M, xt) : NULL);
         }
     } return;
@@ -3273,6 +3347,36 @@ static void ll_dbg_header(LL *L, u32 main_fi, LBuf *out) {
     *out = h;
 }
 
+static bool ll_dense(LL *L, IrInst *in, TypeId type);
+
+// Element addresses (IR_ELEM_ADDR) that only dense accesses use, through a linear index with a
+// uniform base: their accesses take lane 0's address (ll_dense_base), so the vector of 8
+// addresses is made only on the slow path, where it is needed.
+static void ll_lazy_ea(LL *L) {
+    IrFunc *f = L->f;
+    L->lazy_ea = arena_array(L->arena, u8, f->inst_count + 1);
+    for (u32 v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        if (in->op == IR_ELEM_ADDR && lvy(L, v) && !lvy(L, in->a) && ll_linear(L, in->b, 0)) L->lazy_ea[v] = 1;
+    }
+    for (u32 v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        const char *fmt = ir_op_formats[in->op];
+        if (!fmt) continue;
+        bool dense_a = (in->op == IR_LOAD && lvy(L, v) && ll_dense(L, in, in->type)) ||
+                       (in->op == IR_STORE && lvy(L, in->a) && ll_dense(L, in, lvtype(L, in->b)));
+        for (const char *q = fmt; *q; q++) {
+            if (*q == 'a' && in->a < f->inst_count && !dense_a) L->lazy_ea[in->a] = 0;
+            if (*q == 'b' && in->b < f->inst_count) L->lazy_ea[in->b] = 0;
+            if (*q == 'c' && in->c < f->inst_count) L->lazy_ea[in->c] = 0;
+            if (*q == 'l' && in->list) {
+                u32 *items = ir_list_items(f, in->list);
+                for (u32 k = 0; k < ir_list_count(f, in->list); k++) if (items[k] < f->inst_count) L->lazy_ea[items[k]] = 0;
+            }
+        }
+    }
+}
+
 static void ll_function(LL *L, u32 fi) {
     IrFunc *f = L->m->fns[fi];
     L->f = f;
@@ -3296,6 +3400,7 @@ static void ll_function(LL *L, u32 fi) {
     L->vname = arena_array(L->arena, const char *, f->inst_count + 1);
     L->phi_in = arena_array(L->arena, const char **, f->inst_count + 1);
     L->phi_tmp = arena_array(L->arena, const char *, f->inst_count + 1);
+    ll_lazy_ea(L);
     L->reach = arena_array(L->arena, u8, f->block_count + 1);
     u32 *order = arena_array(L->arena, u32, f->block_count + 1);
     u32 norder = ll_rpo(L, order);
