@@ -357,39 +357,45 @@ static u32 leaf_offset(NGen *G, TypeId t, u32 li, bool varying) {
 
 static void ctx_reg(NGen *G, int r) { x_mov_load64(&G->x, r, xm(RSP, F_CTX)); }
 
+// The message an executable prints for a failure (bounds, expect, unreachable) at
+// `node`, as the interpreter words it: a printf format the runtime fills with the
+// index, the length and the lane (runtime/cpu/lane_cpu.c). Returns its offset in
+// the strings block.
+static u32 ng_fail_message(NGen *G, u32 kind, u32 node) {
+    bool spmd = G->f->kind != FK_FN;
+    char what[600];
+    u32 at_node = node;
+    if (kind == LANE_FAIL_BOUNDS) {
+        snprintf(what, sizeof what, "index %%llu is out of range for length %%llu%s", spmd ? " (lane %u)" : "");
+    } else if (kind == LANE_FAIL_EXPECT) {
+        Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
+        Ast *ast = &u->ast;
+        at_node = ast->a[node];
+        u32 t0 = ast->token[at_node], t = t0, depth = 0;   // the call's text, as the interpreter reports it
+        for (; t < u->toks.count; t++) {
+            if (u->toks.kind[t] == TOK_LPAREN) depth++;
+            if (u->toks.kind[t] == TOK_RPAREN && --depth == 0) break;
+        }
+        if (t >= u->toks.count) t = t0;
+        u32 start = u->toks.offset[t0];
+        u32 len = u->toks.offset[t] + u->toks.length[t] - start;
+        if (len > 400) len = 400;
+        u32 n = 0;
+        for (u32 i = 0; i < len; i++) {   // '%' in the source must print as itself
+            if (u->text.ptr[start + i] == '%') what[n++] = '%';
+            what[n++] = u->text.ptr[start + i];
+        }
+        snprintf(what + n, sizeof what - n, " failed%s", spmd ? " in lane %u" : "");
+    } else {
+        snprintf(what, sizeof what, "reached code that should be unreachable");
+    }
+    return ng_where(G, at_node, what);
+}
+
 // Records a failure in the context and leaves the function.
 static void fail_exit(NGen *G, u32 kind, u32 node, u32 lane) {
     if (G->obj) {
-        // The interpreter's message, as a printf format the runtime fills
-        // with the index, the length and the lane (runtime/cpu/lane_cpu.c).
-        bool spmd = G->f->kind != FK_FN;
-        char what[600];
-        u32 at_node = node;
-        if (kind == LANE_FAIL_BOUNDS) {
-            snprintf(what, sizeof what, "index %%llu is out of range for length %%llu%s", spmd ? " (lane %u)" : "");
-        } else if (kind == LANE_FAIL_EXPECT) {
-            Unit *u = &G->c->modules[G->f->module]->units[G->f->unit];
-            Ast *ast = &u->ast;
-            at_node = ast->a[node];
-            u32 t0 = ast->token[at_node], t = t0, depth = 0;   // the call's text, as the interpreter reports it
-            for (; t < u->toks.count; t++) {
-                if (u->toks.kind[t] == TOK_LPAREN) depth++;
-                if (u->toks.kind[t] == TOK_RPAREN && --depth == 0) break;
-            }
-            if (t >= u->toks.count) t = t0;
-            u32 start = u->toks.offset[t0];
-            u32 len = u->toks.offset[t] + u->toks.length[t] - start;
-            if (len > 400) len = 400;
-            u32 n = 0;
-            for (u32 i = 0; i < len; i++) {   // '%' in the source must print as itself
-                if (u->text.ptr[start + i] == '%') what[n++] = '%';
-                what[n++] = u->text.ptr[start + i];
-            }
-            snprintf(what + n, sizeof what - n, " failed%s", spmd ? " in lane %u" : "");
-        } else {
-            snprintf(what, sizeof what, "reached code that should be unreachable");
-        }
-        u32 at = ng_where(G, at_node, what);
+        u32 at = ng_fail_message(G, kind, node);
         ng_addr(G, RAX, ng_sym(G, NSYM_STRINGS, NULL), at);
         ctx_reg(G, R11);
         x_mov_store64(&G->x, xm(R11, CTX_OFF(fail_where)), RAX);

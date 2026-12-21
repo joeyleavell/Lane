@@ -691,6 +691,31 @@ static void cv_debug(NGen *G, CvTypes *T, const char *obj_path, u32 text_sym, Co
     *nrel = R.n;
 }
 
+// Every extern "C" function the program calls must come from the CPU runtime or
+// name its library with @link (added to the link). Reports the others.
+static void native_check_externs(NGen *G) {
+    Checker *c = G->c;
+    for (u32 i = 0; i < G->extern_count; i++) {
+        Symbol *s = c->syms[G->externs[i]];
+        if (native_runtime_has(s->name)) continue;
+        if (s->link.len) { native_add_lib(s->link); continue; }
+        Unit *u = &c->modules[s->module]->units[s->unit];
+        u32 tok = u->ast.token[s->node];
+        bool gpu = s->name.len > 9 && memcmp(s->name.ptr, "lane_gpu_", 9) == 0;
+        if (gpu) {
+            if (!G->gpu_host) diag_emit(c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
+                                        "not built: '%.*s' is part of the std.gpu host API, which executables get with roadmap M3",
+                                        (int)s->name.len, s->name.ptr);
+            G->gpu_host = true;
+        } else {
+            diag_emit(c->diags, DIAG_ERROR, 702, u->file, u->toks.offset[tok], u->toks.length[tok],
+                      "extern function '%.*s' has no implementation in the CPU runtime (a C function needs "
+                      "@link(\"library\"))", (int)s->name.len, s->name.ptr);
+        }
+        G->failed = true;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Module variables at build time
 
@@ -758,71 +783,15 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Programs
-
-// Compiles main (and everything it calls and dispatches) into an object
-// file. Diagnostics go to c->diags; `where` is the node they point at when
-// a problem is not in code (a module variable's value).
-// LANE_TIME: what lane build spent in x86 code generation and in writing the object (code, debug info).
-static u64 g_time_codegen, g_time_obj;
-
-// main_fi: the entry (lane_main); exports: a library's @export functions, each also
-// given a symbol lane_export_<name> that the link exports as <name>.
-static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *exports, u32 nexports, const char *obj_path,
-                             bool debug, bool *skipped) {
-    u64 t_start = time_now_ns();
-    native_lib_count = 0;
-    *skipped = false;
-    NGen *G = arena_item(c->arena, NGen);
-    G->c = c;
-    G->m = m;
-    G->t = &c->types;
-    G->arena = c->arena;
-    G->x.arena = c->arena;
-    G->obj = true;
-    G->entry_fi = main_fi;
-    G->debug_locals = debug;
-    G->fn_labels = arena_array(c->arena, u32, m->fn_count + 1);
-    G->global_table = arena_array(c->arena, u8 *, m->global_count + 1);
-    G->global_used = arena_array(c->arena, u8, m->global_count + 1);
-    G->global_off = arena_array(c->arena, u32, m->global_count + 1);
-    u32 entry = native_fn_label(G, main_fi);
-    u32 *export_labels = arena_array(c->arena, u32, nexports + 1);
-    for (u32 k = 0; k < nexports; k++) export_labels[k] = native_fn_label(G, exports[k]);
-    for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
-        IrFunc *f = m->fns[G->queue[q]];
-        SavedCtx saved = ctx_enter(c, f->module, f->unit);
-        ng_function(G, G->queue[q]);
-        ctx_leave(c, saved);
-    }
-    u64 t_code = time_now_ns();
-    g_time_codegen += t_code - t_start;
-    if (G->failed) { *skipped = G->gpu_host; return false; }
-    if (!x_finish(&G->x)) { diag_emit(c->diags, DIAG_ERROR, 701, 0, 0, 0, "internal: a native label was never placed"); return false; }
-
-    // Every extern must come from the runtime.
-    for (u32 i = 0; i < G->extern_count; i++) {
-        Symbol *s = c->syms[G->externs[i]];
-        if (native_runtime_has(s->name)) continue;
-        if (s->link.len) { native_add_lib(s->link); continue; }
-        Unit *u = &c->modules[s->module]->units[s->unit];
-        u32 tok = u->ast.token[s->node];
-        bool gpu = s->name.len > 9 && memcmp(s->name.ptr, "lane_gpu_", 9) == 0;
-        if (gpu) {
-            if (!G->gpu_host) diag_emit(c->diags, DIAG_WARNING, 705, u->file, u->toks.offset[tok], u->toks.length[tok],
-                                        "not built: '%.*s' is part of the std.gpu host API, which executables get with roadmap M3",
-                                        (int)s->name.len, s->name.ptr);
-            G->gpu_host = true;
-        } else {
-            diag_emit(c->diags, DIAG_ERROR, 702, u->file, u->toks.offset[tok], u->toks.length[tok],
-                      "extern function '%.*s' has no implementation in the CPU runtime (a C function needs "
-                      "@link(\"library\"))", (int)s->name.len, s->name.ptr);
-        }
-        G->failed = true;
-    }
-    if (G->failed) { *skipped = G->gpu_host && c->diags->error_count == 0; return false; }
-
+// The .data section of a program: the module's constant data, then its module
+// variables (those G->global_off places) with the values their initializers give,
+// computed now by the interpreter. Pointers in them become relocations against
+// __lane_data and __lane_globals. Returns false (with a diagnostic) when a value
+// cannot be computed or holds a pointer that is only known at run time.
+static bool native_data_section(NGen *G, u32 main_fi, u8 **data_out, u32 *total_out, u32 *globals_base_out, CoffReloc **rel_out,
+                                u32 *nrel_out) {
+    Checker *c = G->c;
+    IrModule *m = G->m;
     // Module variables: the values their initializers give, computed now.
     u32 data_size = (u32)((m->data_size + 15) & ~15ull);
     u32 globals_base = data_size;
@@ -877,7 +846,65 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
         }
         // (The interpreter's memory is kept: nothing else uses it.)
     }
-    if (G->failed) { free(data); return false; }
+    *data_out = data;
+    *total_out = data_total;
+    *globals_base_out = globals_base;
+    *rel_out = drel;
+    *nrel_out = ndrel;
+    if (G->failed) { free(data); *data_out = NULL; return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+
+// Compiles main (and everything it calls and dispatches) into an object
+// file. Diagnostics go to c->diags; `where` is the node they point at when
+// a problem is not in code (a module variable's value).
+// LANE_TIME: what lane build spent in x86 code generation and in writing the object (code, debug info).
+static u64 g_time_codegen, g_time_obj;
+
+// main_fi: the entry (lane_main); exports: a library's @export functions, each also
+// given a symbol lane_export_<name> that the link exports as <name>.
+static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *exports, u32 nexports, const char *obj_path,
+                             bool debug, bool *skipped) {
+    u64 t_start = time_now_ns();
+    native_lib_count = 0;
+    *skipped = false;
+    NGen *G = arena_item(c->arena, NGen);
+    G->c = c;
+    G->m = m;
+    G->t = &c->types;
+    G->arena = c->arena;
+    G->x.arena = c->arena;
+    G->obj = true;
+    G->entry_fi = main_fi;
+    G->debug_locals = debug;
+    G->fn_labels = arena_array(c->arena, u32, m->fn_count + 1);
+    G->global_table = arena_array(c->arena, u8 *, m->global_count + 1);
+    G->global_used = arena_array(c->arena, u8, m->global_count + 1);
+    G->global_off = arena_array(c->arena, u32, m->global_count + 1);
+    u32 entry = native_fn_label(G, main_fi);
+    u32 *export_labels = arena_array(c->arena, u32, nexports + 1);
+    for (u32 k = 0; k < nexports; k++) export_labels[k] = native_fn_label(G, exports[k]);
+    for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
+        IrFunc *f = m->fns[G->queue[q]];
+        SavedCtx saved = ctx_enter(c, f->module, f->unit);
+        ng_function(G, G->queue[q]);
+        ctx_leave(c, saved);
+    }
+    u64 t_code = time_now_ns();
+    g_time_codegen += t_code - t_start;
+    if (G->failed) { *skipped = G->gpu_host; return false; }
+    if (!x_finish(&G->x)) { diag_emit(c->diags, DIAG_ERROR, 701, 0, 0, 0, "internal: a native label was never placed"); return false; }
+
+    native_check_externs(G);
+    if (G->failed) { *skipped = G->gpu_host && c->diags->error_count == 0; return false; }
+
+    u8 *data;
+    u32 data_total, globals_base, ndrel;
+    CoffReloc *drel;
+    if (!native_data_section(G, main_fi, &data, &data_total, &globals_base, &drel, &ndrel)) return false;
 
     // Unwind data: .xdata holds each function's UNWIND_INFO, .pdata its
     // RUNTIME_FUNCTION (start, end, info), relative to the image (ADDR32NB).
@@ -1026,7 +1053,9 @@ static bool find_runtime_obj(char *out, u32 cap) {
 }
 
 // A library (nexports > 0) is linked with /dll and exports each function by its name.
-static bool native_link(Checker *c, const char *obj_path, const char *exe_path, IrModule *m, const u32 *exports, u32 nexports) {
+// extra_obj: a second object of the program (the LLVM backend's code), or NULL.
+static bool native_link(Checker *c, const char *obj_path, const char *extra_obj, const char *exe_path, IrModule *m, const u32 *exports,
+                        u32 nexports) {
     char lld[MAX_PATH], rt[MAX_PATH];
     if (!find_lld_link(lld, sizeof lld)) {
         diag_emit(c->diags, DIAG_ERROR, 704, 0, 0, 0, "lld-link was not found: install LLVM, or put lld-link.exe on PATH");
@@ -1044,6 +1073,7 @@ static bool native_link(Checker *c, const char *obj_path, const char *exe_path, 
     if (dot) strcpy(dot, ".pdb");
     int len = snprintf(cmd, sizeof cmd, "\"%s\" /nologo %s /debug:full /pdb:\"%s\" /out:\"%s\" \"%s\" \"%s\"",
                        lld, nexports ? "/dll" : "/subsystem:console /stack:0x1000000", pdb, exe_path, obj_path, rt);
+    if (extra_obj && len > 0 && (size_t)len < sizeof cmd) len += snprintf(cmd + len, sizeof cmd - (size_t)len, " \"%s\"", extra_obj);
     for (u32 k = 0; k < nexports && len > 0 && (size_t)len < sizeof cmd; k++) {
         Str nm = m->fns[exports[k]]->name;
         len += snprintf(cmd + len, sizeof cmd - (size_t)len, " /export:%.*s=lane_export_%.*s", (int)nm.len, nm.ptr,
