@@ -172,7 +172,8 @@ geometric mean of each scenario's median frame time, relative to `--opt` (lower 
 | `--release`, partitions (ThinLTO) | 0.88 | 0.90 |
 
 One module is faster than `--opt` in every scenario but moving_rays_1k on all threads (0.19 ms
-against 0.17 ms); characters (1.6x faster) and broad phase (1.4x) gain most.
+against 0.17 ms); characters (1.6x faster) and broad phase (1.4x) gain most. (Three rounds; two
+more with the final compiler of this change gave 0.77 and 0.74.)
 
 **Run time, Lane's bench kernels** (bench/lane, one round of 10 samples each), `--release` against
 `--opt`: scalar code 0.4x to 1.4x (grayscale, horner and sum 2-3x faster; matmul 1.6x slower),
