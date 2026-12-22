@@ -1210,6 +1210,7 @@ static void gen_function(SpvGen *G, u32 fi) {
     G->vid = arena_array(G->arena, u32, f->inst_count + 1);
     G->logical = arena_array(G->arena, u8, f->inst_count + 1);
     G->known_true = arena_array(G->arena, u8, f->inst_count + 1);
+    G->defined = arena_array(G->arena, u8, f->inst_count + 1);
     G->labels = arena_array(G->arena, u32, f->block_count + 1);
     G->last_labels = arena_array(G->arena, u32, f->block_count + 1);
     G->emitted = arena_array(G->arena, u8, f->block_count + 1);
@@ -1275,6 +1276,7 @@ static void gen_function(SpvGen *G, u32 fi) {
             u32 nw = 0;
             words[nw++] = ty;
             words[nw++] = val(G, v);
+            G->defined[v] = 1;
             u32 start = G->code.n + 1;   // where words[0] will land
             for (u32 k = 0; k < bl->pred_count && nw + 2 <= ARRAY_COUNT(words); k++) {
                 u32 p = bl->preds[k];
@@ -1332,6 +1334,13 @@ static void gen_function(SpvGen *G, u32 fi) {
             }
         }
         G->last_labels[b] = G->cur_label;
+    }
+    // An id nothing defines makes a module drivers crash on: refuse it here.
+    for (IrValue v = 1; v < f->inst_count && !G->failed; v++) {
+        if (G->vid[v] && !G->defined[v]) {
+            spv_fail(G, f->insts[v].node, "a value of '%.*s' is used but never defined (%s %%%u; a compiler bug)",
+                     (int)f->name.len, f->name.ptr, ir_op_names[f->insts[v].op], v);
+        }
     }
     for (u32 i = 0; i < G->patch_count; i++) G->code.w[G->patch_at[i]] = G->last_labels[G->patch_block[i]];
     SPV0(G, &G->code, SpvOpFunctionEnd);

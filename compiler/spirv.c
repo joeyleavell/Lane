@@ -128,6 +128,7 @@ typedef struct SpvGen {
     u8       *logical;       // per IR value: a Workgroup pointer, not an address
     TypeId   *logical_type;  // ... and the Lane type it points to
     u8       *known_true;    // per IR value: a mask that is all lanes
+    u8       *defined;       // per IR value: its id has a result (gen_function checks every id used)
     u32      *labels, *last_labels;
     u8       *emitted;
     u32       cur_label;
@@ -504,6 +505,7 @@ static u32 val(SpvGen *G, IrValue v) {
 // Binds the result of an IR instruction. If a phi already referred to it,
 // the id is joined with a copy.
 static void define(SpvGen *G, IrValue v, u32 id, u32 type) {
+    G->defined[v] = 1;
     if (!G->vid[v]) { G->vid[v] = id; return; }
     if (G->vid[v] == id) return;
     SPV(G, &G->code, SpvOpCopyObject, type, G->vid[v], id);

@@ -104,7 +104,7 @@ typedef u32 IrValue;   // instruction index; 0 = none
     X(CALL_C,          "call_c",          "al")  /* a C function through a pointer (Windows x64): target, arguments */ \
     X(DISPATCH,        "dispatch",        "Fal") /* kernel; the pool (*cpu.Pool); count, arguments */ \
     X(GPU_SPIRV,       "gpu_spirv",       "F")   /* the kernel's SPIR-V words: []const u32 */ \
-    X(INTRINSIC,       "intrinsic",       "Pl")  /* a builtin the interpreter cannot run yet */ \
+    X(INTRINSIC,       "intrinsic",       "Plc") /* a texture builtin: arguments, mask */ \
     X(EXPECT,          "expect",          "ac")  \
     X(BARRIER,         "barrier",         "")    \
     X(ATOMIC,          "atomic",          "Aalc")/* address, values (1, or 2 for cas), mask; imm: ATOM_*; imm2: scope << 4 | order */ \
