@@ -2729,6 +2729,22 @@ static void n2_note_lane0(N2 *N, IrValue v, IrInst *in) {
     N->lane0[v] = r;
 }
 
+// The leaves of an element M_AOS moves lane by lane: how many, then for each its offset in
+// the element, bytes in memory, signed (| 2 when 8 bytes a lane), and bool. NULL: not these leaves.
+static u32 *n2_aos_leaves(N2 *N, NLeaves *ls) {
+    u32 *table = arena_array(N->G->arena, u32, 4 * ls->n + 1), *o = table;
+    *o++ = ls->n;
+    for (u32 li = 0; li < ls->n; li++) {
+        NLeaf *l = &ls->l[li];
+        if (l->mem_size > 8 || (l->size == 8 && l->mem_size != 8)) return NULL;
+        *o++ = l->mem_off;
+        *o++ = l->mem_size;
+        *o++ = l->sg | (l->size == 8 ? 2 : 0);
+        *o++ = l->kind == LF_BOOL;
+    }
+    return table;
+}
+
 static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
     switch ((IrOp)in->op) {
@@ -3141,19 +3157,10 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             (ls->n > 1 || narrow || (in->flags == ACC_GATHER && !simple4 && !gather8) || (in->flags == ACC_GATHER && !load && !scatter_ok))) {
             // Elements of several leaves (f32x4, structs), narrow ones, scatters:
             // lane by lane, each leaf's lanes in the function's element area.
-            for (u32 li = 0; li < ls->n; li++) {
-                if (ls->l[li].mem_size > 8 || (ls->l[li].size == 8 && ls->l[li].mem_size != 8)) return n2_no(N, "an element with these leaves");
-            }
+            u32 *offs = n2_aos_leaves(N, ls);
+            if (!offs) return n2_no(N, "an element with these leaves");
             NLeaf *il = lf2(N, ea->b, 0);
             if (!vy2(N, ea->b) || il->kind != LF_INT) return n2_no(N, "this element index");
-            // Per leaf: offset in the element, bytes in memory, signed (| 2 when 8 bytes a lane), bool.
-            u32 *offs = arena_array(N->G->arena, u32, 4 * ls->n + 1);
-            for (u32 li = 0; li < ls->n; li++) {
-                offs[4 * li] = ls->l[li].mem_off;
-                offs[4 * li + 1] = ls->l[li].mem_size;
-                offs[4 * li + 2] = ls->l[li].sg | (ls->l[li].size == 8 ? 2 : 0);
-                offs[4 * li + 3] = ls->l[li].kind == LF_BOOL;
-            }
             if (!load) {
                 u32 at = 0;
                 for (u32 li = 0; li < ls->n; li++) {
@@ -3177,7 +3184,6 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
             i->aux = (u32)type_size(N->G->c, type_get(N->G->t, ea->type)->elem);
             i->opc = load;
-            i->imm8 = (u8)ls->n;
             i->imm = (i64)(uintptr_t)offs;
             i->node = in->node;
             // Contiguous elements of four 4-byte leaves (f32x4, i32x4): four moves and a transpose.
@@ -3430,16 +3436,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         bool one_addr = !load && in->flags == ACC_GATHER && !vy2(N, in->a);
         if (vy2(N, in->a) || one_addr) {
             // Through per-lane addresses (varying allocas, pointers in vectors): lane by lane.
-            for (u32 li = 0; li < ls->n; li++) {
-                if (ls->l[li].mem_size > 8 || (ls->l[li].size == 8 && ls->l[li].mem_size != 8)) return n2_no(N, "an element with these leaves");
-            }
-            u32 *offs = arena_array(N->G->arena, u32, 4 * ls->n + 1);
-            for (u32 li = 0; li < ls->n; li++) {
-                offs[4 * li] = ls->l[li].mem_off;
-                offs[4 * li + 1] = ls->l[li].mem_size;
-                offs[4 * li + 2] = ls->l[li].sg | (ls->l[li].size == 8 ? 2 : 0);
-                offs[4 * li + 3] = ls->l[li].kind == LF_BOOL;
-            }
+            u32 *offs = n2_aos_leaves(N, ls);
+            if (!offs) return n2_no(N, "an element with these leaves");
             if (!load) {
                 u32 at = 0;
                 for (u32 li = 0; li < ls->n; li++) {
@@ -3463,7 +3461,6 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             i->nu = 2;
             if (mask) { i->u[i->nu++] = mask; i->aux2 = 1; }
             i->opc = load;
-            i->imm8 = (u8)ls->n;
             i->imm = (i64)(uintptr_t)offs;
             i->node = in->node;
             if (load) {
@@ -10168,7 +10165,8 @@ static void n2_x_aos_lanes(N2Emit *E, MInst *i) {
         int idx_hi = addrs ? n2_r(E, i->u[1]) : (i->w ? n2_r(E, i->u[2]) : -1);
         int mask = i->aux2 ? n2_r(E, i->u[addrs ? 2 : (i->w ? 3 : 2)]) : -1;
         bool load = i->opc != 0;
-        const u32 *offs = (const u32 *)(uintptr_t)i->imm;
+        const u32 *offs = (const u32 *)(uintptr_t)i->imm;   // n2_aos_leaves
+        u32 leaves = *offs++;
         x_vmovdqu_store(x, xm(RSP, F_SCRATCH), idx);
         if (idx_hi >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 32), idx_hi);
         if (mask >= 0) x_vmovdqu_store(x, xm(RSP, F_SCRATCH + 64), mask);
@@ -10184,7 +10182,7 @@ static void n2_x_aos_lanes(N2Emit *E, MInst *i) {
                 x_alu_rr(x, ALU_ADD, RAX, base);
             }
             u32 at = 0;
-            for (u32 j = 0; j < i->imm8; j++) {
+            for (u32 j = 0; j < leaves; j++) {
                 bool wide = (offs[4 * j + 2] & 2) != 0, sg = (offs[4 * j + 2] & 1) != 0, bo = offs[4 * j + 3] != 0;
                 u32 lsz = wide ? 8 : 4;
                 XMem lane = xm(RSP, (i32)(N->aos_area + at + lsz * k));
@@ -10244,7 +10242,7 @@ static void n2_x_aos_tr(N2Emit *E, MInst *i, u32 slow) {
     X86 *x = &N->G->x;
     int base = n2_r(E, i->u[0]);
     bool load = i->opc != 0;
-    u32 k = i->imm8, es = i->aux;
+    u32 k = *(const u32 *)(uintptr_t)i->imm, es = i->aux;
     int r[4] = { n2_r(E, i->t[0]), n2_r(E, i->t[1]), n2_r(E, i->t[2]), n2_r(E, i->t[3]) }, sc[3] = { 13, 14, 15 };
     i32 area = (i32)N->aos_area;
     if (i->nu == 1) {
@@ -12245,7 +12243,9 @@ static void n2_value_loc(N2 *N, NVar *nv, IrValue v, u32 a, u32 b) {
         for (u32 h = 0; h < halves; h++, k++) {
             u32 r = p[k];
             if (r < VR_FIRST || r >= N->nvreg || N->lo[r] == UINT32_MAX) continue;
-            u16 at = (u16)(leaf_offset(G, t, li, nv->varying) + 32 * h);
+            u32 off = leaf_offset(G, t, li, nv->varying) + 32 * h;
+            if (off > 0xFFFF) continue;   // past what a piece can name
+            u16 at = (u16)off;
             if (N->phys[r] >= 0) ng_loc(G, nv, (NLoc){ a, b, NLOC_PIECE, N2_REG(r), at, 0 });
             else ng_loc(G, nv, (NLoc){ a, b, NLOC_RSP_PIECE, 0, (i32)(N->spill_at + (u32)N->spill[r]), at });
         }

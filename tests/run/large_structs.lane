@@ -122,3 +122,70 @@ test "large structs in spmd fns"
     cpu.dispatch(&pool, lg_spmd, 70, out);
     expect(out[0] == out[69] && out[0] > 0.0);
 }
+
+// Per lane, elements of more than 255 members (a count that once was kept in 8 bits: a
+// copy of 256 moved nothing).
+struct LgRow { v: [256]u32 }
+struct LgMixed { on: [130]bool, small: [140]u8, wide: [20]i64, half: [40]i16, last: f32 }
+
+kernel lg_copy_rows(a: []const LgRow, b: []LgRow) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(b)) { b[i] = a[i]; }
+}
+
+kernel lg_swap_mixed(a: []const LgMixed, b: []LgMixed) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(b) && i % 5 != 4)
+    {
+        var m: LgMixed = gather(a, i ^ 1);
+        if ((i & 2) == 0) { m.last += 0.5; m.wide[19] = -7; }
+        scatter(b, i ^ 1, m);
+    }
+}
+
+fn lg_mixed(i: u32) -> LgMixed
+{
+    var m = LgMixed{ last = f32(i), .. };
+    for (k in 0..u32(130)) { m.on[k] = (i + k) % 3 == 0; }
+    for (k in 0..u32(140)) { m.small[k] = trunc(u8, i * 7 + k); }
+    for (k in 0..u32(20)) { m.wide[k] = i64(i) * 10000000000 - i64(k); }
+    for (k in 0..u32(40)) { m.half[k] = trunc(i16, bitcast(i32, k * i) - 300); }
+    return m;
+}
+
+test "varying structs of more than 255 members"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let a = mem.alloc(&arena, LgRow, 20);
+    let b = mem.alloc(&arena, LgRow, 20);
+    for (i in 0..u32(20)) { for (k in 0..u32(256)) { a[i].v[k] = i * 1000 + k; b[i].v[k] = 7; } }
+    cpu.dispatch(&pool, lg_copy_rows, 20, a, b);
+    var wrong: u32 = 0;
+    for (i in 0..u32(20))
+    {
+        for (k in 0..u32(256)) { if (b[i].v[k] != i * 1000 + k) { wrong += 1; } }
+    }
+    expect(wrong == 0);
+
+    let c = mem.alloc(&arena, LgMixed, 20);
+    let d = mem.alloc(&arena, LgMixed, 20);
+    for (i in 0..u32(20)) { c[i] = lg_mixed(i); d[i] = lg_mixed(100); }
+    cpu.dispatch(&pool, lg_swap_mixed, 20, c, d);
+    for (i in 0..u32(20))
+    {
+        let on = (i ^ 1) % 5 != 4;   // the lane that writes element i
+        let edit = on && ((i ^ 1) & 2) == 0;
+        let e = lg_mixed(select(on, i, u32(100)));
+        for (k in 0..u32(130)) { if (d[i].on[k] != e.on[k]) { wrong += 1; } }
+        for (k in 0..u32(140)) { if (d[i].small[k] != e.small[k]) { wrong += 1; } }
+        for (k in 0..u32(19)) { if (d[i].wide[k] != e.wide[k]) { wrong += 1; } }
+        for (k in 0..u32(40)) { if (d[i].half[k] != e.half[k]) { wrong += 1; } }
+        if (d[i].wide[19] != select(edit, i64(-7), e.wide[19])) { wrong += 1; }
+        if (d[i].last != e.last + select(edit, f32(0.5), f32(0.0))) { wrong += 1; }
+    }
+    expect(wrong == 0);
+}
