@@ -51,3 +51,60 @@ test "a []T passed as a []const T, and matrix columns"
     expect(out[1] == 5.0 + 20.0 + 6.0);
     expect(out[7] == 13.0 + 20.0 + 14.0);
 }
+
+// Not inlined, eight parameters, and one signature between them: the module may declare
+// their function type only once.
+spmd fn weigh(
+    xs: uniform []const f32,
+    i: varying u32,
+    a: varying f32,
+    b: varying f32,
+    c: varying f32,
+    d: varying f32,
+    e: varying f32,
+    n: varying u32,
+) -> varying f32
+{
+    var s: varying f32 = a + b * 2.0;
+    for (k in 0..u32(4)) { if (k < n) { s += gather(xs, (i + k) % 64) * c + d - e; } }
+    return s;
+}
+
+spmd fn weigh_twice(
+    xs: uniform []const f32,
+    i: varying u32,
+    a: varying f32,
+    b: varying f32,
+    c: varying f32,
+    d: varying f32,
+    e: varying f32,
+    n: varying u32,
+) -> varying f32
+{
+    var s: varying f32 = 0.0;
+    for (k in 0..u32(2)) { if (k <= n) { s += weigh(xs, i + k, a, b, c, d, e, n); } }
+    return s + weigh(xs, i, b, a, c, d, e, n);
+}
+
+kernel call_same_signature(xs: []f32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < trunc(u32, len(out)))
+    {
+        out[i] = weigh_twice(xs, i, 1.0, 2.0, 3.0, 5.0, 4.0, i % 4)
+            + weigh(xs, i, 1.0, 2.0, 3.0, 5.0, 4.0, 1);
+    }
+}
+
+test "functions with one long signature"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let xs = mem.alloc(&arena, f32, 64);
+    for (i in 0..u32(64)) { xs[i] = f32(i); }
+    let out = mem.alloc(&arena, f32, 64);
+    cpu.dispatch(&pool, call_same_signature, 64, xs, out);
+    expect(out[0] == 5.0 + 4.0 + 5.0 + 1.0);
+    expect(out[1] == 9.0 + 12.0 + 8.0 + 9.0);
+}

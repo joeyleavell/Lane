@@ -102,7 +102,6 @@ typedef struct SpvGen {
     u32       type_cap;
     u32       t_void, t_bool, t_ints[4], t_floats[3];
     u32       ptr_keys[256][3], ptr_count;   // (storage, pointee, id)
-    u32       fn_types[64][10], fn_type_count;   // (id, ret, nparams, params...)
     u64      *const_keys;
     u32      *const_vals, const_cap, const_count;
     u32       glsl;
@@ -404,13 +403,13 @@ static u32 plain_type(SpvGen *G, TypeId id, u32 node) {
     return r;
 }
 
+// SPIR-V allows a function type only once. The types already declared are looked up in the
+// module itself, so there is no table that a long signature or a large module can outgrow.
 static u32 spv_fn_type(SpvGen *G, u32 ret, const u32 *params, u32 n) {
-    for (u32 i = 0; i < G->fn_type_count; i++) {
-        u32 *e = G->fn_types[i];
-        if (e[1] != ret || e[2] != n) continue;
-        bool same = true;
-        for (u32 k = 0; k < n; k++) if (e[3 + k] != params[k]) same = false;
-        if (same) return e[0];
+    const u32 head = ((n + 3) << 16) | SpvOpTypeFunction;
+    for (u32 i = 0; i < G->globals.n; i += G->globals.w[i] >> 16) {
+        const u32 *w = &G->globals.w[i];   // op, id, ret, params...
+        if (w[0] == head && w[2] == ret && !memcmp(&w[3], params, sizeof(u32) * n)) return w[1];
     }
     u32 id = spv_id(G);
     u32 words[70];
@@ -418,13 +417,6 @@ static u32 spv_fn_type(SpvGen *G, u32 ret, const u32 *params, u32 n) {
     words[1] = ret;
     memcpy(&words[2], params, sizeof(u32) * n);
     spv_emitv(G, &G->globals, SpvOpTypeFunction, words, n + 2);
-    if (G->fn_type_count < ARRAY_COUNT(G->fn_types) && n <= 7) {
-        u32 *e = G->fn_types[G->fn_type_count++];
-        e[0] = id;
-        e[1] = ret;
-        e[2] = n;
-        memcpy(&e[3], params, sizeof(u32) * n);
-    }
     return id;
 }
 
