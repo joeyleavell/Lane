@@ -581,7 +581,9 @@ static void ir_seal(IrModule *m, IrFunc *f, u32 block) {
 // Removes phis whose operands are all the same value (or the phi itself),
 // then rewrites every operand to the value that replaced it.
 static void ir_finish(IrModule *m, IrFunc *f) {
-    u32 *fwd = arena_array(m->arena, u32, f->inst_count + 1);
+    u32 phis = 0;   // (each may become an undef, a new instruction)
+    for (u32 bi = 0; bi < f->block_count; bi++) phis += f->blocks[bi].phi_count;
+    u32 *fwd = arena_array(m->arena, u32, f->inst_count + phis + 1);
     bool changed = true;
     while (changed) {
         changed = false;

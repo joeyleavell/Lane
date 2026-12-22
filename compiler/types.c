@@ -62,10 +62,12 @@ typedef struct Types {
     TypeId  t_u1, t_u8, t_u32, t_u64, t_i32, t_f32, t_string, t_u32x3;
 } Types;
 
+// Tables index with the low bits, and a product's low bits depend only on its factors' low
+// bits: the fold brings the high half (a key's block, a float's exponent) down to them.
 static u64 hash_mix(u64 h, u64 v) {
     h ^= v;
-    h *= 1099511628211ull;
-    return h;
+    h *= 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
 }
 
 static u64 type_hash(const Types *t, const Type *ty) {
