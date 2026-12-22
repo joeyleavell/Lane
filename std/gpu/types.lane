@@ -22,6 +22,7 @@ pub enum Error : u8
     out_of_date,      // the swapchain no longer matches its surface: recreate it
     device_lost,
     failed,           // any other Vulkan error; gpu.message has the call and its VkResult
+    unsupported,      // the GPU lacks an optional feature (Properties.ray_queries)
 }
 
 pub fn describe(e: Error) -> []const u8
@@ -38,6 +39,7 @@ pub fn describe(e: Error) -> []const u8
         case .timeout: { return "timeout"; }
         case .out_of_date: { return "swapchain out of date"; }
         case .device_lost: { return "device lost"; }
+        case .unsupported: { return "not supported by this GPU"; }
         default: { return "failed"; }
     }
 }
@@ -74,7 +76,8 @@ pub struct DeviceDesc
     max_pipelines: u32 = 512,
     max_command_buffers: u32 = 64,
     max_semaphores: u32 = 64,
-    max_timestamps: u32 = 16,   // query pools
+    max_timestamps: u32 = 16,   // query pools: Timestamps and CompactedSizes
+    max_accels: u32 = 4096,     // acceleration structures: every Blas and Tlas
 }
 
 pub struct Properties
@@ -89,6 +92,10 @@ pub struct Properties
     timestamp_ns: f32,      // nanoseconds per timestamp tick
     max_texture_size: u32,
     upload_in_vram: bool,   // upload buffers are in device-local memory (resizable BAR)
+    // acceleration structures, and ray queries in kernels and stages (ray.lane)
+    ray_queries: bool,
+    scratch_align: u32,     // what a build's scratch memory is aligned to (0 without ray_queries)
+    max_instances: u32,     // in one Tlas
 }
 
 // ---------------------------------------------------------------------------
@@ -103,12 +110,14 @@ pub enum Memory : u8
 
 pub packed struct BufferUsage : u8
 {
-    storage: u1,    // read and written by kernels and stages through its address
+    storage: u1,       // read and written by kernels and stages through its address
     index: u1,
-    indirect: u1,   // draw or dispatch arguments and draw counts
+    indirect: u1,      // draw or dispatch arguments and draw counts
     copy_src: u1,
     copy_dst: u1,
-    _: u3,
+    accel: u1,         // holds acceleration structures (create_blas, create_tlas)
+    accel_input: u1,   // what they are built from: positions, indices, instance records
+    _: u1,
 }
 
 pub struct BufferDesc
@@ -384,7 +393,8 @@ pub packed struct Stages : u32
     copy: u1,
     host: u1,
     all_commands: u1,
-    _: u21,
+    accel_build: u1,   // builds, updates and copies of acceleration structures
+    _: u20,
 }
 
 pub packed struct Access : u32
@@ -404,7 +414,13 @@ pub packed struct Access : u32
     host_write: u1,
     memory_read: u1,    // any read
     memory_write: u1,   // any write
-    _: u17,
+    // Acceleration structures. A kernel that traces reads one (accel_read, in its own stage); a
+    // build reads its inputs (accel_input), writes its result and reads and writes its scratch
+    // memory (accel_read and accel_write), in accel_build.
+    accel_read: u1,
+    accel_write: u1,
+    accel_input: u1,
+    _: u14,
 }
 
 pub struct MemoryBarrier

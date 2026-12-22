@@ -338,6 +338,7 @@ static u32 cvt_mem(CvTypes *T, TypeId id) {
         r = cvt_int((b->bits + 7) / 8, (b->flags & TF_SIGNED) != 0);
     } break;
     case TY_TEXTURE: case TY_SAMPLER: r = T_UINT4; break;
+    case TY_ACCEL: r = T_UINT8; break;
     case TY_PTR: {
         T->mem[id] = T_64PVOID;   // while the pointee is made (a pointer back to its own struct)
         u32 to = cvt_mem(T, ty.elem);

@@ -6,7 +6,7 @@
 //     samplers as bindless indices, gpu.spirv / gpu.kernel_info /
 //     gpu.push_constants, and gpu.Buffer, a range of GPU memory by address;
 //   - an explicit graphics API (types.lane, device.lane, resources.lane,
-//     commands.lane, swapchain.lane): Vulkan's model -- devices, buffers,
+//     commands.lane, swapchain.lane, ray.lane): Vulkan's model -- devices, buffers,
 //     images, pipelines, command buffers, barriers, semaphores, swapchains --
 //     behind Lane's own types, so that programs do not depend on Vulkan and
 //     the device is created with exactly what Lane code needs.
@@ -18,6 +18,7 @@
 //     64-bit integers, buffer device addresses, scalar block layout, required
 //     subgroup sizes, bindless descriptors), plus dynamic rendering,
 //     synchronization2, timeline semaphores and indirect draw counts;
+//   - ray queries, where the GPU has them (Properties.ray_queries): see ray.lane;
 //   - one pipeline layout for every pipeline: the bindless set 0 (sampled
 //     images, storage images, samplers) and 128 bytes of push constants for
 //     every stage. There are no descriptor sets or layouts to manage: a

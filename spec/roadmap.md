@@ -59,6 +59,8 @@ Milestones are ordered so that each one produces something that runs.
 - [x] `vertex` and `fragment` stages (spec §9.4): interface structs with `@position`, `@flat`, `@noperspective`, `@target(n)`,
       `@depth`; stage built-ins; `discard` as demote; `ddx`/`ddy`/`fwidth` and implicit-level `sample`; SPIR-V Vertex and Fragment
       modules; `gpu.stage_info`, `gpu.check_pipeline`; `tests/exe/gpu_stages` draws and checks every feature on the GPU
+- [x] Ray queries (spec §9.5): `accel`, `gpu.trace`, `gpu.occluded` and the `gpu.ray_query` loop in kernels and stages; acceleration
+      structures in `std.gpu` (build, refit, compaction, instances written by the GPU); optional on the device; `tests/exe/gpu_rays`
 - Stages on the CPU (a reference rasterizer for `lane test`); mesh and task stages
 - A frame-graph library over `std.gpu` (barriers computed once); a compute-only queue; debug labels (needs function-pointer values)
 - **Milestone demo:** a C host dispatching Lane kernels on the GPU

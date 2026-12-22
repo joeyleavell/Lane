@@ -1,0 +1,140 @@
+// Ray queries (std/gpu/ray.lane): compiled to SPIR-V and validated. Tracing
+// needs a scene, which only a GPU program has: tests/exe/gpu_rays runs these shapes.
+
+import std.gpu;
+
+struct View { origin: f32x3, forward: f32x3, width: u32, height: u32 }
+
+spmd fn view_ray(v: uniform *const View, i: varying u32) -> varying gpu.Ray
+{
+    let x = f32(i % v.width) / f32(v.width) - 0.5;
+    let y = f32(i / v.width) / f32(v.height) - 0.5;
+    return { origin = v.origin, direction = v.forward + f32x3(x, y, 0.0), .. };
+}
+
+// A decision per candidate, in a function: it takes the hit, not the query.
+spmd fn solid(cutoff: uniform []const f32, h: varying gpu.Hit) -> varying bool
+{
+    return h.barycentrics.x + h.barycentrics.y < gather(cutoff, h.geometry);
+}
+
+kernel closest(scene: accel, v: *const View, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let h = gpu.trace(scene, view_ray(v, i));
+        out[i] = select(h.hit, h.distance, -1.0);
+    }
+}
+
+kernel shadows(scene: accel, v: *const View, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = u32(u1(gpu.occluded(scene, view_ray(v, i)))); }
+}
+
+// Everything a hit has.
+kernel every_part(scene: accel, v: *const View, hits: []gpu.Hit, points: []f32x3) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(hits))
+    {
+        let r = view_ray(v, i);
+        let h = gpu.trace(scene, r);
+        hits[i] = h;
+        let p = r.origin + r.direction * h.distance;
+        points[i] = h.object_to_world * f32x4(h.world_to_object * f32x4(p, 1.0), 1.0);
+    }
+}
+
+// Lanes leave the loop one by one, by its condition, a break and stop.
+kernel alpha_tested(scene: accel, v: *const View, cutoff: []const f32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let q = gpu.ray_query(scene, view_ray(v, i));
+        var steps: u32 = 0;
+        while (gpu.proceed(q))
+        {
+            steps += 1;
+            if (steps > 100) { break; }
+            let c = gpu.candidate(q);
+            if (!solid(cutoff, c)) { continue; }
+            gpu.accept(q);
+            if (c.id == 7) { gpu.stop(q); }
+        }
+        let h = gpu.committed(q);
+        out[i] = h.distance + f32(steps);
+    }
+}
+
+// A reduction keeps the kernel's masks: every lane runs the loop until the last is done.
+kernel masked(scene: accel, v: *const View, cutoff: []const f32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var far: f32 = 0.0;
+    if (i % 3 != 0)
+    {
+        let q = gpu.ray_query(scene, view_ray(v, i));
+        while (gpu.proceed(q)) { if (solid(cutoff, gpu.candidate(q))) { gpu.accept(q); } }
+        far = gpu.committed(q).distance;
+    }
+    let farthest = reduce_max(far);
+    if (i < len(out)) { out[i] = far / max(farthest, 1.0); }
+}
+
+// Two queries at once, and one started again by every turn of a loop.
+kernel bounces(scene: accel, v: *const View, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(out)) { return; }
+    var r = view_ray(v, i);
+    let whole = gpu.ray_query(scene, r);
+    gpu.proceed(whole);
+    var total: f32 = 0.0;
+    for (k in 0..u32(4))
+    {
+        let q = gpu.ray_query(scene, r);
+        while (gpu.proceed(q)) { gpu.accept(q); }
+        let h = gpu.committed(q);
+        if (!h.hit) { break; }
+        total += h.distance;
+        r.origin = r.origin + r.direction * h.distance;
+        r.direction = select(k % 2 == 0, -r.direction, f32x3(0.0, 1.0, 0.0));
+        r.t_min = 0.001;
+    }
+    out[i] = total - gpu.committed(whole).distance;
+}
+
+struct Placed { transform: f32x4x3, mesh: gpu.BlasRef, id: u32 }
+
+// Instance records written on the GPU.
+kernel place(objects: []const Placed, records: []gpu.InstanceRecord) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(records))
+    {
+        let o = objects[i];
+        records[i] = gpu.instance_spmd(
+            { transform = o.transform, blas = o.mesh, id = o.id, flags = { no_cull = 1, .. }, .. },
+        );
+    }
+}
+
+struct Facing { @position pos: f32x4, world: f32x3 }
+struct Shaded { @target(0) color: f32x4 }
+
+pub vertex full_vs(scene: accel, light: f32x3) -> Facing
+{
+    let p = f32x2(f32(vertex_id & 1), f32(vertex_id >> 1)) * 4.0 - 1.0;
+    return { pos = f32x4(p, 0.0, 1.0), world = f32x3(p, 0.0) };
+}
+
+// Stages trace too.
+pub fragment shadowed_fs(scene: accel, light: f32x3, input: Facing) -> Shaded
+{
+    let dark = gpu.occluded(scene, { origin = input.world, t_min = 0.01, direction = light, .. });
+    return { color = f32x4(select(dark, 0.1, 1.0)) };
+}

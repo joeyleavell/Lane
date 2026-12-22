@@ -1313,4 +1313,116 @@ test "C layout"
             && align_of(vk.VkWin32SurfaceCreateInfoKHR) == 8,
         "vk.VkWin32SurfaceCreateInfoKHR",
     );
+    static_assert(
+        size_of(vk.VkDeviceOrHostAddressKHR) == 8 && align_of(vk.VkDeviceOrHostAddressKHR) == 8,
+        "vk.VkDeviceOrHostAddressKHR",
+    );
+    static_assert(
+        size_of(vk.VkDeviceOrHostAddressConstKHR) == 8
+            && align_of(vk.VkDeviceOrHostAddressConstKHR) == 8,
+        "vk.VkDeviceOrHostAddressConstKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureBuildRangeInfoKHR) == 16
+            && align_of(vk.VkAccelerationStructureBuildRangeInfoKHR) == 4,
+        "vk.VkAccelerationStructureBuildRangeInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkAabbPositionsKHR) == 24 && align_of(vk.VkAabbPositionsKHR) == 4,
+        "vk.VkAabbPositionsKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureGeometryTrianglesDataKHR) == 64
+            && align_of(vk.VkAccelerationStructureGeometryTrianglesDataKHR) == 8,
+        "vk.VkAccelerationStructureGeometryTrianglesDataKHR",
+    );
+    static_assert(
+        size_of(vk.VkTransformMatrixKHR) == 48 && align_of(vk.VkTransformMatrixKHR) == 4,
+        "vk.VkTransformMatrixKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureGeometryAabbsDataKHR) == 32
+            && align_of(vk.VkAccelerationStructureGeometryAabbsDataKHR) == 8,
+        "vk.VkAccelerationStructureGeometryAabbsDataKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureGeometryInstancesDataKHR) == 32
+            && align_of(vk.VkAccelerationStructureGeometryInstancesDataKHR) == 8,
+        "vk.VkAccelerationStructureGeometryInstancesDataKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureGeometryDataKHR) == 64
+            && align_of(vk.VkAccelerationStructureGeometryDataKHR) == 8,
+        "vk.VkAccelerationStructureGeometryDataKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureGeometryKHR) == 96
+            && align_of(vk.VkAccelerationStructureGeometryKHR) == 8,
+        "vk.VkAccelerationStructureGeometryKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureBuildGeometryInfoKHR) == 80
+            && align_of(vk.VkAccelerationStructureBuildGeometryInfoKHR) == 8,
+        "vk.VkAccelerationStructureBuildGeometryInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureInstanceKHR) == 64
+            && align_of(vk.VkAccelerationStructureInstanceKHR) == 8,
+        "vk.VkAccelerationStructureInstanceKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureCreateInfoKHR) == 64
+            && align_of(vk.VkAccelerationStructureCreateInfoKHR) == 8,
+        "vk.VkAccelerationStructureCreateInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkWriteDescriptorSetAccelerationStructureKHR) == 32
+            && align_of(vk.VkWriteDescriptorSetAccelerationStructureKHR) == 8,
+        "vk.VkWriteDescriptorSetAccelerationStructureKHR",
+    );
+    static_assert(
+        size_of(vk.VkPhysicalDeviceAccelerationStructureFeaturesKHR) == 40
+            && align_of(vk.VkPhysicalDeviceAccelerationStructureFeaturesKHR) == 8,
+        "vk.VkPhysicalDeviceAccelerationStructureFeaturesKHR",
+    );
+    static_assert(
+        size_of(vk.VkPhysicalDeviceAccelerationStructurePropertiesKHR) == 64
+            && align_of(vk.VkPhysicalDeviceAccelerationStructurePropertiesKHR) == 8,
+        "vk.VkPhysicalDeviceAccelerationStructurePropertiesKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureDeviceAddressInfoKHR) == 24
+            && align_of(vk.VkAccelerationStructureDeviceAddressInfoKHR) == 8,
+        "vk.VkAccelerationStructureDeviceAddressInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureVersionInfoKHR) == 24
+            && align_of(vk.VkAccelerationStructureVersionInfoKHR) == 8,
+        "vk.VkAccelerationStructureVersionInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkCopyAccelerationStructureToMemoryInfoKHR) == 40
+            && align_of(vk.VkCopyAccelerationStructureToMemoryInfoKHR) == 8,
+        "vk.VkCopyAccelerationStructureToMemoryInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkCopyMemoryToAccelerationStructureInfoKHR) == 40
+            && align_of(vk.VkCopyMemoryToAccelerationStructureInfoKHR) == 8,
+        "vk.VkCopyMemoryToAccelerationStructureInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkCopyAccelerationStructureInfoKHR) == 40
+            && align_of(vk.VkCopyAccelerationStructureInfoKHR) == 8,
+        "vk.VkCopyAccelerationStructureInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkAccelerationStructureBuildSizesInfoKHR) == 40
+            && align_of(vk.VkAccelerationStructureBuildSizesInfoKHR) == 8,
+        "vk.VkAccelerationStructureBuildSizesInfoKHR",
+    );
+    static_assert(
+        size_of(vk.VkPhysicalDeviceRayQueryFeaturesKHR) == 24
+            && align_of(vk.VkPhysicalDeviceRayQueryFeaturesKHR) == 8,
+        "vk.VkPhysicalDeviceRayQueryFeaturesKHR",
+    );
 }

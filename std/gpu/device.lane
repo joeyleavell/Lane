@@ -106,6 +106,27 @@ struct QuerySlot
     count: u32,
 }
 
+// A Blas or a Tlas.
+struct AccelSlot
+{
+    accel: vk.VkAccelerationStructureKHR,
+    address: u64,
+    size: u64,
+    top: bool,
+}
+
+// The acceleration structure commands, which the Vulkan loader does not export.
+struct AccelCalls
+{
+    create: vk.PFN_vkCreateAccelerationStructureKHR,
+    destroy: vk.PFN_vkDestroyAccelerationStructureKHR,
+    sizes: vk.PFN_vkGetAccelerationStructureBuildSizesKHR,
+    address: vk.PFN_vkGetAccelerationStructureDeviceAddressKHR,
+    build: vk.PFN_vkCmdBuildAccelerationStructuresKHR,
+    copy: vk.PFN_vkCmdCopyAccelerationStructureKHR,
+    write_properties: vk.PFN_vkCmdWriteAccelerationStructuresPropertiesKHR,
+}
+
 struct SwapchainSlot
 {
     swapchain: vk.VkSwapchainKHR,
@@ -157,6 +178,10 @@ pub struct Device
     surfaces: []vk.VkSurfaceKHR,
     swapchain_slots: Slots,
     swapchains: []SwapchainSlot,
+
+    accel: AccelCalls,   // with props.ray_queries
+    accel_slots: Slots,
+    accels: []AccelSlot,
 }
 
 pub const PUSH_BYTES: u32 = 128;
@@ -332,6 +357,8 @@ fn vk_stages(s: Stages) -> u64
     if (s.copy == 1) { v |= vk.VK_PIPELINE_STAGE_2_COPY_BIT | vk.VK_PIPELINE_STAGE_2_CLEAR_BIT; }
     if (s.host == 1) { v |= vk.VK_PIPELINE_STAGE_2_HOST_BIT; }
     if (s.all_commands == 1) { v |= vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; }
+    // (the synchronization2 bits have the values of the older ones)
+    if (s.accel_build == 1) { v |= u64(vk.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR); }
     return v;
 }
 
@@ -353,6 +380,9 @@ fn vk_access(a: Access) -> u64
     if (a.host_write == 1) { v |= vk.VK_ACCESS_2_HOST_WRITE_BIT; }
     if (a.memory_read == 1) { v |= vk.VK_ACCESS_2_MEMORY_READ_BIT; }
     if (a.memory_write == 1) { v |= vk.VK_ACCESS_2_MEMORY_WRITE_BIT; }
+    if (a.accel_read == 1) { v |= u64(vk.VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR); }
+    if (a.accel_write == 1) { v |= u64(vk.VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR); }
+    if (a.accel_input == 1) { v |= vk.VK_ACCESS_2_SHADER_READ_BIT; }
     return v;
 }
 
@@ -548,6 +578,9 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         timestamp_ns = p.limits.timestampPeriod,
         max_texture_size = p.limits.maxImageDimension2D,
         upload_in_vram = false,
+        ray_queries = false,
+        scratch_align = 0,
+        max_instances = 0,
     };
     // Upload memory is in VRAM when a device-local, host-visible type has a large heap.
     for (i in 0..dev.memory.memoryTypeCount)
@@ -654,6 +687,30 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
             enable.pNext = &mr;
         }
     }
+    // Acceleration structures and ray queries, where the GPU has both.
+    var asf = vk.VkPhysicalDeviceAccelerationStructureFeaturesKHR{ .. };
+    var rqf = vk.VkPhysicalDeviceRayQueryFeaturesKHR{ .. };
+    if (has_extension(dev.physical, "VK_KHR_acceleration_structure")
+        && has_extension(dev.physical, "VK_KHR_ray_query")
+        && has_extension(dev.physical, "VK_KHR_deferred_host_operations"))
+    {
+        rqf.pNext = &asf;
+        var q = vk.VkPhysicalDeviceFeatures2{ pNext = &rqf, .. };
+        vk.vkGetPhysicalDeviceFeatures2(dev.physical, &q);
+        if (asf.accelerationStructure != 0 && rqf.rayQuery != 0)
+        {
+            asf = { accelerationStructure = vk.VK_TRUE, pNext = enable.pNext, .. };
+            rqf = { rayQuery = vk.VK_TRUE, pNext = &asf, .. };
+            enable.pNext = &rqf;
+            var limits = vk.VkPhysicalDeviceAccelerationStructurePropertiesKHR{ .. };
+            var with_limits = vk.VkPhysicalDeviceProperties2{ pNext = &limits, .. };
+            vk.vkGetPhysicalDeviceProperties2(dev.physical, &with_limits);
+            dev.props.ray_queries = true;
+            dev.props.scratch_align = max(limits.minAccelerationStructureScratchOffsetAlignment, 1);
+            // an instance's id has 24 bits, and counts are u32
+            dev.props.max_instances = trunc(u32, min(limits.maxInstanceCount, 0xFFFFFFFF));
+        }
+    }
     let priority: f32 = 1.0;
     let queue_info = vk.VkDeviceQueueCreateInfo{
         queueFamilyIndex = dev.family,
@@ -661,7 +718,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
         pQueuePriorities = &priority,
         ..
     };
-    var device_exts: [2]*const u8 = undefined;
+    var device_exts: [5]*const u8 = undefined;
     var ext_count: u32 = 0;
     if (desc.swapchain)
     {
@@ -672,6 +729,13 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     {
         device_exts[ext_count] = "VK_KHR_shader_maximal_reconvergence".ptr;
         ext_count += 1;
+    }
+    if (dev.props.ray_queries)
+    {
+        device_exts[ext_count] = "VK_KHR_deferred_host_operations".ptr;
+        device_exts[ext_count + 1] = "VK_KHR_acceleration_structure".ptr;
+        device_exts[ext_count + 2] = "VK_KHR_ray_query".ptr;
+        ext_count += 3;
     }
     let device_info = vk.VkDeviceCreateInfo{
         pNext = &enable,
@@ -684,6 +748,7 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     let rd = vk.vkCreateDevice(dev.physical, &device_info, null, &dev.device);
     if (rd != vk.VK_SUCCESS) { return (dev, vk_fail(dev, rd, "vkCreateDevice")); }
     vk.vkGetDeviceQueue(dev.device, dev.family, 0, &dev.queue);
+    if (dev.props.ray_queries) { dev.props.ray_queries = load_accel_calls(dev); }
 
     // The bindless set: sampled images, storage images, samplers (Lane's set 0).
     // Update-after-bind, so resources can be made while recorded command
@@ -796,6 +861,8 @@ pub fn create_device(arena: *mem.Arena, desc: DeviceDesc) -> (*Device, Error)
     dev.queries = mem.alloc(arena, QuerySlot, u64(desc.max_timestamps) + 1);
     dev.surface_slots = slots(arena, 8);
     dev.surfaces = mem.alloc(arena, vk.VkSurfaceKHR, 9);
+    dev.accel_slots = slots(arena, desc.max_accels);
+    dev.accels = mem.alloc(arena, AccelSlot, u64(desc.max_accels) + 1);
     dev.swapchain_slots = slots(arena, 8);
     dev.swapchains = mem.alloc(arena, SwapchainSlot, 9);
     return (dev, .ok);
@@ -841,6 +908,10 @@ pub fn destroy_device(dev: *Device)
             {
                 vk.vkDestroySampler(dev.device, dev.samplers[i], null);
             }
+        }
+        for (i in 1..len(dev.accels))
+        {
+            if (dev.accel_slots.live[i]) { free_accel(dev, trunc(u32, i)); }
         }
         for (i in 1..len(dev.images))
         {

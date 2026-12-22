@@ -417,6 +417,28 @@ static u32 ir_list(IrModule *m, IrFunc *f, const IrValue *vals, u32 n) {
 static u32 ir_list_count(const IrFunc *f, u32 list) { return list ? f->extra[list] : 0; }
 static u32 *ir_list_items(const IrFunc *f, u32 list) { return &f->extra[list + 1]; }
 
+#define RAYS_ON_CPU "cpu.dispatch of '%.*s', which traces rays: only the GPU does that (gpu.dispatch)"
+
+static bool ir_traces_from(const IrModule *m, u32 fi, u8 *seen) {
+    if (seen[fi]) return false;
+    seen[fi] = 1;
+    const IrFunc *f = m->fns[fi];
+    for (u32 i = 1; i < f->inst_count; i++) {
+        const IrInst *in = &f->insts[i];
+        if (in->op == IR_INTRINSIC && builtin_traces(in->imm)) return true;
+        if (in->op == IR_CALL && ir_traces_from(m, in->imm, seen)) return true;
+    }
+    return false;
+}
+
+// Whether function fi, or one it calls, traces rays: a kernel that does runs on the GPU only.
+static bool ir_traces(const IrModule *m, u32 fi) {
+    u8 *seen = calloc(m->fn_count, 1);
+    bool yes = seen && ir_traces_from(m, fi, seen);
+    free(seen);
+    return yes;
+}
+
 // Appends an instruction to a block. Phis go to the front, after other phis.
 static IrValue ir_add(IrModule *m, IrFunc *f, u32 block, IrInst inst) {
     IR_GROW(m->arena, f->insts, f->inst_count, f->inst_cap, 1);

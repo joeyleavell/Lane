@@ -55,6 +55,10 @@ pub fn create_buffer(dev: *Device, desc: BufferDesc) -> (Buffer, Error)
 {
     var b = Buffer{ address = 0, size = desc.size };
     if (desc.size == 0) { return (b, fail(dev, .invalid_argument, "create_buffer: size 0")); }
+    if ((desc.usage.accel == 1 || desc.usage.accel_input == 1) && !dev.props.ray_queries)
+    {
+        return (b, no_ray_queries(dev, "create_buffer: usage accel or accel_input"));
+    }
     let (index, got) = take(&dev.buffer_slots);
     if (!got)
     {
@@ -74,6 +78,14 @@ pub fn create_buffer(dev: *Device, desc: BufferDesc) -> (Buffer, Error)
     if (desc.usage.indirect == 1) { usage |= vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT; }
     if (desc.usage.copy_src == 1) { usage |= vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT; }
     if (desc.usage.copy_dst == 1) { usage |= vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT; }
+    if (desc.usage.accel == 1)
+    {
+        usage |= vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+    if (desc.usage.accel_input == 1)
+    {
+        usage |= vk.VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
     let info = vk.VkBufferCreateInfo{
         size = desc.size,
         usage = usage,
@@ -539,8 +551,24 @@ pub fn sampler_index(smp: Sampler) -> u32
 // ---------------------------------------------------------------------------
 // Pipelines. All of them use the device's one layout.
 
+// Whether SPIR-V declares the RayQueryKHR capability (capabilities come first in a module).
+fn traces_rays(code: []const u32) -> bool
+{
+    var i: u64 = 5;
+    while (i + 1 < len(code) && code[i] == ((2 << 16) | 17))   // OpCapability
+    {
+        if (code[i + 1] == 4472) { return true; }
+        i += 2;
+    }
+    return false;
+}
+
 fn shader_module(dev: *Device, code: []const u32, module: *vk.VkShaderModule) -> Error
 {
+    if (!dev.props.ray_queries && traces_rays(code))
+    {
+        return no_ray_queries(dev, "a pipeline whose code traces rays");
+    }
     let info = vk.VkShaderModuleCreateInfo{ codeSize = len(code) * 4, pCode = code.ptr, .. };
     let r = vk.vkCreateShaderModule(dev.device, &info, null, module);
     if (r != vk.VK_SUCCESS) { return vk_fail(dev, r, "vkCreateShaderModule"); }

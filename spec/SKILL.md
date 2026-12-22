@@ -181,6 +181,23 @@ gpu.wait(dev, timeline, 1, 1000000000);
 - Images: `bitcast(tex2d<f32x4>, gpu.texture(img))`; samplers: `bitcast(sampler, gpu.sampler_index(s))`. Layout changes go in `gpu.ImageBarrier`s (`gpu.Layout.discard`, `general`, `read`, `target`, `copy_src`, `copy_dst`, `present`).
 - Descriptions end with `..`: names, attachments and clears left out are zero.
 
+## Ray queries
+
+Only where `gpu.properties(dev).ray_queries`; traces run on the GPU only (no `cpu.dispatch`). Spec §9.5, `std/gpu/ray.lane`, `tests/exe/gpu_rays`.
+
+```lane
+kernel shade(scene: accel, rays: []const gpu.Ray, out: []f32) grid(1) group(64) {   // scene: gpu.scene(dev, tlas), uniform
+    let r = rays[global_id.x];
+    let hit  = gpu.trace(scene, r);                         // closest: hit.hit, distance, instance, id, geometry, triangle, barycentrics, front
+    let dark = gpu.occluded(scene, r);                      // any hit
+    let q = gpu.ray_query(scene, r);                        // alpha test: q stays in this let
+    while (gpu.proceed(q)) { if (solid(gpu.candidate(q))) { gpu.accept(q); } }
+    out[global_id.x] = gpu.committed(q).distance;
+}
+```
+
+- Host: `blas_sizes` -> `create_blas` (memory: usage `accel`) -> `build_blas` -> `barrier(accel_to_accel())` -> `build_tlas` from `gpu.InstanceRecord`s (`gpu.instance` on the CPU, `gpu.instance_spmd` in a kernel) -> `barrier(accel_to_shader(stages))` -> trace. `update_blas` refits, `compact_blas` shrinks.
+
 ## Graphics stages
 
 ```lane
@@ -276,6 +293,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. Compare builtins take an
 | L0236 / L0237 | f-string hole has no formatter / bad spec | holes take integers, floats, bool, `[]const u8`, enums; `.N` is for floats, `x` for integers |
 | L0238 | f-string is not a value | pass it straight to `io.print`, `str.append`, `fmt.buf(out, ...)`, `fmt.write` (an `@fmt` parameter) |
 | L0226 | `break` in `foreach` | use `continue`, or a `for` loop |
+| L0240 | ray query misused | keep it in `let q = gpu.ray_query(scene, ray);`; pass `gpu.candidate(q)` or `gpu.committed(q)` to functions |
 | L0301 | arbitrary varying index | `gather(a, i)` or `scatter(a, i, v)` |
 | L0229 | compile-time evaluation failed | read the location inside the message: an `expect` or an index failed while computing the constant |
 | L0230 | compile-time evaluation ran out of fuel | the loop probably never ends; check its condition |

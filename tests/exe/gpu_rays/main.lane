@@ -1,0 +1,764 @@
+// Ray queries end to end: meshes, instances and an alpha-tested surface traced
+// on the GPU, every hit compared with a brute-force tracer on the CPU. Then the
+// same after compaction with instances written by a kernel, and after a refit.
+//
+//   gpu_rays [--validation]
+//
+// On a GPU without ray queries it says so and checks what is refused.
+
+import std.gpu;
+import std.mem;
+import std.io;
+import std.os;
+import std.str;
+
+const RAYS: u32 = 512;
+const INSTANCES: u32 = 6;
+const GRID: u32 = 6;   // quads along a side of the sheet
+
+// ---------------------------------------------------------------------------
+// Checks
+
+struct Checks { failures: u32 }
+
+fn check(c: *Checks, ok: bool, what: []const u8)
+{
+    let result: []const u8 = select(ok, "ok   ", "FAIL ");
+    io.print(f"{result}{what}\n");
+    if (!ok) { c.failures += 1; }
+}
+
+fn need(dev: *gpu.Device, e: gpu.Error, what: []const u8)
+{
+    if (e == .ok) { return; }
+    io.print(f"FAIL {what}: {gpu.describe(e)} ({gpu.message(dev)})\n");
+    expect(e == .ok);
+}
+
+// ---------------------------------------------------------------------------
+// The CPU's tracer: every triangle of every instance.
+
+struct Mesh
+{
+    positions: []f32x3,
+    parts: [2][]const u32,   // indices of each geometry
+    part_count: u32,
+}
+
+struct Object
+{
+    mesh: u32,
+    to_world: f32x4x3,
+    to_object: f32x4x3,
+    id: u32,
+    mask: u32,
+    flags: gpu.InstanceFlags,
+}
+
+struct Trace
+{
+    hit: bool,
+    distance: f32,
+    instance: u32,
+    geometry: u32,
+    triangle: u32,
+    barycentrics: f32x2,
+    front: bool,
+    count: u32,     // all hits
+    unsure: bool,   // rounding decides: an edge or another hit is within a hair
+}
+
+fn solid(geometry: u32, b: f32x2) -> bool
+{
+    let u = i32(floor(b.x * 8.0));
+    let v = i32(floor(b.y * 8.0));
+    return geometry != 1 || ((u + v) & 1) == 0;
+}
+
+fn near_square_edge(b: f32x2) -> bool
+{
+    let u = b.x * 8.0 - round(b.x * 8.0);
+    let v = b.y * 8.0 - round(b.y * 8.0);
+    return abs(u) < 0.004 || abs(v) < 0.004;
+}
+
+fn trace_cpu(meshes: []const Mesh, objects: []const Object, r: gpu.Ray, alpha: bool) -> Trace
+{
+    var best = Trace{ distance = r.t_max, .. };
+    var close: f32 = 1.0e30;   // the nearest thing rounding could decide either way
+    var second: f32 = 1.0e30;
+    for (n in 0..trunc(u32, len(objects)))
+    {
+        let o = objects[n];
+        if ((o.mask & r.mask) == 0) { continue; }
+        let from = o.to_object * f32x4(r.origin, 1.0);
+        let along = o.to_object * f32x4(r.direction, 0.0);
+        let m = meshes[o.mesh];
+        for (g in 0..m.part_count)
+        {
+            let indices = m.parts[g];
+            for (k in 0..trunc(u32, len(indices) / 3))
+            {
+                let a = m.positions[indices[k * 3]];
+                let e1 = m.positions[indices[k * 3 + 1]] - a;
+                let e2 = m.positions[indices[k * 3 + 2]] - a;
+                let p = cross(along, e2);
+                let det = dot(e1, p);
+                if (abs(det) < 1.0e-12) { continue; }
+                let s = (from - a) / det;
+                let u = dot(s, p);
+                if (u < -0.001 || u > 1.001) { continue; }
+                let q = cross(s, e1);
+                let v = dot(along, q);
+                if (v < -0.001 || u + v > 1.001) { continue; }
+                let t = dot(e2, q);
+                if (t < r.t_min || t > r.t_max) { continue; }
+                let at = f32x2(u, v);
+                if (min(min(u, v), 1.0 - u - v) < 0.001) { close = min(close, t); }
+                if (u < 0.0 || v < 0.0 || u + v > 1.0) { continue; }
+                best.count += 1;
+                if (alpha)
+                {
+                    if (g == 1 && near_square_edge(at)) { close = min(close, t); }
+                    if (!solid(g, at)) { continue; }
+                }
+                if (t < best.distance)
+                {
+                    if (best.hit) { second = best.distance; }
+                    best.hit = true;
+                    best.distance = t;
+                    best.instance = n;
+                    best.geometry = g;
+                    best.triangle = k;
+                    best.barycentrics = at;
+                    // the front is where cross(e1, e2) points, unless the instance flips it
+                    best.front = (dot(along, cross(e1, e2)) < 0.0) != (o.flags.flip_facing == 1);
+                }
+                else
+                {
+                    second = min(second, t);
+                }
+            }
+        }
+    }
+    best.unsure = close <= best.distance * 1.001 || second <= best.distance * 1.001;
+    return best;
+}
+
+fn close_to(a: f32, b: f32, by: f32) -> bool { return abs(a - b) <= by * max(1.0, abs(b)); }
+
+fn same_transform(a: f32x4x3, b: f32x4x3) -> bool
+{
+    for (c in 0..u32(4))
+    {
+        let d = a[c] - b[c];
+        if (abs(d.x) + abs(d.y) + abs(d.z) > 0.001) { return false; }
+    }
+    return true;
+}
+
+// Compares the GPU's hits with the CPU's, skipping rays that rounding decides.
+fn compare(
+    c: *Checks,
+    what: []const u8,
+    objects: []const Object,
+    answers: []const Trace,
+    hits: []const gpu.Hit,
+    skip_every: u32,
+)
+{
+    var wrong: u32 = 0;
+    var unsure: u32 = 0;
+    var hit: u32 = 0;
+    for (i in 0..trunc(u32, len(answers)))
+    {
+        if (skip_every != 0 && i % skip_every == 0) { continue; }
+        let t = answers[i];
+        if (t.unsure) { unsure += 1; continue; }
+        let h = hits[i];
+        var ok = h.hit == t.hit;
+        if (ok && t.hit)
+        {
+            hit += 1;
+            let o = objects[t.instance];
+            ok = h.instance == t.instance
+                && h.id == o.id
+                && h.geometry == t.geometry
+                && h.triangle == t.triangle
+                && h.front == t.front
+                && close_to(h.distance, t.distance, 0.0005)
+                && close_to(h.barycentrics.x, t.barycentrics.x, 0.001)
+                && close_to(h.barycentrics.y, t.barycentrics.y, 0.001)
+                && same_transform(h.object_to_world, o.to_world)
+                && same_transform(h.world_to_object, o.to_object);
+        }
+        if (ok && !t.hit) { ok = h.distance == 0.0 && h.id == 0; }
+        if (!ok)
+        {
+            if (wrong == 0)
+            {
+                io.print(
+                    f"     ray {i}: CPU hit {t.hit} instance {t.instance} geometry {t.geometry} ",
+                );
+                io.print(f"triangle {t.triangle} front {t.front} at {t.distance}\n");
+                io.print(f"     GPU hit {h.hit} instance {h.instance} geometry {h.geometry} ");
+                io.print(f"triangle {h.triangle} front {h.front} at {h.distance}, id {h.id}\n");
+            }
+            wrong += 1;
+        }
+    }
+    let count = trunc(u32, len(answers));
+    check(c, wrong == 0 && hit > count / 4 && unsure < count / 8, what);
+    if (wrong != 0 || hit <= count / 4 || unsure >= count / 8)
+    {
+        io.print(f"     {wrong} wrong, {hit} hits, {unsure} left to rounding\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scene
+
+fn random(state: *u32) -> f32
+{
+    let s = slice(state, 1);
+    s[0] = s[0] * 1664525 + 1013904223;
+    return f32(s[0] >> 8) / 16777216.0;
+}
+
+// Object to world and back, from an angle around y, a scale and a position.
+fn placement(angle: f32, scale: f32x3, at: f32x3) -> (f32x4x3, f32x4x3)
+{
+    let c = cos(angle);
+    let s = sin(angle);
+    let x = f32x3(c, 0.0, -s);
+    let y = f32x3(0.0, 1.0, 0.0);
+    let z = f32x3(s, 0.0, c);
+    let to_world = f32x4x3(x * scale.x, y * scale.y, z * scale.z, at);
+    // The inverse: rows x / scale.x, y / scale.y, z / scale.z.
+    let to_object = f32x4x3(
+        f32x3(x.x / scale.x, y.x / scale.y, z.x / scale.z),
+        f32x3(x.y / scale.x, y.y / scale.y, z.y / scale.z),
+        f32x3(x.z / scale.x, y.z / scale.y, z.z / scale.z),
+        f32x3(-dot(x, at) / scale.x, -dot(y, at) / scale.y, -dot(z, at) / scale.z),
+    );
+    return (to_world, to_object);
+}
+
+// ---------------------------------------------------------------------------
+// The GPU's side
+
+struct Gpu
+{
+    dev: *gpu.Device,
+    cmd: gpu.CommandBuffer,
+    timeline: gpu.Semaphore,
+    clock: u64,
+}
+
+fn buffer(g: *Gpu, size: u64, usage: gpu.BufferUsage, memory: gpu.Memory) -> gpu.Buffer
+{
+    let (b, e) = gpu.create_buffer(g.dev, { size = size, usage = usage, memory = memory, .. });
+    need(g.dev, e, "create_buffer");
+    return b;
+}
+
+fn scratch(g: *Gpu, size: u64) -> gpu.Buffer
+{
+    let b = buffer(g, size + 256, { storage = 1, .. }, .device);
+    let align = u64(gpu.properties(g.dev).scratch_align);
+    let skip = (align - b.address % align) % align;
+    return gpu.range(b, skip, size);
+}
+
+fn start(g: *Gpu) { need(g.dev, gpu.begin(g.dev, g.cmd, .once), "begin"); }
+
+// Ends, submits and waits.
+fn finish(g: *Gpu)
+{
+    let host = gpu.MemoryBarrier{
+        src_stages = { compute_shader = 1, .. },
+        src_access = { storage_write = 1, .. },
+        dst_stages = { host = 1, .. },
+        dst_access = { host_read = 1, .. },
+    };
+    gpu.barrier(g.dev, g.cmd, [host], []);
+    need(g.dev, gpu.end(g.dev, g.cmd), "end");
+    g.clock += 1;
+    let signal = gpu.Signal{ semaphore = g.timeline, value = g.clock };
+    need(g.dev, gpu.submit(g.dev, g.cmd, [], [signal]), "submit");
+    need(g.dev, gpu.wait(g.dev, g.timeline, g.clock, 5000000000), "wait");
+}
+
+fn pipeline(g: *Gpu, code: []const u32, info: gpu.KernelInfo) -> gpu.Pipeline
+{
+    let (p, e) = gpu.create_compute_pipeline(g.dev, { code = code, info = info, .. });
+    need(g.dev, e, info.name);
+    return p;
+}
+
+fn run(g: *Gpu, p: gpu.Pipeline, constants: []const u8, count: u32)
+{
+    gpu.bind_pipeline(g.dev, g.cmd, p);
+    gpu.push(g.dev, g.cmd, constants);
+    gpu.dispatch(g.dev, g.cmd, (count + 63) / 64, 1, 1);
+}
+
+struct Results
+{
+    closest: gpu.Buffer,
+    any: gpu.Buffer,
+    tested: gpu.Buffer,
+    masked: gpu.Buffer,
+    traced: gpu.Buffer,
+    counts: gpu.Buffer,
+}
+
+struct Pipelines
+{
+    closest: gpu.Pipeline,
+    any: gpu.Pipeline,
+    tested: gpu.Pipeline,
+    masked: gpu.Pipeline,
+    counts: gpu.Pipeline,
+}
+
+// Traces every ray in every way.
+fn trace_all(g: *Gpu, p: Pipelines, scene: accel, rays: gpu.Buffer, r: Results)
+{
+    let a = gpu.push_constants(closest, scene, rays, r.closest);
+    run(g, p.closest, a[..], RAYS);
+    let b = gpu.push_constants(any_hit, scene, rays, r.any);
+    run(g, p.any, b[..], RAYS);
+    let c = gpu.push_constants(tested, scene, rays, r.tested);
+    run(g, p.tested, c[..], RAYS);
+    let d = gpu.push_constants(tested_masked, scene, rays, r.masked, r.traced);
+    run(g, p.masked, d[..], RAYS);
+    let e = gpu.push_constants(count_hits, scene, rays, r.counts);
+    run(g, p.counts, e[..], RAYS);
+}
+
+fn check_all(
+    c: *Checks,
+    g: *Gpu,
+    when: []const u8,
+    meshes: []const Mesh,
+    objects: []const Object,
+    rays: []const gpu.Ray,
+    r: Results,
+)
+{
+    io.print(f"{when}\n");
+    let dev = g.dev;
+    var nearest: [RAYS]Trace = undefined;
+    var through: [RAYS]Trace = undefined;   // with the alpha test
+    for (i in 0..RAYS)
+    {
+        nearest[i] = trace_cpu(meshes, objects, rays[i], false);
+        through[i] = trace_cpu(meshes, objects, rays[i], true);
+    }
+    compare(c, "closest hits", objects, nearest[..], gpu.values(dev, r.closest, gpu.Hit), 0);
+    compare(c, "alpha-tested hits", objects, through[..], gpu.values(dev, r.tested, gpu.Hit), 0);
+    let masked = gpu.values(dev, r.masked, gpu.Hit);
+    compare(c, "alpha-tested hits, masked", objects, through[..], masked, 5);
+    let any = gpu.values(dev, r.any, u32);
+    let counts = gpu.values(dev, r.counts, u32);
+    var any_ok = true;
+    var counts_ok = true;
+    var several: u32 = 0;
+    for (i in 0..RAYS)
+    {
+        let t = nearest[i];
+        if (t.unsure) { continue; }
+        if ((any[i] != 0) != t.hit) { any_ok = false; }
+        // A candidate can be visited twice (Vulkan allows it), so only the bounds are exact.
+        if ((counts[i] == 0) != (t.count == 0) || counts[i] > 3) { counts_ok = false; }
+        if (counts[i] > 1) { several += 1; }
+    }
+    check(c, any_ok, "any hit");
+    check(c, counts_ok && several > 0, "candidates, stopped at three");
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn main() -> i32
+{
+    var arena = mem.arena_reserve(1 << 26);
+    defer mem.arena_release(&arena);
+    let args = os.args(&arena);
+    var validation = false;
+    for (i in 0..len(args)) { if (str.equal(args[i], "--validation")) { validation = true; } }
+
+    let (dev, made) = gpu.create_device(&arena, { validation = validation, .. });
+    if (made != .ok)
+    {
+        io.print(f"no device: {gpu.describe(made)} ({gpu.message(dev)})\n");
+        return 1;
+    }
+    defer gpu.destroy_device(dev);
+    var checks = Checks{ failures = 0 };
+    let c = &checks;
+    if (!gpu.properties(dev).ray_queries)
+    {
+        io.print("this GPU has no ray queries\n");
+        let (_, be) = gpu.create_buffer(dev, { size = 256, usage = { accel = 1, .. }, .. });
+        check(c, be == .unsupported, "acceleration structure memory is refused");
+        let (_, pe) = gpu.create_compute_pipeline(
+            dev,
+            { code = gpu.spirv(closest), info = gpu.kernel_info(closest), .. },
+        );
+        check(c, pe == .unsupported, "a kernel that traces is refused");
+        return bitcast(i32, checks.failures);
+    }
+
+    let (cmd, ce) = gpu.create_command_buffer(dev);
+    need(dev, ce, "create_command_buffer");
+    let (timeline, te) = gpu.create_timeline(dev, 0);
+    need(dev, te, "create_timeline");
+    var state = Gpu{ dev = dev, cmd = cmd, timeline = timeline, clock = 0 };
+    let g = &state;
+    let input = gpu.BufferUsage{ accel_input = 1, storage = 1, .. };
+
+    // --- Mesh 0: a wavy sheet (opaque), and a quad above it that is alpha-tested.
+    let side = GRID + 1;
+    let sheet_vertices = side * side + 4;
+    let sheet_buffer = buffer(g, u64(sheet_vertices) * 12, input, .upload);
+    let sheet = gpu.values(dev, sheet_buffer, f32x3);
+    for (z in 0..side)
+    {
+        for (x in 0..side)
+        {
+            let px = f32(x) / f32(GRID) * 2.0 - 1.0;
+            let pz = f32(z) / f32(GRID) * 2.0 - 1.0;
+            sheet[z * side + x] = f32x3(px, 0.2 * sin(px * 5.0) * cos(pz * 4.0), pz);
+        }
+    }
+    let first = side * side;
+    sheet[first] = f32x3(-0.8, 0.5, -0.8);
+    sheet[first + 1] = f32x3(0.8, 0.6, -0.8);
+    sheet[first + 2] = f32x3(-0.8, 0.6, 0.8);
+    sheet[first + 3] = f32x3(0.8, 0.7, 0.8);
+    let sheet_triangles = GRID * GRID * 2;
+    let sheet_index_buffer = buffer(g, u64(sheet_triangles * 3 + 6) * 4, input, .upload);
+    let sheet_indices = gpu.values(dev, sheet_index_buffer, u32);
+    var at: u32 = 0;
+    for (z in 0..GRID)
+    {
+        for (x in 0..GRID)
+        {
+            let i = z * side + x;
+            let quad: [6]u32 = [i, i + 1, i + side, i + 1, i + side + 1, i + side];
+            for (k in 0..u32(6)) { sheet_indices[at + k] = quad[k]; }
+            at += 6;
+        }
+    }
+    let quad: [6]u32 = [first, first + 1, first + 2, first + 1, first + 3, first + 2];
+    for (k in 0..u32(6)) { sheet_indices[at + k] = quad[k]; }
+
+    // --- Mesh 1: a tapered tower with 16-bit indices, which bends later.
+    let levels: u32 = 5;
+    let tower_vertices = levels * 4;
+    let rest_buffer = buffer(g, u64(tower_vertices) * 12, input, .upload);
+    let rest = gpu.values(dev, rest_buffer, f32x3);
+    for (l in 0..levels)
+    {
+        let y = f32(l) * 0.4;
+        let w = 0.4 - f32(l) * 0.05;
+        rest[l * 4] = f32x3(-w, y, -w);
+        rest[l * 4 + 1] = f32x3(w, y, -w);
+        rest[l * 4 + 2] = f32x3(w, y, w);
+        rest[l * 4 + 3] = f32x3(-w, y, w);
+    }
+    let tower_triangles = (levels - 1) * 8;
+    let tower_index_buffer = buffer(g, u64(tower_triangles) * 6, input, .upload);
+    let tower_indices16 = gpu.values(dev, tower_index_buffer, u16);
+    let tower_indices = mem.alloc(&arena, u32, u64(tower_triangles) * 3);
+    at = 0;
+    for (l in 0..levels - 1)
+    {
+        for (k in 0..u32(4))
+        {
+            let a = l * 4 + k;
+            let b = l * 4 + (k + 1) % 4;
+            let face: [6]u32 = [a, b, a + 4, b, b + 4, a + 4];
+            for (m in 0..u32(6))
+            {
+                tower_indices[at] = face[m];
+                tower_indices16[at] = trunc(u16, face[m]);
+                at += 1;
+            }
+        }
+    }
+    let bent_buffer = buffer(
+        g,
+        u64(tower_vertices) * 12,
+        { accel_input = 1, storage = 1, copy_src = 1, .. },
+        .device,
+    );
+    let bent_copy = buffer(g, u64(tower_vertices) * 12, { copy_dst = 1, .. }, .readback);
+
+    let all = gpu.values(dev, sheet_index_buffer, u32);
+    let meshes: [2]Mesh = [
+        {
+            positions = sheet,
+            parts = [
+                all[0..sheet_triangles * 3],
+                all[sheet_triangles * 3..sheet_triangles * 3 + 6],
+            ],
+            part_count = 2,
+        },
+        { positions = rest, parts = [tower_indices, tower_indices], part_count = 1 },
+    ];
+
+    // --- Instances: turned, stretched and mirrored, with masks, ids and flags.
+    var objects: [INSTANCES]Object = undefined;
+    for (i in 0..INSTANCES)
+    {
+        let x = f32(i % 3) * 2.2 - 2.2;
+        let z = f32(i / 3) * 2.4 - 1.2;
+        var scale = f32x3(0.9 + 0.1 * f32(i), 1.0, 1.1 - 0.08 * f32(i));
+        if (i == 4) { scale.x = -scale.x; }
+        let (to_world, to_object) = placement(f32(i) * 0.7, scale, f32x3(x, 0.1 * f32(i), z));
+        objects[i] = {
+            mesh = i % 2,
+            to_world = to_world,
+            to_object = to_object,
+            id = 1000 * (i + 1),
+            mask = select(i == 5, u32(2), u32(1)),
+            flags = { flip_facing = trunc(u1, i / 3), .. },
+        };
+    }
+
+    // --- Rays from above, some of which see the second mask.
+    let ray_buffer = buffer(g, u64(RAYS) * size_of(gpu.Ray), { storage = 1, .. }, .upload);
+    let rays = gpu.values(dev, ray_buffer, gpu.Ray);
+    var seed: u32 = 12345;
+    for (i in 0..RAYS)
+    {
+        let from = f32x3(random(&seed) * 8.0 - 4.0, 3.0 + random(&seed), random(&seed) * 8.0 - 4.0);
+        let to = f32x3(random(&seed) * 6.0 - 3.0, 0.3, random(&seed) * 4.0 - 2.0);
+        rays[i] = {
+            origin = from,
+            direction = to - from,
+            t_max = select(i % 7 == 0, 0.8, 10.0),
+            mask = select(i % 4 == 0, u32(3), u32(1)),
+            ..
+        };
+    }
+
+    // --- Build.
+    let sheet_parts: [2]gpu.Triangles = [
+        {
+            positions = sheet_buffer,
+            vertices = sheet_vertices,
+            indices = gpu.range(sheet_index_buffer, 0, u64(sheet_triangles) * 12),
+            count = sheet_triangles,
+            ..
+        },
+        {
+            positions = sheet_buffer,
+            vertices = sheet_vertices,
+            indices = gpu.range(sheet_index_buffer, u64(sheet_triangles) * 12, 24),
+            count = 2,
+            opaque = false,
+            ..
+        },
+    ];
+    let sheet_desc = gpu.BlasDesc{
+        geometries = sheet_parts[..],
+        flags = { allow_compaction = 1, fast_trace = 1, .. },
+    };
+    var tower_parts: [1]gpu.Triangles = [
+        {
+            positions = rest_buffer,
+            vertices = tower_vertices,
+            indices = tower_index_buffer,
+            index_type = .uint16,
+            count = tower_triangles,
+            ..
+        },
+    ];
+    let tower_flags = gpu.BuildFlags{ allow_update = 1, .. };
+    let sheet_sizes = gpu.blas_sizes(dev, sheet_desc);
+    let tower_sizes = gpu.blas_sizes(dev, { geometries = tower_parts[..], flags = tower_flags });
+    let tlas_flags = gpu.BuildFlags{ allow_update = 1, fast_trace = 1, .. };
+    let tlas_sizes = gpu.tlas_sizes(dev, INSTANCES, tlas_flags);
+    check(
+        c,
+        sheet_sizes.memory > 0 && tower_sizes.update_scratch > 0 && tlas_sizes.build_scratch > 0,
+        "sizes",
+    );
+
+    // Two structures in one buffer; the third in another.
+    let tower_at = (sheet_sizes.memory + gpu.ACCEL_ALIGN - 1) / gpu.ACCEL_ALIGN * gpu.ACCEL_ALIGN;
+    let memory = buffer(g, tower_at + tower_sizes.memory, { accel = 1, .. }, .device);
+    let tlas_memory = buffer(g, tlas_sizes.memory, { accel = 1, .. }, .device);
+    let (sheet_blas, e0) = gpu.create_blas(dev, gpu.range(memory, 0, sheet_sizes.memory));
+    let (tower_blas, e1) = gpu.create_blas(dev, gpu.range(memory, tower_at, tower_sizes.memory));
+    let (tlas, e2) = gpu.create_tlas(dev, tlas_memory);
+    need(dev, e0, "create_blas");
+    need(dev, e1, "create_blas");
+    need(dev, e2, "create_tlas");
+    let sheet_scratch = scratch(g, sheet_sizes.build_scratch);
+    let tower_scratch = scratch(g, max(tower_sizes.build_scratch, tower_sizes.update_scratch));
+    let tlas_scratch = scratch(g, max(tlas_sizes.build_scratch, tlas_sizes.update_scratch));
+
+    let refs: [2]gpu.BlasRef = [gpu.blas_ref(dev, sheet_blas), gpu.blas_ref(dev, tower_blas)];
+    let host_records = buffer(
+        g,
+        u64(INSTANCES) * size_of(gpu.InstanceRecord),
+        { accel_input = 1, .. },
+        .upload,
+    );
+    let records = gpu.values(dev, host_records, gpu.InstanceRecord);
+    for (i in 0..INSTANCES)
+    {
+        let o = objects[i];
+        records[i] = gpu.instance(
+            {
+                transform = o.to_world,
+                blas = refs[o.mesh],
+                id = o.id,
+                mask = o.mask,
+                flags = o.flags,
+            },
+        );
+    }
+
+    let p = Pipelines{
+        closest = pipeline(g, gpu.spirv(closest), gpu.kernel_info(closest)),
+        any = pipeline(g, gpu.spirv(any_hit), gpu.kernel_info(any_hit)),
+        tested = pipeline(g, gpu.spirv(tested), gpu.kernel_info(tested)),
+        masked = pipeline(g, gpu.spirv(tested_masked), gpu.kernel_info(tested_masked)),
+        counts = pipeline(g, gpu.spirv(count_hits), gpu.kernel_info(count_hits)),
+    };
+    let hits_size = u64(RAYS) * size_of(gpu.Hit);
+    let store = gpu.BufferUsage{ storage = 1, .. };
+    let results = Results{
+        closest = buffer(g, hits_size, store, .readback),
+        any = buffer(g, u64(RAYS) * 4, store, .readback),
+        tested = buffer(g, hits_size, store, .readback),
+        masked = buffer(g, hits_size, store, .readback),
+        traced = buffer(g, u64(RAYS) * 4, store, .readback),
+        counts = buffer(g, u64(RAYS) * 4, store, .readback),
+    };
+    let (compacted, qe) = gpu.create_compacted_sizes(dev, 1);
+    need(dev, qe, "create_compacted_sizes");
+    let compute = gpu.Stages{ compute_shader = 1, .. };
+
+    start(g);
+    gpu.build_blas(dev, cmd, sheet_blas, sheet_desc, sheet_scratch);
+    gpu.build_blas(
+        dev,
+        cmd,
+        tower_blas,
+        { geometries = tower_parts[..], flags = tower_flags },
+        tower_scratch,
+    );
+    gpu.barrier(dev, cmd, [gpu.accel_to_accel()], []);
+    gpu.build_tlas(dev, cmd, tlas, host_records, INSTANCES, tlas_flags, tlas_scratch);
+    gpu.reset_compacted_sizes(dev, cmd, compacted);
+    gpu.write_compacted_size(dev, cmd, compacted, 0, sheet_blas);
+    gpu.barrier(dev, cmd, [gpu.accel_to_shader(compute)], []);
+    trace_all(g, p, gpu.scene(dev, tlas), ray_buffer, results);
+    finish(g);
+    check_all(c, g, "instances from the CPU", meshes[..], objects[..], rays, results);
+
+    // --- Compact the sheet, and let a kernel write the instances of the new one.
+    var size: [1]u64 = [0];
+    check(c, gpu.read_compacted_sizes(dev, compacted, size[..]), "compacted size");
+    check(c, size[0] > 0 && size[0] <= sheet_sizes.memory, "compaction does not grow it");
+    let small_memory = buffer(g, size[0], { accel = 1, .. }, .device);
+    let (small_blas, e3) = gpu.create_blas(dev, small_memory);
+    need(dev, e3, "create_blas, compacted");
+    let placed_buffer = buffer(g, u64(INSTANCES) * size_of(Placed), store, .upload);
+    let placed = gpu.values(dev, placed_buffer, Placed);
+    for (i in 0..INSTANCES)
+    {
+        let o = objects[i];
+        placed[i] = {
+            transform = o.to_world,
+            mesh = select(o.mesh == 0, gpu.blas_ref(dev, small_blas), refs[1]),
+            id = o.id + 1,
+            mask = o.mask,
+            flags = o.flags,
+        };
+        objects[i].id += 1;
+    }
+    let gpu_records = buffer(g, u64(INSTANCES) * size_of(gpu.InstanceRecord), input, .device);
+    let place_pipeline = pipeline(g, gpu.spirv(place), gpu.kernel_info(place));
+
+    start(g);
+    gpu.compact_blas(dev, cmd, sheet_blas, small_blas);
+    let place_constants = gpu.push_constants(place, placed_buffer, gpu_records);
+    run(g, place_pipeline, place_constants[..], INSTANCES);
+    gpu.barrier(dev, cmd, [gpu.accel_to_accel(), gpu.shader_to_accel()], []);
+    gpu.build_tlas(dev, cmd, tlas, gpu_records, INSTANCES, tlas_flags, tlas_scratch);
+    gpu.barrier(dev, cmd, [gpu.accel_to_shader(compute)], []);
+    trace_all(g, p, gpu.scene(dev, tlas), ray_buffer, results);
+    finish(g);
+    check(c, gpu.destroy_blas(dev, sheet_blas) == .ok, "destroy the larger one");
+    check(
+        c,
+        gpu.destroy_blas(dev, sheet_blas) == .invalid_handle,
+        "a destroyed structure's handle is refused",
+    );
+    check_all(c, g, "compacted, instances from a kernel", meshes[..], objects[..], rays, results);
+
+    // --- Bend the tower on the GPU, refit it, and move an instance.
+    let bend_pipeline = pipeline(g, gpu.spirv(bend), gpu.kernel_info(bend));
+    let (moved, moved_back) = placement(1.1, f32x3(1.0, 1.2, 1.0), f32x3(0.3, 0.4, -1.0));
+    objects[1].to_world = moved;
+    objects[1].to_object = moved_back;
+    placed[1].transform = moved;
+    tower_parts[0].positions = bent_buffer;
+
+    start(g);
+    let bend_constants = gpu.push_constants(bend, rest_buffer, bent_buffer, f32(0.35));
+    run(g, bend_pipeline, bend_constants[..], tower_vertices);
+    run(g, place_pipeline, place_constants[..], INSTANCES);
+    let to_copy = gpu.MemoryBarrier{
+        src_stages = compute,
+        src_access = { storage_write = 1, .. },
+        dst_stages = { copy = 1, .. },
+        dst_access = { copy_read = 1, .. },
+    };
+    gpu.barrier(dev, cmd, [gpu.shader_to_accel(), to_copy], []);
+    gpu.copy_buffer(dev, cmd, bent_buffer, bent_copy);
+    let tower_bent = gpu.BlasDesc{ geometries = tower_parts[..], flags = tower_flags };
+    gpu.update_blas(dev, cmd, tower_blas, tower_blas, tower_bent, tower_scratch);
+    gpu.barrier(dev, cmd, [gpu.accel_to_accel()], []);
+    gpu.update_tlas(dev, cmd, tlas, tlas, gpu_records, INSTANCES, tlas_flags, tlas_scratch);
+    let copied = gpu.MemoryBarrier{
+        src_stages = { copy = 1, .. },
+        src_access = { copy_write = 1, .. },
+        dst_stages = { host = 1, .. },
+        dst_access = { host_read = 1, .. },
+    };
+    gpu.barrier(dev, cmd, [gpu.accel_to_shader(compute), copied], []);
+    trace_all(g, p, gpu.scene(dev, tlas), ray_buffer, results);
+    finish(g);
+    let bent = gpu.values(dev, bent_copy, f32x3);
+    for (i in 0..tower_vertices) { rest[i] = bent[i]; }   // the CPU's copy of the mesh
+    check_all(c, g, "refitted", meshes[..], objects[..], rays, results);
+
+    let gang = gpu.kernel_info(tested_masked).lanes;
+    let traced = gpu.values(dev, results.traced, u32);
+    var gangs_ok = true;
+    for (i in 0..RAYS / gang)
+    {
+        var expected: u32 = 0;
+        for (k in 0..gang) { if ((i * gang + k) % 5 != 0) { expected += 1; } }
+        if (traced[i * gang] != expected) { gangs_ok = false; }
+    }
+    check(c, gangs_ok, "whole gangs after the masked loop");
+    check(
+        c,
+        gpu.destroy_blas(dev, small_blas) == .ok
+            && gpu.destroy_blas(dev, tower_blas) == .ok
+            && gpu.destroy_tlas(dev, tlas) == .ok
+            && gpu.destroy_compacted_sizes(dev, compacted) == .ok,
+        "destroy",
+    );
+    io.print(select(checks.failures == 0, "all ok\n", "FAILED\n"));
+    return bitcast(i32, checks.failures);
+}

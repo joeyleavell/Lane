@@ -74,6 +74,7 @@ enum {
     DIAG_FSTRING_SPEC        = 237,   // a malformed hole spec, or one that does not suit the type
     DIAG_FSTRING_PLACE       = 238,   // an f-string where no @fmt parameter takes it
     DIAG_FMT_SINK            = 239,   // a malformed @fmt parameter
+    DIAG_RAY_QUERY           = 240,   // a ray query used outside the let that names it
 
     DIAG_NEEDS_GATHER        = 301,
     DIAG_SPMD_RECURSION      = 302,
@@ -336,6 +337,7 @@ typedef struct Checker {
     Arena    *arena;
     u32       atomic_index[8];  // the indexing nodes of an atomic's `&a[i].f[j]`: addresses per lane, not gathers (threads.c)
     u32       atomic_index_count;
+    u32       query_init;       // the initializer of a `let`: the one place a ray query may be a value
     Diags    *diags;
     Types     types;
 
@@ -1119,7 +1121,8 @@ static void type_layout(Checker *c, TypeId id, u64 *size, u64 *align) {
     }
     case TY_SLICE: *size = 16; *align = 8; return;
     case TY_PTR: case TY_FNPTR: *size = 8; *align = 8; return;
-    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: *size = 4; *align = 4; return;   // heap indices
+    case TY_TEXTURE: case TY_SAMPLER: *size = 4; *align = 4; return;   // heap indices
+    case TY_ACCEL: *size = 8; *align = 8; return;
     case TY_TUPLE: {
         u64 off = 0, al = 1;
         u32 n = type_tuple_count(t, id);
@@ -1251,6 +1254,7 @@ static u32 type_bit_width(Checker *c, TypeId id) {
         resolve_symbol(c, ty.decl);
         return type_bit_width(c, c->syms[ty.decl]->backing);
     case TY_TEXTURE: case TY_SAMPLER: return 32;   // an index into the descriptor heap
+    case TY_ACCEL: return 64;   // (std.gpu makes one from the API's handle: gpu.scene)
     case TY_FNPTR: return 64;   // a code address (std.lib turns an export's into a function value)
     default: return 0;
     }

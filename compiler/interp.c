@@ -2174,7 +2174,10 @@ static void run(Interp *I, Frame *fr, const VRef *args, VRef mask, u8 *ret_out) 
                 exec_gpu_spirv(I, fr, in, out);
                 break;
             case IR_DISPATCH:
-                if (I->gpu) gpu_dispatch(I, fr, in);
+                if (ir_traces(I->m, in->imm)) {
+                    Str k = I->m->fns[in->imm]->name;
+                    interp_fail_at(I, f, in->node, RAYS_ON_CPU, (int)k.len, k.ptr);
+                } else if (I->gpu) gpu_dispatch(I, fr, in);
                 else if (I->native) native_dispatch(I, fr, in);
                 else exec_dispatch_cpu(I, fr, in);
                 break;

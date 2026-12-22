@@ -435,7 +435,8 @@ static LSc lsc(LL *L, TypeId id) {
         return lsc(L, L->c->syms[ty->decl]->backing);
     case TY_FLOAT: return (LSc){ LK_FLOAT, 1, ty->bits };
     case TY_PTR: case TY_FNPTR: return (LSc){ LK_PTR, 0, 64 };
-    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: return (LSc){ LK_INT, 0, 32 };
+    case TY_TEXTURE: case TY_SAMPLER: return (LSc){ LK_INT, 0, 32 };
+    case TY_ACCEL: return (LSc){ LK_INT, 0, 64 };
     default: return (LSc){ LK_OTHER, 0, 0 };
     }
 }
@@ -1458,6 +1459,7 @@ static bool ll_queue(LL *L, u32 fi) {
         IrFunc *f = L->m->fns[fi];
         char name[512];
         cv_name(L->G, f, name, sizeof name);
+        for (char *p = name; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';   // a type argument: extern "C" fn(...)
         bool clash = false;
         for (u32 q = 0; q + 1 < L->queue_count; q++) if (!strcmp(L->fname[L->queue[q]], ls(L, "@\"%s\"", name))) clash = true;
         L->fname[fi] = clash ? ls(L, "@\"%s#%u\"", name, fi) : ls(L, "@\"%s\"", name);
@@ -2986,6 +2988,13 @@ static void ll_inst(LL *L, IrValue v) {
         u32 *items = ir_list_items(f, in->list);
         u32 n = ir_list_count(f, in->list);
         if (V) { ll_fail(L, in->node, "cpu.dispatch from SPMD code"); return; }
+        if (ir_traces(L->m, in->imm)) {
+            Unit *u = &L->c->modules[f->module]->units[f->unit];
+            u32 tok = u->ast.token[in->node];
+            diag_emit(L->c->diags, DIAG_ERROR, 706, u->file, u->toks.offset[tok], u->toks.length[tok], RAYS_ON_CPU, (int)k->name.len, k->name.ptr);
+            L->failed = true;
+            return;
+        }
         ll_queue(L, in->imm);
         L->wrapped[in->imm] = 1;
         // The arguments in memory layout, each 16-byte aligned (the wrapper reads them back).

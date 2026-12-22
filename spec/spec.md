@@ -544,7 +544,7 @@ resources Sim {
 kernel update(res: Sim, dt: f32) grid(1) group(64) { ... }
 ```
 
-- Resource types: `[]T` and `[]const T`, `*T` and `*const T`, `tex1d/tex2d/tex3d/texcube<T>`, `rwtex1d/rwtex2d/rwtex3d<T>`, `sampler`, `accel` (ray query).
+- Resource types: `[]T` and `[]const T`, `*T` and `*const T`, `tex1d/tex2d/tex3d/texcube<T>`, `rwtex1d/rwtex2d/rwtex3d<T>`, `sampler`, `accel` (a scene to trace rays through, §9.5).
 
 ### Textures and samplers
 
@@ -691,6 +691,46 @@ pub fragment gbuffer_fs(objects: []const Object, positions: []const f32x3, view:
 - **Not yet:** running stages on the CPU (a reference rasterizer), mesh and task stages, and tessellation and geometry stages (not planned).
 
 ---
+
+### 9.5 Ray queries
+
+Hardware ray tracing, from any kernel or stage, as ray queries: a trace is an ordinary operation in the code that needs it. There are no ray generation, hit or miss stages and no shader binding tables. It is optional: `gpu.properties(dev).ray_queries` says whether the GPU has it, `create_device` turns it on where it exists, and a device without it is made as before. There, the functions that make acceleration structures, their buffers, and pipelines whose code traces return `gpu.Error.unsupported`.
+
+```lane
+kernel shade(scene: accel, rays: []const gpu.Ray, out: []f32) grid(1) group(64)
+{
+    let ray = rays[global_id.x];
+    let hit = gpu.trace(scene, ray);        // the closest hit
+    let dark = gpu.occluded(scene, ray);    // any hit: a shadow ray
+
+    let q = gpu.ray_query(scene, ray);      // hit by hit: an alpha-tested surface
+    while (gpu.proceed(q))
+    {
+        if (alpha_of(gpu.candidate(q)) > 0.5) { gpu.accept(q); }
+    }
+    out[global_id.x] = gpu.committed(q).distance;
+}
+```
+
+- **`accel`** is an opaque scene, 8 bytes, that a kernel or stage takes as a parameter or reads from memory. The host makes one with `gpu.scene(dev, tlas)`. What its bits mean is the backend's business (a device address on Vulkan). It must be uniform in a trace: every lane traces through the same scene (L0102), each with a ray of its own.
+- **`gpu.Ray`**: origin, direction (any length; distances are in units of it), `t_min`, `t_max`, an 8-bit `mask` (instances that share no bit with it are skipped) and `gpu.RayFlags` (`opaque`, `non_opaque`, `first_hit`, `cull_back`, `cull_front`, `cull_opaque`, `cull_non_opaque`).
+- **`gpu.Hit`**: `hit`, `distance`, `instance` (index), `id` (`Instance.id`), `geometry`, `triangle`, `barycentrics` (of the second and third vertex), `front`, and the instance's `object_to_world` and `world_to_object` (`f32x4x3`). Without a hit all of it is zero. The front is the side that `cross(b - a, c - a)` points to, in object space.
+- **`gpu.trace`** and **`gpu.occluded`** take every triangle as opaque. They are Lane code over the operations below.
+- **The loop.** `gpu.proceed(q)` runs until the lane's trace meets a triangle that is not opaque (true) or is over (false). `gpu.candidate(q)` is that triangle; `gpu.accept(q)` makes it a hit, and doing nothing rejects it. A triangle may be offered more than once. `gpu.stop(q)` ends the trace. `gpu.committed(q)` is the closest hit accepted so far; opaque triangles are accepted by themselves.
+- **Lanes.** Each lane has its own query, and an operation acts only on the lanes that are on; the others get `false` or a zero `Hit`. In `while (gpu.proceed(q))` a lane that is done waits for the rest of its gang, and its query is not stepped again.
+- **A query is not a value.** It lives in the `let` that starts it. It cannot be a `var`, copied, stored, passed or returned (L0240); pass the `gpu.Hit` instead.
+- **GPU only.** In a plain `fn` a trace is L0104, and `cpu.dispatch` of a kernel that traces is an error (L0706 in `lane build`, a failure in `lane run` and `lane test`).
+
+**Building scenes** (`std/gpu/ray.lane`) is explicit: the program asks for sizes, provides the memory and the scratch memory, records builds and puts barriers between them.
+
+- `gpu.Blas` holds the triangles of one mesh: up to 64 `gpu.Triangles` (positions, optional 16- or 32-bit indices, `opaque`), named by `Hit.geometry`. `gpu.blas_sizes(dev, desc)` gives `gpu.AccelSizes { memory, build_scratch, update_scratch }`; `gpu.create_blas(dev, range)` puts one in a range of a buffer with usage `accel` (at a multiple of `gpu.ACCEL_ALIGN`); `gpu.build_blas(dev, cmd, blas, desc, scratch)` builds it. Vertex, index and instance buffers need usage `accel_input`; scratch needs `storage` and a multiple of `Properties.scratch_align`.
+- `gpu.update_blas(dev, cmd, src, dst, desc, scratch)` refits to moved positions (a skinned mesh), in place when `src` is `dst`. It needs `BuildFlags.allow_update` in the build too.
+- Compaction, after a build with `allow_compaction`: `write_compacted_size`, submit and wait, `read_compacted_sizes`, `create_blas` with that much memory, `compact_blas`. The copy has a `BlasRef` of its own.
+- `gpu.Tlas` holds instances. `tlas_sizes`, `create_tlas`, `build_tlas(dev, cmd, tlas, records, count, flags, scratch)` and `update_tlas` read `gpu.InstanceRecord`s, whose layout belongs to `std.gpu`: make them with `gpu.instance(gpu.Instance{ transform, blas = gpu.blas_ref(dev, b), id, mask, flags })` on the CPU, or with `gpu.instance_spmd` in a kernel.
+- Barriers: `gpu.accel_to_accel()` between builds, `gpu.accel_to_shader(stages)` before tracing, `gpu.shader_to_accel()` after a kernel writes positions or records. They are ordinary `MemoryBarrier`s over the stage `accel_build` and the accesses `accel_read`, `accel_write` and `accel_input`.
+- `destroy_blas` and `destroy_tlas` free the handle (`DeviceDesc.max_accels` at once); the memory stays the program's.
+
+`tests/exe/gpu_rays` uses all of it and compares every hit with a tracer on the CPU. **Not yet:** geometry other than triangles, motion blur, opacity micromaps, indirect builds.
 
 ## 10. SPIR-V and atomics
 
@@ -998,6 +1038,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0237 | a malformed f-string spec, or one that does not suit the hole's type |
   | L0238 | an f-string where no `@fmt` parameter takes it (a value, a plain parameter, a kernel or stage) |
   | L0239 | a malformed `@fmt` parameter (not `[]const u8`, two in one function, or a function that is not a sink) |
+  | L0240 | a ray query used other than by the name of the `let` that starts it (§9.5) |
   | L0301 | arbitrary varying index into memory: use `gather`/`scatter` |
   | L0302 | recursion in SPMD code |
   | L0303 | write through `[]const` or `*const` |
@@ -1008,6 +1049,7 @@ extern "C" fn VirtualAlloc(addr: *u8, size: u64, kind: u32, protect: u32) -> *u8
   | L0703 | a module variable's initial value cannot be computed at build time |
   | L0704 | the object file could not be written or linked (`lld-link` missing, a link error) |
   | L0705 | warning: an exe output was skipped because it uses the `std.gpu` host API |
+  | L0706 | `cpu.dispatch` of a kernel that traces rays (§9.5) |
   | L0501 | no `project.lane` found (`lane build`) |
   | L0502 | `project` is not a `pub const` of type `build.Project` |
   | L0503 | invalid manifest value (missing module, duplicate output name, lane count, no CPU targets) |

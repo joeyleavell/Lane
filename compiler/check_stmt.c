@@ -1034,7 +1034,9 @@ static void check_var_decl(Checker *c, u32 n, bool is_let) {
         error_at(c, n, DIAG_UNINITIALIZED, "'%.*s' must be initialized; write '= undefined' to leave it uninitialized",
                  (int)name.len, name.ptr);
     } else {
+        if (is_let && ast->kind[ast->b[n]] == N_CALL) c->query_init = ast->b[n];   // (check_value refuses ray queries elsewhere)
         init = check_value(c, ast->b[n], declared);
+        c->query_init = 0;
         init = declared ? coerce(c, init, declared, ast->b[n]) : default_type(c, init, ast->b[n]);
     }
     declare_local(c, n, name, is_let ? LK_LET : LK_VAR, declared ? declared : init.type, init, qual, !is_let);

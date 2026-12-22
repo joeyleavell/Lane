@@ -1,0 +1,34 @@
+// expect: L0104 L0240 L0240 L0240 L0240 L0240 L0240 L0102 L0200
+// Misused ray queries: tracing on the CPU, a query outside its `let`, a scene per lane.
+
+import std.gpu;
+
+fn on_the_cpu(scene: accel, ray: gpu.Ray) -> bool
+{
+    let q = gpu.ray_query(scene, ray);   // plain fn code runs on the CPU
+    return true;
+}
+
+struct Kept { n: u32 }
+
+spmd fn take(x: varying u32) -> varying u32 { return x; }
+
+kernel copies(
+    scene: accel,
+    scenes: []const accel,
+    rays: []const gpu.Ray,
+    out: []u32,
+) grid(1) group(64)
+{
+    let r = rays[global_id.x];
+    var a = gpu.ray_query(scene, r);                  // not a var
+    let q = gpu.ray_query(scene, r);
+    let b = q;                                        // not copied
+    let n = take(q);                                  // not passed
+    let t = (q, 1);                                   // not in a tuple
+    gpu.proceed(gpu.ray_query(scene, r));             // by name only
+    gpu.proceed(r);                                   // not a query
+    let far = gpu.occluded(scenes[global_id.x], r);   // a scene per lane
+    let h = gpu.trace(7, r);                          // not a scene
+    out[global_id.x] = u32(u1(gpu.proceed(q)));
+}

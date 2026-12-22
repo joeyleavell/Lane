@@ -12,7 +12,11 @@
 //     let r = vk.vkCreateBuffer(device, &info, null, &buffer);
 //
 // Executables link vulkan-1.lib (from the SDK in VULKAN_SDK); lane run loads
-// vulkan-1.dll. Covered: 1.0 to 1.3 core, VK_KHR_surface, VK_KHR_swapchain, VK_KHR_win32_surface.
+// vulkan-1.dll. Covered: 1.0 to 1.3 core, VK_KHR_surface, VK_KHR_swapchain, VK_KHR_win32_surface,
+// VK_KHR_deferred_host_operations, VK_KHR_acceleration_structure, VK_KHR_ray_query.
+//
+// The loader does not export the acceleration structure and ray query commands: they are
+// types here (PFN_vkCreateAccelerationStructureKHR), for pointers from vkGetDeviceProcAddr.
 
 pub const VK_NULL_HANDLE: u64 = 0;
 pub fn VK_MAKE_API_VERSION(variant: u32, major: u32, minor: u32, patch: u32) -> u32
@@ -51,6 +55,14 @@ pub const VK_KHR_SWAPCHAIN_SPEC_VERSION: u32 = 70;
 pub const VK_KHR_SWAPCHAIN_EXTENSION_NAME: []const u8 = "VK_KHR_swapchain";
 pub const VK_KHR_WIN32_SURFACE_SPEC_VERSION: u32 = 6;
 pub const VK_KHR_WIN32_SURFACE_EXTENSION_NAME: []const u8 = "VK_KHR_win32_surface";
+pub const VK_KHR_ACCELERATION_STRUCTURE_SPEC_VERSION: u32 = 13;
+pub const VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME: []const u8 =
+    "VK_KHR_acceleration_structure";
+pub const VK_KHR_RAY_QUERY_SPEC_VERSION: u32 = 1;
+pub const VK_KHR_RAY_QUERY_EXTENSION_NAME: []const u8 = "VK_KHR_ray_query";
+pub const VK_KHR_DEFERRED_HOST_OPERATIONS_SPEC_VERSION: u32 = 4;
+pub const VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME: []const u8 =
+    "VK_KHR_deferred_host_operations";
 pub type VkBool32 = u32;
 pub type VkDeviceAddress = u64;
 pub type VkDeviceSize = u64;
@@ -111,6 +123,10 @@ pub const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1000000000;
 pub const VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: VkResult = -1000000001;
 pub const VK_SUBOPTIMAL_KHR: VkResult = 1000001003;
 pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1000001004;
+pub const VK_THREAD_IDLE_KHR: VkResult = 1000268000;
+pub const VK_THREAD_DONE_KHR: VkResult = 1000268001;
+pub const VK_OPERATION_DEFERRED_KHR: VkResult = 1000268002;
+pub const VK_OPERATION_NOT_DEFERRED_KHR: VkResult = 1000268003;
 pub type VkStructureType = i32;
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: VkStructureType = 0;
 pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: VkStructureType = 1;
@@ -385,6 +401,33 @@ pub const VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR: VkStructureType = 10000
 pub const VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR: VkStructureType = 1000060011;
 pub const VK_STRUCTURE_TYPE_DEVICE_GROUP_SWAPCHAIN_CREATE_INFO_KHR: VkStructureType = 1000060012;
 pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: VkStructureType = 1000009000;
+pub const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: VkStructureType =
+    1000150007;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: VkStructureType =
+    1000150000;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: VkStructureType =
+    1000150002;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR: VkStructureType =
+    1000150003;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR: VkStructureType =
+    1000150004;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR: VkStructureType =
+    1000150005;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR: VkStructureType = 1000150006;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR: VkStructureType = 1000150009;
+pub const VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR: VkStructureType = 1000150010;
+pub const VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR: VkStructureType =
+    1000150011;
+pub const VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR: VkStructureType =
+    1000150012;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: VkStructureType =
+    1000150013;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR: VkStructureType =
+    1000150014;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR: VkStructureType = 1000150017;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: VkStructureType =
+    1000150020;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: VkStructureType = 1000348013;
 pub struct VkBaseInStructure
 {
     sType: VkStructureType,
@@ -427,6 +470,8 @@ pub const VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION: VkObjectType = 1000156000;
 pub const VK_OBJECT_TYPE_PRIVATE_DATA_SLOT: VkObjectType = 1000295000;
 pub const VK_OBJECT_TYPE_SURFACE_KHR: VkObjectType = 1000000000;
 pub const VK_OBJECT_TYPE_SWAPCHAIN_KHR: VkObjectType = 1000001000;
+pub const VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR: VkObjectType = 1000150000;
+pub const VK_OBJECT_TYPE_DEFERRED_OPERATION_KHR: VkObjectType = 1000268000;
 pub type VkVendorId = i32;
 pub const VK_VENDOR_ID_KHRONOS: VkVendorId = 65536;
 pub const VK_VENDOR_ID_VIV: VkVendorId = 65537;
@@ -730,6 +775,8 @@ pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_CHROMA_RECONSTRUCTION
 pub const VK_FORMAT_FEATURE_DISJOINT_BIT: VkFormatFeatureFlagBits = 0x400000;
 pub const VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT: VkFormatFeatureFlagBits = 0x800000;
 pub const VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT: VkFormatFeatureFlagBits = 0x10000;
+pub const VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR: VkFormatFeatureFlagBits =
+    0x20000000;
 pub type VkFormatFeatureFlags = VkFlags;
 pub struct VkFormatProperties
 {
@@ -1112,6 +1159,8 @@ pub const VK_PIPELINE_STAGE_HOST_BIT: VkPipelineStageFlagBits = 0x4000;
 pub const VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT: VkPipelineStageFlagBits = 0x8000;
 pub const VK_PIPELINE_STAGE_ALL_COMMANDS_BIT: VkPipelineStageFlagBits = 0x10000;
 pub const VK_PIPELINE_STAGE_NONE: VkPipelineStageFlagBits = 0x0;
+pub const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkPipelineStageFlagBits =
+    0x2000000;
 pub type VkPipelineStageFlags = VkFlags;
 pub type VkQueue = u64;
 pub type VkSemaphore = u64;
@@ -1290,6 +1339,8 @@ pub type VkQueryType = i32;
 pub const VK_QUERY_TYPE_OCCLUSION: VkQueryType = 0;
 pub const VK_QUERY_TYPE_PIPELINE_STATISTICS: VkQueryType = 1;
 pub const VK_QUERY_TYPE_TIMESTAMP: VkQueryType = 2;
+pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR: VkQueryType = 1000150000;
+pub const VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR: VkQueryType = 1000150001;
 pub struct VkQueryPoolCreateInfo
 {
     sType: VkStructureType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -1324,6 +1375,9 @@ pub const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkBufferUsageFlagBits = 0x40;
 pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkBufferUsageFlagBits = 0x80;
 pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkBufferUsageFlagBits = 0x100;
 pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkBufferUsageFlagBits = 0x20000;
+pub const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR: VkBufferUsageFlagBits =
+    0x80000;
+pub const VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR: VkBufferUsageFlagBits = 0x100000;
 pub type VkSharingMode = i32;
 pub const VK_SHARING_MODE_EXCLUSIVE: VkSharingMode = 0;
 pub const VK_SHARING_MODE_CONCURRENT: VkSharingMode = 1;
@@ -1447,6 +1501,8 @@ pub const VK_ACCESS_HOST_WRITE_BIT: VkAccessFlagBits = 0x4000;
 pub const VK_ACCESS_MEMORY_READ_BIT: VkAccessFlagBits = 0x8000;
 pub const VK_ACCESS_MEMORY_WRITE_BIT: VkAccessFlagBits = 0x10000;
 pub const VK_ACCESS_NONE: VkAccessFlagBits = 0x0;
+pub const VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR: VkAccessFlagBits = 0x200000;
+pub const VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR: VkAccessFlagBits = 0x400000;
 pub type VkAccessFlags = VkFlags;
 pub type VkDependencyFlagBits = u32;
 pub const VK_DEPENDENCY_BY_REGION_BIT: VkDependencyFlagBits = 0x1;
@@ -1544,6 +1600,7 @@ pub struct VkImageCopy
 pub type VkIndexType = i32;
 pub const VK_INDEX_TYPE_UINT16: VkIndexType = 0;
 pub const VK_INDEX_TYPE_UINT32: VkIndexType = 1;
+pub const VK_INDEX_TYPE_NONE_KHR: VkIndexType = 1000165000;
 pub struct VkBufferMemoryBarrier
 {
     sType: VkStructureType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -1799,6 +1856,7 @@ pub const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: VkDescriptorType = 8;
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: VkDescriptorType = 9;
 pub const VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: VkDescriptorType = 10;
 pub const VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: VkDescriptorType = 1000138000;
+pub const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: VkDescriptorType = 1000150000;
 pub struct VkDescriptorPoolSize
 {
     type_: VkDescriptorType,
@@ -1862,7 +1920,7 @@ pub struct VkWriteDescriptorSet
 pub type VkPipelineBindPoint = i32;
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: VkPipelineBindPoint = 0;
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: VkPipelineBindPoint = 1;
-pub struct VkClearColorValue   // a union: its largest member
+pub struct VkClearColorValue                        // a union: its largest member
 {
     float32: [4]f32,
 }
@@ -2259,7 +2317,7 @@ pub struct VkClearRect
     baseArrayLayer: u32,
     layerCount: u32,
 }
-pub struct VkClearValue        // a union: its largest member
+pub struct VkClearValue                             // a union: its largest member
 {
     color: VkClearColorValue,
 }
@@ -3867,6 +3925,8 @@ pub const VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT: VkFormatFeatureF
 pub const VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT: VkFormatFeatureFlagBits2 =
     0x200000000;
 pub const VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT: VkFormatFeatureFlagBits2 = 0x2000;
+pub const VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR: VkFormatFeatureFlagBits2 =
+    0x20000000;
 pub struct VkFormatProperties3
 {
     sType: VkStructureType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
@@ -4305,6 +4365,243 @@ pub struct VkWin32SurfaceCreateInfoKHR
     hinstance: HINSTANCE,
     hwnd: HWND,
 }
+pub type VkAccelerationStructureTypeKHR = i32;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: VkAccelerationStructureTypeKHR = 0;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: VkAccelerationStructureTypeKHR = 1;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR: VkAccelerationStructureTypeKHR = 2;
+pub struct VkDeviceOrHostAddressKHR                 // a union: its largest member
+{
+    deviceAddress: VkDeviceAddress,
+}
+pub struct VkDeviceOrHostAddressConstKHR            // a union: its largest member
+{
+    deviceAddress: VkDeviceAddress,
+}
+pub struct VkAccelerationStructureBuildRangeInfoKHR
+{
+    primitiveCount: u32,
+    primitiveOffset: u32,
+    firstVertex: u32,
+    transformOffset: u32,
+}
+pub struct VkAabbPositionsKHR
+{
+    minX: f32,
+    minY: f32,
+    minZ: f32,
+    maxX: f32,
+    maxY: f32,
+    maxZ: f32,
+}
+pub struct VkAccelerationStructureGeometryTrianglesDataKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+    pNext: *const void,
+    vertexFormat: VkFormat,
+    vertexData: VkDeviceOrHostAddressConstKHR,
+    vertexStride: VkDeviceSize,
+    maxVertex: u32,
+    indexType: VkIndexType,
+    indexData: VkDeviceOrHostAddressConstKHR,
+    transformData: VkDeviceOrHostAddressConstKHR,
+}
+pub struct VkTransformMatrixKHR
+{
+    matrix: [3][4]f32,
+}
+pub type VkBuildAccelerationStructureFlagsKHR = VkFlags;
+pub type VkBuildAccelerationStructureFlagBitsKHR = u32;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR: VkBuildAccelerationStructureFlagBitsKHR =
+    0x1;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR: VkBuildAccelerationStructureFlagBitsKHR =
+    0x2;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: VkBuildAccelerationStructureFlagBitsKHR =
+    0x4;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR: VkBuildAccelerationStructureFlagBitsKHR =
+    0x8;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR: VkBuildAccelerationStructureFlagBitsKHR =
+    0x10;
+pub type VkBuildAccelerationStructureModeKHR = i32;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: VkBuildAccelerationStructureModeKHR = 0;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR: VkBuildAccelerationStructureModeKHR = 1;
+pub type VkAccelerationStructureKHR = u64;
+pub type VkGeometryTypeKHR = i32;
+pub const VK_GEOMETRY_TYPE_TRIANGLES_KHR: VkGeometryTypeKHR = 0;
+pub const VK_GEOMETRY_TYPE_AABBS_KHR: VkGeometryTypeKHR = 1;
+pub const VK_GEOMETRY_TYPE_INSTANCES_KHR: VkGeometryTypeKHR = 2;
+pub struct VkAccelerationStructureGeometryAabbsDataKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR,
+    pNext: *const void,
+    data: VkDeviceOrHostAddressConstKHR,
+    stride: VkDeviceSize,
+}
+pub struct VkAccelerationStructureGeometryInstancesDataKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+    pNext: *const void,
+    arrayOfPointers: VkBool32,
+    data: VkDeviceOrHostAddressConstKHR,
+}
+pub struct VkAccelerationStructureGeometryDataKHR   // a union: its largest member
+{
+    triangles: VkAccelerationStructureGeometryTrianglesDataKHR,
+}
+pub type VkGeometryFlagsKHR = VkFlags;
+pub type VkGeometryFlagBitsKHR = u32;
+pub const VK_GEOMETRY_OPAQUE_BIT_KHR: VkGeometryFlagBitsKHR = 0x1;
+pub const VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR: VkGeometryFlagBitsKHR = 0x2;
+pub struct VkAccelerationStructureGeometryKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+    pNext: *const void,
+    geometryType: VkGeometryTypeKHR,
+    geometry: VkAccelerationStructureGeometryDataKHR,
+    flags: VkGeometryFlagsKHR,
+}
+pub struct VkAccelerationStructureBuildGeometryInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+    pNext: *const void,
+    type_: VkAccelerationStructureTypeKHR,
+    flags: VkBuildAccelerationStructureFlagsKHR,
+    mode: VkBuildAccelerationStructureModeKHR,
+    srcAccelerationStructure: VkAccelerationStructureKHR,
+    dstAccelerationStructure: VkAccelerationStructureKHR,
+    geometryCount: u32,
+    pGeometries: *const VkAccelerationStructureGeometryKHR,
+    ppGeometries: *const *const VkAccelerationStructureGeometryKHR,
+    scratchData: VkDeviceOrHostAddressKHR,
+}
+pub type VkAccelerationStructureBuildTypeKHR = i32;
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR: VkAccelerationStructureBuildTypeKHR = 0;
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: VkAccelerationStructureBuildTypeKHR = 1;
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR: VkAccelerationStructureBuildTypeKHR =
+    2;
+pub type VkGeometryInstanceFlagsKHR = VkFlags;
+pub type VkGeometryInstanceFlagBitsKHR = u32;
+pub const VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR: VkGeometryInstanceFlagBitsKHR =
+    0x1;
+pub const VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR: VkGeometryInstanceFlagBitsKHR = 0x2;
+pub const VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR: VkGeometryInstanceFlagBitsKHR = 0x4;
+pub const VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR: VkGeometryInstanceFlagBitsKHR = 0x8;
+pub const VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR: VkGeometryInstanceFlagBitsKHR =
+    VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+pub struct VkAccelerationStructureInstanceKHR
+{
+    transform: VkTransformMatrixKHR,
+    instanceCustomIndex_mask: u32,
+    instanceShaderBindingTableRecordOffset_flags: u32,
+    accelerationStructureReference: u64,
+}
+pub type VkAccelerationStructureCreateFlagsKHR = VkFlags;
+pub type VkAccelerationStructureCreateFlagBitsKHR = u32;
+pub const VK_ACCELERATION_STRUCTURE_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT_KHR: VkAccelerationStructureCreateFlagBitsKHR =
+    0x1;
+pub struct VkAccelerationStructureCreateInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+    pNext: *const void,
+    createFlags: VkAccelerationStructureCreateFlagsKHR,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+    size: VkDeviceSize,
+    type_: VkAccelerationStructureTypeKHR,
+    deviceAddress: VkDeviceAddress,
+}
+pub type VkCopyAccelerationStructureModeKHR = i32;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR: VkCopyAccelerationStructureModeKHR = 0;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR: VkCopyAccelerationStructureModeKHR = 1;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR: VkCopyAccelerationStructureModeKHR = 2;
+pub const VK_COPY_ACCELERATION_STRUCTURE_MODE_DESERIALIZE_KHR: VkCopyAccelerationStructureModeKHR =
+    3;
+pub struct VkWriteDescriptorSetAccelerationStructureKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+    pNext: *const void,
+    accelerationStructureCount: u32,
+    pAccelerationStructures: *const VkAccelerationStructureKHR,
+}
+pub struct VkPhysicalDeviceAccelerationStructureFeaturesKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+    pNext: *void,
+    accelerationStructure: VkBool32,
+    accelerationStructureCaptureReplay: VkBool32,
+    accelerationStructureIndirectBuild: VkBool32,
+    accelerationStructureHostCommands: VkBool32,
+    descriptorBindingAccelerationStructureUpdateAfterBind: VkBool32,
+}
+pub struct VkPhysicalDeviceAccelerationStructurePropertiesKHR
+{
+    sType: VkStructureType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
+    pNext: *void,
+    maxGeometryCount: u64,
+    maxInstanceCount: u64,
+    maxPrimitiveCount: u64,
+    maxPerStageDescriptorAccelerationStructures: u32,
+    maxPerStageDescriptorUpdateAfterBindAccelerationStructures: u32,
+    maxDescriptorSetAccelerationStructures: u32,
+    maxDescriptorSetUpdateAfterBindAccelerationStructures: u32,
+    minAccelerationStructureScratchOffsetAlignment: u32,
+}
+pub struct VkAccelerationStructureDeviceAddressInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+    pNext: *const void,
+    accelerationStructure: VkAccelerationStructureKHR,
+}
+pub struct VkAccelerationStructureVersionInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_VERSION_INFO_KHR,
+    pNext: *const void,
+    pVersionData: *const u8,
+}
+pub struct VkCopyAccelerationStructureToMemoryInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR,
+    pNext: *const void,
+    src: VkAccelerationStructureKHR,
+    dst: VkDeviceOrHostAddressKHR,
+    mode: VkCopyAccelerationStructureModeKHR,
+}
+pub struct VkCopyMemoryToAccelerationStructureInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
+    pNext: *const void,
+    src: VkDeviceOrHostAddressConstKHR,
+    dst: VkAccelerationStructureKHR,
+    mode: VkCopyAccelerationStructureModeKHR,
+}
+pub struct VkCopyAccelerationStructureInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+    pNext: *const void,
+    src: VkAccelerationStructureKHR,
+    dst: VkAccelerationStructureKHR,
+    mode: VkCopyAccelerationStructureModeKHR,
+}
+pub type VkAccelerationStructureCompatibilityKHR = i32;
+pub const VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR: VkAccelerationStructureCompatibilityKHR =
+    0;
+pub const VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR: VkAccelerationStructureCompatibilityKHR =
+    1;
+pub struct VkAccelerationStructureBuildSizesInfoKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+    pNext: *void,
+    accelerationStructureSize: VkDeviceSize,
+    updateScratchSize: VkDeviceSize,
+    buildScratchSize: VkDeviceSize,
+}
+pub struct VkPhysicalDeviceRayQueryFeaturesKHR
+{
+    sType: VkStructureType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+    pNext: *void,
+    rayQuery: VkBool32,
+}
+pub type VkDeferredOperationKHR = u64;
 @link("vulkan-1") pub extern "C" fn vkCreateInstance(
     pCreateInfo: *const VkInstanceCreateInfo,
     pAllocator: *const VkAllocationCallbacks,
@@ -5557,3 +5854,117 @@ pub struct VkWin32SurfaceCreateInfoKHR
     physicalDevice: VkPhysicalDevice,
     queueFamilyIndex: u32,
 ) -> VkBool32;
+pub type PFN_vkCreateAccelerationStructureKHR = extern "C" fn (
+    VkDevice,
+    *const VkAccelerationStructureCreateInfoKHR,
+    *const VkAllocationCallbacks,
+    *VkAccelerationStructureKHR,
+) -> VkResult;
+pub type PFN_vkDestroyAccelerationStructureKHR = extern "C" fn (
+    VkDevice,
+    VkAccelerationStructureKHR,
+    *const VkAllocationCallbacks,
+);
+pub type PFN_vkCmdBuildAccelerationStructuresKHR = extern "C" fn (
+    VkCommandBuffer,
+    u32,
+    *const VkAccelerationStructureBuildGeometryInfoKHR,
+    *const *const VkAccelerationStructureBuildRangeInfoKHR,
+);
+pub type PFN_vkCmdBuildAccelerationStructuresIndirectKHR = extern "C" fn (
+    VkCommandBuffer,
+    u32,
+    *const VkAccelerationStructureBuildGeometryInfoKHR,
+    *const VkDeviceAddress,
+    *const u32,
+    *const *const u32,
+);
+pub type PFN_vkBuildAccelerationStructuresKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+    u32,
+    *const VkAccelerationStructureBuildGeometryInfoKHR,
+    *const *const VkAccelerationStructureBuildRangeInfoKHR,
+) -> VkResult;
+pub type PFN_vkCopyAccelerationStructureKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+    *const VkCopyAccelerationStructureInfoKHR,
+) -> VkResult;
+pub type PFN_vkCopyAccelerationStructureToMemoryKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+    *const VkCopyAccelerationStructureToMemoryInfoKHR,
+) -> VkResult;
+pub type PFN_vkCopyMemoryToAccelerationStructureKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+    *const VkCopyMemoryToAccelerationStructureInfoKHR,
+) -> VkResult;
+pub type PFN_vkWriteAccelerationStructuresPropertiesKHR = extern "C" fn (
+    VkDevice,
+    u32,
+    *const VkAccelerationStructureKHR,
+    VkQueryType,
+    u64,
+    *void,
+    u64,
+) -> VkResult;
+pub type PFN_vkCmdCopyAccelerationStructureKHR = extern "C" fn (
+    VkCommandBuffer,
+    *const VkCopyAccelerationStructureInfoKHR,
+);
+pub type PFN_vkCmdCopyAccelerationStructureToMemoryKHR = extern "C" fn (
+    VkCommandBuffer,
+    *const VkCopyAccelerationStructureToMemoryInfoKHR,
+);
+pub type PFN_vkCmdCopyMemoryToAccelerationStructureKHR = extern "C" fn (
+    VkCommandBuffer,
+    *const VkCopyMemoryToAccelerationStructureInfoKHR,
+);
+pub type PFN_vkGetAccelerationStructureDeviceAddressKHR = extern "C" fn (
+    VkDevice,
+    *const VkAccelerationStructureDeviceAddressInfoKHR,
+) -> VkDeviceAddress;
+pub type PFN_vkCmdWriteAccelerationStructuresPropertiesKHR = extern "C" fn (
+    VkCommandBuffer,
+    u32,
+    *const VkAccelerationStructureKHR,
+    VkQueryType,
+    VkQueryPool,
+    u32,
+);
+pub type PFN_vkGetDeviceAccelerationStructureCompatibilityKHR = extern "C" fn (
+    VkDevice,
+    *const VkAccelerationStructureVersionInfoKHR,
+    *VkAccelerationStructureCompatibilityKHR,
+);
+pub type PFN_vkGetAccelerationStructureBuildSizesKHR = extern "C" fn (
+    VkDevice,
+    VkAccelerationStructureBuildTypeKHR,
+    *const VkAccelerationStructureBuildGeometryInfoKHR,
+    *const u32,
+    *VkAccelerationStructureBuildSizesInfoKHR,
+);
+pub type PFN_vkCreateDeferredOperationKHR = extern "C" fn (
+    VkDevice,
+    *const VkAllocationCallbacks,
+    *VkDeferredOperationKHR,
+) -> VkResult;
+pub type PFN_vkDestroyDeferredOperationKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+    *const VkAllocationCallbacks,
+);
+pub type PFN_vkGetDeferredOperationMaxConcurrencyKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+) -> u32;
+pub type PFN_vkGetDeferredOperationResultKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+) -> VkResult;
+pub type PFN_vkDeferredOperationJoinKHR = extern "C" fn (
+    VkDevice,
+    VkDeferredOperationKHR,
+) -> VkResult;

@@ -68,6 +68,7 @@ typedef struct N2 {
     u32      fi;
     bool     kernel, entry;
     const char *why;        // the first operation not covered
+    bool     told;   // its error is reported (not only `why`)
     // virtual registers
     u8      *vclass;
     u32      nvreg, vcap;
@@ -2474,6 +2475,13 @@ static bool n2_dispatch(N2 *N, IrValue v, IrInst *in) {
     if (!N->G->obj) return n2_no(N, "cpu.dispatch in the JIT");
     if (in->varying) return n2_no(N, "cpu.dispatch from SPMD code");
     IrFunc *f = N->f, *k = N->G->m->fns[in->imm];
+    if (ir_traces(N->G->m, in->imm)) {
+        Unit *u = &N->G->c->modules[f->module]->units[f->unit];
+        u32 tok = u->ast.token[in->node];
+        ng_diag(N->G, DIAG_ERROR, 706, u->file, u->toks.offset[tok], u->toks.length[tok], RAYS_ON_CPU, (int)k->name.len, k->name.ptr);
+        N->G->failed = N->told = true;
+        return n2_no(N, "a kernel that traces rays");
+    }
     if (N->G->worker && !npar_is_lowered(N->G->par, in->imm)) {   // (its group and shared memory are not known yet)
         N->G->par_retry = true;
         N->G->failed = true;
@@ -12376,6 +12384,7 @@ static bool nx_function(NGen *G, u32 fi) {
     N->entry = N->kernel || fi == G->entry_fi;
     for (u32 i = 0; i < f->param_count; i++) if (((f->kind != FK_FN && f->param_varying[i]) || !ng_big(G, f->param_types[i])) && !n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     PT_BEGIN; if (!N->why) n2_select_function(N); PT_END("select");
+    if (N->told) return false;
     if (N->why) {
         // What it cannot compile: the IR instruction, its type (and builtin).
         char tb[128] = "";

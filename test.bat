@@ -16,7 +16,7 @@ rem   7. executables: tests\exe\* and examples\stats build with lane build, and 
 rem      executable prints exactly what lane run prints and exits with the same code
 rem   8. with a Vulkan GPU: every dispatch in tests\spirv\ and examples\ runs on the GPU too
 rem      and must match the interpreter (lane test --gpu); std.vk programs (tests\exe\vkinfo,
-rem      the ray tracer's --gpu-check) and std.gpu programs (tests\exe\gpu_api, tests\exe\gpu_stages: vertex
+rem      the ray tracer's --gpu-check) and std.gpu programs (tests\exe\gpu_api, tests\exe\gpu_rays, tests\exe\gpu_stages: vertex
 rem      and fragment stages) run as executables and
 rem      under lane run
 rem   9. release builds (lane build --release: the LLVM backend): every dispatch of step 3
@@ -74,6 +74,7 @@ if errorlevel 1 (
     call :exe_check "%ROOT%tests\exe\vkinfo" || exit /b 1
     call :exe_check "%ROOT%tests\exe\gpu_api" || exit /b 1
     call :exe_check "%ROOT%tests\exe\gpu_stages" || exit /b 1
+    call :exe_check "%ROOT%tests\exe\gpu_rays" || exit /b 1
     call :vulkan_check || exit /b 1
 )
 call :release_checks || exit /b 1
@@ -96,6 +97,7 @@ if not errorlevel 1 (
     call :exe_check "%ROOT%tests\exe\vkinfo" || exit /b 1
     call :exe_check "%ROOT%tests\exe\gpu_api" || exit /b 1
     call :exe_check "%ROOT%tests\exe\gpu_stages" || exit /b 1
+    call :exe_check "%ROOT%tests\exe\gpu_rays" || exit /b 1
     call :vulkan_check || exit /b 1
 )
 set "BUILD="

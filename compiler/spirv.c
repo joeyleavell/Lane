@@ -57,7 +57,7 @@ enum {
     SpvCapDenormFlushToZero = 4465, SpvCapPhysicalStorageBufferAddresses = 5347,
 };
 
-enum { SpvStorageInput = 1, SpvStorageWorkgroup = 4, SpvStoragePushConstant = 9, SpvStoragePhysical = 5349 };
+enum { SpvStorageInput = 1, SpvStorageWorkgroup = 4, SpvStorageFunction = 7, SpvStoragePushConstant = 9, SpvStoragePhysical = 5349 };
 enum { SpvDecBlock = 2, SpvDecArrayStride = 6, SpvDecBuiltIn = 11, SpvDecOffset = 35, SpvDecNoContraction = 42 };
 enum { SpvScopeWorkgroup = 2, SpvScopeSubgroup = 3 };
 enum {
@@ -119,6 +119,8 @@ typedef struct SpvGen {
     u32      *fn_ids;        // per IR function: SPIR-V function id (0 = not generated)
     u32       queue[256], queue_count;
     bool      uses_f32;
+    bool      ray_queries;   // SPV_KHR_ray_query
+    u32       t_accel;       // OpTypeAccelerationStructureKHR
     bool      failed;
     // The function being generated.
     IrFunc   *f;
@@ -293,7 +295,14 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
     case TY_BOOL: r = mem ? spv_int(G, 8) : spv_bool(G); break;
     case TY_INT: r = spv_int(G, ty.bits); break;
     case TY_PTR: r = spv_int(G, 64); break;
-    case TY_TEXTURE: case TY_SAMPLER: case TY_ACCEL: r = spv_int(G, 32); break;   // an index into the descriptor heap
+    case TY_TEXTURE: case TY_SAMPLER: r = spv_int(G, 32); break;   // an index into the descriptor heap
+    case TY_ACCEL: r = spv_int(G, 64); break;                      // its device address
+    case TY_RAY_QUERY:
+        r = spv_id(G);
+        SPV(G, &G->globals, 4472, r);   // OpTypeRayQueryKHR
+        spv_cap(G, 4472);               // RayQueryKHR
+        G->ray_queries = true;
+        break;
     case TY_FLOAT:
         if (ty.flags & TF_BF16) { spv_fail(G, node, "bf16"); return 0; }
         r = spv_float(G, ty.bits);
@@ -480,7 +489,7 @@ static u32 spv_const_of(SpvGen *G, TypeId type, u64 bits) {
     u32 st = vt(G, type, 0);
     if (ty->kind == TY_BOOL) return spv_const_bool(G, bits != 0);
     u32 width = ty->kind == TY_FLOAT ? ty->bits : ty->kind == TY_INT ? container_bits(ty->bits)
-              : (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER || ty->kind == TY_ACCEL) ? 32 : 64;
+              : (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER) ? 32 : 64;
     if (ty->kind == TY_ENUM || ty->kind == TY_PACKED) width = container_bits(type_get(G->t, G->c->syms[ty->decl]->backing)->bits);
     if (width < 32) bits &= (1ull << width) - 1;   // narrow constants are zero-extended in the literal word
     return spv_const(G, st, bits, width == 64 ? 2 : 1);
@@ -558,8 +567,8 @@ static IntT int_t(SpvGen *G, TypeId id) {
     TypeId s = scalar_of_t(G, id);
     const Type *ty = type_get(G->t, s);
     if (ty->kind == TY_ENUM || ty->kind == TY_PACKED) ty = type_get(G->t, G->c->syms[ty->decl]->backing);
-    if (ty->kind == TY_PTR) return (IntT){ 64, 64, false };
-    if (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER || ty->kind == TY_ACCEL) return (IntT){ 32, 32, false };   // indices
+    if (ty->kind == TY_PTR || ty->kind == TY_ACCEL) return (IntT){ 64, 64, false };
+    if (ty->kind == TY_TEXTURE || ty->kind == TY_SAMPLER) return (IntT){ 32, 32, false };   // indices
     return (IntT){ ty->bits, container_bits(ty->bits), (ty->flags & TF_SIGNED) != 0 };
 }
 

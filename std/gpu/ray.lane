@@ -1,0 +1,801 @@
+// std.gpu: acceleration structures and ray queries (Properties.ray_queries).
+//
+// Two levels. A Blas holds the triangles of one mesh; a Tlas holds instances
+// of them, and is the scene that kernels and stages trace rays through.
+// Nothing is hidden: the program asks for sizes, gives the memory (a range of
+// a buffer with usage accel) and the scratch memory of every build, and puts a
+// barrier between a build and whatever uses its result:
+//
+//     let sizes = gpu.blas_sizes(dev, desc);
+//     // sizes.memory bytes with usage accel, sizes.build_scratch bytes with usage storage
+//     let (blas, e) = gpu.create_blas(dev, gpu.range(memory, 0, sizes.memory));
+//     gpu.build_blas(dev, cmd, blas, desc, scratch);
+//     gpu.barrier(dev, cmd, [gpu.accel_to_accel()], []);
+//     gpu.build_tlas(dev, cmd, tlas, records, count, {..}, scratch2);
+//     gpu.barrier(dev, cmd, [gpu.accel_to_shader({ compute_shader = 1, .. })], []);
+//     gpu.push(dev, cmd, gpu.push_constants(shade, gpu.scene(dev, tlas), ...));
+//
+// A kernel takes the scene as an `accel`, and asks it:
+//
+//     let hit  = gpu.trace(scene, gpu.Ray{ origin = p, direction = d, .. });      // the closest hit
+//     let dark = gpu.occluded(scene, gpu.Ray{ origin = p, direction = l, .. });   // any hit
+//
+//     let q = gpu.ray_query(scene, ray);     // deciding hit by hit: alpha-tested surfaces
+//     while (gpu.proceed(q))
+//     {
+//         if (alpha(gpu.candidate(q)) > 0.5) { gpu.accept(q); }
+//     }
+//     let hit = gpu.committed(q);
+
+import std.vk;
+
+// ---------------------------------------------------------------------------
+// Rays and hits
+
+// How a ray meets triangles.
+pub packed struct RayFlags : u32
+{
+    opaque: u1,        // every triangle is opaque: none becomes a candidate
+    non_opaque: u1,    // every triangle becomes a candidate
+    first_hit: u1,     // stop at the first hit accepted, whether or not it is the closest
+    _a: u1,
+    cull_back: u1,     // pass through triangles facing away from the ray
+    cull_front: u1,
+    cull_opaque: u1,   // pass through opaque triangles
+    cull_non_opaque: u1,
+    _b: u24,
+}
+
+pub struct Ray
+{
+    origin: f32x3,
+    t_min: f32 = 0.0,   // hits are between t_min and t_max,
+    direction: f32x3,   // in lengths of the direction, which need not be 1
+    t_max: f32 = 1.0e30,
+    mask: u32 = 0xFF,   // it meets the instances whose mask shares a bit with these 8
+    flags: RayFlags,
+}
+
+// A hit, or a candidate for one. Without a hit everything is zero.
+pub struct Hit
+{
+    hit: bool,
+    front: bool,   // the ray meets the front: the side that cross(b - a, c - a) points to
+    // (vertices a, b, c in object space, so mirroring transforms do not
+    // change it), or the other with InstanceFlags.flip_facing
+    distance: f32,              // the point is origin + distance * direction
+    instance: u32,              // the instance's index in the Tlas
+    id: u32,                    // Instance.id
+    geometry: u32,              // the index in BlasDesc.geometries
+    triangle: u32,              // the index in the geometry
+    barycentrics: f32x2,        // weights of the second and third vertex; the first has the rest
+    object_to_world: f32x4x3,   // m * f32x4(point, 1.0), m * f32x4(direction, 0.0)
+    world_to_object: f32x4x3,
+}
+
+// The parts of a trace, known to the compiler. Each lane traces a ray of its
+// own, and only the lanes that are on take part. They run on the GPU only.
+//
+// A query is the state of one lane's trace. It stays in the `let` that names
+// it: it has no type name, and cannot be copied, stored, passed or returned.
+
+// gpu.ray_query(scene, ray): starts a trace. `scene` is uniform.
+@builtin("gpu.ray_query") pub fn ray_query();
+
+// gpu.proceed(query) -> bool: runs until a triangle needs a decision (true: see
+// gpu.candidate), or the trace is over (false). Triangles that are not opaque
+// need one. It is true while any are left for this lane: `while (gpu.proceed(q))`
+// runs until every lane is done, and lanes that finish early wait.
+@builtin("gpu.proceed") pub fn proceed();
+
+// gpu.candidate(query) -> gpu.Hit: the triangle to decide on, after proceed gave true.
+@builtin("gpu.candidate") pub fn candidate();
+
+// gpu.accept(query): the candidate is a hit; farther triangles no longer matter.
+// To reject it, do nothing: proceed goes on.
+@builtin("gpu.accept") pub fn accept();
+
+// gpu.stop(query): ends the trace; the next proceed gives false.
+@builtin("gpu.stop") pub fn stop();
+
+// gpu.committed(query) -> gpu.Hit: the closest hit accepted so far (opaque
+// triangles are accepted by themselves), final once proceed gave false.
+@builtin("gpu.committed") pub fn committed();
+
+// The closest hit, taking every triangle as opaque.
+pub spmd fn trace(scene: uniform accel, ray: varying Ray) -> varying Hit
+{
+    var r = ray;
+    r.flags.opaque = 1;
+    r.flags.non_opaque = 0;
+    let q = ray_query(scene, r);
+    proceed(q);
+    return committed(q);
+}
+
+// Whether anything is in the way (a shadow ray), taking every triangle as opaque.
+pub spmd fn occluded(scene: uniform accel, ray: varying Ray) -> varying bool
+{
+    var r = ray;
+    r.flags.opaque = 1;
+    r.flags.non_opaque = 0;
+    r.flags.first_hit = 1;
+    let q = ray_query(scene, r);
+    proceed(q);
+    return committed(q).hit;
+}
+
+// ---------------------------------------------------------------------------
+// Handles
+
+pub struct Blas { handle: u32 = 0 }
+pub struct Tlas { handle: u32 = 0 }
+
+// What instances name a Blas by, on the CPU and the GPU. Its value depends on the backend.
+pub struct BlasRef { bits: u64 }
+
+fn no_ray_queries(dev: *Device, what: []const u8) -> Error
+{
+    dev.message_len = 0;
+    say(dev, what);
+    say(dev, " needs a GPU with ray queries (Properties.ray_queries)");
+    return .unsupported;
+}
+
+fn accel_call(dev: *Device, comptime F: type, name: *const u8, found: *bool) -> F
+{
+    var p = vk.vkGetDeviceProcAddr(dev.device, name);
+    if (p == null) { slice(found, 1)[0] = false; }
+    return slice(ptr_cast(F, &p), 1)[0];
+}
+
+fn load_accel_calls(dev: *Device) -> bool
+{
+    var ok = true;
+    dev.accel = {
+        create = accel_call(
+            dev,
+            vk.PFN_vkCreateAccelerationStructureKHR,
+            "vkCreateAccelerationStructureKHR".ptr,
+            &ok,
+        ),
+        destroy = accel_call(
+            dev,
+            vk.PFN_vkDestroyAccelerationStructureKHR,
+            "vkDestroyAccelerationStructureKHR".ptr,
+            &ok,
+        ),
+        sizes = accel_call(
+            dev,
+            vk.PFN_vkGetAccelerationStructureBuildSizesKHR,
+            "vkGetAccelerationStructureBuildSizesKHR".ptr,
+            &ok,
+        ),
+        address = accel_call(
+            dev,
+            vk.PFN_vkGetAccelerationStructureDeviceAddressKHR,
+            "vkGetAccelerationStructureDeviceAddressKHR".ptr,
+            &ok,
+        ),
+        build = accel_call(
+            dev,
+            vk.PFN_vkCmdBuildAccelerationStructuresKHR,
+            "vkCmdBuildAccelerationStructuresKHR".ptr,
+            &ok,
+        ),
+        copy = accel_call(
+            dev,
+            vk.PFN_vkCmdCopyAccelerationStructureKHR,
+            "vkCmdCopyAccelerationStructureKHR".ptr,
+            &ok,
+        ),
+        write_properties = accel_call(
+            dev,
+            vk.PFN_vkCmdWriteAccelerationStructuresPropertiesKHR,
+            "vkCmdWriteAccelerationStructuresPropertiesKHR".ptr,
+            &ok,
+        ),
+    };
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Descriptions
+
+pub packed struct BuildFlags : u32
+{
+    allow_update: u1,       // update_blas or update_tlas will follow
+    allow_compaction: u1,   // compact_blas will follow
+    fast_trace: u1,         // a better structure from a slower build
+    fast_build: u1,
+    low_memory: u1,
+    _: u27,
+}
+
+pub enum PositionFormat : u8
+{
+    rgb32_float,    // f32x3
+    rgba16_float,   // the fourth component is ignored
+    rgba16_snorm,
+}
+
+// Triangles of a mesh. Buffers need usage accel_input.
+pub struct Triangles
+{
+    positions: Buffer,
+    stride: u64 = 12,      // bytes from one position to the next
+    format: PositionFormat = .rgb32_float,
+    vertices: u32,         // how many positions there are
+    indices: Buffer,       // size 0: every three positions are a triangle
+    index_type: IndexType = .uint32,
+    count: u32,            // triangles
+    opaque: bool = true,   // false: a ray query decides on each hit (alpha test)
+}
+
+pub const MAX_GEOMETRIES: u32 = 64;   // in one Blas
+
+pub struct BlasDesc
+{
+    geometries: []const Triangles,
+    flags: BuildFlags,
+}
+
+pub struct AccelSizes
+{
+    memory: u64,   // the structure itself (usage accel, at a multiple of ACCEL_ALIGN)
+    // Scratch memory for a build, and for an update of a structure built with allow_update:
+    // usage storage, at a multiple of Properties.scratch_align.
+    build_scratch: u64,
+    update_scratch: u64,
+}
+
+pub const ACCEL_ALIGN: u64 = 256;
+
+// ---------------------------------------------------------------------------
+// Instances
+
+pub packed struct InstanceFlags : u8
+{
+    no_cull: u1,       // RayFlags.cull_back and cull_front do not apply: two-sided
+    flip_facing: u1,   // the front is the other side: see Hit.front
+    opaque: u1,        // overrides Triangles.opaque
+    non_opaque: u1,
+    _: u4,
+}
+
+pub struct Instance
+{
+    transform: f32x4x3,   // object to world: m * f32x4(point, 1.0)
+    blas: BlasRef,
+    id: u32,              // 24 bits, for the program: Hit.id
+    mask: u32 = 0xFF,     // 8 bits: see Ray.mask
+    flags: InstanceFlags,
+}
+
+// An instance as build_tlas reads it, 64 bytes. Its layout is the backend's:
+// make one with gpu.instance on the CPU or gpu.instance_spmd in a kernel.
+pub struct InstanceRecord
+{
+    row0: f32x4,
+    row1: f32x4,
+    row2: f32x4,
+    id_mask: u32,
+    flags: u32,
+    blas: u64,
+}
+
+// VkAccelerationStructureInstanceKHR: the transform by rows, id and mask in one
+// word, a shader table offset (unused: 0) and the flags in another.
+pub fn instance(i: Instance) -> InstanceRecord
+{
+    let m = i.transform;
+    return {
+        row0 = f32x4(m[0].x, m[1].x, m[2].x, m[3].x),
+        row1 = f32x4(m[0].y, m[1].y, m[2].y, m[3].y),
+        row2 = f32x4(m[0].z, m[1].z, m[2].z, m[3].z),
+        id_mask = (i.id & 0xFFFFFF) | (i.mask << 24),
+        flags = u32(bitcast(u8, i.flags)) << 24,
+        blas = i.blas.bits,
+    };
+}
+
+pub spmd fn instance_spmd(i: varying Instance) -> varying InstanceRecord
+{
+    let m = i.transform;
+    return {
+        row0 = f32x4(m[0].x, m[1].x, m[2].x, m[3].x),
+        row1 = f32x4(m[0].y, m[1].y, m[2].y, m[3].y),
+        row2 = f32x4(m[0].z, m[1].z, m[2].z, m[3].z),
+        id_mask = (i.id & 0xFFFFFF) | (i.mask << 24),
+        flags = u32(bitcast(u8, i.flags)) << 24,
+        blas = i.blas.bits,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Structures
+
+fn accel_slot(dev: *Device, handle: u32, top: bool) -> *AccelSlot
+{
+    let (index, ok) = index_of(&dev.accel_slots, handle);
+    expect(ok);
+    let s = &dev.accels[index];
+    expect(s.top == top);
+    return s;
+}
+
+fn free_accel(dev: *Device, index: u32)
+{
+    let destroy = dev.accel.destroy;
+    destroy(dev.device, dev.accels[index].accel, null);
+}
+
+fn create_accel(dev: *Device, memory: Buffer, top: bool) -> (u32, Error)
+{
+    if (!dev.props.ray_queries) { return (0, no_ray_queries(dev, "an acceleration structure")); }
+    let (buffer, offset, ok) = vk_buffer(dev, memory);
+    if (!ok)
+    {
+        return (0, fail(dev, .invalid_handle, "acceleration structure: not a live buffer"));
+    }
+    if (offset % ACCEL_ALIGN != 0 || memory.size == 0)
+    {
+        return (
+            0,
+            fail(
+                dev,
+                .invalid_argument,
+                "acceleration structure memory: empty, or not at a multiple of ACCEL_ALIGN",
+            ),
+        );
+    }
+    let (index, got) = take(&dev.accel_slots);
+    if (!got) { return (0, fail(dev, .out_of_handles, "DeviceDesc.max_accels reached")); }
+    let info = vk.VkAccelerationStructureCreateInfoKHR{
+        buffer = buffer,
+        offset = offset,
+        size = memory.size,
+        type_ = select(
+            top,
+            vk.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+            vk.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        ),
+        ..
+    };
+    var accel: vk.VkAccelerationStructureKHR = vk.VK_NULL_HANDLE;
+    let create = dev.accel.create;
+    let r = create(dev.device, &info, null, &accel);
+    if (r != vk.VK_SUCCESS)
+    {
+        give(&dev.accel_slots, index);
+        return (0, vk_fail(dev, r, "vkCreateAccelerationStructureKHR"));
+    }
+    let of = vk.VkAccelerationStructureDeviceAddressInfoKHR{ accelerationStructure = accel, .. };
+    let address = dev.accel.address;
+    dev.accels[index] = {
+        accel = accel,
+        address = address(dev.device, &of),
+        size = memory.size,
+        top = top,
+    };
+    return (handle_of(&dev.accel_slots, index), .ok);
+}
+
+fn destroy_accel(dev: *Device, handle: u32, top: bool) -> Error
+{
+    let (index, ok) = index_of(&dev.accel_slots, handle);
+    if (!ok || dev.accels[index].top != top)
+    {
+        return fail(dev, .invalid_handle, "not a live acceleration structure");
+    }
+    free_accel(dev, index);
+    give(&dev.accel_slots, index);
+    return .ok;
+}
+
+// A structure in `memory`: a range of a buffer with usage accel, of AccelSizes.memory
+// bytes (or a compacted size). It holds nothing until it is built or copied into.
+pub fn create_blas(dev: *Device, memory: Buffer) -> (Blas, Error)
+{
+    let (handle, e) = create_accel(dev, memory, false);
+    return ({ handle = handle }, e);
+}
+
+pub fn create_tlas(dev: *Device, memory: Buffer) -> (Tlas, Error)
+{
+    let (handle, e) = create_accel(dev, memory, true);
+    return ({ handle = handle }, e);
+}
+
+// The GPU must be done with it. The memory stays the program's.
+pub fn destroy_blas(dev: *Device, b: Blas) -> Error { return destroy_accel(dev, b.handle, false); }
+pub fn destroy_tlas(dev: *Device, t: Tlas) -> Error { return destroy_accel(dev, t.handle, true); }
+
+pub fn blas_ref(dev: *Device, b: Blas) -> BlasRef
+{
+    return { bits = accel_slot(dev, b.handle, false).address };
+}
+
+// What kernels and stages take to trace rays through `t`.
+pub fn scene(dev: *Device, t: Tlas) -> accel
+{
+    return bitcast(accel, accel_slot(dev, t.handle, true).address);
+}
+
+// ---------------------------------------------------------------------------
+// Sizes
+
+fn build_flags(f: BuildFlags) -> u32
+{
+    var v: u32 = 0;
+    if (f.allow_update == 1) { v |= vk.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR; }
+    if (f.allow_compaction == 1)
+    {
+        v |= vk.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    }
+    if (f.fast_trace == 1) { v |= vk.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR; }
+    if (f.fast_build == 1) { v |= vk.VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR; }
+    if (f.low_memory == 1) { v |= vk.VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR; }
+    return v;
+}
+
+fn triangle_geometry(t: Triangles) -> vk.VkAccelerationStructureGeometryKHR
+{
+    let formats: [3]vk.VkFormat = [
+        vk.VK_FORMAT_R32G32B32_SFLOAT,
+        vk.VK_FORMAT_R16G16B16A16_SFLOAT,
+        vk.VK_FORMAT_R16G16B16A16_SNORM,
+    ];
+    return {
+        geometryType = vk.VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+        geometry = {
+            triangles = {
+                vertexFormat = formats[bitcast(u8, t.format)],
+                vertexData = { deviceAddress = t.positions.address },
+                vertexStride = t.stride,
+                maxVertex = max(t.vertices, 1) - 1,
+                indexType = select(
+                    t.indices.size == 0,
+                    vk.VK_INDEX_TYPE_NONE_KHR,
+                    select(
+                        t.index_type == .uint16,
+                        vk.VK_INDEX_TYPE_UINT16,
+                        vk.VK_INDEX_TYPE_UINT32,
+                    ),
+                ),
+                indexData = { deviceAddress = t.indices.address },
+                ..
+            },
+        },
+        flags = select(t.opaque, vk.VK_GEOMETRY_OPAQUE_BIT_KHR, u32(0)),
+        ..
+    };
+}
+
+// The instances' member of the geometry union, which std.vk gives as its largest member. The two
+// begin alike: sType, pNext, a 32-bit word (here arrayOfPointers, 0), then an address (data).
+fn instance_geometry(records: u64) -> vk.VkAccelerationStructureGeometryKHR
+{
+    return {
+        geometryType = vk.VK_GEOMETRY_TYPE_INSTANCES_KHR,
+        geometry = {
+            triangles = {
+                sType = vk.VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+                vertexData = { deviceAddress = records },
+                ..
+            },
+        },
+        ..
+    };
+}
+
+fn accel_sizes(
+    dev: *Device,
+    info: *const vk.VkAccelerationStructureBuildGeometryInfoKHR,
+    counts: *const u32,
+) -> AccelSizes
+{
+    expect(dev.props.ray_queries);
+    var s = vk.VkAccelerationStructureBuildSizesInfoKHR{ .. };
+    let sizes = dev.accel.sizes;
+    sizes(dev.device, vk.VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, info, counts, &s);
+    return {
+        memory = s.accelerationStructureSize,
+        build_scratch = s.buildScratchSize,
+        update_scratch = s.updateScratchSize,
+    };
+}
+
+// The most memory a Blas of this description takes. Only the counts, formats
+// and flags matter: the buffers can still be empty (but indices.size must say
+// whether there are indices).
+pub fn blas_sizes(dev: *Device, desc: BlasDesc) -> AccelSizes
+{
+    let n = len(desc.geometries);
+    expect(n > 0 && n <= u64(MAX_GEOMETRIES));
+    var geometries: [64]vk.VkAccelerationStructureGeometryKHR = undefined;
+    var counts: [64]u32 = undefined;
+    for (i in 0..n)
+    {
+        geometries[i] = triangle_geometry(desc.geometries[i]);
+        counts[i] = desc.geometries[i].count;
+    }
+    let info = vk.VkAccelerationStructureBuildGeometryInfoKHR{
+        type_ = vk.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        flags = build_flags(desc.flags),
+        geometryCount = trunc(u32, n),
+        pGeometries = &geometries[0],
+        ..
+    };
+    return accel_sizes(dev, &info, &counts[0]);
+}
+
+// The most memory a Tlas of up to `instances` instances takes.
+pub fn tlas_sizes(dev: *Device, instances: u32, flags: BuildFlags) -> AccelSizes
+{
+    let geometry = instance_geometry(0);
+    let info = vk.VkAccelerationStructureBuildGeometryInfoKHR{
+        type_ = vk.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        flags = build_flags(flags),
+        geometryCount = 1,
+        pGeometries = &geometry,
+        ..
+    };
+    return accel_sizes(dev, &info, &instances);
+}
+
+// ---------------------------------------------------------------------------
+// Builds
+
+fn record_build(
+    dev: *Device,
+    cmd: CommandBuffer,
+    base: vk.VkAccelerationStructureBuildGeometryInfoKHR,
+    ranges: *const vk.VkAccelerationStructureBuildRangeInfoKHR,
+    scratch: Buffer,
+)
+{
+    expect(scratch.address != 0 && scratch.address % u64(dev.props.scratch_align) == 0);
+    var info = base;
+    info.scratchData = { deviceAddress = scratch.address };
+    let build = dev.accel.build;
+    build(cb(dev, cmd), 1, &info, &ranges);
+}
+
+fn record_blas(
+    dev: *Device,
+    cmd: CommandBuffer,
+    src: vk.VkAccelerationStructureKHR,
+    dst: vk.VkAccelerationStructureKHR,
+    desc: BlasDesc,
+    scratch: Buffer,
+)
+{
+    let n = len(desc.geometries);
+    expect(n > 0 && n <= u64(MAX_GEOMETRIES));
+    var geometries: [64]vk.VkAccelerationStructureGeometryKHR = undefined;
+    var ranges: [64]vk.VkAccelerationStructureBuildRangeInfoKHR = undefined;
+    for (i in 0..n)
+    {
+        geometries[i] = triangle_geometry(desc.geometries[i]);
+        ranges[i] = { primitiveCount = desc.geometries[i].count, .. };
+    }
+    let info = vk.VkAccelerationStructureBuildGeometryInfoKHR{
+        type_ = vk.VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        flags = build_flags(desc.flags),
+        mode = select(
+            src != vk.VK_NULL_HANDLE,
+            vk.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+            vk.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        ),
+        srcAccelerationStructure = src,
+        dstAccelerationStructure = dst,
+        geometryCount = trunc(u32, n),
+        pGeometries = &geometries[0],
+        ..
+    };
+    record_build(dev, cmd, info, &ranges[0], scratch);
+}
+
+fn record_tlas(
+    dev: *Device,
+    cmd: CommandBuffer,
+    src: vk.VkAccelerationStructureKHR,
+    dst: vk.VkAccelerationStructureKHR,
+    records: Buffer,
+    count: u32,
+    flags: BuildFlags,
+    scratch: Buffer,
+)
+{
+    expect(records.address % 16 == 0 && u64(count) * size_of(InstanceRecord) <= records.size);
+    let geometry = instance_geometry(records.address);
+    let info = vk.VkAccelerationStructureBuildGeometryInfoKHR{
+        type_ = vk.VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        flags = build_flags(flags),
+        mode = select(
+            src != vk.VK_NULL_HANDLE,
+            vk.VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+            vk.VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        ),
+        srcAccelerationStructure = src,
+        dstAccelerationStructure = dst,
+        geometryCount = 1,
+        pGeometries = &geometry,
+        ..
+    };
+    let range = vk.VkAccelerationStructureBuildRangeInfoKHR{ primitiveCount = count, .. };
+    record_build(dev, cmd, info, &range, scratch);
+}
+
+// Builds `dst` from its triangles. Builds without a barrier between them may
+// run at the same time: give each its own scratch memory.
+pub fn build_blas(dev: *Device, cmd: CommandBuffer, dst: Blas, desc: BlasDesc, scratch: Buffer)
+{
+    let to = accel_slot(dev, dst.handle, false).accel;
+    record_blas(dev, cmd, vk.VK_NULL_HANDLE, to, desc, scratch);
+}
+
+// Refits `src` (built with allow_update) to moved positions, into `dst`, which
+// may be `src` itself. Everything in `desc` but the positions is as it was built.
+// Much faster than a build; rays get slower as the mesh moves far from the pose built.
+pub fn update_blas(
+    dev: *Device,
+    cmd: CommandBuffer,
+    src: Blas,
+    dst: Blas,
+    desc: BlasDesc,
+    scratch: Buffer,
+)
+{
+    expect(desc.flags.allow_update == 1);
+    let from = accel_slot(dev, src.handle, false).accel;
+    let to = accel_slot(dev, dst.handle, false).accel;
+    record_blas(dev, cmd, from, to, desc, scratch);
+}
+
+// Builds `dst` from `count` InstanceRecords, which the CPU or a kernel wrote
+// (usage accel_input, at a multiple of 16).
+pub fn build_tlas(
+    dev: *Device,
+    cmd: CommandBuffer,
+    dst: Tlas,
+    records: Buffer,
+    count: u32,
+    flags: BuildFlags,
+    scratch: Buffer,
+)
+{
+    let to = accel_slot(dev, dst.handle, true).accel;
+    record_tlas(dev, cmd, vk.VK_NULL_HANDLE, to, records, count, flags, scratch);
+}
+
+// Refits `src` (built with allow_update) to records of the same count, into `dst`,
+// which may be `src` itself.
+pub fn update_tlas(
+    dev: *Device,
+    cmd: CommandBuffer,
+    src: Tlas,
+    dst: Tlas,
+    records: Buffer,
+    count: u32,
+    flags: BuildFlags,
+    scratch: Buffer,
+)
+{
+    expect(flags.allow_update == 1);
+    let from = accel_slot(dev, src.handle, true).accel;
+    let to = accel_slot(dev, dst.handle, true).accel;
+    record_tlas(dev, cmd, from, to, records, count, flags, scratch);
+}
+
+// ---------------------------------------------------------------------------
+// Compaction. After a build with allow_compaction: write_compacted_size, submit
+// and wait, read_compacted_sizes, create_blas in that much memory, compact_blas.
+// The new Blas has a BlasRef of its own; then the old one can be destroyed.
+
+pub struct CompactedSizes { handle: u32 = 0 }
+
+pub fn create_compacted_sizes(dev: *Device, count: u32) -> (CompactedSizes, Error)
+{
+    if (!dev.props.ray_queries)
+    {
+        return ({ handle = 0 }, no_ray_queries(dev, "create_compacted_sizes"));
+    }
+    let (t, e) = create_queries(
+        dev,
+        count,
+        vk.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+    );
+    return ({ handle = t.handle }, e);
+}
+
+pub fn destroy_compacted_sizes(dev: *Device, s: CompactedSizes) -> Error
+{
+    return destroy_timestamps(dev, { handle = s.handle });
+}
+
+// Every size of `s` back to unwritten, before they are written again.
+pub fn reset_compacted_sizes(dev: *Device, cmd: CommandBuffer, s: CompactedSizes)
+{
+    reset_timestamps(dev, cmd, { handle = s.handle });
+}
+
+// Size `index` of `s`: what `b` takes once compacted. Its build must be done:
+// put a barrier (accel_to_accel) after it.
+pub fn write_compacted_size(
+    dev: *Device,
+    cmd: CommandBuffer,
+    s: CompactedSizes,
+    index: u32,
+    b: Blas,
+)
+{
+    let q = query_pool(dev, { handle = s.handle });
+    expect(index < q.count);
+    let accel = accel_slot(dev, b.handle, false).accel;
+    let write = dev.accel.write_properties;
+    write(
+        cb(dev, cmd),
+        1,
+        &accel,
+        vk.VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+        q.pool,
+        index,
+    );
+}
+
+// The first len(out) sizes, in bytes. False, without waiting, while any is unwritten.
+pub fn read_compacted_sizes(dev: *Device, s: CompactedSizes, out: []u64) -> bool
+{
+    return read_timestamps(dev, { handle = s.handle }, out);
+}
+
+// Copies `src` into `dst`, made in memory of its compacted size.
+pub fn compact_blas(dev: *Device, cmd: CommandBuffer, src: Blas, dst: Blas)
+{
+    let info = vk.VkCopyAccelerationStructureInfoKHR{
+        src = accel_slot(dev, src.handle, false).accel,
+        dst = accel_slot(dev, dst.handle, false).accel,
+        mode = vk.VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
+        ..
+    };
+    let copy = dev.accel.copy;
+    copy(cb(dev, cmd), &info);
+}
+
+// ---------------------------------------------------------------------------
+// The usual barriers, for gpu.barrier
+
+// After builds, updates and copies, before others that use their results or their scratch memory.
+pub fn accel_to_accel() -> MemoryBarrier
+{
+    return {
+        src_stages = { accel_build = 1, .. },
+        src_access = { accel_write = 1, .. },
+        dst_stages = { accel_build = 1, .. },
+        dst_access = { accel_read = 1, accel_write = 1, .. },
+    };
+}
+
+// After builds, updates and copies, before `stages` trace rays.
+pub fn accel_to_shader(stages: Stages) -> MemoryBarrier
+{
+    return {
+        src_stages = { accel_build = 1, .. },
+        src_access = { accel_write = 1, .. },
+        dst_stages = stages,
+        dst_access = { accel_read = 1, .. },
+    };
+}
+
+// After kernels write positions or instance records, before a build or update reads them.
+pub fn shader_to_accel() -> MemoryBarrier
+{
+    return {
+        src_stages = { compute_shader = 1, .. },
+        src_access = { storage_write = 1, .. },
+        dst_stages = { accel_build = 1, .. },
+        dst_access = { accel_input = 1, .. },
+    };
+}

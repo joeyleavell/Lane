@@ -647,16 +647,18 @@ pub fn signal(dev: *Device, s: Semaphore, v: u64) -> Error
 
 pub fn create_timestamps(dev: *Device, count: u32) -> (Timestamps, Error)
 {
+    return create_queries(dev, count, vk.VK_QUERY_TYPE_TIMESTAMP);
+}
+
+// A query pool: Timestamps, or CompactedSizes (ray.lane).
+fn create_queries(dev: *Device, count: u32, kind: vk.VkQueryType) -> (Timestamps, Error)
+{
     let (index, got) = take(&dev.query_slots);
     if (!got)
     {
         return ({ handle = 0 }, fail(dev, .out_of_handles, "DeviceDesc.max_timestamps reached"),);
     }
-    let info = vk.VkQueryPoolCreateInfo{
-        queryType = vk.VK_QUERY_TYPE_TIMESTAMP,
-        queryCount = count,
-        ..
-    };
+    let info = vk.VkQueryPoolCreateInfo{ queryType = kind, queryCount = count, .. };
     dev.queries[index].count = count;
     let r = vk.vkCreateQueryPool(dev.device, &info, null, &dev.queries[index].pool);
     if (r != vk.VK_SUCCESS)

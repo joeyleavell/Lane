@@ -81,6 +81,9 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(GPU_SPIRV, "gpu.spirv", BF_ATTR) X(GPU_KERNEL_INFO, "gpu.kernel_info", BF_ATTR) \
     X(GPU_PUSH_CONSTANTS, "gpu.push_constants", BF_ATTR) X(GPU_STAGE_INFO, "gpu.stage_info", BF_ATTR) \
     X(GPU_CHECK_PIPELINE, "gpu.check_pipeline", BF_ATTR) \
+    X(GPU_RAY_QUERY, "gpu.ray_query", BF_ATTR | BF_SPMD) X(GPU_PROCEED, "gpu.proceed", BF_ATTR | BF_SPMD) \
+    X(GPU_CANDIDATE, "gpu.candidate", BF_ATTR | BF_SPMD) X(GPU_ACCEPT, "gpu.accept", BF_ATTR | BF_SPMD) \
+    X(GPU_STOP, "gpu.stop", BF_ATTR | BF_SPMD) X(GPU_COMMITTED, "gpu.committed", BF_ATTR | BF_SPMD) \
     X(META_KIND, "meta.kind", BF_ATTR) X(META_TYPE_NAME, "meta.type_name", BF_ATTR) \
     X(META_ELEM_TYPE, "meta.elem_type", BF_ATTR) X(META_COUNT, "meta.count", BF_ATTR) \
     X(META_FIELD_COUNT, "meta.field_count", BF_ATTR) X(META_FIELD_NAME, "meta.field_name", BF_ATTR) \
@@ -121,6 +124,10 @@ static u16 builtin_lookup(Str name, bool qualified) {
     }
     return 0;
 }
+
+// The parts of a ray query (std/gpu/ray.lane). Only the SPIR-V backend has them.
+static bool builtin_traces(u32 b) { return b >= B_GPU_RAY_QUERY && b <= B_GPU_COMMITTED; }
+
 static u16 builtin_by_qualified_name(Str name) { return builtin_lookup(name, true); }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +284,11 @@ static Val check_value(Checker *c, u32 n, TypeId want) {
     if (v.flags & VF_UNDEF) return v;
     if ((v.flags & VF_FN) && want && type_kind(&c->types, want) == TY_FNPTR) return fn_value(c, v, want, n);
     if (!v_is_value(c, v, n)) return v_error(c);
+    if (v.type == c->types.t_ray_query && c->query_init != n) {
+        error_at(c, n, DIAG_RAY_QUERY, "a ray query stays in the 'let' that names it (let q = gpu.ray_query(...);): it cannot "
+                 "be copied, stored, passed or returned");
+        return v_error(c);
+    }
     return v;
 }
 
@@ -1567,6 +1579,7 @@ static Val check_call(Checker *c, u32 n, TypeId want) {
     if (f.flags & VF_FN) {
         Symbol *s = c->syms[f.ref];
         if (s->builtin) {
+            if (builtin_traces(s->builtin) && !spmd_only(c, callee, builtin_info[s->builtin].name)) return v_error(c);
             ninfo(c, n)->kind = NK_CALL_BUILTIN;
             ninfo(c, n)->ref = s->builtin;
             ninfo(c, n)->ref2 = f.ref;
@@ -2308,6 +2321,32 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
             coerce(c, o, cmp, a[2]);
         }
         return v_rvalue(t->t_sampler, false);
+    }
+    case B_GPU_RAY_QUERY: {
+        // gpu.ray_query(scene, ray): each lane starts a trace.
+        if (!arg_count(c, n, count, 2, 2, name)) return v_error(c);
+        Val s = check_value(c, a[0], t->t_accel);
+        if (!v_err(c, s) && s.type != t->t_accel) {
+            error_at(c, a[0], DIAG_TYPE_MISMATCH, "%s traces through an accel (gpu.scene), found %s", name, TN(c, s.type, x));
+        } else if (s.varying) {
+            error_at(c, a[0], DIAG_VARYING_TO_UNIFORM, "%s: every lane traces through the same scene, so it must be uniform", name);
+        }
+        TypeId ray = std_type(c, decl_sym, "Ray");
+        Val r = check_value(c, a[1], ray);
+        coerce(c, r, ray, a[1]);
+        return v_rvalue(t->t_ray_query, true);
+    }
+    case B_GPU_PROCEED: case B_GPU_CANDIDATE: case B_GPU_ACCEPT: case B_GPU_STOP: case B_GPU_COMMITTED: {
+        if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
+        Val q = check_expr(c, a[0], 0);
+        if (v_err(c, q)) return v_error(c);
+        if (q.type != t->t_ray_query || ast->kind[a[0]] != N_IDENT) {
+            error_at(c, a[0], DIAG_RAY_QUERY, "%s takes the name of a ray query: let q = gpu.ray_query(scene, ray);", name);
+            return v_error(c);
+        }
+        if (b == B_GPU_PROCEED) return v_rvalue(t->t_bool, true);
+        if (b == B_GPU_ACCEPT || b == B_GPU_STOP) return v_rvalue(t->t_void, false);
+        return v_rvalue(std_type(c, decl_sym, "Hit"), true);
     }
     case B_GPU_READS: case B_GPU_WRITES: {
         for (u32 i = 0; i < count; i++) {

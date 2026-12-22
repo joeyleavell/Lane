@@ -28,7 +28,8 @@ typedef enum TypeKind {
     TY_UNION,           // a tagged union: decl = symbol (variants in fields, tag type in backing)
     TY_TEXTURE,         // elem, bits = dimension (TEX_*), TF_RW
     TY_SAMPLER,
-    TY_ACCEL,
+    TY_ACCEL,           // a scene to trace rays through: an opaque 64-bit handle of the GPU API's
+    TY_RAY_QUERY,       // gpu.ray_query's value: state of a trace, only in the `let` that names it
     TY_TYPE,            // the type of `comptime T: type`
     TY_FN,              // a function used as a value; decl = symbol
     TY_FNPTR,           // fn(A, B) -> R: elem = result (0: none), count = parameter list in extra, TF_CABI
@@ -58,7 +59,7 @@ typedef struct Types {
     u32    *extra;      // tuple element lists: [n, e0, e1, ...]
     u32     extra_count, extra_cap;
 
-    TypeId  t_error, t_void, t_bool, t_untyped_int, t_untyped_float, t_type, t_sampler, t_accel;
+    TypeId  t_error, t_void, t_bool, t_untyped_int, t_untyped_float, t_type, t_sampler, t_accel, t_ray_query;
     TypeId  t_u1, t_u8, t_u32, t_u64, t_i32, t_f32, t_string, t_u32x3;
 } Types;
 
@@ -232,6 +233,7 @@ static void types_init(Types *t, Arena *arena) {
     t->t_type          = types_add(t, (Type){ .kind = TY_TYPE });
     t->t_sampler       = types_add(t, (Type){ .kind = TY_SAMPLER });
     t->t_accel         = types_add(t, (Type){ .kind = TY_ACCEL });
+    t->t_ray_query     = types_add(t, (Type){ .kind = TY_RAY_QUERY });
     t->t_u1            = type_int(t, 1, false);
     t->t_u8            = type_int(t, 8, false);
     t->t_u32           = type_int(t, 32, false);
@@ -344,6 +346,7 @@ static void type_name_into(const Types *t, TypeId id, StrBuf *b) {
     } break;
     case TY_SAMPLER: sb_puts(b, "sampler"); break;
     case TY_ACCEL:   sb_puts(b, "accel"); break;
+    case TY_RAY_QUERY: sb_puts(b, "a ray query"); break;
     case TY_TYPE:    sb_puts(b, "type"); break;
     case TY_FN:      sb_puts(b, "function"); break;
     case TY_FNPTR: {

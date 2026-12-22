@@ -1,0 +1,102 @@
+// The GPU's side: rays in, hits out.
+
+import std.gpu;
+
+// Alpha test: geometry 1 of a mesh is a checkerboard, solid on its even squares.
+// (`solid` is this for the CPU's tracer, in main.lane.)
+pub spmd fn solid_spmd(h: varying gpu.Hit) -> varying bool
+{
+    let u = i32(floor(h.barycentrics.x * 8.0));
+    let v = i32(floor(h.barycentrics.y * 8.0));
+    return h.geometry != 1 || ((u + v) & 1) == 0;
+}
+
+pub kernel closest(scene: accel, rays: []const gpu.Ray, hits: []gpu.Hit) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(hits)) { hits[i] = gpu.trace(scene, rays[i]); }
+}
+
+pub kernel any_hit(scene: accel, rays: []const gpu.Ray, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out)) { out[i] = u32(u1(gpu.occluded(scene, rays[i]))); }
+}
+
+pub kernel tested(scene: accel, rays: []const gpu.Ray, hits: []gpu.Hit) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(hits)) { return; }
+    let q = gpu.ray_query(scene, rays[i]);
+    while (gpu.proceed(q)) { if (solid_spmd(gpu.candidate(q))) { gpu.accept(q); } }
+    hits[i] = gpu.committed(q);
+}
+
+// The same with a reduction in it, which keeps the whole gang in the loop until its last
+// lane is done: finished lanes must not step their queries again. Every fifth ray is not traced.
+pub kernel tested_masked(
+    scene: accel,
+    rays: []const gpu.Ray,
+    hits: []gpu.Hit,
+    traced: []u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i % 5 != 0 && i < len(hits))
+    {
+        let q = gpu.ray_query(scene, rays[i]);
+        while (gpu.proceed(q)) { if (solid_spmd(gpu.candidate(q))) { gpu.accept(q); } }
+        hits[i] = gpu.committed(q);
+    }
+    let count = reduce_add(u32(u1(i % 5 != 0)));
+    if (i < len(traced)) { traced[i] = count; }
+}
+
+// How many hits lie along the ray, counted without accepting any.
+pub kernel count_hits(scene: accel, rays: []const gpu.Ray, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(out)) { return; }
+    var r = rays[i];
+    r.flags.non_opaque = 1;
+    let q = gpu.ray_query(scene, r);
+    var n: u32 = 0;
+    while (gpu.proceed(q))
+    {
+        n += 1;
+        if (n == 3) { gpu.stop(q); }
+    }
+    out[i] = n;
+}
+
+pub struct Placed
+{
+    transform: f32x4x3,
+    mesh: gpu.BlasRef,
+    id: u32,
+    mask: u32,
+    flags: gpu.InstanceFlags,
+}
+
+pub kernel place(objects: []const Placed, records: []gpu.InstanceRecord) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(records))
+    {
+        let o = objects[i];
+        records[i] = gpu.instance_spmd(
+            { transform = o.transform, blas = o.mesh, id = o.id, mask = o.mask, flags = o.flags },
+        );
+    }
+}
+
+// Bends a mesh, for the refit.
+pub kernel bend(rest: []const f32x3, out: []f32x3, amount: f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        let p = rest[i];
+        out[i] = f32x3(p.x + amount * p.y * p.y, p.y, p.z - 0.5 * amount * p.y);
+    }
+}

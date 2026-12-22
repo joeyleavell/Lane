@@ -591,6 +591,122 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
 }
 
 // ---------------------------------------------------------------------------
+// Ray queries (std/gpu/ray.lane). Every gpu.ray_query is an OpVariable of its function
+// (gen_function declares them), and an operand of the others: a query stays in its `let`,
+// so they name that instruction directly. Only lanes that are on take part: a lane whose
+// trace is over must not step it again, though its gang's loop still runs.
+
+enum {
+    SpvOpConvertUToAccel = 4447, SpvOpRayQueryInitialize = 4473, SpvOpRayQueryTerminate = 4474,
+    SpvOpRayQueryConfirm = 4476, SpvOpRayQueryProceed = 4477, SpvOpRayQueryGetType = 4479, SpvOpRayQueryGetT = 6018,
+    SpvOpRayQueryGetCustomIndex = 6019, SpvOpRayQueryGetInstance = 6020, SpvOpRayQueryGetGeometry = 6022,
+    SpvOpRayQueryGetPrimitive = 6023, SpvOpRayQueryGetBarycentrics = 6024, SpvOpRayQueryGetFrontFace = 6025,
+    SpvOpRayQueryGetObjectToWorld = 6031, SpvOpRayQueryGetWorldToObject = 6032,
+};
+
+static u32 null_const(SpvGen *G, u32 ty) {
+    u32 id = spv_id(G);
+    SPV(G, &G->globals, 46, ty, id);   // OpConstantNull
+    return id;
+}
+
+static u32 struct_member(SpvGen *G, TypeId type, u32 value, const char *name) {
+    Symbol *s = G->c->syms[type_get(G->t, type)->decl];
+    for (u32 i = 0; i < s->field_count; i++) {
+        if (!str_eq(s->fields[i].name, (Str){ name, (i64)strlen(name) })) continue;
+        u32 id = spv_id(G);
+        SPV(G, &G->code, SpvOpCompositeExtract, mt(G, s->fields[i].type, 0), id, value, i);
+        return from_mem(G, s->fields[i].type, id);
+    }
+    spv_fail(G, 0, "std.gpu's Ray without a field '%s'", name);
+    return 0;
+}
+
+// A gpu.Hit from the query's candidate (which: 0) or committed intersection (1).
+static u32 gen_hit(SpvGen *G, TypeId H, u32 query, u32 which, u32 node) {
+    static const struct { const char *name; u16 op; } gets[] = {
+        { "front", SpvOpRayQueryGetFrontFace }, { "distance", SpvOpRayQueryGetT }, { "instance", SpvOpRayQueryGetInstance },
+        { "id", SpvOpRayQueryGetCustomIndex }, { "geometry", SpvOpRayQueryGetGeometry },
+        { "triangle", SpvOpRayQueryGetPrimitive }, { "barycentrics", SpvOpRayQueryGetBarycentrics },
+        { "object_to_world", SpvOpRayQueryGetObjectToWorld }, { "world_to_object", SpvOpRayQueryGetWorldToObject },
+    };
+    Symbol *s = G->c->syms[type_get(G->t, H)->decl];
+    u32 words[2 + 64] = { vt(G, H, node), spv_id(G) };
+    u32 w = spv_const_u32(G, which);
+    for (u32 i = 0; i < s->field_count; i++) {
+        Field *fd = &s->fields[i];
+        u32 x = 0;
+        if (str_eq(fd->name, STR("hit"))) x = spv_const_bool(G, true);
+        for (u32 k = 0; k < ARRAY_COUNT(gets); k++) {
+            if (str_eq(fd->name, (Str){ gets[k].name, (i64)strlen(gets[k].name) })) x = op2(G, gets[k].op, vt(G, fd->type, node), query, w);
+        }
+        if (!x) { spv_fail(G, node, "std.gpu's Hit with a field '%.*s'", (int)fd->name.len, fd->name.ptr); return 0; }
+        words[2 + i] = to_mem(G, fd->type, x);
+    }
+    spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + s->field_count);
+    return words[1];
+}
+
+static u32 gen_ray(SpvGen *G, IrValue v, IrInst *in) {
+    IrFunc *f = G->f;
+    u32 *args = ir_list_items(f, in->list);
+    u32 node = in->node, bt = spv_bool(G);
+    bool start = in->imm == B_GPU_RAY_QUERY, value = in->imm == B_GPU_PROCEED || in->imm == B_GPU_CANDIDATE || in->imm == B_GPU_COMMITTED;
+    IrValue qv = start ? v : args[0];
+    if (f->insts[qv].op != IR_INTRINSIC || f->insts[qv].imm != B_GPU_RAY_QUERY) {
+        spv_fail(G, node, "%s of a ray query other than the one a 'let' names", builtin_info[in->imm].name);
+        return 0;
+    }
+    u32 query = val(G, qv);
+    u32 ty = value ? vt(G, in->type, node) : 0;
+    if (G->failed) return 0;
+    u32 after = 0, before = G->cur_label;
+    if (needs_guard(G, in->c)) begin_guard(G, val(G, in->c), &after);
+    u32 r = 0;
+    switch (in->imm) {
+    case B_GPU_RAY_QUERY: {
+        if (!G->t_accel) {
+            G->t_accel = spv_id(G);
+            SPV(G, &G->globals, 5341, G->t_accel);   // OpTypeAccelerationStructureKHR
+        }
+        TypeId R = f->insts[args[1]].type;
+        u32 ray = val(G, args[1]), u32t = spv_int(G, 32);
+        u32 scene = op1(G, SpvOpConvertUToAccel, G->t_accel, val(G, args[0]));
+        // gpu.RayFlags has SPIR-V's bits; the two spare fields are not flags.
+        u32 flags = op2(G, SpvOpBitwiseAnd, u32t, struct_member(G, R, ray, "flags"), spv_const_u32(G, 0xF7));
+        u32 mask = op2(G, SpvOpBitwiseAnd, u32t, struct_member(G, R, ray, "mask"), spv_const_u32(G, 0xFF));
+        u32 origin = struct_member(G, R, ray, "origin"), t_min = struct_member(G, R, ray, "t_min");
+        u32 direction = struct_member(G, R, ray, "direction"), t_max = struct_member(G, R, ray, "t_max");
+        SPV(G, &G->code, SpvOpRayQueryInitialize, query, scene, flags, mask, origin, t_min, direction, t_max);
+    } break;
+    case B_GPU_PROCEED: r = op1(G, SpvOpRayQueryProceed, bt, query); break;
+    case B_GPU_ACCEPT: SPV(G, &G->code, SpvOpRayQueryConfirm, query); break;
+    case B_GPU_STOP: SPV(G, &G->code, SpvOpRayQueryTerminate, query); break;
+    case B_GPU_CANDIDATE: r = gen_hit(G, in->type, query, 0, node); break;
+    default: {   // committed: its parts exist only when there is a hit
+        u32 kind = op2(G, SpvOpRayQueryGetType, spv_int(G, 32), query, spv_const_u32(G, 1));
+        u32 hit = op2(G, SpvOpINotEqual, bt, kind, spv_const_u32(G, 0)), done, from = G->cur_label;
+        begin_guard(G, hit, &done);
+        u32 h = gen_hit(G, in->type, query, 1, node), inner = G->cur_label;
+        end_guard(G, done);
+        r = spv_id(G);
+        SPV(G, &G->code, SpvOpPhi, ty, r, h, inner, null_const(G, ty), from);
+    } break;
+    }
+    if (after) {
+        // Lanes that are off: no candidate, no hit.
+        u32 inner = G->cur_label;
+        end_guard(G, after);
+        if (value) {
+            u32 phi = spv_id(G);
+            SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, null_const(G, ty), before);
+            r = phi;
+        }
+    }
+    return start ? query : r;
+}
+
+// ---------------------------------------------------------------------------
 // Stages: their inputs and outputs are Input and Output variables, one per
 // field of the struct the stage takes (fragment) or returns.
 
@@ -1154,7 +1270,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return 0;
     case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
     case IR_GPU_SPIRV:   spv_fail(G, node, "gpu.spirv in GPU code"); return 0;
-    case IR_INTRINSIC: return gen_texture(G, v, in);
+    case IR_INTRINSIC: return builtin_traces(in->imm) ? gen_ray(G, v, in) : gen_texture(G, v, in);
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
         return 0;
     }
@@ -1259,6 +1375,12 @@ static void gen_function(SpvGen *G, u32 fi) {
         IrBlock *bl = &f->blocks[b];
         SPV(G, &G->code, SpvOpLabel, G->labels[b]);
         G->cur_label = G->labels[b];
+        // The function's variables: its ray queries.
+        for (u32 q = 1; !oi && q < f->inst_count; q++) {
+            IrInst *qi = &f->insts[q];
+            if (qi->op != IR_INTRINSIC || qi->imm != B_GPU_RAY_QUERY || qi->removed || !reach[qi->block]) continue;
+            SPV(G, &G->code, SpvOpVariable, spv_ptr(G, SpvStorageFunction, vt(G, qi->type, qi->node)), val(G, q), SpvStorageFunction);
+        }
         if (!reach[b]) {
             // Nothing reaches it: a continue target still branches back to
             // its header; a merge block is unreachable.
@@ -1488,6 +1610,7 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     spv_cap(G, SpvCapInt64);
     if (G->uses_f32) spv_cap(G, SpvCapDenormFlushToZero);
     for (u32 i = 0; i < G->cap_count; i++) SPV(G, &G->caps, SpvOpCapability, G->cap_list[i]);
+    if (G->ray_queries) spv_string_op(G, &G->caps, 10, NULL, 0, "SPV_KHR_ray_query", 17, NULL, 0);   // OpExtension
     if (G->reconverge) spv_string_op(G, &G->caps, 10, NULL, 0, "SPV_KHR_maximal_reconvergence", 29, NULL, 0);   // OpExtension
     SPV(G, &G->header, SpvOpMemoryModel, 5348, 1);   // PhysicalStorageBuffer64, GLSL450
     u32 model = k->kind == FK_VERTEX ? 0 : k->kind == FK_FRAGMENT ? 4 : 5;   // Vertex, Fragment, GLCompute
