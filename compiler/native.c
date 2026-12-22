@@ -7,7 +7,8 @@
 // exactly one ymm register. Leaves are 4 bytes per lane (8 for 64-bit
 // integers, f64 and pointers); integers stay wrapped to their width, bools
 // are 0 or -1. Arguments and results are passed in slot layout (leaf after
-// leaf; a varying leaf's lanes together).
+// leaf; a varying leaf's lanes together); a large uniform aggregate is passed
+// by address and returned in memory layout (ng_big, native_mem.c).
 //
 // Native code runs in-process (`lane test --native`), where every dispatch is
 // checked bit for bit against the interpreter.
@@ -377,6 +378,21 @@ static u32 slot_size(NGen *G, TypeId t, bool varying) {
     for (u32 i = 0; i < ls->n; i++) s += ls->l[i].size * (varying ? NL : 1);
     return s;
 }
+
+// Uniform structs, tuples, arrays and unions of more than this many bytes are not split into
+// leaves: they are held in memory (native_mem.c), passed by address and returned in memory layout.
+enum { NG_BIG_BYTES = 64 };
+
+static bool ng_big(NGen *G, TypeId t) {
+    if (!t || t == G->t->t_void) return false;
+    switch (type_kind(G->t, t)) {
+    case TY_STRUCT: case TY_RESOURCES: case TY_TUPLE: case TY_ARRAY: case TY_UNION: return type_size(G->c, t) > NG_BIG_BYTES;
+    default: return false;
+    }
+}
+
+// An argument's bytes in the argument block: its slots, or a large uniform one's address.
+static u32 arg_size(NGen *G, TypeId t, bool varying) { return !varying && ng_big(G, t) ? 8 : slot_size(G, t, varying); }
 
 static u32 leaf_offset(NGen *G, TypeId t, u32 li, bool varying) {
     NLeaves *ls = leaves(G, t);

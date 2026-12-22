@@ -480,8 +480,13 @@ static u32 cvt_slot(CvTypes *T, TypeId id, bool varying) {
 // A function's type: LF_ARGLIST of its parameters' slot types, LF_PROCEDURE.
 static u32 cvt_procedure(CvTypes *T, IrFunc *f) {
     u32 *args = arena_array(T->G->arena, u32, f->param_count + 1);
-    for (u32 i = 0; i < f->param_count; i++) args[i] = cvt_slot(T, f->param_types[i], f->kind != FK_FN && f->param_varying[i]);
-    u32 ret = f->ret && f->ret != T->G->t->t_void ? cvt_slot(T, f->ret, f->kind != FK_FN && f->ret_varying) : 0x0003;   // T_VOID
+    for (u32 i = 0; i < f->param_count; i++) {
+        bool v = f->kind != FK_FN && f->param_varying[i];
+        args[i] = !v && ng_big(T->G, f->param_types[i]) ? cvt_pointer(T, cvt_mem(T, f->param_types[i])) : cvt_slot(T, f->param_types[i], v);
+    }
+    bool rv = f->kind != FK_FN && f->ret_varying;
+    u32 ret = !f->ret || f->ret == T->G->t->t_void ? 0x0003   // T_VOID
+            : !rv && ng_big(T->G, f->ret) ? cvt_mem(T, f->ret) : cvt_slot(T, f->ret, rv);
     u32 r = cvt_begin(T, 0x1201);   // LF_ARGLIST
     cb_u32(&T->b, f->param_count);
     for (u32 i = 0; i < f->param_count; i++) cb_u32(&T->b, args[i]);

@@ -75,8 +75,70 @@ are written before every operand is read.
   tables work the same.
 - Arguments and results are in slot layout (`slot_size`): leaves in order, a
   varying leaf as its 8 lanes, a uniform one as itself; bools are 0 or -1.
+  A uniform struct, tuple, array or union of more than 64 bytes is passed as
+  the address of a copy nobody writes (8 bytes in the argument block), and
+  returned in memory layout at `ret` ([Large aggregates](#large-aggregates)).
+  Function values (`LaneFn`) and kernels' argument blocks do the same, and so
+  does LLVM code called through a function value: a development host can load
+  a release DLL.
 - Callee-saved GPRs used are saved; functions called from C (kernels, `main`)
   also save the xmm6-15 they use. Lane-to-Lane calls preserve no ymm register.
+
+## Large aggregates
+
+A value is one virtual register per scalar leaf, except a uniform struct,
+tuple, array or union of more than 64 bytes (`ng_big`, the LLVM backend's
+threshold): that is held in memory, in Lane's memory layout (`native_mem.c`).
+Split into leaves, a 600-byte struct filled in a local copied its 150 leaves
+at every assignment, and one of more than 4096 leaves was refused (L0701).
+Vectors, matrices, slices and varying aggregates are still split, so the
+limit holds for a varying one.
+
+`n2_mem_plan` decides before selection where each such value lives:
+
+- **A slot**: storage of its own in the frame. Only the instruction that
+  defines the value writes it.
+- **Someone else's memory**: a parameter (the caller's), or what a load reads,
+  when all its uses are in its block and nothing is written before the last.
+- **Nowhere**: a value whose bits are all 0 (`undefined`, `T{ .. }`). Its uses
+  write zeros.
+- **A view**: a member or an element (at an index known to be in range: a
+  constant, or one checked in the same block) is an address in the aggregate.
+  A small struct read out of a large one is a view too, loaded where it is used.
+- **In its only user**: a make or an insert that only another make, an insert
+  or a store in its block takes is made there, in place.
+
+Slots are shared by values never live at once (liveness over the IR, a bitset
+per block). Two sharings remove copies: an insert takes the slot of the
+aggregate it replaces, if that is not read again, and a phi that of its
+sources. So `d.pads[p].axes[i] = x` on a local, four nested extracts and
+inserts of whole aggregates in the IR, is one store. The slot of what is
+returned is the caller's memory at `ret`. The remaining phi copies on an edge
+are ordered so that none overwrites what another still reads, through a
+temporary for a cycle (values swapped in a loop).
+
+An insert does not work in place when making the new member reads the old
+aggregate elsewhere (`v.a = S{ x = v.b, .. }`): it could read what it has just
+written. Stores of memory a program can address allow the two to overlap.
+
+Selection of the other instructions is unchanged: `n2_parts` of a value in
+memory loads its leaves, `n2_y` the one leaf asked for, and a result made in
+registers is stored to its slot. Two MIR operations do the rest: `M_COPY` and
+`M_FILL` (zeros or a repeated 32-byte pattern), unrolled up to 256 bytes and a
+loop above, using only rax, rcx and ymm14-15.
+
+Measured on 2026-12-21 (Ryzen 9 5900X): a function that fills a 556-byte struct of
+nested arrays in a local and returns it, per call.
+
+| build   | before    | now    | the same through a pointer |
+|---------|-----------|--------|----------------------------|
+| `build` | 31,800 ns | 160 ns | 136 ns                     |
+| `--opt` | 28,300 ns | 47 ns  | 43 ns                      |
+
+LaneEngine's editor.exe went from 19.8 to 10.4 MB, and
+`lane build --rebuild --target editor` from 893 to 741 ms (medians of 10, taken in
+turns on a busy machine). In exchange, `--opt` no longer computes a small
+struct-returning function away once it is inlined: 0 -> 5 ns a call.
 
 ## What makes the code good (so far)
 
@@ -466,5 +528,4 @@ against `LANE_NO_PREFETCH=1`, interleaved under the same background load, it sav
 What stands between this and 1M lines/s (0.1 s): checking (~100 ms) and lowering (~75 ms) run
 on one thread; lld-link costs ~125 ms (~80 ms even for a tiny
 program with the C runtime; a PE and PDB writer of our own, with the runtime prebuilt, would
-remove most of it); large struct values are copied leaf by leaf (the editor's 12 MB of code;
-renderer `create` alone takes ~100 ms to compile) and would be cheaper kept in memory.
+remove most of it).

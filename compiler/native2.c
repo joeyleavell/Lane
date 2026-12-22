@@ -26,7 +26,7 @@ typedef enum MKind {
     M_VOP, M_VBLEND, M_VCONST, M_VBCAST, M_VMOV, M_VLOAD, M_VSTORE, M_VMOVMSK, M_VTOGP, M_SLOAD, M_SSTORE,
     // expansions
     M_CLOAD, M_CSTORE, M_GATHER, M_SCATTER, M_BOUNDS, M_EXPECT, M_FAIL, M_VUDIV, M_VCMPWIDE, M_LANEIDS, M_MASKANY,
-    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR, M_FMA, M_ATOMIC,
+    M_U2F, M_ZEXTQ, M_CALL, M_CVTI2F, M_VMINMAX, M_VF2I, M_MINMAXI, M_ABSI, M_AOS, M_VSHIFTI, M_PACKQ, M_HI128, M_JOIN128, M_CALLX, M_VADDRS, M_VSHIFTQ, M_GLOBAL, M_BITS, M_MATHCALL, M_CVTT2SI, M_SHIFTV, M_U64F, M_BITCNT, M_F2I64, M_DIVS, M_F2I64V, M_ILANES, M_PREFIX, M_DISPATCH, M_DYN, M_TEX, M_BARRIER, M_LDIV, M_LDIVS, M_STEPQR, M_FMA, M_ATOMIC, M_COPY, M_FILL,
     // control
     M_JMP, M_BR, M_EXIT, M_LATCH, M_BOUNDS_FAST, M_BRMASK,
 } MKind;
@@ -92,6 +92,8 @@ typedef struct N2 {
     u32      tex_area, tex_size;   // texture access: each operand's lanes, and the helper's block
     u32      home_area, home_size; // --debug: every value a named local takes, kept (slot layout)
     u32     *home;                 // per IR value: its frame offset there, or 0
+    struct N2Mem *mem;             // large values in memory (native_mem.c; NULL: the function has none) ...
+    u32      mem_area, mem_size;   // ... and their storage
     u32     *ir_mb, *ir_n;         // per IR value: the MIR block its code ended in, and that block's length then
     u32     *lane0;                // per linear varying index: lane 0's value in a GPR (lane k's is it + k)
     MInst  **remat;                // per vreg: its constant's instruction, when one defines it and nothing else
@@ -230,7 +232,24 @@ static u32 *n2_parts_new(N2 *N, IrValue v, u32 count) {
     return p;
 }
 
-static u32 *n2_parts(N2 *N, IrValue v) { return N->pv[v]; }
+// Large uniform aggregates, held in memory (native_mem.c).
+static bool n2_in_mem(N2 *N, IrValue v);
+static bool n2_big_value(N2 *N, IrValue v);
+static u32 n2_mem_leaf(N2 *N, IrValue v, u32 li);
+static u32 *n2_mem_parts(N2 *N, IrValue v);
+static u32 n2_mem_addr(N2 *N, IrValue v);
+static void n2_mem_put(N2 *N, IrValue v, u32 base, i32 off);
+static MMem n2_mem_loc(N2 *N, IrValue v);
+static void n2_mem_move(N2 *N, MMem d, MMem s, u32 size);
+static int n2_mem_inst(N2 *N, IrValue v, IrInst *in);
+static void n2_mem_result(N2 *N, IrValue v);
+static void n2_mem_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ);
+static void n2_mem_plan(N2 *N, const u32 *order, u32 norder);
+static void n2_x_copy(X86 *x, XMem d, XMem s, u32 n, bool overlap);
+static void n2_x_fill(X86 *x, XMem d, u32 n, int y);
+
+// (A value in memory: its leaves loaded here, at every call.)
+static u32 *n2_parts(N2 *N, IrValue v) { return !N->pv[v] && n2_in_mem(N, v) ? n2_mem_parts(N, v) : N->pv[v]; }
 
 // New virtual registers for every part of v.
 static u32 *n2_def(N2 *N, IrValue v) {
@@ -361,7 +380,11 @@ static bool n2_param_at_entry(N2 *N, IrValue v) {
 // Part k of v as eight lanes: varying parts as they are, uniform ones broadcast.
 // Constants and a kernel's parameters are broadcast once, in the entry block.
 static u32 n2_y(N2 *N, IrValue v, u32 k) {
-    u32 *p = n2_parts(N, v);
+    u32 *p = N->pv[v];
+    if (!p && n2_in_mem(N, v)) {   // one leaf
+        u32 r = n2_mem_leaf(N, v, k);
+        return N->vclass[r] == RC_Y ? n2_y_op(N, VEX_0F38, VEX_66, 0x58, false, 0, r) : n2_y_bcast(N, r, lf2(N, v, k)->size == 8);
+    }
     if (vy2(N, v)) return p[k];
     IrInst *in = &N->f->insts[v];
     NLeaves *ls = leaves(N->G, in->type);
@@ -387,7 +410,12 @@ static u32 n2_y(N2 *N, IrValue v, u32 k) {
 
 // The two halves (lanes 0-3, 4-7) of an 8-byte leaf of v as qwords.
 static void n2_yq(N2 *N, IrValue v, u32 k, u32 out[2]) {
-    u32 *p = n2_parts(N, v);
+    u32 *p = N->pv[v];
+    if (!p && n2_in_mem(N, v)) {
+        u32 r = n2_mem_leaf(N, v, k);
+        out[0] = out[1] = N->vclass[r] == RC_Y ? n2_y_op(N, VEX_0F38, VEX_66, 0x59, false, 0, r) : n2_y_bcast(N, r, true);
+        return;
+    }
     if (vy2(N, v)) { out[0] = p[k]; out[1] = p[k + 1]; return; }
     IrInst *in = &N->f->insts[v];
     if (in->op == IR_CONST) { out[0] = out[1] = n2_y_const64(N, N->f->consts[in->imm]); return; }
@@ -1869,6 +1897,26 @@ static void n2_slot_write_bcast(N2 *N, IrValue v, u32 base, i32 off) {
     }
 }
 
+// An argument, its parameter as varying as it is, into the argument block at [rsp + off].
+static void n2_arg_write(N2 *N, IrValue v, u32 off) {
+    if (n2_big_value(N, v)) n2_gp_store(N, VR_RSP, (i32)off, n2_mem_addr(N, v), 8);
+    else n2_slot_write(N, v, VR_RSP, (i32)off);
+}
+
+// The result of call c (a value v of type t): a large one is written where v lives.
+static bool n2_call_result(N2 *N, IrValue v, TypeId t, bool varying, MInst *c) {
+    if (!c->w) return true;
+    if (!varying && ng_big(N->G, t)) {
+        MMem m = n2_mem_loc(N, v);
+        if (m.base != VR_RSP) c->u[c->nu++] = m.base;
+        c->m.disp = m.disp;
+        return true;
+    }
+    c->m.disp = (i32)N->ret_area;
+    if (!n2_type_ok(N, t)) return n2_no(N, "a result type");
+    return n2_slot_read(N, v, t, varying, VR_RSP, (i32)N->ret_area);
+}
+
 // A call to a Lane function: arguments and the mask in the call area (slot
 // layout), the result from the return area; the convention of both backends.
 static bool n2_call(N2 *N, IrValue v, IrInst *in) {
@@ -1880,15 +1928,15 @@ static bool n2_call(N2 *N, IrValue v, IrInst *in) {
     for (u32 i = 0; i < n && i < g->param_count; i++) {
         bool pv = g->kind != FK_FN && g->param_varying[i];
         IrValue a = items[i];
-        if (!n2_type_ok(N, g->param_types[i])) return n2_no(N, "an argument type");
+        if (!n2_big_value(N, a) && !n2_type_ok(N, g->param_types[i])) return n2_no(N, "an argument type");
         if (pv == vy2(N, a)) {
-            n2_slot_write(N, a, VR_RSP, (i32)off);
+            n2_arg_write(N, a, off);
         } else if (pv) {   // a uniform argument for a varying parameter
             n2_slot_write_bcast(N, a, VR_RSP, (i32)off);
         } else {
             return n2_no(N, "a varying argument for a uniform parameter");
         }
-        off += slot_size(N->G, g->param_types[i], pv);
+        off += arg_size(N->G, g->param_types[i], pv);
     }
     u32 mask_off = off;
     if (g->kind == FK_SPMD) {
@@ -1899,11 +1947,7 @@ static bool n2_call(N2 *N, IrValue v, IrInst *in) {
     c->aux = in->imm;
     c->aux2 = mask_off;
     c->w = in->type && in->type != N->G->t->t_void;
-    if (c->w) {
-        if (!n2_type_ok(N, in->type)) return n2_no(N, "a result type");
-        n2_slot_read(N, v, in->type, in->varying, VR_RSP, (i32)N->ret_area);
-    }
-    return true;
+    return n2_call_result(N, v, in->type, in->varying, c);
 }
 
 static bool n2_mem_write(N2 *N, IrValue v, u32 base, i32 off);
@@ -1919,9 +1963,9 @@ static bool n2_call_ptr(N2 *N, IrValue v, IrInst *in) {
     for (u32 i = 0; i < n; i++) {
         IrValue a = items[i];
         if (vy2(N, a)) return n2_no(N, "a varying argument through a function value");
-        if (!n2_type_ok(N, vt2(N, a))) return n2_no(N, "an argument type");
-        n2_slot_write(N, a, VR_RSP, (i32)off);
-        off += slot_size(N->G, vt2(N, a), false);
+        if (!n2_big_value(N, a) && !n2_type_ok(N, vt2(N, a))) return n2_no(N, "an argument type");
+        n2_arg_write(N, a, off);
+        off += arg_size(N->G, vt2(N, a), false);
     }
     u32 target = N->ext_area + 8 * 23;
     n2_mem_write(N, in->a, VR_RSP, (i32)target);
@@ -1930,11 +1974,7 @@ static bool n2_call_ptr(N2 *N, IrValue v, IrInst *in) {
     c->imm = target;
     c->aux2 = off;   // no mask: a fn
     c->w = in->type && in->type != N->G->t->t_void;
-    if (c->w) {
-        if (!n2_type_ok(N, in->type)) return n2_no(N, "a result type");
-        n2_slot_read(N, v, in->type, false, VR_RSP, (i32)N->ret_area);
-    }
-    return true;
+    return n2_call_result(N, v, in->type, false, c);
 }
 
 // The bounds check `if (i < len(s)) { s[i] }` leaves: the mask already says
@@ -1957,6 +1997,7 @@ static bool n2_mask_proves(N2 *N, IrValue mask, IrValue idx, IrValue len, u32 de
 
 // A uniform value's memory image (leaves at their offsets) at [base + off].
 static bool n2_mem_write(N2 *N, IrValue v, u32 base, i32 off) {
+    if (n2_in_mem(N, v)) { n2_mem_put(N, v, base, off); return true; }
     NLeaves *ls = leaves(N->G, vt2(N, v));
     u32 *p = n2_parts(N, v);
     for (u32 li = 0; li < ls->n; li++) {
@@ -2018,10 +2059,11 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     u32 n = ir_list_count(f, in->list);
     bool has_ret = in->type && in->type != N->G->t->t_void;
     u64 rsize = has_ret ? type_size(N->G->c, in->type) : 0;
-    bool fret = has_ret && leaves(N->G, in->type)->n == 1 && lf2(N, v, 0)->kind == LF_FLOAT;
+    bool large = has_ret && ng_big(N->G, in->type);
+    bool fret = has_ret && !large && leaves(N->G, in->type)->n == 1 && lf2(N, v, 0)->kind == LF_FLOAT;
     bool big_ret = has_ret && !fret && rsize != 1 && rsize != 2 && rsize != 4 && rsize != 8;
     if (n + big_ret > 20) return n2_no(N, "an extern call with this many arguments");
-    if (has_ret && !n2_type_ok(N, in->type)) return n2_no(N, "an extern result type");
+    if (has_ret && !large && !n2_type_ok(N, in->type)) return n2_no(N, "an extern result type");
     N2Ext *x = arena_item(N->G->arena, N2Ext);
     x->sym = in->imm;
     x->nargs = n;
@@ -2029,9 +2071,10 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     for (u32 i = 0; i < n; i++) {
         IrValue a = items[i];
         if (vy2(N, a)) return n2_no(N, "a varying extern argument");
-        if (!n2_type_ok(N, vt2(N, a))) return n2_no(N, "an extern argument type");
+        bool la = n2_big_value(N, a);
+        if (!la && !n2_type_ok(N, vt2(N, a))) return n2_no(N, "an extern argument type");
         u64 as = type_size(N->G->c, vt2(N, a));
-        bool fl = leaves(N->G, vt2(N, a))->n == 1 && lf2(N, a, 0)->kind == LF_FLOAT;
+        bool fl = !la && leaves(N->G, vt2(N, a))->n == 1 && lf2(N, a, 0)->kind == LF_FLOAT;
         u32 img;
         if (fl || as == 1 || as == 2 || as == 4 || as == 8) {
             img = N->ext_area + 8 * i;
@@ -2044,7 +2087,9 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
         x->args[i].img = img;
         n2_mem_write(N, a, VR_RSP, (i32)img);
     }
-    x->ret_img = big;
+    MMem rl = large ? n2_mem_loc(N, v) : (MMem){ 0 };
+    bool copy_ret = large && rl.base != VR_RSP;   // (returned: through the frame, the call writes there)
+    x->ret_img = large && !copy_ret ? (u32)rl.disp : big;
     x->ret_kind = !has_ret ? 0 : big_ret ? 4 : fret ? (lf2(N, v, 0)->bits == 64 ? 3 : 2) : 1;
     if (in->op == IR_CALL_C) {
         x->target_img = N->ext_area + 8 * 23;
@@ -2052,7 +2097,8 @@ static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     }
     MInst *c = n2_emit(N, M_CALLX);
     c->imm = (i64)(uintptr_t)x;
-    if (has_ret) n2_mem_read(N, v, in->type, VR_RSP, (i32)x->ret_img);
+    if (copy_ret) n2_mem_move(N, rl, (MMem){ VR_RSP, 0, 1, (i32)big }, (u32)rsize);
+    else if (has_ret && !large) n2_mem_read(N, v, in->type, VR_RSP, (i32)x->ret_img);
     return true;
 }
 
@@ -2439,7 +2485,7 @@ static bool n2_dispatch(N2 *N, IrValue v, IrInst *in) {
     for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
         bool pv = k->param_varying[i];
         IrValue a = items[i + 1];
-        if (!n2_type_ok(N, k->param_types[i])) return n2_no(N, "a dispatch argument type");
+        if (!n2_big_value(N, a) && !n2_type_ok(N, k->param_types[i])) return n2_no(N, "a dispatch argument type");
         if (pv != vy2(N, a)) {
             if (vy2(N, a)) return n2_no(N, "a varying dispatch argument");
             NLeaves *ls = leaves(N->G, k->param_types[i]);
@@ -2450,9 +2496,9 @@ static bool n2_dispatch(N2 *N, IrValue v, IrInst *in) {
                 o += ls->l[li].size * NL;
             }
         } else {
-            n2_slot_write(N, a, VR_RSP, (i32)off);
+            n2_arg_write(N, a, off);
         }
-        off += slot_size(N->G, k->param_types[i], pv);
+        off += arg_size(N->G, k->param_types[i], pv);
     }
     u32 dims = leaves(N->G, vt2(N, items[0]))->n;
     for (u32 d = 0; d < 3; d++) {
@@ -2907,9 +2953,9 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
         u32 at = n2_leaf_part(N, in->type, in->varying, first);
         NLeaves *ls = leaves(N->G, vt2(N, in->b));
         u32 k = at;
+        u32 *pb = vy2(N, in->b) == in->varying ? n2_parts(N, in->b) : NULL;
         for (u32 li = 0; li < ls->n; li++) {
-            if (vy2(N, in->b) == in->varying) {
-                u32 *pb = n2_parts(N, in->b);
+            if (pb) {
                 u32 bp = n2_leaf_part(N, vt2(N, in->b), vy2(N, in->b), li);
                 d[k++] = pb[bp];
                 if (in->varying && ls->l[li].size == 8) d[k++] = pb[bp + 1];
@@ -3682,6 +3728,7 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
     u32 total = 0;
     for (u32 j = 0; j < sb->phi_count; j++) {
         IrValue p = sb->insts[j];
+        if (n2_big_value(N, p)) continue;
         total += n2_nparts(N, f->insts[p].type, f->insts[p].varying);
     }
     u32 small_tmp[256], small_dst[256];
@@ -3690,10 +3737,12 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
     u32 n = 0;
     for (u32 j = 0; j < sb->phi_count; j++) {
         IrValue p = sb->insts[j];
+        if (n2_big_value(N, p)) continue;   // (below)
         IrValue src = ir_list_items(f, f->insts[p].list)[pi];
         u32 *pd = n2_parts(N, p);
         u32 np = n2_nparts(N, f->insts[p].type, f->insts[p].varying);
-        if (!n2_parts(N, src)) return n2_no(N, "a phi of a value not yet selected");
+        u32 *sp = !vy2(N, src) && f->insts[p].varying ? NULL : n2_parts(N, src);
+        if (!sp && !N->pv[src] && !n2_in_mem(N, src)) return n2_no(N, "a phi of a value not yet selected");
         u32 *wide = NULL;   // a uniform value into a varying phi: its lanes, leaf by leaf (64-bit: two parts)
         if (!vy2(N, src) && f->insts[p].varying) {
             NLeaves *ls = leaves(N->G, f->insts[p].type);
@@ -3706,7 +3755,7 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
         }
         for (u32 k = 0; k < np && n < total; k++) {
             u32 s;
-            if (vy2(N, src) == f->insts[p].varying) s = n2_parts(N, src)[k];
+            if (vy2(N, src) == f->insts[p].varying) s = sp[k];
             else if (wide) s = wide[k];
             else return n2_no(N, "a varying value into a uniform phi");
             u32 t = n2_vreg(N, N->vclass[pd[k]]);
@@ -3716,6 +3765,7 @@ static bool n2_phi_copies(N2 *N, u32 ir_pred, u32 ir_succ) {
             dst[n++] = pd[k];
         }
     }
+    if (N->mem) n2_mem_phi_copies(N, ir_pred, ir_succ);   // (before the registers change: they may address the sources)
     for (u32 k = 0; k < n; k++) {
         MInst *m = n2_emit(N, N->vclass[dst[k]] == RC_GP ? M_MOV : M_VMOV);
         m->d = dst[k]; m->u[0] = tmp[k]; m->nu = 1;
@@ -3731,6 +3781,7 @@ static u8 n2_csr_of(N2 *N, IrInst *in) {
     for (u32 k = 0; k < 3; k++) {
         TypeId t = k == 0 ? in->type : vals[k] ? N->f->insts[vals[k]].type : 0;
         if (!t || t == N->G->t->t_void) continue;
+        if (!(k == 0 ? in->varying : vy2(N, vals[k])) && ng_big(N->G, t)) continue;   // (bytes, moved)
         NLeaves *ls = leaves(N->G, t);
         if (!ls->ok) continue;
         for (u32 i = 0; i < ls->n; i++) {
@@ -3753,6 +3804,15 @@ static bool n2_side_effect(u8 op) {
     }
 }
 
+// --debug: a value's home (a large one in memory layout), and writing it.
+static u32 n2_home_size(N2 *N, IrValue v) {
+    return n2_big_value(N, v) ? (u32)type_size(N->G->c, vt2(N, v)) : slot_size(N->G, vt2(N, v), vy2(N, v));
+}
+static void n2_home_write(N2 *N, IrValue v) {
+    if (n2_big_value(N, v)) { if (n2_in_mem(N, v)) n2_mem_put(N, v, VR_RSP, (i32)N->home[v]); }
+    else if (N->pv[v] || n2_in_mem(N, v)) n2_slot_write(N, v, VR_RSP, (i32)N->home[v]);
+}
+
 static bool n2_select_function(N2 *N) {
     IrFunc *f = N->f;
     NGen *G = N->G;
@@ -3766,13 +3826,13 @@ static bool n2_select_function(N2 *N) {
         IrFunc *g = G->m->fns[in->imm];
         u32 sz = NL * 4;
         if (in->op == IR_DISPATCH) {
-            for (u32 i = 0; i < g->param_count; i++) sz += slot_size(G, g->param_types[i], g->param_varying[i]);
+            for (u32 i = 0; i < g->param_count; i++) sz += arg_size(G, g->param_types[i], g->param_varying[i]);
             if (sz > N->call_size) N->call_size = sz;
             continue;
         }
-        for (u32 i = 0; i < g->param_count; i++) sz += slot_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
+        for (u32 i = 0; i < g->param_count; i++) sz += arg_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
         if (sz > N->call_size) N->call_size = sz;
-        if (in->type && in->type != G->t->t_void && leaves(G, in->type)->ok) {
+        if (in->type && in->type != G->t->t_void && !n2_big_value(N, w) && leaves(G, in->type)->ok) {
             u32 rs = slot_size(G, in->type, in->varying);
             if (rs > N->ret_size) N->ret_size = rs;
         }
@@ -3782,9 +3842,9 @@ static bool n2_select_function(N2 *N) {
         if (in->op != IR_CALL_PTR) continue;
         u32 sz = NL * 4;
         u32 *items = ir_list_items(f, in->list);
-        for (u32 i = 0; i < ir_list_count(f, in->list); i++) sz += slot_size(G, f->insts[items[i]].type, false);
+        for (u32 i = 0; i < ir_list_count(f, in->list); i++) sz += arg_size(G, f->insts[items[i]].type, false);
         if (sz > N->call_size) N->call_size = sz;
-        if (in->type && in->type != G->t->t_void && leaves(G, in->type)->ok) {
+        if (in->type && in->type != G->t->t_void && !n2_big_value(N, w) && leaves(G, in->type)->ok) {
             u32 rs = slot_size(G, in->type, false);
             if (rs > N->ret_size) N->ret_size = rs;
         }
@@ -3810,6 +3870,7 @@ static bool n2_select_function(N2 *N) {
         IrInst *in = &f->insts[w];
         if (in->op != IR_LOAD && in->op != IR_STORE) continue;
         TypeId t = in->op == IR_LOAD ? in->type : f->insts[in->b].type;
+        if (in->flags == ACC_SCALAR && !vy2(N, in->a) && n2_big_value(N, in->op == IR_LOAD ? w : in->b)) continue;
         NLeaves *ls = leaves(G, t);
         if (!ls->ok) continue;
         u32 sz = 0;
@@ -3820,7 +3881,7 @@ static bool n2_select_function(N2 *N) {
         IrInst *in = &f->insts[w];
         if (in->op != IR_EXTRACT_DYN && in->op != IR_INSERT_DYN) continue;
         TypeId agg = f->insts[in->a].type;
-        if (!leaves(G, agg)->ok) continue;
+        if (n2_big_value(N, in->a) || !leaves(G, agg)->ok) continue;
         const Type *ty = type_get(G->t, agg);
         if (ty->kind != TY_ARRAY && ty->kind != TY_VECTOR) continue;
         u32 sz = (slot_size(G, agg, false) + 7) / 8 * 8 + slot_size(G, ty->elem, false) + 8;
@@ -3841,16 +3902,16 @@ static bool n2_select_function(N2 *N) {
         // slot (never reused), so the debugger sees every local everywhere.
         for (u32 i = 0; i < f->var_write_count; i++) {
             IrValue w = f->var_writes[i].value;
-            if (!w || N->home[w] || f->insts[w].op == IR_UNDEF || !leaves(G, f->insts[w].type)->ok) continue;
+            if (!w || N->home[w] || f->insts[w].op == IR_UNDEF || (!n2_big_value(N, w) && !leaves(G, f->insts[w].type)->ok)) continue;
             N->home[w] = N->home_area + N->home_size;
-            N->home_size += (slot_size(G, f->insts[w].type, f->insts[w].varying) + 31) & ~31u;
+            N->home_size += (n2_home_size(N, w) + 31) & ~31u;
         }
         for (IrValue w = 1; w < f->inst_count; w++) {
             IrInst *in = &f->insts[w];
             if (in->op != IR_PHI || in->removed || N->home[w] || in->imm >= f->var_count || !f->vars[in->imm].decl) continue;
-            if (!leaves(G, in->type)->ok) continue;
+            if (!n2_big_value(N, w) && !leaves(G, in->type)->ok) continue;
             N->home[w] = N->home_area + N->home_size;
-            N->home_size += (slot_size(G, in->type, in->varying) + 31) & ~31u;
+            N->home_size += (n2_home_size(N, w) + 31) & ~31u;
         }
     }
     N->alloca_area = (N->home_area + N->home_size + 31) & ~31u;
@@ -3919,6 +3980,7 @@ static bool n2_select_function(N2 *N) {
         IrBlock *bl = &f->blocks[b];
         for (u32 i = 0; i < bl->phi_count; i++) {
             IrValue p = bl->insts[i];
+            if (n2_big_value(N, p)) continue;
             if (!n2_type_ok(N, f->insts[p].type)) return n2_no(N, "a phi of this type");
             n2_def(N, p);
         }
@@ -3955,6 +4017,8 @@ static bool n2_select_function(N2 *N) {
             n2_emit(N, M_EXIT);   // unreachable
         }
     }
+    N->cur = entry;
+    n2_mem_plan(N, order, norder);
 
     for (u32 oi = 0; oi < norder && !N->why; oi++) {
         u32 b = order[oi];
@@ -3962,7 +4026,7 @@ static bool n2_select_function(N2 *N) {
         N->cur = b == 0 ? entry : N->mb_of_ir[b];
         for (u32 i = 0; i < bl->phi_count; i++) {   // --debug: the phis' homes, as the block starts
             IrValue p = bl->insts[i];
-            if (N->home[p] && n2_parts(N, p)) n2_slot_write(N, p, VR_RSP, (i32)N->home[p]);
+            if (N->home[p]) n2_home_write(N, p);
             N->ir_mb[p] = N->cur;
             N->ir_n[p] = N->b[N->cur].n;
         }
@@ -4022,7 +4086,8 @@ static bool n2_select_function(N2 *N) {
             }
             case IR_RETURN:
                 if (N->kernel) { n2_jump(N, N->latch); break; }
-                if (in->a) {
+                if (in->a && n2_big_value(N, in->a) && !(f->kind != FK_FN && f->ret_varying)) n2_mem_put(N, in->a, N->retp, 0);
+                else if (in->a) {
                     if (!n2_type_ok(N, vt2(N, in->a))) return n2_no(N, "returning this type");
                     // A uniform value returned as varying (an early return of a broadcast
                     // start value, say) goes to every lane, not only lane 0.
@@ -4039,14 +4104,16 @@ static bool n2_select_function(N2 *N) {
                 break;
             }
             default:
-                if (!n2_inst(N, v, in)) return false;
+                if (N->mem && n2_mem_inst(N, v, in)) break;
+                if (N->why || !n2_inst(N, v, in)) return false;
+                if (N->mem) n2_mem_result(N, v);
                 break;
             }
             for (u32 k = before; k < N->b[N->cur].n; k++) if (!N->b[N->cur].ins[k].node) N->b[N->cur].ins[k].node = in->node;
             N->csr_mode = 0;
             if (!N->why) n2_note_lane0(N, v, in);
             u32 mid_hist = N->emitted;
-            if (N->home[v] && n2_parts(N, v) && !N->why) n2_slot_write(N, v, VR_RSP, (i32)N->home[v]);
+            if (N->home[v] && !N->why) n2_home_write(N, v);
             static int mir_hist = -1;   // LANE_MIR_HIST=1: IR instructions that select to more than 200 machine instructions
             if (mir_hist < 0) mir_hist = getenv("LANE_MIR_HIST") != NULL;
             if (mir_hist && N->emitted - em_before > 200) fprintf(stderr, "H %s %u %u\n", ir_op_names[in->op], mid_hist - em_before, N->emitted - mid_hist);
@@ -7632,7 +7699,7 @@ static bool n2_sm_pure(MInst *m) {
 static bool n2_sm_memwrite(MInst *m) {
     switch (m->op) {
     case M_STORE: case M_VSTORE: case M_SSTORE: case M_CSTORE: case M_SCATTER: case M_AOS:
-    case M_CALL: case M_CALLX: case M_MATHCALL: case M_BARRIER: case M_DISPATCH: case M_DYN:
+    case M_CALL: case M_CALLX: case M_MATHCALL: case M_BARRIER: case M_DISPATCH: case M_DYN: case M_COPY: case M_FILL:
     case M_TEX: case M_FAIL: case M_EXPECT: case M_BOUNDS:
         return true;
     default:
@@ -11923,7 +11990,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
     }
     case M_CALL: {
         x_lea(x, RCX, xm(RSP, (i32)N->call_area));
-        if (i->w) x_lea(x, RDX, xm(RSP, (i32)N->ret_area)); else x_alu_rr(x, ALU_XOR, RDX, RDX);
+        if (i->w) x_lea(x, RDX, xm(i->nu ? P(i->u[0]) : RSP, i->m.disp)); else x_alu_rr(x, ALU_XOR, RDX, RDX);
         x_mov_load64(x, R8, xm(RSP, F_CTX));
         x_lea(x, R9, xm(RSP, (i32)i->aux2));
         if (i->sub) {   // through a function value: its code at [rsp + imm]
@@ -11957,6 +12024,13 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
         x_place(x, done);
         break;
     }
+    case M_COPY: {   // (u: the bases that are not the frame)
+        u32 k = 0;
+        int db = i->sub & 1 ? P(i->u[k++]) : RSP, sb = i->sub & 2 ? P(i->u[k]) : RSP;
+        n2_x_copy(x, xm(db, (i32)i->imm), xm(sb, (i32)(i->imm >> 32)), i->aux, i->w);
+        break;
+    }
+    case M_FILL: n2_x_fill(x, xm(i->sub & 1 ? P(i->u[0]) : RSP, (i32)i->imm), i->aux, i->w ? P(i->u[i->nu - 1]) : -1); break;
     case M_FAIL: fail_exit(G, i->aux, i->node, 0); break;
     case M_JMP: if (i->tgt[0] != next_block) x_jmp(x, N->b[i->tgt[0]].label); break;
     case M_BR: {
@@ -12228,7 +12302,7 @@ static void n2_debug_vars(N2 *N) {
                 if (o != out[b]) { out[b] = o; changed = true; }
             }
         }
-        NVar *nv = ng_new_var(G, iv->decl, iv->type, iv->varying, iv->is_param, false);
+        NVar *nv = ng_new_var(G, iv->decl, iv->type, iv->varying, iv->is_param, !iv->varying && ng_big(G, iv->type));
         for (u32 b = 0; b < nb; b++) {
             if (!live[b]) continue;
             IrValue cur = in[b] == TOP ? 0 : in[b];
@@ -12300,7 +12374,7 @@ static bool nx_function(NGen *G, u32 fi) {
     N->fi = fi;
     N->kernel = f->kind == FK_KERNEL;
     N->entry = N->kernel || fi == G->entry_fi;
-    for (u32 i = 0; i < f->param_count; i++) if (!n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
+    for (u32 i = 0; i < f->param_count; i++) if (((f->kind != FK_FN && f->param_varying[i]) || !ng_big(G, f->param_types[i])) && !n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     PT_BEGIN; if (!N->why) n2_select_function(N); PT_END("select");
     if (N->why) {
         // What it cannot compile: the IR instruction, its type (and builtin).
@@ -12352,7 +12426,7 @@ static bool nx_function(NGen *G, u32 fi) {
     if (N->why) { ng_fail(G, 0, "%s in '%.*s'", N->why, (int)f->name.len, f->name.ptr); return false; }
 
     // The frame: the first backend's fixed slots and scratch, spills, saved registers.
-    u32 off = N->alloca_area + N->alloca_size;
+    u32 off = N->mem_area + N->mem_size;
     u32 spill_base = (off + 31) & ~31u;
     off = spill_base + N->spill_size;
     off = (off + 15) & ~15u;

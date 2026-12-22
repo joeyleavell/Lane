@@ -44,7 +44,8 @@ Every native build already links with LLVM's `lld-link`; release builds also run
   and unions larger than 64 bytes are not LLVM aggregates (LLVM handles large first-class
   aggregates very slowly: one LaneEngine function became 370,000 lines of IR): they are pointers to
   frame copies in Lane's memory layout, never written once made, passed by pointer and returned
-  through a pointer the caller gives. A phi of such a value copies through a transfer slot, so phis
+  through a pointer the caller gives, through a function value too, as in the x86 backend
+  ([Large aggregates](x86-backend.md#large-aggregates)). A phi of such a value copies through a transfer slot, so phis
   that swap values work.
 - **Semantics are the interpreter's**, bit for bit: integer division by zero gives 0, shifts past
   the width give 0, float min/max prefer the non-NaN operand, conversions saturate, reductions

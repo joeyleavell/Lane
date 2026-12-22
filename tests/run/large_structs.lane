@@ -1,0 +1,124 @@
+// Structs of more than 64 bytes, held in memory: as uniform arguments of kernels and of
+// spmd fns, read lane by lane, built and returned under masks (lane test --native compares
+// with the interpreter bit for bit). tests\exe\lang (phase 8) has the plain fn cases.
+
+import std.mem;
+import std.cpu;
+
+struct LgLight { at: f32x3, power: f32, on: bool, tag: u8 }
+struct LgScene { view: f32x4x4, lights: [6]LgLight, table: [40]u16, count: u32, seed: u64 }
+
+fn lg_scene(k: u32) -> LgScene
+{
+    var s = LgScene{ view = f32x4x4(1.0), count = 6, seed = u64(k) << 34, .. };
+    for (i in 0..u32(6))
+    {
+        s.lights[i] = {
+            at = f32x3(f32(i), f32(k), 2.0),
+            power = f32(i * k),
+            on = i % 2 == k % 2,
+            tag = trunc(u8, i),
+        };
+    }
+    for (i in 0..u32(40)) { s.table[i] = trunc(u16, i * i + k); }
+    s.view[1] = f32x4(f32(k), 0.5, 0.25, 1.0);
+    return s;
+}
+
+kernel lg_shade(
+    out: []f32,
+    tags: []u32,
+    scene: LgScene,
+    scale: f32,
+    other: LgScene,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(out))
+    {
+        var sum: f32 = scene.view[1].x * scale;
+        for (k in 0..scene.count)
+        {
+            let light = scene.lights[k];
+            if (light.on && i % 3 != 1)
+            {
+                sum += light.power + light.at.x * f32(i);
+            }
+            else
+            {
+                sum -= other.lights[k].at.y;
+            }
+        }
+        out[i] = sum;
+        tags[i] = u32(scene.table[7]) + u32(other.table[39]) + trunc(u32, scene.seed >> 32) + i;
+    }
+}
+
+spmd fn lg_moved(s: uniform LgScene, by: uniform f32, x: varying f32) -> uniform LgScene
+{
+    var r = s;
+    r.lights[2].at.x = by;
+    if (any(x > 3.0)) { r.lights[0] = s.lights[5]; }
+    r.count = u32(reduce_max(x));
+    return r;
+}
+
+spmd fn lg_lookup(s: uniform LgScene, x: varying u32) -> varying f32
+{
+    var r: varying f32 = 0.0;
+    for (k in 0..u32(6))
+    {
+        if (x % 6 == k) { r = s.lights[k].power + f32(s.table[k]); }
+    }
+    return r;
+}
+
+spmd fn lg_total(n: uniform u32) -> uniform f32
+{
+    var total: uniform f32 = 0.0;
+    var s: uniform LgScene = lg_scene(n);
+    foreach (i in 0..n)
+    {
+        s = lg_moved(s, f32(n), f32(i));
+        let v = lg_lookup(s, i);
+        total += reduce_add(v) + s.lights[0].power + f32(s.count);
+        if (any(i % 5 == 0))
+        {
+            let t = lg_moved(s, 2.0, f32(i) * 0.5);
+            total += reduce_add(lg_lookup(t, i + 1)) + f32(t.count);
+        }
+    }
+    return total;
+}
+
+test "large structs as kernel arguments"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let out = mem.alloc(&arena, f32, 203);
+    let tags = mem.alloc(&arena, u32, 203);
+    for (k in 1..u32(4))
+    {
+        cpu.dispatch(&pool, lg_shade, 203, out, tags, lg_scene(k), 2.0, lg_scene(k + 1));
+        expect(tags[200] == 49 + k + 1521 + k + 1 + k * 4 + 200);
+        expect(out[1] == f32(k) * 2.0 - 6.0 * f32(k + 1));
+    }
+}
+
+kernel lg_spmd(out: []f32) grid(1) group(64)
+{
+    if (global_id.x == 0) { out[0] = 1.0; }
+    let t = lg_total(37);
+    if (global_id.x < len(out)) { out[global_id.x] = t; }
+}
+
+test "large structs in spmd fns"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    let out = mem.alloc(&arena, f32, 70);
+    cpu.dispatch(&pool, lg_spmd, 70, out);
+    expect(out[0] == out[69] && out[0] > 0.0);
+}

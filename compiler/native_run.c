@@ -224,13 +224,20 @@ static void native_dispatch(Interp *I, Frame *fr, IrInst *in) {
     for (u32 d = 0; d < count_dims && d < 3; d++) memcpy(&count[d], lane_ptr(vref(fr, args[0]), 0) + 4 * d, 4);
 
     // Arguments in the kernel's slot layout; the buffers they reach.
-    u8 *block = calloc(1, nk->args_size + 16);
+    u64 large = 0;   // (large ones by address: copies after the block)
+    for (u32 i = 0; i + 1 < n && i < k->param_count; i++) large += (type_size(I->c, k->param_types[i]) + 31) & ~31ull;
+    u8 *block = calloc(1, nk->args_size + 32 + large), *copy = block + ((nk->args_size + 31) & ~31u);
     GpuArgs *a = calloc(1, sizeof *a);
     Symbol *ks = I->c->syms[k->sym];
     for (u32 i = 0; i + 1 < n && i < k->param_count; i++) {
         u8 *value = lane_ptr(vref(fr, args[i + 1]), 0);
         if (nk->mem_args) memcpy(block + nk->param_off[i], value, type_size(I->c, k->param_types[i]));
-        else native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
+        else if (!k->param_varying[i] && ng_big(R->layout, k->param_types[i])) {
+            u64 size = type_size(I->c, k->param_types[i]);
+            memcpy(copy, value, size);
+            memcpy(block + nk->param_off[i], &copy, 8);
+            copy += (size + 31) & ~31ull;
+        } else native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
         native_collect(I, k->param_types[i], value, ks->sig.params[i].name, a);
     }
     if (a->error[0]) interp_fail_at(I, fr->f, in->node, "%s", a->error);

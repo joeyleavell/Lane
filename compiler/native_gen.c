@@ -30,7 +30,7 @@ static u32 native_fn_label(NGen *G, u32 fi) {
 // Layout of a callee's argument block: its parameters' slots, then its mask.
 static u32 param_block_offset(NGen *G, IrFunc *g, u32 index) {
     u32 off = 0;
-    for (u32 i = 0; i < index; i++) off += slot_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
+    for (u32 i = 0; i < index; i++) off += arg_size(G, g->param_types[i], g->kind != FK_FN && g->param_varying[i]);
     return off;
 }
 

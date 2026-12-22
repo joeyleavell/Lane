@@ -497,6 +497,229 @@ fn phase7()
     );
 }
 
+// ---------------------------------------------------------------------------
+// Phase 8: large structs by value (over 4096 leaves, and updated, swapped, chosen and passed)
+
+struct Block { b: [4096]u8, n: u32 }
+struct Wide { a: [2048]u32, b: [2048]u32, c: [2048]f32, n: u32 }
+
+fn block_of(n: u32) -> Block
+{
+    var p: Block = undefined;
+    p.n = n;
+    for (i in 0..u32(4096)) { p.b[i] = trunc(u8, i * n); }
+    return p;
+}
+
+fn block_sum(p: Block, k: u32) -> u32 { return p.n + u32(p.b[k]) + u32(p.b[4095]); }
+
+fn wide_of(n: u32) -> (Wide, bool)
+{
+    var p = Wide{ n = n, .. };
+    for (i in 0..n)
+    {
+        p.a[i] = i * i;
+        p.c[i] = f32(i) * 0.5;
+    }
+    return (p, n > 3);
+}
+
+struct Pad { axes: [6]f32, held: [5]bool, id: u16 }
+struct Input { pads: [3]Pad, text: [9]u8, seq: u64, name: []const u8, at: f32x3 }
+
+fn pad_of(k: u32) -> Pad
+{
+    var p = Pad{ id = trunc(u16, k * 7), .. };
+    for (i in 0..u32(6)) { p.axes[i] = f32(k * 10 + i); }
+    p.held[k % 5] = true;
+    return p;
+}
+
+fn input_of(k: u32) -> Input
+{
+    return Input{
+        pads = [pad_of(k), Pad{ id = 3, .. }, pad_of(k + 1)],
+        seq = u64(k) << 33,
+        name = "input",
+        at = f32x3(f32(k), 2.0, 3.0),
+        ..
+    };
+}
+
+fn pad_sum(p: Pad) -> u32
+{
+    var n = u32(p.id);
+    for (i in 0..u32(6)) { n = n * 31 + u32(p.axes[i]); }
+    for (i in 0..u32(5)) { if (p.held[i]) { n += i * 1000 + 1; } }
+    return n;
+}
+
+fn input_sum(v: Input) -> u32
+{
+    var n = trunc(u32, v.seq >> 32) + trunc(u32, len(v.name)) + u32(v.at.x + v.at.y * v.at.z);
+    for (i in 0..u32(3)) { n = n * 17 + pad_sum(v.pads[i]); }
+    for (i in 0..u32(9)) { n = n * 3 + u32(v.text[i]); }
+    return n;
+}
+
+fn with_pad(v: Input, k: u32, p: Pad) -> Input
+{
+    var r = v;
+    r.pads[k] = p;
+    return r;
+}
+
+fn picked(first: bool, a: Input, b: Input) -> Input
+{
+    if (first) { return a; }
+    return b;
+}
+
+// The two trade places: neither copy may read what the other wrote.
+fn rounds(a0: Input, b0: Input, n: u32) -> (Input, Input)
+{
+    var a = a0;
+    var b = b0;
+    for (i in 0..n)
+    {
+        let t = a;
+        a = b;
+        b = t;
+        a.text[i % 9] = trunc(u8, i + 1);
+        if (i == 2) { b.pads[1] = a.pads[2]; }
+    }
+    return (a, b);
+}
+
+struct Maker
+{
+    make: fn (u32) -> Input,
+    sum: fn (Input) -> u32,
+    with: fn (Input, u32, Pad) -> Input,
+}
+
+union Event { none, input: Input, key: u32 }
+
+fn event_sum(e: Event) -> u32
+{
+    switch (e)
+    {
+        case .none: { return 1; }
+        case .input(v): { return input_sum(v); }
+        case .key(k): { return k; }
+    }
+}
+
+fn events(k: u32) -> [2]Event { return [Event{ input = input_of(k) }, Event{ key = k }]; }
+
+// Reads *p, then writes it through q (the same memory): what was read must not change.
+fn read_then_write(p: *Input, q: *Input) -> Input
+{
+    let old = slice(p, 1)[0];
+    q.seq = 0;
+    q.pads[2].axes[5] = 77.0;
+    return old;
+}
+
+fn depth(v: Input, n: u32) -> Input
+{
+    if (n == 0) { return v; }
+    var w = depth(v, n - 1);
+    w.seq += u64(n) << 32;
+    return w;
+}
+
+fn phase8()
+{
+    let given = Block{ n = 3, .. };
+    var set: Block = undefined;
+    set.n = 5;
+    set.b[4095] = 9;
+    let made = block_of(7);
+    check("4097 leaves given", given.n == 3 && given.b[4095] == 0);
+    check("4097 leaves undefined, then set", set.n + u32(set.b[4095]) == 14);
+    check("4097 leaves returned", made.n == 7 && made.b[4095] == trunc(u8, u32(4095 * 7)));
+    check("4097 leaves passed", block_sum(made, 5) == 7 + 35 + u32(made.b[4095]));
+    let (w, ok) = wide_of(9);
+    check(
+        "6145 leaves in a tuple",
+        ok && w.n == 9 && w.a[8] == 64 && w.c[5] == 2.5 && w.b[100] == 0,
+    );
+
+    let one = input_of(1);
+    let two = input_of(2);
+    let s1 = input_sum(one);
+    let s2 = input_sum(two);
+    check("a struct returned and passed", s1 != s2 && one.pads[2].id == 14 && one.pads[1].id == 3);
+    check("its bools", one.pads[0].held[1] && !one.pads[0].held[2] && one.pads[2].held[2]);
+
+    let r = with_pad(one, 1, two.pads[0]);
+    check(
+        "a member replaced in a copy",
+        pad_sum(r.pads[1]) == pad_sum(two.pads[0]) && input_sum(one) == s1,
+    );
+    var self = one;
+    self.pads[0] = self.pads[2];
+    self.pads[2] = pad_of(9);
+    self.pads[1] = Pad{ id = self.pads[0].id, axes = self.pads[1].axes, .. };
+    check(
+        "a member from another of its own",
+        pad_sum(self.pads[0]) == pad_sum(one.pads[2])
+            && self.pads[1].id == 14
+            && self.pads[2].id == 63,
+    );
+    let old = self.pads;
+    self.pads = [old[2], old[0], old[1]];
+    check(
+        "members rotated",
+        pad_sum(self.pads[0]) == pad_sum(old[2]) && pad_sum(self.pads[2]) == pad_sum(old[1]),
+    );
+
+    check("one of two", input_sum(picked(s1 > s2, one, two)) == if_u32(s1 > s2, s1, s2));
+    let (a, b) = rounds(one, two, 5);
+    check(
+        "swapped in a loop",
+        a.seq == two.seq
+            && b.seq == one.seq
+            && a.text[0] == 1
+            && b.text[1] == 2
+            && a.text[4] == 5
+            && pad_sum(b.pads[1]) == pad_sum(two.pads[2]),
+    );
+
+    let m = Maker{ make = input_of, sum = input_sum, with = with_pad };
+    check("through function values", m.sum(m.make(2)) == s2);
+    check("through one with two", m.sum(m.with(one, 1, two.pads[0])) == input_sum(r));
+
+    let ev = events(2);
+    check("in a union", event_sum(ev[0]) == s2 && event_sum(ev[1]) == 2);
+
+    var here = one;
+    let before = read_then_write(&here, &here);
+    check(
+        "read before it is written",
+        input_sum(before) == s1 && here.seq == 0 && input_sum(here) != s1,
+    );
+    here = with_pad(here, 0, here.pads[2]);
+    check("from itself through a call", here.pads[0].axes[5] == 77.0 && here.pads[0].id == 14);
+    check("recursion", depth(one, 10).seq == one.seq + (u64(55) << 32));
+
+    var rows: [4]Input = undefined;
+    for (i in 0..u32(4)) { rows[i] = input_of(i); }
+    rows[3] = rows[1];
+    rows[1].pads[2] = rows[2].pads[0];
+    check(
+        "an array of them",
+        input_sum(rows[3]) == s1 && pad_sum(rows[1].pads[2]) == pad_sum(rows[2].pads[0]),
+    );
+}
+
+fn if_u32(c: bool, a: u32, b: u32) -> u32
+{
+    if (c) { return a; }
+    return b;
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -506,5 +729,6 @@ pub fn main() -> i32
     phase5();
     phase6();
     phase7();
+    phase8();
     return failures;
 }

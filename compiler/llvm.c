@@ -721,7 +721,7 @@ static const char *ll_b2w(LL *L, const char *b) {
 // pointer to a copy in Lane's memory layout, in the frame, never written once made. Such
 // values are passed by pointer, and a function returning one writes it where its caller
 // says (its first parameter). Instructions that take one as a whole load it.
-#define LL_BIG_BYTES 64
+#define LL_BIG_BYTES NG_BIG_BYTES   // (the x86 backend's: function values cross between them)
 static bool ll_big(LL *L, TypeId t) {
     if (!t || t == L->t->t_void) return false;
     TypeKind k = type_kind(L->t, t);
@@ -1346,7 +1346,8 @@ static void mem_scatter_at(LL *L, const char *ptrs, const char *x, const char *m
 // ---------------------------------------------------------------------------
 // Slot layout (native.c): how function values (LaneFn) take arguments and give
 // results: leaf after leaf, 4 bytes (8 for 64-bit integers, f64 and pointers);
-// integers extended from their width, bools 0 or -1.
+// integers extended from their width, bools 0 or -1. A memory value (ll_big) is passed
+// by pointer, and returned in memory layout.
 
 static u32 slot_bytes(LSc s) { return s.k == LK_PTR || (s.k != LK_BOOL && s.bits > 32) ? 8 : 4; }
 
@@ -1356,6 +1357,8 @@ static u32 ll_slot_size(LL *L, TypeId t) {
     for (u32 i = 0; i < lv->n; i++) n += slot_bytes(lsc(L, lv->l[i].t));
     return n;
 }
+
+static u32 ll_arg_size(LL *L, TypeId t) { return ll_big(L, t) ? 8 : ll_slot_size(L, t); }
 
 static void ll_slot_store(LL *L, const char *p, const char *x, TypeId type) {
     LLeaves *lv = ll_leaves(L, type);
@@ -2958,20 +2961,24 @@ static void ll_inst(LL *L, IrValue v) {
         u32 *items = ir_list_items(f, in->list);
         u32 n = ir_list_count(f, in->list);
         u32 size = 0;
-        for (u32 i = 0; i < n; i++) size += ll_slot_size(L, lvtype(L, items[i]));
+        for (u32 i = 0; i < n; i++) size += ll_arg_size(L, lvtype(L, items[i]));
         const char *args = ll_entry_alloca(L, size + 8, 16);
         u32 off = 0;
         for (u32 i = 0; i < n; i++) {
             if (lvy(L, items[i])) { ll_fail(L, in->node, "a varying argument through a function value"); return; }
-            ll_slot_store(L, ll_gep(L, args, off), lval(L, items[i], false), lvtype(L, items[i]));
-            off += ll_slot_size(L, lvtype(L, items[i]));
+            TypeId at = lvtype(L, items[i]);
+            if (ll_big(L, at)) EV(L, "store ptr %s, ptr %s, align 4", lval_mem(L, items[i]), ll_gep(L, args, off));
+            else ll_slot_store(L, ll_gep(L, args, off), lval(L, items[i], false), at);
+            off += ll_arg_size(L, at);
         }
         bool has_ret = in->type && in->type != L->t->t_void;
-        const char *ret = has_ret ? ll_entry_alloca(L, ll_slot_size(L, in->type) + 8, 16) : "null";
+        bool rbig = has_ret && ll_big(L, in->type);
+        const char *ret = rbig ? ll_mem_new(L, in->type) : has_ret ? ll_entry_alloca(L, ll_slot_size(L, in->type) + 8, 16) : "null";
         EV(L, "call void %s(ptr %s, ptr %s, ptr %%ctx, ptr null)", lval(L, in->a, false), args, ret);
         ll_check_failed(L);
         if (!has_ret) return;
-        R = ll_slot_load(L, ret, in->type);
+        if (rbig && !V) { R = ret; rmem = true; break; }
+        R = rbig ? mem_load(L, ret, in->type) : ll_slot_load(L, ret, in->type);
         if (V) R = ll_bcast(L, R, in->type);
     } break;
     case IR_DISPATCH: {
@@ -3713,31 +3720,25 @@ static void ll_fn_thunk(LL *L, u32 fi) {
     if (g->kind != FK_FN) { ll_fail(L, 0, "an spmd fn as a value"); return; }
     u32 off = 0;
     const char *sret = NULL;
-    if (ll_ret_mem(L, g)) {
-        sret = E(L, "alloca [%llu x i8], align 16", (unsigned long long)type_size(L->c, g->ret));
+    if (ll_ret_mem(L, g)) {   // where the caller says, if it wants it
+        const char *m = E(L, "alloca [%llu x i8], align 16", (unsigned long long)type_size(L->c, g->ret));
+        sret = E(L, "select i1 %s, ptr %%ret, ptr %s", E(L, "icmp ne ptr %%ret, null"), m);
         lb_printf(&args, "ptr %s, ", sret);
     }
     for (u32 i = 0; i < g->param_count; i++) {
-        const char *x = ll_slot_load(L, ll_gep(L, "%args", off), g->param_types[i]);
+        const char *q = ll_gep(L, "%args", off);
         if (ll_param_mem(L, g, i)) {
-            const char *m = E(L, "alloca [%llu x i8], align 16", (unsigned long long)type_size(L->c, g->param_types[i]));
-            mem_store(L, m, x, g->param_types[i]);
-            lb_printf(&args, "ptr %s, ", m);
+            lb_printf(&args, "ptr %s, ", E(L, "load ptr, ptr %s, align 4", q));
         } else {
+            const char *x = ll_slot_load(L, q, g->param_types[i]);
             lb_printf(&args, "%s %s, ", ll_ty(L, g->param_types[i], false), x);
         }
-        off += ll_slot_size(L, g->param_types[i]);
+        off += ll_arg_size(L, g->param_types[i]);
     }
     lb_put(&args, "ptr %ctx");
     const char *rt = ll_ret_ty(L, g);
     if (sret) {
         EV(L, "call fastcc void %s(%s)", L->fname[fi], args.p);
-        const char *has = E(L, "icmp ne ptr %%ret, null");
-        EV(L, "br i1 %s, label %%store, label %%done", has);
-        lb_put(&body, "store:\n");
-        ll_slot_store(L, "%ret", mem_load(L, sret, g->ret), g->ret);
-        EV(L, "br label %%done");
-        lb_put(&body, "done:\n");
     } else if (!strcmp(rt, "void")) EV(L, "call fastcc void %s(%s)", L->fname[fi], args.p);
     else {
         const char *r = E(L, "call fastcc %s %s(%s)", rt, L->fname[fi], args.p);
