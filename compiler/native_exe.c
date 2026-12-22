@@ -725,6 +725,11 @@ static void native_check_externs(NGen *G) {
 static bool native_translate_ptr(NGen *G, Interp *I, u64 p, u32 *sym, i64 *addend) {
     u64 data = (u64)(uintptr_t)G->m->data;
     if (p >= data && p < data + G->m->data_size) { *sym = ng_sym(G, NSYM_DATA, NULL); *addend = (i64)(p - data); return true; }
+    // A constant evaluated before the data block grew points into an earlier copy: the same offset.
+    for (u32 k = 0; k < G->m->old_data_count; k++) {
+        u64 old = (u64)(uintptr_t)G->m->old_data[k].bytes;
+        if (p >= old && p < old + G->m->old_data[k].size) { *sym = ng_sym(G, NSYM_DATA, NULL); *addend = (i64)(p - old); return true; }
+    }
     for (u32 g = 0; g < G->m->global_count && g < I->global_cap; g++) {
         if (!G->global_off[g] || !I->global_mem[g]) continue;
         u64 base = (u64)(uintptr_t)I->global_mem[g], size = type_size(G->c, G->m->globals[g].type);

@@ -37,6 +37,17 @@ static NativeKernel *native_kernel_for(Interp *I, NativeRunner *R, u32 fi) {
     return &e->kernel;
 }
 
+// How many of the size bytes at p can be read, from the first on.
+static u64 native_readable(const u8 *p, u64 size) {
+    u64 n = 0;
+    while (n < size) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(p + n, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) break;
+        n = (u64)((const u8 *)mi.BaseAddress + mi.RegionSize - p);
+    }
+    return n < size ? n : size;
+}
+
 // Records the buffers an argument reaches (no address translation: native
 // code uses host memory directly).
 static void native_collect(Interp *I, TypeId type, u8 *p, Str param, GpuArgs *a) {
@@ -48,6 +59,14 @@ static void native_collect(Interp *I, TypeId type, u8 *p, Str param, GpuArgs *a)
         if (ty.kind == TY_SLICE) { u64 n; memcpy(&n, p + 8, 8); size = n * tsize(I, ty.elem); }
         else size = tsize(I, ty.elem);
         if (host && size && a->count < ARRAY_COUNT(a->buffers)) {
+            u64 readable = native_readable((u8 *)(uintptr_t)host, size);
+            if (readable < size) {
+                char tn[128];
+                if (!a->error[0]) snprintf(a->error, sizeof a->error, "argument '%.*s' (%s) points to %llu bytes, but only %llu can be "
+                                           "read there (lane test --native copies all of what an argument points to)",
+                                           (int)param.len, param.ptr, TN(I->c, type, tn), (unsigned long long)size, (unsigned long long)readable);
+                return;
+            }
             a->buffers[a->count++] = (GpuBuffer){ (u8 *)(uintptr_t)host, size, param, ty.elem, NULL, NULL };
         }
         return;
@@ -214,6 +233,7 @@ static void native_dispatch(Interp *I, Frame *fr, IrInst *in) {
         else native_value_from_mem(R->layout, k->param_types[i], value, block + nk->param_off[i]);
         native_collect(I, k->param_types[i], value, ks->sig.params[i].name, a);
     }
+    if (a->error[0]) interp_fail_at(I, fr->f, in->node, "%s", a->error);
 
     // Module variables: created (and initialized) by the interpreter, compared like buffers.
     for (u32 i = 0; i < nk->global_count && !I->failed; i++) {

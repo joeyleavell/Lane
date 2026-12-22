@@ -1093,7 +1093,11 @@ static u64 data_reserve(IrModule *m, u64 size, u64 align) {
         u64 cap = m->data_cap ? m->data_cap * 2 : 4096;
         while (cap < start + size) cap *= 2;
         u8 *d = arena_array(m->arena, u8, cap);
-        if (m->data_size) memcpy(d, m->data, m->data_size);
+        if (m->data_size) {
+            memcpy(d, m->data, m->data_size);
+            // Constants evaluated so far may point into the old block (Symbol.const_bytes).
+            m->old_data[m->old_data_count++] = (IrOldData){ m->data, m->data_size };
+        }
         m->data = d;
         m->data_cap = cap;
     }
@@ -1576,8 +1580,10 @@ static IrValue lower_builtin(Lower *L, u32 n) {
         IrValue value = 0;
         IrValue addr = element_address(L, a[0], a[1], &elem, &value);
         if (!addr) return value;
-        return emit(L, (IrInst){ .op = IR_LOAD, .type = elem, .a = addr, .c = mask, .flags = ACC_GATHER,
-                                 .varying = vary(L, addr) });
+        // At an address every lane shares it is one scalar load, as rows[i] is.
+        bool va = vary(L, addr);
+        return emit(L, (IrInst){ .op = IR_LOAD, .type = elem, .a = addr, .c = mask, .flags = va ? ACC_GATHER : ACC_SCALAR,
+                                 .varying = va });
     }
     case B_SCATTER: {
         TypeId elem;

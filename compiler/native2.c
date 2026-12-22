@@ -3380,7 +3380,9 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
             i->aux = (u32)type_size(N->G->c, type_get(N->G->t, ea->type)->elem);
             return true;
         }
-        if (vy2(N, in->a)) {
+        // A scatter to one address every lane shares: also lane by lane, so the last active lane's value stays.
+        bool one_addr = !load && in->flags == ACC_GATHER && !vy2(N, in->a);
+        if (vy2(N, in->a) || one_addr) {
             // Through per-lane addresses (varying allocas, pointers in vectors): lane by lane.
             for (u32 li = 0; li < ls->n; li++) {
                 if (ls->l[li].mem_size > 8 || (ls->l[li].size == 8 && ls->l[li].mem_size != 8)) return n2_no(N, "an element with these leaves");
@@ -3406,7 +3408,8 @@ static bool n2_inst(N2 *N, IrValue v, IrInst *in) {
                     at += ls->l[li].size * NL;
                 }
             }
-            u32 *pa = n2_parts(N, in->a);
+            u32 *pa = n2_parts(N, in->a), same[2];
+            if (one_addr) { same[0] = same[1] = n2_y_bcast(N, pa[0], true); pa = same; }
             MInst *i = n2_emit(N, M_AOS);
             i->map = 1;   // addresses, not base + index
             i->u[0] = pa[0];

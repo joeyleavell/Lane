@@ -4,8 +4,46 @@ import std.mem;
 import std.io;
 import std.str;
 
+// Evaluated before the constant data outgrows its first block (4 KB), so its pointer is into the
+// old one.
+const MAGIC: []const u8 = "Kaydara FBX Binary  ";
+
+fn filler(i: u32) -> []const u8
+{
+    let lines: [24][]const u8 = [
+        "00 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "01 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "02 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "03 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "04 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "05 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "06 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "07 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "08 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "09 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "10 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "11 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "12 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "13 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "14 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "15 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "16 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "17 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "18 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "19 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "20 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "21 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "22 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+        "23 constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data constant data ",
+    ];
+    return lines[i];
+}
+
 pub fn main() -> i32
 {
+    io.print(MAGIC);
+    if (str.starts_with("Kaydara FBX Binary  \n", MAGIC)) { io.print("binary\n"); }
+    for (i in 0..u32(24)) { io.print(filler(i)); io.print("\n"); }
     var arena = mem.arena_reserve(1 << 20);
     defer mem.arena_release(&arena);
     var b = str.builder(&arena, 8);

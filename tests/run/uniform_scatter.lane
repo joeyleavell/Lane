@@ -1,0 +1,66 @@
+// gather and scatter at an index every lane shares, with and without a varying
+// if around them: one scalar load, and a store whose last active lane stays
+// (lane test --native compares native code with the interpreter bit for bit).
+
+import std.mem;
+import std.cpu;
+
+struct SharedRow { bounds: f32x4, n: u32, wide: u64, small: u16, on: bool }
+
+kernel shared_index(rows: []SharedRow, tall: []u64, at: []const u32, out: []f32) grid(1) group(8)
+{
+    let l = local_id.x;
+    if (l % 3 == 2)
+    {
+        let r = gather(rows, at[0]);
+        out[l] = r.bounds.w + f32(r.n) + select(r.on, 100.0, 0.0) + f32(gather(tall, at[1]));
+        scatter(tall, at[2], u64(l) << 33);
+        scatter(
+            rows,
+            at[2],
+            SharedRow{
+                bounds = f32x4(f32(l)),
+                n = l,
+                wide = u64(l) << 40,
+                small = trunc(u16, l),
+                on = l > 4,
+            },
+        );
+    }
+}
+
+kernel shared_index_nobody(tall: []u64, at: []const u32, out: []f32) grid(1) group(8)
+{
+    if (local_id.x > 50) { scatter(tall, at[0], 9); out[local_id.x] = f32(gather(tall, at[1])); }
+}
+
+kernel shared_index_everyone(tall: []u64, at: []const u32) grid(1) group(8)
+{
+    scatter(tall, at[1], gather(tall, at[0]) + u64(local_id.x));
+}
+
+test "gather and scatter at a uniform index"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let rows = mem.alloc(&arena, SharedRow, 3);
+    rows[1] = { bounds = f32x4(1.0, 2.0, 3.0, 4.5), n = 7, wide = 1, small = 2, on = true };
+    let tall = mem.alloc(&arena, u64, 4);
+    tall[0] = 20;
+    let at = mem.alloc(&arena, u32, 3);
+    at[0] = 1;
+    at[1] = 0;
+    at[2] = 2;
+    let out = mem.alloc(&arena, f32, 8);
+    cpu.dispatch(&pool, shared_index, 8, rows, tall, at, out);
+    expect(out[2] == 131.5 && out[5] == 131.5 && out[0] == 0.0);
+    // Lanes 2 and 5 store, in lane order in every gang width that holds both.
+    expect(tall[2] == u64(5) << 33);
+    expect(rows[2].n == 5 && rows[2].wide == u64(5) << 40 && rows[2].small == 5 && rows[2].on);
+    expect(rows[2].bounds.z == 5.0);
+    cpu.dispatch(&pool, shared_index_nobody, 8, tall, at, out);
+    expect(tall[1] == 0 && out[0] == 0.0);
+    cpu.dispatch(&pool, shared_index_everyone, 8, tall, at);
+    expect(tall[0] == 7);
+}

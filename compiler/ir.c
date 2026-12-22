@@ -282,6 +282,8 @@ typedef struct IrGlobal {
     u64    offset;           // in the interpreter's global memory
 } IrGlobal;
 
+typedef struct IrOldData { u8 *bytes; u64 size; } IrOldData;
+
 typedef struct IrModule {
     Arena    *arena;
     IrFunc  **fns;
@@ -290,6 +292,8 @@ typedef struct IrModule {
     u32       global_count, global_cap;
     u8       *data;          // constant data: string literals
     u64       data_size, data_cap;
+    IrOldData old_data[48];  // the blocks data outgrew: still readable, constants may point into them
+    u32       old_data_count;
     u32      *fn_map;        // ir_fn_for's table: function index + 1 by (sym, instance), open addressing
     u32       fn_map_cap, fn_map_count;
 } IrModule;
