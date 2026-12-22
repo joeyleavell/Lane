@@ -760,6 +760,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         if (type_kind(G->t, in->type) == TY_BOOL) return spv_const_bool(G, f->consts[in->imm] != 0);
         return spv_const_of(G, in->type, f->consts[in->imm]);
     case IR_UNDEF: {
+        if (!ty) return 0;   // what a void expression leaves (static_assert)
         u32 id = spv_id(G);
         SPV(G, &G->globals, SpvOpUndef, ty, id);
         return id;

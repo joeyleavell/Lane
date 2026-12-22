@@ -1,0 +1,53 @@
+// What a kernel passes to the functions it calls, and matrix columns: run on the
+// interpreter, x86 and the GPU.
+
+import std.mem;
+import std.cpu;
+
+// Not inlined (a loop and two calls): a kernel's []f32 is passed as []const f32.
+spmd fn sum_below(xs: uniform []const f32, i: varying u32) -> varying f32
+{
+    static_assert(size_of(f32) == 4, "checked while compiling, nothing left in the module");
+    var s: varying f32 = 0.0;
+    for (k in 0..u32(3)) { if (i > k) { s += gather(xs, i - k - 1); } }
+    return s;
+}
+
+kernel call_with_const(xs: []f32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < trunc(u32, len(out))) { out[i] = sum_below(xs, i) + sum_below(xs, i / 2); }
+}
+
+kernel pick_columns(m: *const f32x4x4, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var r = slice(m, 1)[0];
+    let c = r[i % 4];
+    r[1] = c;
+    r[i % 3].w = 2.0;
+    if (i < trunc(u32, len(out))) { out[i] = r[1].x + r[1].w * 10.0 + r[i % 4].y; }
+}
+
+test "a []T passed as a []const T, and matrix columns"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 2 });
+    let xs = mem.alloc(&arena, f32, 64);
+    for (i in 0..u32(64)) { xs[i] = f32(i); }
+    let out = mem.alloc(&arena, f32, 64);
+    cpu.dispatch(&pool, call_with_const, 64, xs, out);
+    expect(out[10] == 24.0 + 9.0);
+    let m = mem.alloc(&arena, f32x4x4, 1);
+    m[0] = f32x4x4(
+        f32x4(1.0, 2.0, 3.0, 4.0),
+        f32x4(5.0, 6.0, 7.0, 8.0),
+        f32x4(9.0, 10.0, 11.0, 12.0),
+        f32x4(13.0, 14.0, 15.0, 16.0),
+    );
+    cpu.dispatch(&pool, pick_columns, 64, &m[0], out);
+    expect(out[0] == 1.0 + 40.0 + 2.0);
+    expect(out[1] == 5.0 + 20.0 + 6.0);
+    expect(out[7] == 13.0 + 20.0 + 14.0);
+}

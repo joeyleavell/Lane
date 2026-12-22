@@ -968,6 +968,7 @@ static Val check_index(Checker *c, u32 n) {
     switch ((TypeKind)ty.kind) {
     case TY_ARRAY:  elem = ty.elem; break;
     case TY_VECTOR: elem = ty.elem; break;
+    case TY_MATRIX: elem = type_vector(t, ty.elem, ty.bits); break;   // a column
     case TY_SLICE:
         elem = ty.elem;
         lv = VF_LVALUE | VF_MEMORY | ((ty.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
@@ -984,7 +985,7 @@ static Val check_index(Checker *c, u32 n) {
         error_at(c, ast->b[n], DIAG_TYPE_MISMATCH, "index must be an integer, found %s", TN(c, idx.type, x));
         return v_error(c);
     }
-    if ((ty.kind == TY_ARRAY || ty.kind == TY_VECTOR) && (idx.flags & VF_CONST) &&
+    if ((ty.kind == TY_ARRAY || ty.kind == TY_VECTOR || ty.kind == TY_MATRIX) && (idx.flags & VF_CONST) &&
         (idx.cv.i < 0 || (u64)idx.cv.i >= ty.count)) {
         error_at(c, ast->b[n], DIAG_OUT_OF_RANGE, "index %lld is out of range for %s",
                  (long long)idx.cv.i, TN(c, bt, x));

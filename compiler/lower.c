@@ -486,7 +486,7 @@ static void place_index(Lower *L, Place *p, u32 index_node) {
     TypeId bt = place_type(p);
     const Type ty = *type_get(L->t, bt);
     IrValue idx = lv(L, index_node);
-    if (ty.kind == TY_ARRAY && !(L->info[index_node].flags & VF_CONST)) bounds_check_at(L, idx, e_int(L, L->t->t_u64, (i64)ty.count), index_node);
+    if ((ty.kind == TY_ARRAY || ty.kind == TY_MATRIX) && !(L->info[index_node].flags & VF_CONST)) bounds_check_at(L, idx, e_int(L, L->t->t_u64, (i64)ty.count), index_node);
     TypeId elem = ty.kind == TY_MATRIX ? type_vector(L->t, ty.elem, ty.bits) : ty.elem;
     if (p->kind == PL_MEM && !p->step_count && ty.kind == TY_ARRAY) {
         u8 acc = access_of_index(L, index_node, p->addr);
@@ -641,6 +641,7 @@ enum { DYN_SELECT_MAX = 16 };
 
 static bool dyn_by_select(Lower *L, IrValue agg, IrValue idx) {
     const Type *ty = type_get(L->t, vtype(L, agg));
+    if (ty->kind == TY_MATRIX) return true;   // at most four columns
     return ty->kind == TY_ARRAY && ty->count <= DYN_SELECT_MAX && (vary(L, agg) || vary(L, idx));
 }
 
@@ -660,10 +661,12 @@ static IrValue dyn_select_set(Lower *L, IrValue agg, IrValue idx, IrValue x) {
     const Type *ty = type_get(L->t, at);
     u32 n = (u32)ty->count;
     TypeId it = vtype(L, idx);
+    TypeId et = ty->kind == TY_MATRIX ? type_vector(L->t, ty->elem, ty->bits) : ty->elem;
+    ty = NULL;   // (type_vector may move the types)
     IrValue parts[DYN_SELECT_MAX];
     for (u32 k = 0; k < n; k++) {
         IrValue is_k = e_op(L, IR_EQ, L->t->t_bool, idx, e_int(L, it, (i64)k), 0);
-        parts[k] = e_op(L, IR_SELECT, ty->elem, is_k, x, e_imm(L, IR_EXTRACT, ty->elem, agg, 0, k));
+        parts[k] = e_op(L, IR_SELECT, et, is_k, x, e_imm(L, IR_EXTRACT, et, agg, 0, k));
     }
     return e_list(L, IR_MAKE, at, parts, n, 0);
 }
@@ -931,7 +934,7 @@ static IrValue lower_builtin_value(Lower *L, u32 n) {
 static IrValue e_zero(Lower *L, TypeId T) {
     const Type ty = *type_get(L->t, T);
     switch ((TypeKind)ty.kind) {
-    case TY_INT: case TY_BOOL: case TY_ENUM: case TY_FLOAT: case TY_PTR:
+    case TY_INT: case TY_BOOL: case TY_ENUM: case TY_FLOAT: case TY_PTR: case TY_FNPTR:
         return e_const_bits(L, T, 0);
     case TY_VECTOR: case TY_MATRIX:
         return e_const(L, T, 0, false);
@@ -2084,8 +2087,8 @@ static bool may_exit(Lower *L, u32 n) {
 
 // Shared by while and for: the header evaluates `cond` (a callback through
 // the node), then branches on it, or on any(mask & cond) when it is varying.
-static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 body, u32 step_var_unused, IrValue step) {
-    (void)step_var_unused;
+// range_addr: where a for's variable also lives, when its address is taken (else 0).
+static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 body, IrValue range_addr, IrValue step) {
     IrValue before = mask_now(L);
     u32 header = new_block(L), body_b = new_block(L), latch = new_block(L), exit = new_block(L);
     jump(L, header);
@@ -2118,6 +2121,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     if (varying) { mask_set(L, inside); L->vcf++; }
     if (L->spmd) write_var(L, L->v_cont, e_bool(L, false));
     loop_push(L, latch, exit);
+    if (range_addr) e_op(L, IR_STORE, 0, range_addr, read_var(L, range_var), 0);
     lower_block(L, body);
     L->loop_depth--;
     if (!terminated(L)) jump(L, latch);
@@ -2148,8 +2152,10 @@ static void lower_for(Lower *L, u32 n) {
     LocalSlot *s = slot_find(L, n, true);
     s->var = ir_new_var(L->m, L->f, T, varying) + 1;
     L->f->vars[s->var - 1].decl = n;
-    write_var(L, s->var - 1, lo);
-    lower_loop(L, 0, s->var - 1, hi, ast->b[n], 0, step);
+    u32 var = s->var - 1;
+    write_var(L, var, lo);
+    if (s->resident) s->addr = e_alloca(L, T, varying);
+    lower_loop(L, 0, var, hi, ast->b[n], s->resident ? s->addr : 0, step);
 }
 
 static void lower_foreach(Lower *L, u32 n) {

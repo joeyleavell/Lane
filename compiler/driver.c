@@ -202,6 +202,7 @@ static void collect_module_roots(Arena *arena, const char *path, PathList *out) 
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.cFileName[0] == '.' || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (!_stricmp(fd.cFileName, "lane-out")) continue;   // what builds write, not sources
         char child[1024];
         snprintf(child, sizeof child, "%s\\%s", path, fd.cFileName);
         collect_module_roots(arena, child, out);

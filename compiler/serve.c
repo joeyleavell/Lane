@@ -199,7 +199,6 @@ static DWORD WINAPI serve_builder(void *arg) {
     (void)arg;
     char builds[1200];
     snprintf(builds, sizeof builds, "%s\\lane-out\\builds", S.proj);
-    make_dirs(builds);
     for (;;) {
         AcquireSRWLockExclusive(&S.lock);
         for (;;) {
@@ -229,6 +228,7 @@ static DWORD WINAPI serve_builder(void *arg) {
         char diag[1300], logp[1300];
         snprintf(diag, sizeof diag, "%s\\.diagnostics-%u", builds, id);
         snprintf(logp, sizeof logp, "%s\\.log-%u", builds, id);
+        make_dirs(builds);   // each time: lane-out may be deleted while this runs
         u64 t0 = time_now_ns();
         DWORD code = serve_run_build(dir, diag, logp);
         u64 ms = (time_now_ns() - t0) / 1000000ull;

@@ -48,10 +48,17 @@ pub const project = build.Project{
         # The text form prints the build like lane build does, and its exit code.
         t = subprocess.run([compiler, "request", p, "build"], text=True, capture_output=True, env=env)
         assert t.returncode == 0 and "working build:" in t.stdout, t.stdout + t.stderr
+        # The builds folder may be deleted while the server runs, and .lane files under
+        # lane-out are not sources.
+        shutil.rmtree(p / "lane-out/builds")
+        (p / "lane-out/stray").mkdir()
+        (p / "lane-out/stray/bad.lane").write_text("not lane\n")
+        r = request("build")
+        assert r["state"] == "ok" and r["working"] == 3, r
         # A failed build reports diagnostics as data and keeps the working build.
         main.write_text("pub fn main() -> i32 { return missing; }\n")
         r = request("build")
-        assert r["state"] == "failed" and r["errors"] == 1 and r["working"] == 2, r
+        assert r["state"] == "failed" and r["errors"] == 1 and r["working"] == 3, r
         d = r["diagnostics"][0]
         assert d["code"] == "L0020" and d["line"] == 1 and Path(d["file"]).name == "main.lane", d
         # Changes in a burst make one build.

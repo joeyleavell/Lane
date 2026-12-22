@@ -95,6 +95,7 @@ typedef struct SpvGen {
     Arena    *arena;
     u32       lanes;
     u32       bound;
+    u32       slice_type;   // every slice's (address, length): []T passes as []const T unchanged
     SpvBuf    caps, imports, header, annot, names, globals, code;
     u32       cap_list[32], cap_count;
     u32      *vtypes, *mtypes, *ptypes;   // per Lane type: register, memory and plain (workgroup) types
@@ -337,8 +338,9 @@ static u32 spv_type(SpvGen *G, TypeId id, bool mem, u32 node) {
         SPV(G, &G->annot, SpvOpDecorate, r, SpvDecArrayStride, (u32)type_size(G->c, ty.elem));
     } break;
     case TY_SLICE: {
+        if (G->slice_type) { r = G->slice_type; break; }
         u32 u64t = spv_int(G, 64);
-        r = spv_id(G);
+        r = G->slice_type = spv_id(G);
         SPV(G, &G->globals, SpvOpTypeStruct, r, u64t, u64t);
         SPV(G, &G->annot, SpvOpMemberDecorate, r, 0, SpvDecOffset, 0);
         SPV(G, &G->annot, SpvOpMemberDecorate, r, 1, SpvDecOffset, 8);
