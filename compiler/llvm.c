@@ -160,6 +160,8 @@ typedef struct LL {
     const char ***phi_in;  // per phi: per predecessor, its incoming operand
     const char **phi_tmp;  // per phi held in memory: where its predecessors copy their operands
     u8        *lazy_ea;    // per IR_ELEM_ADDR: only dense accesses through a linear index use it (ll_lazy_ea)
+    IrValue    allon;      // a mask known to have every lane on here (ll_version: the all-on copy)
+    u32        epoch;      // where cached broadcasts are valid (a block, or one copy of a versioned stretch)
     u8        *reach;      // per block: reachable from the entry
     const char **bc;       // per value: its broadcast in the current block
     u32       *bc_block;   // block + 1 the broadcast is valid in
@@ -773,6 +775,7 @@ static u64 ll_member_off(LL *L, TypeId agg, u32 i) {
 
 // The LLVM operand for IR value v: varying (broadcast if it is uniform) or uniform.
 static const char *lval(LL *L, IrValue v, bool want_varying) {
+    if (v && v == L->allon && want_varying) return "splat (i1 true)";
     IrInst *in = &L->f->insts[v];
     bool is_v = lvy(L, v);
     const char *base;
@@ -808,10 +811,10 @@ static const char *lval(LL *L, IrValue v, bool want_varying) {
         }
         return base;
     }
-    if (L->bc_block[v] == L->block + 1) return L->bc[v];
+    if (L->bc_block[v] == L->epoch) return L->bc[v];
     const char *b = ll_bcast(L, base, in->type);
     L->bc[v] = b;
-    L->bc_block[v] = L->block + 1;
+    L->bc_block[v] = L->epoch;
     return b;
 }
 
@@ -819,6 +822,7 @@ static const char *ll_mask(LL *L, IrValue c) { return c ? lval(L, c, true) : "sp
 
 // A bool IR value as a wide mask (varying, or a uniform one broadcast).
 static const char *lval_w(LL *L, IrValue v) {
+    if (v && v == L->allon) return "splat (i32 -1)";
     IrInst *in = &L->f->insts[v];
     if (!lvy(L, v)) {
         const char *x = lval(L, v, false);
@@ -2019,7 +2023,48 @@ static bool ll_dense(LL *L, IrInst *in, TypeId type) {
 // / d + 1, x / d = (t + ((x - t) >> min(l, 1))) >> max(l - 1, 0) with t = (m x) >> 32).
 // Signed: the same on |x| and |d|, negated when the signs differ. Lane's rules hold: x / 0 is 0,
 // x % 0 is x, MIN / -1 is MIN and x % -1 is 0.
-static const char *ll_div_uniform(LL *L, u8 op, LSc s, const char *x, const char *d) {
+static const char *ll_div_uniform_vec(LL *L, u8 op, LSc s, const char *x, const char *d);
+static const char *ll_lane0(LL *L, IrValue v, u32 depth);
+
+// The same with a linear dividend (lane k is x0 + k, ll_lane0): when the gang does not cross a
+// multiple of d (x0 % d + 7 < d), the quotient is x0 / d in every lane and the remainder
+// x0 % d + k, from one scalar division (by the same multiplier). blur's i / w and i % w.
+static const char *ll_div_uniform(LL *L, u8 op, LSc s, IrValue xv, const char *d) {
+    const char *x = lval(L, xv, true);
+    const char *x0 = !s.sg && s.bits == 32 ? ll_lane0(L, xv, 0) : NULL;
+    if (!x0) return ll_div_uniform_vec(L, op, s, x, d);
+    const char *dd = E(L, "select i1 %s, i32 1, i32 %s", E(L, "icmp eq i32 %s, 0", d), d);
+    // x0 / dd by the multiplier (made once: LLVM hoists it; it divides by a variable d with div).
+    ll_declare(L, "@llvm.ctlz.i32", "declare i32 @llvm.ctlz.i32(i32, i1 immarg)");
+    const char *l = E(L, "sub i32 32, %s", E(L, "call i32 @llvm.ctlz.i32(i32 %s, i1 false)", E(L, "sub i32 %s, 1", dd)));
+    const char *l64 = E(L, "zext i32 %s to i64", l), *d64 = E(L, "zext i32 %s to i64", dd);
+    const char *m = E(L, "add i64 %s, 1", E(L, "udiv i64 %s, %s", E(L, "shl i64 %s, 32", E(L, "sub i64 %s, %s", E(L, "shl i64 1, %s", l64), d64)), d64));
+    m = E(L, "and i64 %s, 4294967295", m);
+    const char *sh1 = E(L, "select i1 %s, i32 0, i32 1", E(L, "icmp eq i32 %s, 0", l));
+    const char *sh2 = E(L, "select i1 %s, i32 0, i32 %s", E(L, "icmp eq i32 %s, 0", l), E(L, "sub i32 %s, 1", l));
+    const char *t = E(L, "trunc i64 %s to i32", E(L, "lshr i64 %s, 32", E(L, "mul i64 %s, %s", E(L, "zext i32 %s to i64", x0), m)));
+    const char *q0 = E(L, "lshr i32 %s, %s", E(L, "add i32 %s, %s", t, E(L, "lshr i32 %s, %s", E(L, "sub i32 %s, %s", x0, t), sh1)), sh2);
+    const char *r0 = E(L, "sub i32 %s, %s", x0, E(L, "mul i32 %s, %s", q0, dd));
+    const char *fit = E(L, "icmp ult i32 %s, %s", E(L, "add i32 %s, %u", r0, NL - 1), dd);
+    fit = E(L, "and i1 %s, %s", fit, E(L, "icmp ule i32 %s, %u", x0, 0xFFFFFFFFu - (NL - 1)));
+    fit = E(L, "and i1 %s, %s", fit, E(L, "icmp ne i32 %s, 0", d));
+    const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", fit, yes, no);
+    ll_place(L, yes);
+    const char *vt = lvt(L, "i32");
+    const char *a = E(L, "shufflevector %s %s, %s poison, <%u x i32> zeroinitializer", vt,
+                      E(L, "insertelement %s poison, i32 %s, i64 0", vt, op == IR_DIV ? q0 : r0), vt, NL);
+    if (op == IR_REM) a = E(L, "add %s %s, %s", vt, a, ll_lane_ids(L));
+    EV(L, "br label %%%s", done);
+    ll_place(L, no);
+    const char *b = ll_div_uniform_vec(L, op, s, x, d);
+    const char *no_end = L->end_label[L->block];
+    EV(L, "br label %%%s", done);
+    ll_place(L, done);
+    return E(L, "phi %s [ %s, %%%s ], [ %s, %%%s ]", vt, a, yes, b, no_end);
+}
+
+static const char *ll_div_uniform_vec(LL *L, u8 op, LSc s, const char *x, const char *d) {
     const char *vt = lvt(L, "i32"), *v64 = lvt(L, "i64"), *st = sc_ty(L, s), *vst = lvt(L, st);
     bool sg = s.sg;
     const char *X = s.bits == 32 ? x : E(L, "%s %s %s to %s", sg ? "sext" : "zext", vst, x, vt);
@@ -2455,7 +2500,7 @@ static void ll_inst(LL *L, IrValue v) {
         }
         if (V && n == 1 && in->op >= IR_EQ && in->op <= IR_GE && (R = ll_cmp_narrow(L, in)) != NULL) { rw = true; break; }
         if (V && (in->op == IR_DIV || in->op == IR_REM) && n == 1 && sa.k == LK_INT && sb.k == LK_INT && sa.bits <= 32 && !lvy(L, in->b)) {
-            R = ll_div_uniform(L, in->op, sa, lval(L, in->a, true), int_resize(L, lval(L, in->b, false), sb, sa, false));
+            R = ll_div_uniform(L, in->op, sa, in->a, int_resize(L, lval(L, in->b, false), sb, sa, false));
             break;
         }
         const char *A = lval(L, in->a, V), *B = lval(L, in->b, V);
@@ -3377,6 +3422,74 @@ static void ll_lazy_ea(LL *L) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Versioning on an all-on mask. A stretch of a block whose contiguous accesses (two or more)
+// are under one mask is made twice: for when every lane of the mask is on (one test, movmsk),
+// with the mask known all-on (ll_mask gives a constant, so the accesses are plain vector moves
+// and LLVM drops what the mask guarded), and for the rest. Values the stretch makes are joined
+// by phis. ISPC gets the same from foreach's full gangs; here it covers any mask: most gangs
+// of a kernel guarded by `if (i < len(out))` take the first copy.
+
+static bool ll_is_term(IrInst *in) {
+    return in->op == IR_JUMP || in->op == IR_BRANCH || in->op == IR_RETURN || in->op == IR_UNREACHABLE;
+}
+
+// The mask to version the rest of block b on, from instruction i: 0 when it does not pay.
+static IrValue ll_version_mask(LL *L, IrBlock *b, u32 i) {
+    IrFunc *f = L->f;
+    if (f->kind == FK_FN || getenv("LANE_LLVM_NO_VERSION")) return 0;
+    IrInst *in = &f->insts[b->insts[i]];
+    IrValue m = in->c;
+    bool access = (in->op == IR_LOAD && lvy(L, b->insts[i]) && ll_dense(L, in, in->type)) ||
+                  (in->op == IR_STORE && lvy(L, in->a) && ll_dense(L, in, lvtype(L, in->b)));
+    if (!access || !m || !lvy(L, m) || f->insts[m].op == IR_ENTRY_MASK) return 0;
+    u32 n = 0, len = 0;
+    for (u32 k = i; k < b->count; k++, len++) {
+        IrInst *x = &f->insts[b->insts[k]];
+        if (ll_is_term(x)) break;
+        if (x->op == IR_ALLOCA || x->op == IR_BARRIER) return 0;   // (an alloca's name is made once; barriers yield)
+        if ((x->op == IR_LOAD || x->op == IR_STORE) && x->c == m) n++;
+    }
+    return n >= 2 && len <= 600 ? m : 0;
+}
+
+// Emits instructions i.. of block b (up to its terminator) twice, on mask m; returns the
+// terminator's index.
+static u32 ll_version(LL *L, IrBlock *b, u32 i, IrValue m) {
+    IrFunc *f = L->f;
+    u32 end = i;
+    while (end < b->count && !ll_is_term(&f->insts[b->insts[end]])) end++;
+    const char *all = E(L, "icmp eq i32 %s, 255", ll_bits_w(L, lval_w(L, m)));
+    const char *yes = ll_label(L), *no = ll_label(L), *done = ll_label(L);
+    EV(L, "br i1 %s, label %%%s, label %%%s, !prof !6", all, yes, no);
+    const char **full = arena_array(L->arena, const char *, end - i + 1);
+    // The all-on copy.
+    ll_place(L, yes);
+    L->epoch++;
+    L->allon = m;
+    for (u32 k = i; k < end && !L->failed; k++) ll_inst(L, b->insts[k]);
+    L->allon = 0;
+    for (u32 k = i; k < end; k++) { full[k - i] = L->vname[b->insts[k]]; L->vname[b->insts[k]] = NULL; }
+    const char *yes_end = L->end_label[L->block];
+    EV(L, "br label %%%s", done);
+    // The masked copy.
+    ll_place(L, no);
+    L->epoch++;
+    for (u32 k = i; k < end && !L->failed; k++) ll_inst(L, b->insts[k]);
+    const char *no_end = L->end_label[L->block];
+    EV(L, "br label %%%s", done);
+    ll_place(L, done);
+    L->epoch++;
+    for (u32 k = i; k < end; k++) {
+        IrValue v = b->insts[k];
+        const char *a = full[k - i], *c = L->vname[v];
+        if (!a || !c || !strcmp(a, c)) continue;
+        const char *ty = ll_mem(L, v) ? "ptr" : ll_vty(L, f->insts[v].type, lvy(L, v));
+        L->vname[v] = E(L, "phi %s [ %s, %%%s ], [ %s, %%%s ]", ty, a, yes_end, c, no_end);
+    }
+    return end;
+}
+
 static void ll_function(LL *L, u32 fi) {
     IrFunc *f = L->m->fns[fi];
     L->f = f;
@@ -3427,6 +3540,8 @@ static void ll_function(LL *L, u32 fi) {
         L->csr = 0;
         L->end_label[bi] = ls(L, "b%u", bi);
         bool terminated = false;
+        L->epoch++;
+        bool versioned = false;
         for (u32 i = b->phi_count; i < b->count && !L->failed; i++) {
             IrInst *in = &f->insts[b->insts[i]];
             if (in->op == IR_JUMP || in->op == IR_BRANCH || in->op == IR_RETURN || in->op == IR_UNREACHABLE) {
@@ -3434,6 +3549,12 @@ static void ll_function(LL *L, u32 fi) {
                 ll_terminator(L, bi, in);
                 terminated = true;
                 break;
+            }
+            IrValue m;
+            if (!versioned && (m = ll_version_mask(L, b, i)) != 0) {
+                i = ll_version(L, b, i, m) - 1;   // (on to the terminator)
+                versioned = true;
+                continue;
             }
             ll_inst(L, b->insts[i]);
         }
