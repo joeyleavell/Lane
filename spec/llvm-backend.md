@@ -107,9 +107,9 @@ frames (with the callee's lines). Locals are not described in release builds; `l
 `--opt` (the x86 backend's ~25 optimization passes and inlining) stays, not deleted:
 
 - **Run time.** `--release` is faster on scalar (`fn`) code, which is most of LaneEngine (its
-  collision benchmark: 28% faster than `--opt`), and now about even on gang code: on Lane's bench
-  kernels 1.07x `--opt`'s time over all cells, with a few kernels still well behind (*Where LLVM
-  is still slower*).
+  collision benchmark: 28% faster than `--opt`), and about even on gang code: on Lane's bench
+  kernels 0.94x `--opt`'s time over all cells, with a few kernels still well behind on one thread
+  (*Where LLVM is still slower*).
 - It is the x86 backend's own quality check: test.bat runs `lane test --native --opt`.
 - It builds 13x faster than `--release` (the editor: 3.8 s against 48 s), and needs no `clang`.
 
@@ -128,17 +128,23 @@ What the x86 backend knows about SPMD code, this backend now tells LLVM, or work
 - **Linear indices** (`ll_lane0`): global_id.x, local_id.x and lane_id plus or minus uniform
   values are checked against bounds with one scalar compare of lane 0's index, and a contiguous
   access takes lane 0's address; the vector of 8 addresses is made only on the slow path.
+- **Versioning on an all-on mask** (`ll_version`): where a block's contiguous accesses share a
+  mask, the rest of the block is made twice, for "every lane of the mask on" (one test; the mask
+  is then a constant and the accesses plain moves) and for the rest, joined by phis. ISPC gets
+  this from foreach's full gangs; here it covers any mask, such as `if (i < len(out))`'s.
 - **Division by a uniform divisor** through a multiplier made at run time (AVX2 has no vector
-  division), and 32-bit compares of u32 indices against u64 lengths.
+  division); a linear dividend that stays within one multiple of the divisor divides once, as a
+  scalar (blur's `i / w`, `i % w`). And 32-bit compares of u32 indices against u64 lengths.
 
 ## Where LLVM is still slower
 
-On one thread: blur (3.7x, nine bounds and lane checks per gang that LLVM does not merge),
-collatz (2.1x: the varying if/else is two blends in a row, a longer dependency chain than the
-x86 backend's), particles (2x), raytrace and horner (1.4x). Gathers stay lane by lane: AVX2's
-gather instructions are microcoded on this CPU, `vpgather` through inline assembly was no faster,
-and through LLVM's intrinsics (or `+fast-gather`) LLVM 23's code generator hangs. On all threads,
-every kernel but collatz (1.8x), raytrace (1.4x) and mandelbrot (1.2x) is within 12% of `--opt`.
+On one thread: blur (2.4x `--opt`'s time, 5.6 ms; ISPC takes 2.4 ms in bench/results.md):
+a sampled profile spreads its time over the whole gang (bounds checks, the `inside` mask, the
+loads, the store), so it needs a different shape of code for a stencil, not one fix; collatz
+(2x: the varying if/else is two blends in a row, a longer dependency chain than the x86
+backend's); particles (2x); grayscale, horner, raytrace (1.3x to 1.5x). Gathers stay lane by
+lane: AVX2's gather instructions are microcoded on this CPU, `vpgather` through inline assembly
+was no faster, and through LLVM's intrinsics (or `+fast-gather`) LLVM 23's code generator hangs.
 
 ## Measurements
 
@@ -175,26 +181,26 @@ geometric mean of each scenario's median frame time, relative to `--opt` (lower 
 One module is faster than `--opt` in every scenario but moving_rays_1k on all threads (0.19 ms
 against 0.17 ms); characters (1.6x faster) and broad phase (1.4x) gain most. (Three rounds; two
 more with the compiler of the first round of this change gave 0.77 and 0.74; two more after the
-gang-code work gave 0.72 and 0.73, answers again identical.)
+gang-code work gave 0.72 and 0.73, and two after versioning 0.73 and 0.67, answers identical.)
 
-**Run time, Lane's bench kernels** (bench/lane, two rounds of 10 samples), `--release` time over
-`--opt` time:
+**Run time, Lane's bench kernels** (bench/lane, three interleaved rounds of 10 samples; the
+machine was shared, so single cells move by 20% between runs), `--release` time over `--opt` time:
 
 | kernel | one thread | all threads |
 |---|---|---|
-| nbody | 0.81 | 0.85 |
-| sum | 0.95 | 0.99 |
-| matmul | 1.05 | 1.05 |
-| mandelbrot | 1.27 | 1.20 |
-| saxpy | 1.27 | 1.02 |
-| grayscale | 1.33 | 0.98 |
-| gather | 1.34 | 0.98 |
-| raytrace | 1.41 | 1.36 |
-| horner | 1.46 | 1.02 |
-| particles | 1.97 | 1.00 |
-| collatz | 2.10 | 1.84 |
-| blur | 3.67 | 1.12 |
+| nbody | 0.72 | 0.71 |
+| gather | 0.76 | 0.76 |
+| saxpy | 0.83 | 0.93 |
+| sum | 0.86 | 0.80 |
+| matmul | 0.95 | 0.82 |
+| mandelbrot | 1.18 | 1.29 |
+| raytrace | 1.32 | 1.21 |
+| horner | 1.42 | 0.96 |
+| grayscale | 1.50 | 0.99 |
+| particles | 1.98 | 1.03 |
+| collatz | 2.04 | 1.72 |
+| blur | 2.44 | 0.49 |
 
-Scalar (`fn`) code: 0.3x to 1.3x (grayscale, horner and sum 3x faster; matmul 1.3x slower).
-Over all 35 cells: 1.07x (it was 1.41x before wide masks and plain moves, 1.5x before the linear
-index and division work).
+Scalar (`fn`) code: 0.3x to 1.7x (grayscale, horner and sum 3x faster; matmul 1.7x slower).
+Over all 35 cells: 0.94x (1.07x before versioning, 1.41x before wide masks and plain moves, 1.5x
+before the linear-index and division work).

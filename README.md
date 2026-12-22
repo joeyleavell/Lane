@@ -58,8 +58,8 @@ lane test --native --release   every dispatch compiled as release code, compared
 ```
 
 Release code is faster than `--opt` on scalar code (LaneEngine's collision benchmark: 28% faster)
-and about even on SPMD gang code (Lane's bench kernels: 1.07x `--opt`'s time overall, a few
-kernels still 1.5x to 3.7x on one thread); spec/llvm-backend.md says where and why. Both write `lane-out/<name>/<name>.exe` (or `.dll`) with a PDB, and each output's build key
+and about even on SPMD gang code (Lane's bench kernels: 0.94x `--opt`'s time overall, a few
+kernels still 1.4x to 2.4x on one thread); spec/llvm-backend.md says where and why. Both write `lane-out/<name>/<name>.exe` (or `.dll`) with a PDB, and each output's build key
 includes the backend, so switching rebuilds. `--opt` is the x86 backend with its optimization
 passes (a secondary profile; `--backend llvm|x86` is the low-level switch). Release builds need
 LLVM's `clang` as well as `lld-link`, from one LLVM installation: `LANE_LLVM`, `PATH`, the LLVM
