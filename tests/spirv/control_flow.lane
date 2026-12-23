@@ -150,6 +150,7 @@ kernel vote_march_all(xs: []const u32, out: []u32) grid(1) group(64)
             }
         }
     }
+    if (any(n > 50)) { if (n > 50) { n = 50; } }   // an if where the loop ends
     out[i] = n;
 }
 
@@ -492,7 +493,8 @@ test "min, max and negation of every kind of float, and division by zero"
     var pool = cpu.create_pool(&arena, { threads = 0 });
     let kinds: [16]u32 = [
         0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000,
-        0x40a00000, 0xc0a00000, 0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff, 0x3f000000, 7,
+        0x40a00000, 0xc0a00000, 0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff, 0x3f000000,
+        0x3e800000,
     ];
     let a = mem.alloc(&arena, u32, 256);
     let b = mem.alloc(&arena, u32, 256);

@@ -19,6 +19,7 @@ typedef struct LoopCtx {
     u32  first_var;      // variables from here on are declared inside
     bool uniform_write;  // a uniform local from outside is assigned in the body
     bool lanes_left;     // a break or continue under varying control flow
+    bool continued;      // a continue under varying control flow
 } LoopCtx;
 
 typedef struct LocalSlot {
@@ -2063,7 +2064,13 @@ static void lower_assign(Lower *L, u32 n) {
     place_write(L, &p, e_op(L, bop, lt, old, rhs, 0));
 }
 
+// Notes a loop, or a jump of all lanes, where some have continued (IrFunc.continue_lost).
+static void note_continue_lost(Lower *L) {
+    for (u32 i = 0; i < L->loop_depth; i++) if (L->loops[i].continued) L->f->continue_lost = true;
+}
+
 static void loop_push(Lower *L, u32 latch, u32 exit) {
+    note_continue_lost(L);
     if (L->loop_depth == ARRAY_COUNT(L->loops)) { lower_fail(L, "loops nested this deep"); return; }
     L->loops[L->loop_depth++] = (LoopCtx){ .latch = latch, .exit = exit, .vcf = L->vcf,
                                              .defer_depth = L->defer_count, .first_var = L->f->var_count };
@@ -2123,6 +2130,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     IrValue inside = 0;
     if (varying) note(L, NOTE_VARYING_LOOP);
     if (varying) {
+        L->f->lanes_leave = true;
         // (from the second time around, some lanes are done)
         for (u32 v = cond_first; v < L->f->inst_count; v++) L->f->insts[v].partial = 1;
         inside = e_op(L, IR_AND, L->t->t_bool, mask_now(L), cond, 0);
@@ -2435,6 +2443,7 @@ static void lower_return(Lower *L, u32 n) {
     if (L->spmd && L->vcf > 0) {
         // Under varying control flow, the current lanes return; the others go on.
         note(L, NOTE_VARYING_RETURN);
+        if (L->loop_depth) L->f->lanes_leave = true;
         IrValue m = mask_now(L);
         if (v) write_var(L, L->v_ret_val, e_op(L, IR_SELECT, f->ret, m, v, read_var(L, L->v_ret_val)));
         write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
@@ -2442,6 +2451,7 @@ static void lower_return(Lower *L, u32 n) {
         L->varying_return = true;
         return;
     }
+    note_continue_lost(L);
     if (L->spmd && v && L->varying_return && f->ret_varying) {
         v = e_op(L, IR_SELECT, f->ret, mask_now(L), v, read_var(L, L->v_ret_val));
     }
@@ -2471,12 +2481,15 @@ static void lower_break_continue(Lower *L, u32 n, bool is_break) {
     if (!L->loop_depth) { lower_fail(L, "break outside a loop"); return; }
     LoopCtx *lp = &L->loops[L->loop_depth - 1];
     if (!L->spmd || L->vcf == lp->vcf) {
+        if (is_break) note_continue_lost(L);
         emit_defers(L, lp->defer_depth);
         jump(L, is_break ? lp->exit : lp->latch);
         return;
     }
     (void)n;
     lp->lanes_left = true;
+    if (is_break) L->f->lanes_leave = true;
+    else lp->continued = true;
     note(L, is_break ? NOTE_VARYING_BREAK : NOTE_VARYING_CONTINUE);
     // Under varying control flow, the current lanes leave the loop (break) or
     // this iteration (continue); they rejoin after the loop or at the latch.

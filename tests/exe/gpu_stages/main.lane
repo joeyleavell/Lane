@@ -1,6 +1,7 @@
 // Vertex and fragment stages written in Lane, drawn through std.gpu and read
 // back: vertex pulling, interpolation, a flat integer, discard, derivatives,
-// implicit-level sampling, two color targets, a depth output and clip distances.
+// implicit-level sampling, varying control flow, two color targets, a depth output and
+// clip distances.
 // Then a kernel reads the depth target back through compare samplers (shadow
 // sampling: sample_cmp_lod, gather4_cmp) and gather4.
 //
@@ -73,6 +74,64 @@ pub fragment cover_fs(
     };
 }
 
+// Varying control flow: a return, loops lanes leave at different times, votes that only skip
+// work. walk_one is the same for one pixel, on the CPU.
+spmd fn walk(x: varying u32, y: varying u32) -> varying u32
+{
+    if ((x ^ y) % 7 == 3) { return 1; }
+    var n = x * 3 + y;
+    var steps: u32 = 0;
+    var alive = (n & 3) != 0;
+    for (k in 0..40)
+    {
+        if (none(alive)) { break; }
+        if (alive)
+        {
+            if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
+            steps += 1;
+            if (n <= 1) { alive = false; }
+        }
+    }
+    if (any(steps > 20)) { if (steps > 20) { steps = 20 + (steps & 7); } }
+    while (n > 40) { n -= 17; }
+    return steps + n;
+}
+
+fn walk_one(x: u32, y: u32) -> u32
+{
+    if ((x ^ y) % 7 == 3) { return 1; }
+    var n = x * 3 + y;
+    var steps: u32 = 0;
+    if ((n & 3) != 0)
+    {
+        for (k in 0..40)
+        {
+            if ((n & 1) == 0) { n = n >> 1; } else { n = 3 * n + 1; }
+            steps += 1;
+            if (n <= 1) { break; }
+        }
+    }
+    if (steps > 20) { steps = 20 + (steps & 7); }
+    while (n > 40) { n -= 17; }
+    return steps + n;
+}
+
+// cover_fs for the lower half of the target. Its discard is after the derivatives, so the GPU
+// may branch (cover_fs runs masked: its derivatives need the discarded lanes).
+pub fragment branch_fs(
+    corners: []const Corner,
+    picture: tex2d<f32x4>,
+    smp: sampler,
+    input: Varyings,
+) -> Targets
+{
+    let texel = sample(picture, smp, input.uv);
+    let slope = per_pixel(input.uv.x);
+    let id = input.id + walk(u32(input.clip.x), u32(input.clip.y)) * 100;
+    if (input.clip.x < 8.0) { discard; }
+    return { color = f32x4(input.uv, texel.x, 1.0), ids = u32x2(id, slope), depth = 0.25 };
+}
+
 // The depth target holds 0.25 where the triangle drew (x >= 8, y < CLIP_ROW) and
 // the clear value 0 elsewhere. Probes on the edge at x = 8 and inside.
 kernel shadow_probe(depth: tex2d<f32>, cmp: sampler, plain: sampler, out: []f32x4) grid(1) group(64)
@@ -131,6 +190,7 @@ pub fn main() -> i32
     if (!need(dev, made, "create_device")) { return 1; }
     defer gpu.destroy_device(dev);
     gpu.check_pipeline(cover_vs, cover_fs);
+    gpu.check_pipeline(cover_vs, branch_fs);
 
     // A triangle that covers the target, a 4x4 texture of one color, and the targets.
     let (upload, e1) = gpu.create_buffer(
@@ -237,9 +297,24 @@ pub fn main() -> i32
             ..
         },
     );
+    let (branching, be) = gpu.create_graphics_pipeline(
+        dev,
+        {
+            vs = { code = gpu.spirv(cover_vs), entry = gpu.stage_info(cover_vs).name },
+            fs = { code = gpu.spirv(branch_fs), entry = gpu.stage_info(branch_fs).name },
+            colors = targets[..],
+            cull = .none,
+            depth_format = .d32_float,
+            depth_test = true,
+            depth_write = true,
+            depth_compare = .greater,
+            ..
+        },
+    );
     let (cmd, ce) = gpu.create_command_buffer(dev);
     let (timeline, te) = gpu.create_timeline(dev, 0);
     if (!need(dev, pe, "create_graphics_pipeline")
+        || !need(dev, be, "create_graphics_pipeline (branch_fs)")
         || !need(dev, ce, "command buffer")
         || !need(dev, te, "timeline"))
     {
@@ -324,7 +399,7 @@ pub fn main() -> i32
         },
     );
     gpu.set_viewport(dev, cmd, { width = f32(SIDE), height = f32(SIDE), .. });
-    gpu.set_scissor(dev, cmd, 0, 0, SIDE, SIDE);
+    gpu.set_scissor(dev, cmd, 0, 0, SIDE, SIDE / 2);
     gpu.bind_pipeline(dev, cmd, pipeline);
     var push = gpu.push_constants(
         cover_vs,
@@ -332,6 +407,10 @@ pub fn main() -> i32
         bitcast(tex2d<f32x4>, gpu.texture(picture)),
         bitcast(sampler, gpu.sampler_index(smp)),
     );
+    gpu.push(dev, cmd, push[..]);
+    gpu.draw(dev, cmd, 3, 1, 0, 0);
+    gpu.set_scissor(dev, cmd, 0, bitcast(i32, SIDE / 2), SIDE, SIDE / 2);
+    gpu.bind_pipeline(dev, cmd, branching);
     gpu.push(dev, cmd, push[..]);
     gpu.draw(dev, cmd, 3, 1, 0, 0);
     gpu.end_rendering(dev, cmd);
@@ -447,6 +526,7 @@ pub fn main() -> i32
     var uv_ok = true;
     var tex_ok = true;
     var flat_ok = true;
+    var walk_ok = true;
     var ddx_ok = true;
     var discard_ok = true;
     var depth_ok = true;
@@ -474,7 +554,8 @@ pub fn main() -> i32
             let want_g = i32(round((f32(y) + 0.5) / f32(SIDE) * 255.0));
             uv_ok = uv_ok && abs(r - want_r) <= 1 && abs(g - want_g) <= 1;
             tex_ok = tex_ok && (b == 64 || b == 63);
-            flat_ok = flat_ok && id_px[i].x == 7;
+            flat_ok = flat_ok && id_px[i].x % 100 == 7;
+            walk_ok = walk_ok && id_px[i].x / 100 == select(y < SIDE / 2, u32(0), walk_one(x, y));
             ddx_ok = ddx_ok && id_px[i].y >= 995 && id_px[i].y <= 1005;
             depth_ok = depth_ok && depths[i] == 0.25;
         }
@@ -488,6 +569,7 @@ pub fn main() -> i32
     failures += u32(u1(!check(uv_ok, "vertex pulling and interpolation: uv across the target")));
     failures += u32(u1(!check(tex_ok, "sample: implicit level of detail")));
     failures += u32(u1(!check(flat_ok, "a @flat integer from instance_id")));
+    failures += u32(u1(!check(walk_ok, "varying control flow in a fragment stage")));
     failures += u32(u1(!check(ddx_ok, "ddx in an spmd fn a fragment stage calls")));
     failures += u32(u1(!check(discard_ok, "discard leaves every target untouched")));
     failures += u32(u1(!check(depth_ok, "@depth")));

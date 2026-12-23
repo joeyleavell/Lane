@@ -72,22 +72,46 @@ The printer shows these as `; selection, merge bN` and `; loop, merge bN, contin
 
 ## A kernel's GPU copy
 
-A compute kernel is lowered twice, back to back: the masked IR above, which the interpreter and
-x86 run, and a GPU copy (`IrFunc.simt`, not one of the module's functions) in which varying
-conditions branch like uniform ones: `if`, `switch` and loops on a varying condition are
-selections and loops, `break`, `continue` and `return` jump, and assignments take no `select`
-(values merge in phis). The GPU masks the invocations a branch leaves out, so this is GLSL's
-shape: collatz's loop is its own work, not a mask, a select per assignment and a subgroup
-`any` per iteration. With buffer elements addressed as GLSL addresses them (a slice's base as a
-pointer to a runtime array, then `OpAccessChain` with the index, not `base + i * size` in 64
-bits; spirv_gen.c, `elem_ptr`), collatz went from 1.9x of GLSL to 1.0x, nbody 1.57x to 1.28x,
-Mandelbrot 1.24x to 1.12x on an RX 7900 XTX; neither change alone moved collatz.
+A kernel or a vertex or fragment stage is lowered twice, back to back: the masked IR above, which
+the interpreter and x86 run, and a GPU copy (`IrFunc.simt`, not one of the module's functions) in
+which varying conditions branch like uniform ones: `if`, `switch` and loops on a varying condition
+are selections and loops, `break`, `continue` and `return` jump, and assignments take no `select`
+(values merge in phis; the mask is the entry mask throughout). The GPU masks the invocations a
+branch leaves out, so this is GLSL's shape: collatz's loop is its own work, not a mask, a select per
+assignment and a subgroup `any` per iteration. `LANE_GPU_MASKED=1` uses the masked IR always (for
+comparisons).
 
-SPIR-V uses the copy only when nothing in the kernel, or in an `spmd fn` it calls, needs every
-lane of the gang running, since the invocations a branch leaves out do not run: no shuffles,
-reductions, `prefix_add`, `extract`, votes or ballots of the program's own (the `any` a masked
-loop makes to decide itself is fine), no barriers and no `foreach`. Otherwise the masked IR is
-used, as before. `LANE_GPU_MASKED=1` uses it always (for comparisons).
+`compiler/simt.c` decides whether a kernel or stage, with the `spmd fn`s it calls, runs its copy.
+The invocations a branch leaves out do not run, so what needs them keeps the masked IR:
+
+- shuffles, reductions, `prefix_add` and `extract`, which read other lanes, and `foreach`;
+- a barrier, or a derivative (`ddx`, `ddy`, `fwidth`, `sample`, `sample_cmp`), where some lanes may
+  be off (`IrInst.partial`: under a varying condition, after some lanes returned, or in a loop lanes
+  may have left);
+- a uniform local assigned in a loop that lanes leave early (it has one value, with every
+  iteration's assignments; a lane that left would miss some).
+
+**Votes.** `if (none(alive)) { break; }` and `if (any(edge)) { if (edge) { ... } }` ask the gang only
+to skip work. Lanes that branch skip their own, and the vote costs a subgroup operation and maximal
+reconvergence, which keeps drivers from unrolling the loop. The copy branches on the lane's own
+condition instead when a lane whose condition is false cannot tell the two apart: following the
+blocks it can reach, both ways lead to the same place with equal values and no effect on the way
+(for a loop: every later iteration changes nothing the lane still uses, and leaves by the same exit).
+A vote whose answer shows (a step counter used after the loop, a store or another cross-lane
+operation behind it) stays.
+
+If any vote, or a `ballot`, `active_count`, `first_active` or `broadcast_first`, is left, all votes stay
+as written and the module asks for `MaximallyReconvergesKHR`, so that the invocations counted are the
+lanes that are on. That is for kernels, on devices that have it, in which no lane leaves a loop before
+others: AMD's compiler (2026) gives loops with such an exit wrong values under maximal reconvergence,
+or does not finish. The others run masked.
+
+**In the SPIR-V** (`spirv_gen.c`): buffer elements are addressed as GLSL addresses them (a slice's
+base as a pointer to a runtime array, then `OpAccessChain` with the index: `elem_ptr`); a phi of a
+struct is a phi per member, since a driver may keep a struct whole and then not see what a loop
+carries; an unsigned division is by `max(b, 1)`, and `x % b` is `x - q * b` with that quotient, which is
+`x` for a `b` of 0; `min` and `max` test for NaN only where an operand can be one; an f32 minus is a
+product with -1 where no denormal can show (AMD follows an `OpFNegate` with a flush).
 
 ## What explain reads
 

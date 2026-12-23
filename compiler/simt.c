@@ -371,7 +371,8 @@ static bool simt_vote_needless(Votes *V, u32 b, IrValue vote, IrValue p, bool p_
             for (u32 h = 0; !out && h < f->block_count; h++) {
                 IrBlock *hb = &f->blocks[h];
                 if (hb->construct != CONSTRUCT_LOOP || V->live[h]) continue;
-                out = (V->live[hb->merge - 1] && hb->merge - 1 != merge) || (V->live[hb->cont - 1] && hb->cont - 1 != merge);
+                u32 after = hb->merge - 1, latch = hb->cont - 1;    // (b itself may be what comes after a loop)
+                out = (V->live[after] && after != merge && after != b) || (V->live[latch] && latch != merge && latch != b);
             }
             if (!out && simt_phis_agree(V, merge) && V->work) return true;
         }
@@ -496,8 +497,10 @@ static void simt_drop_votes(Types *t, IrModule *m, IrFunc *f) {
 typedef struct SimtUse {
     IrModule *m;
     u8       *seen;      // per function: 1 reached with every lane on, 2 with some that may be off
-    bool      crosses;   // operations between lanes other than votes
-    bool      leaves;    // lanes leave a loop, or an iteration, before others
+    bool      crosses;   // ballots and the like: operations between lanes other than votes
+    bool      leaves;    // lanes leave a loop before others
+    bool      lost;      // IrFunc.continue_lost
+    bool      barrier;
 } SimtUse;
 
 // Whether function fi, reached with every lane on (`full`) or with some that may be off, can
@@ -508,22 +511,21 @@ static bool simt_ok(SimtUse *U, u32 fi, bool full) {
     U->seen[fi] |= bit;
     IrFunc *f = U->m->fns[fi];
     if (!f->simt) return false;
-    for (u32 i = 0; i < f->note_count; i++) {
-        u8 k = f->notes[i].kind;
-        if (k == NOTE_FOREACH) return false;       // (its gangs keep a mask of their own)
-        U->leaves |= k == NOTE_VARYING_LOOP || k == NOTE_VARYING_BREAK || k == NOTE_VARYING_CONTINUE;
-    }
+    for (u32 i = 0; i < f->note_count; i++) if (f->notes[i].kind == NOTE_FOREACH) return false;   // (its gangs keep a mask of their own)
+    U->leaves |= f->lanes_leave;
+    U->lost |= f->continue_lost;
     for (u32 v = 1; v < f->inst_count; v++) {
         IrInst *in = &f->insts[v];
         bool all_on = full && !in->partial;
         switch (in->op) {
         case IR_REDUCE: case IR_PREFIX_ADD: case IR_EXTRACT_LANE: case IR_SHUFFLE: case IR_ROTATE:   // read other lanes
-            if (!all_on) return false;
-            U->crosses = true;
-            break;
+            // (With all_on they could run here, under maximal reconvergence: LaneEngine's 26 such
+            // kernels ran no faster for it.)
+            return false;
         case IR_BALLOT: case IR_BROADCAST_FIRST: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE: U->crosses = true; break;
         case IR_BARRIER:                           // every lane has to reach it
             if (!all_on) return false;
+            U->barrier = true;
             break;
         case IR_INTRINSIC:                         // a derivative needs the neighbors
             if (all_on) break;
@@ -559,6 +561,9 @@ static bool simt_use(Types *t, IrModule *m, u32 fi, bool *reconverge) {
     SimtUse U = { .m = m, .seen = arena_array(m->arena, u8, m->fn_count + 1) };
     *reconverge = false;
     if (!simt_ok(&U, fi, true)) return false;
+    // Masks and branches disagree about these, and which is meant is open (spec/roadmap.md): each
+    // keeps the answer it has had, branches in kernels without barriers and masks elsewhere.
+    if (U.lost && (U.barrier || fk_stage(m->fns[fi]->kind))) return false;
     bool votes = false;
     for (u32 i = 0; i < m->fn_count; i++) {
         if (!U.seen[i]) continue;

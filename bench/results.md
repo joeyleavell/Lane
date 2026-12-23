@@ -57,10 +57,10 @@ Milliseconds as `p50 / p99` across all runs (below 1x is faster). **L/C** is Lan
 |---|---|---|---|---|
 | saxpy | 6.98 / 13.4 | 6.98 / 11.7 | **1.00x** | 0.87x |
 | sum | 2.62 / 4.02 | 2.68 / 4.61 | **1.03x** | 1.15x |
-| mandelbrot | 0.079 / 0.133 | 0.093 / 0.166 | **1.17x** | 1.25x |
+| mandelbrot | 0.112 / 0.136 | 0.134 / 0.171 | **1.20x** | 1.25x |
 | gather | 5.13 / 7.01 | 5.02 / 6.70 | **0.98x** | 0.96x |
-| blur | 0.627 / 1.30 | 0.610 / 1.24 | **0.97x** | 0.96x |
-| raytrace | 0.047 / 0.063 | 0.063 / 0.087 | **1.36x** | 1.37x |
+| blur | 0.072 / 0.072 | 0.072 / 0.073 | **1.01x** | 1.01x |
+| raytrace | 0.063 / 0.066 | 0.068 / 0.072 | **1.08x** | 1.09x |
 | matmul | 0.072 / 0.108 | 0.072 / 0.108 | **1.00x** | 1.00x |
 | nbody | 0.147 / 0.263 | 0.151 / 0.276 | **1.03x** | 1.05x |
 | collatz | 0.025 / 0.030 | 0.025 / 0.031 | **1.00x** | 1.02x |
@@ -68,7 +68,7 @@ Milliseconds as `p50 / p99` across all runs (below 1x is faster). **L/C** is Lan
 | particles | 3.67 / 6.60 | 3.67 / 7.10 | **1.00x** | 1.08x |
 | horner | 4.51 / 7.83 | 4.51 / 7.21 | **1.00x** | 0.92x |
 
-Milliseconds of GPU time (timestamps around the dispatch) as `p50 / p99`.
+Milliseconds of GPU time (timestamps around the dispatch) as `p50 / p99`. Mandelbrot, blur and raytrace were measured again on their own (`HARNESS_ONLY`) after `compiler/simt.c`, so compare their ratios, not their times, with the other rows; the SPIR-V of the others is the same, or (horner, particles) measured the same. Mandelbrot's gap is where the driver places its loop, raytrace's the exact float rules (spec/roadmap.md).
 
 ## Same results
 
@@ -79,7 +79,7 @@ Milliseconds of GPU time (timestamps around the dispatch) as `p50 / p99`.
 | mandelbrot | 49861630 | = | = | 2.9e-05 | = | = | = | 4.3e-05 | = |
 | gather | 33546219.2 | = | = | = | = | = | = | = | = |
 | blur | 2097125.25 | = | = | = | = | = | = | = | = |
-| raytrace | 328608.65 | = |  | 2.1e-06 |  | = | = | 1.5e-05 | 2.0e-05 |
+| raytrace | 328608.65 | = |  | 2.1e-06 |  | = | = | 1.5e-05 | 1.8e-05 |
 | matmul | 33599057.5 | = | = | = | = | = | = | = | = |
 | nbody | -43526.5703 | = | = | = | = | = | = | 1.4e-07 | 1.0e-07 |
 | collatz | 14457839 | = | = | = | = | = | = | = | = |

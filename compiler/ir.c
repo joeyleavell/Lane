@@ -240,6 +240,9 @@ typedef struct IrFunc {
     u8       kind;           // FK_*
     bool     is_test, is_init, is_comptime, built, broken;
     bool     is_simt;        // a GPU copy (f->simt of the masked function)
+    bool     lanes_leave;    // lanes leave a loop before others: a varying condition, break, or return in it
+    bool     continue_lost;  // masks do not bring lanes that continued back: an inner loop, or a break or
+                             // return of all lanes, follows (branches do: the two answers differ)
     struct VoteUndo *votes;  // a GPU copy: what simt.c changed to drop its needless votes
     u32      module, unit;
     TypeId   ret;
