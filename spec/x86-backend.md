@@ -81,8 +81,13 @@ are written before every operand is read.
   Function values (`LaneFn`) and kernels' argument blocks do the same, and so
   does LLVM code called through a function value: a development host can load
   a release DLL.
-- Callee-saved GPRs used are saved; functions called from C (kernels, `main`)
-  also save the xmm6-15 they use. Lane-to-Lane calls preserve no ymm register.
+- Callee-saved GPRs used are saved. Direct Lane-to-Lane calls preserve no ymm
+  register. A function that other code may call (`ng_is_entry`: a kernel,
+  `main`, an `@export`, a function used as a value: C callbacks, `cpu.spawn`, a
+  release host calling a development DLL) also saves the xmm6-15 it uses, and
+  all ten if it calls a Lane function: C and LLVM keep values in them over the
+  call. The parallel build compiles again the few functions it had compiled
+  before the front end met their use as a value (`npar_stale`).
 
 ## Large aggregates
 

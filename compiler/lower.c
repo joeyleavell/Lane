@@ -1034,6 +1034,7 @@ static IrValue lower_fn_value(Lower *L, u32 sym, TypeId T) {
     Symbol *s = L->c->syms[sym];
     if (s->is_extern) return emit(L, (IrInst){ .op = IR_EXTERN_ADDR, .type = T, .imm = sym });
     IrValue fa = emit(L, (IrInst){ .op = IR_FN_ADDR, .type = T, .imm = ir_fn_for(L->c, L->m, sym, 0) });
+    L->m->fns[L->f->insts[fa].imm]->outside = true;
     if (!(type_get(t, T)->flags & TF_CABI)) return fa;
     u8 desc[24] = { (u8)s->sig.param_count };
     for (u32 i = 0; i <= s->sig.param_count && i < 22; i++) {
@@ -1484,6 +1485,7 @@ static u32 spawn_wrapper(Lower *L, u32 fsym, TypeId tuple) {
     g->param_types[0] = type_ptr(&c->types, tuple, true);
     g->param_count = 1;
     g->built = true;
+    g->outside = true;
     Lower W = { .c = c, .m = m, .node = 0 };
     lower_init(&W, g);
     IrValue p = ir_add(m, g, W.block, (IrInst){ .op = IR_PARAM, .type = g->param_types[0], .imm = 0 });

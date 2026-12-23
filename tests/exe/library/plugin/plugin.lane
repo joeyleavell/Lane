@@ -35,4 +35,44 @@ pub struct Big
 
 @export pub fn greeting() -> []const u8 { return "hello from the library"; }
 
+// Many f32s live at once: a development build's code writes every ymm register. Its caller,
+// LLVM's code or C's, keeps values in xmm6-15 over the call.
+fn crowded(x: u32) -> u32
+{
+    let s = f32(x & 7) + 1.0;
+    var v: [14]f32 = undefined;
+    for (i in 0..u64(14)) { v[i] = s * f32(i32(trunc(u8, i)) + 1); }
+    let a = v[0];
+    let b = v[1];
+    let c = v[2];
+    let d = v[3];
+    let e = v[4];
+    let f = v[5];
+    let g = v[6];
+    let h = v[7];
+    let i = v[8];
+    let j = v[9];
+    let k = v[10];
+    let l = v[11];
+    let m = v[12];
+    let n = v[13];
+    let p = a * n + b * m + c * l + d * k + e * j + f * i + g * h;
+    let q = a * b + c * d + e * f + g * h + i * j + k * l + m * n;
+    let r = (a + n) * (b + m) + (c + l) * (d + k) + (e + j) * (f + i) + g + h;
+    return trunc(u32, i64(p + q + r));
+}
+
+// The same through a value kept in a struct, whose function stands (and compiles) before its use.
+fn crowded_twice(x: u32) -> u32 { return crowded(x) + crowded(x + 1); }
+
+struct Table { run: fn (u32) -> u32 }
+
+@export pub fn table() -> Table { return Table{ run = crowded_twice }; }
+
+@export pub fn crowd(x: u32) -> u32 { return crowded(x) + crowded(x + 1); }
+
+extern "C" fn crowd_callback(x: u32) -> u32 { return crowded(x); }
+
+@export pub fn callback() -> extern "C" fn (u32) -> u32 { return crowd_callback; }
+
 @export pub fn apply(f: fn (u32) -> u32, x: u32) -> u32 { return f(x) + f(x + 1); }

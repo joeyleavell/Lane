@@ -12380,7 +12380,7 @@ static bool nx_function(NGen *G, u32 fi) {
     N->f = f;
     N->fi = fi;
     N->kernel = f->kind == FK_KERNEL;
-    N->entry = N->kernel || fi == G->entry_fi;
+    N->entry = ng_is_entry(G, fi);
     for (u32 i = 0; i < f->param_count; i++) if (((f->kind != FK_FN && f->param_varying[i]) || !ng_big(G, f->param_types[i])) && !n2_type_ok(N, f->param_types[i])) { N->why = "a parameter type"; break; }
     PT_BEGIN; if (!N->why) n2_select_function(N); PT_END("select");
     if (N->told) return false;
@@ -12466,8 +12466,11 @@ static bool nx_function(NGen *G, u32 fi) {
         Symbol *fs = G->c->syms[f->sym];
         if (fs->module == f->module && fs->unit == f->unit) ng_mark_line(G, fs->node);
     }
-    // ymm11-15 are written by spill code, expansions, or callees: entries save them too.
+    // An entry's caller keeps xmm6-15 over the call (the Windows x64 convention). ymm11-15 are
+    // written by spill code and expansions, and any of them by a Lane function it calls.
     u32 xmm_saved = G->used_ymm | (N->entry ? 0xF800u : 0);
+    for (u32 b = 0; N->entry && b < N->nb && xmm_saved != 0xFFC0u; b++)
+        for (u32 i = 0; i < N->b[b].n; i++) if (N->b[b].ins[i].op == M_CALL) { xmm_saved = 0xFFC0u; break; }
     x_push(x, RBP);
     x_mov_rr(x, RBP, RSP);
     if (G->frame >= 4096) {

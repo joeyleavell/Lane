@@ -4,6 +4,14 @@
 
 static void npar_claim(struct NParQueue *P, u32 fi);
 
+// Called by code that is not this backend's (the C runtime, C through a callback, a program LLVM
+// compiled), which keeps xmm6-15 over calls: a kernel, the program's entry, an export, a function
+// used as a value. Lane functions calling each other directly keep no ymm register.
+static bool ng_is_entry(NGen *G, u32 fi) {
+    IrFunc *f = G->m->fns[fi];
+    return f->kind == FK_KERNEL || fi == G->entry_fi || f->outside;
+}
+
 static u32 native_fn_label(NGen *G, u32 fi) {
     if (G->worker) {   // a label of the worker's own; the function is queued for some worker to compile
         for (u32 k = 0; k < G->wl_count; k++) if (G->wl[k].fi == fi) return G->wl[k].label;

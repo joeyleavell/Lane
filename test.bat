@@ -124,6 +124,8 @@ for %%F in (release mixed1 mixed2) do (
 findstr /c:"mix: 3 2 1.48219694e-23" "%L%\dev.txt" >nul || (echo library: mix gives the wrong result & exit /b 1)
 findstr /c:"sum_big: 1603" "%L%\dev.txt" >nul || (echo library: a struct by value comes back wrong & exit /b 1)
 findstr /c:"apply: 63" "%L%\dev.txt" >nul || (echo library: a function value from the host goes wrong & exit /b 1)
+findstr /c:"kept over a call: 59954 1.5 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5" "%L%\dev.txt" >nul || (echo library: the host's values are lost over a call & exit /b 1)
+findstr /c:"kept over a callback: 52614 2.5 3.5 4.5 5.5 6.5 7.5 8.5 9.5 10.5 11.5" "%L%\dev.txt" >nul || (echo library: the host's values are lost over a C callback & exit /b 1)
 echo exe: library loads its DLL through std.lib, built by either backend and mixed
 exit /b 0
 

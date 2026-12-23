@@ -12,6 +12,29 @@ pub struct Big
     tag: u8,
 }
 
+struct Table { run: fn (u32) -> u32 }
+
+// Ten f32s kept over calls into the library.
+fn keep(crowd: fn (u32) -> u32, callback: extern "C" fn (u32) -> u32, s: f32)
+{
+    let a = s * 1.5;
+    let b = s * 2.5;
+    let c = s * 3.5;
+    let d = s * 4.5;
+    let e = s * 5.5;
+    let f = s * 6.5;
+    let g = s * 7.5;
+    let h = s * 8.5;
+    let i = s * 9.5;
+    let j = s * 10.5;
+    let n = crowd(3);
+    io.print(f"kept over a call: {n} {a} {b} {c} {d} {e} {f} {g} {h} {i} {j}\n");
+    let m = callback(5);
+    io.print(
+        f"kept over a callback: {m} {a + 1.0} {b + 1.0} {c + 1.0} {d + 1.0} {e + 1.0} {f + 1.0} {g + 1.0} {h + 1.0} {i + 1.0} {j + 1.0}\n",
+    );
+}
+
 fn triple(x: u32) -> u32 { return x * 3; }
 
 pub fn main() -> i32
@@ -27,7 +50,14 @@ pub fn main() -> i32
     let (sum_big, ok4) = lib.symbol(fn (Big) -> u64, &plugin, "sum_big");
     let (greeting, ok5) = lib.symbol(fn () -> []const u8, &plugin, "greeting");
     let (apply, ok6) = lib.symbol(fn (fn (u32) -> u32, u32) -> u32, &plugin, "apply");
-    if (!(ok1 && ok2 && ok3 && ok4 && ok5 && ok6)) { io.print("an export is missing\n"); return 1; }
+    let (crowd, ok7) = lib.symbol(fn (u32) -> u32, &plugin, "crowd");
+    let (callback, ok8) = lib.symbol(fn () -> extern "C" fn (u32) -> u32, &plugin, "callback");
+    let (table, ok9) = lib.symbol(fn () -> Table, &plugin, "table");
+    if (!(ok9 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8))
+    {
+        io.print("an export is missing\n");
+        return 1;
+    }
     io.print(f"add: {add(40, 2)}\n");
     io.print(f"mix: {mix(1.5, 2.0, false)} {mix(-0.25, 8.0, true)} {mix(0.0, 1.0, false)}\n");
     let b = make_big(5);
@@ -35,6 +65,8 @@ pub fn main() -> i32
     io.print(f"sum_big: {sum_big(b)}\n");
     io.print(f"greeting: {greeting()}\n");
     io.print(f"apply: {apply(triple, 10)}\n");
+    keep(crowd, callback(), f32(sat(u32, len(args))));
+    keep(table().run, callback(), f32(sat(u32, len(args))));
     lib.close(&plugin);
     return 0;
 }

@@ -227,6 +227,12 @@ static void npar_compile(NParWorker *W, u32 fi) {
     R->done = 1;
 }
 
+// Compiled before the front end met what makes it an entry (its use as a value, its export): it
+// does not save its caller's xmm registers (an entry always saves some), and is compiled again.
+static bool npar_stale(NGen *G, u32 fi, NParResult *R) {
+    return R->done && !R->failed && R->has_func && !R->func.xmms && ng_is_entry(G, fi);
+}
+
 static void pt_flush(void);
 
 static DWORD WINAPI npar_loop(LPVOID arg) {
@@ -476,6 +482,10 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots, NParQueue *P) {
     for (u32 fi = 0; fi < G->m->fn_count; fi++) {
         LONG st = *npar_state(P, fi);
         if ((st & NPAR_CLAIMED) && !(st & NPAR_QUEUED)) npar_push(P, fi);
+        if ((st & NPAR_QUEUED) && npar_stale(G, fi, npar_res(P, fi))) {
+            InterlockedAnd(npar_state(P, fi), ~NPAR_QUEUED);
+            npar_push(P, fi);
+        }
     }
     for (LONG k = 0; k < P->retry_count; k++) {
         InterlockedAnd(npar_state(P, P->retry[k]), ~NPAR_QUEUED);
@@ -492,7 +502,8 @@ static void npar_generate(NGen *G, const u32 *roots, u32 nroots, NParQueue *P) {
     for (u32 q = 0; q < G->queue_count && !G->failed; q++) {
         u32 fi = G->queue[q];
         NParResult *R = npar_res(P, fi);
-        if (!R->done) npar_compile(&W[0], fi);   // (never queued by a worker: cannot happen, but compiled here if so)
+        // Never queued by a worker (cannot happen), or in a worker's hands when the stale ones were queued again.
+        if (!R->done || npar_stale(G, fi, R)) npar_compile(&W[0], fi);
         for (u32 k = 0; k < R->diag_count; k++) {
             NDiag *d = &R->diags[k];
             if (d->code == 705 && G->gpu_host) continue;   // (the GPU host API is reported once)

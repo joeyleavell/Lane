@@ -239,6 +239,7 @@ typedef struct IrFunc {
     u8       kind;           // FK_*
     bool     is_test, is_init, is_comptime, built, broken;
     bool     is_simt;        // a GPU copy (f->simt of the masked function)
+    bool     outside;        // used as a value or exported: code that is not the x86 backend's (C, LLVM) may call it
     u32      module, unit;
     TypeId   ret;
     u8       ret_varying;

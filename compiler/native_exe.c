@@ -898,7 +898,10 @@ static bool native_build_obj(Checker *c, IrModule *m, u32 main_fi, const u32 *ex
     u32 entry = native_fn_label(G, main_fi);
     if (getenv("LANE_TIME")) { u32 built = 0, insts = 0; for (u32 k = 0; k < m->fn_count; k++) if (m->fns[k]->built) { built++; insts += m->fns[k]->inst_count; } fprintf(stderr, "P IR: %u functions (%u built, %u insts)\n", m->fn_count, built, insts); }
     u32 *export_labels = arena_array(c->arena, u32, nexports + 1);
-    for (u32 k = 0; k < nexports; k++) export_labels[k] = native_fn_label(G, exports[k]);
+    for (u32 k = 0; k < nexports; k++) {
+        export_labels[k] = native_fn_label(G, exports[k]);
+        m->fns[exports[k]]->outside = true;
+    }
     static int serial = -1;   // LANE_SERIAL=1: one function after another on this thread
     if (serial < 0) serial = getenv("LANE_SERIAL") != NULL;
     if (!n2_opt && !serial) {   // the development backend: functions in parallel (native_par.c)
