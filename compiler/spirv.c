@@ -134,7 +134,9 @@ typedef struct SpvGen {
     u8       *emitted;
     u32       cur_label;
     u32       mask_param;
-    u32       patch_at[4096], patch_block[4096], patch_count;   // phi parent labels to fill in
+    u32      *patch_at, *patch_block, patch_count, patch_cap;   // phi parent labels to fill in
+    u8       *raw_use;       // per IR value: a use that sees a denormal as it is (find_raw_uses)
+    u32      *split;         // per IR phi of an aggregate: the first id of its operands' members (split_base)
 } SpvGen;
 
 static u32 spv_id(SpvGen *G) { return G->bound++; }

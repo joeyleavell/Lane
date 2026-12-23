@@ -96,7 +96,15 @@ static u32 int_binary(SpvGen *G, IrInst *in, u32 a, u32 b) {
     case IR_XOR: return op2(G, SpvOpBitwiseXor, ty, a, b);
     case IR_DIV: case IR_REM: {
         // x / 0 == 0, x % 0 == x, and MIN / -1 wraps: never divide by them.
+        IrInst *by = &G->f->insts[in->b];
+        if (!it.sg && by->op == IR_CONST && G->f->consts[by->imm]) return op2(G, in->op == IR_DIV ? SpvOpUDiv : SpvOpUMod, ty, a, b);
         u32 zero = c_int(G, type, 0), one = c_int(G, type, 1);
+        if (!it.sg && it.cbits == 32) {
+            // Divided by max(b, 1); then x % b is x - q * b, which is x for a b of 0 as it stands.
+            u32 q = op2(G, SpvOpUDiv, ty, a, ext2(G, ty, GLSL_UMax, b, one));
+            if (in->op == IR_REM) return op2(G, SpvOpISub, ty, a, op2(G, SpvOpIMul, ty, q, b));
+            return op3(G, SpvOpSelect, ty, op2(G, SpvOpIEqual, bty, b, zero), zero, q);
+        }
         u32 by_zero = op2(G, SpvOpIEqual, bty, b, zero);
         if (it.sg) {
             u32 minus_one = c_int(G, type, ~0ull);
@@ -170,12 +178,93 @@ static u32 compare(SpvGen *G, IrInst *in, u32 a, u32 b) {
     return op2(G, (int_t(G, ot).sg ? sops : uops)[in->op - IR_EQ], ty, a, b);
 }
 
+// Whether a float value is never NaN: what that rests on is in plain sight (a constant, a
+// conversion from an integer, a min or max with such a value).
+static bool never_nan(SpvGen *G, IrValue v, u32 depth) {
+    IrFunc *f = G->f;
+    IrInst *in = &f->insts[v];
+    if (depth > 8) return false;
+    switch (in->op) {
+    case IR_CONST: {
+        u32 bits = type_get(G->t, scalar_of_t(G, in->type))->bits;
+        u64 x = f->consts[in->imm];
+        if (bits == 32) return (x & 0x7FFFFFFF) <= 0x7F800000;
+        if (bits == 64) return (x & ~(1ull << 63)) <= 0x7FFull << 52;
+        return false;
+    }
+    case IR_SPLAT: return never_nan(G, in->a, depth + 1);
+    case IR_CONVERT: return !is_float_t(G, f->insts[in->a].type);
+    case IR_MAKE: {
+        u32 *items = ir_list_items(f, in->list);
+        for (u32 i = 0; i < ir_list_count(f, in->list); i++) if (!never_nan(G, items[i], depth + 1)) return false;
+        return true;
+    }
+    case IR_SELECT: return never_nan(G, in->b, depth + 1) && never_nan(G, in->c, depth + 1);
+    case IR_MATH:
+        if (in->imm == MATH_CLAMP && never_nan(G, in->c, depth + 1)) return true;
+        if (in->imm != MATH_MIN && in->imm != MATH_MAX && in->imm != MATH_CLAMP) return false;
+        return never_nan(G, in->a, depth + 1) || never_nan(G, in->b, depth + 1);
+    default: return false;
+    }
+}
+
+// Whether an f32 instruction is arithmetic, which takes denormal operands as zero and gives none.
+static bool flushes(SpvGen *G, IrInst *in) {
+    switch (in->op) {
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_MATMUL: return is_float_t(G, in->type);
+    case IR_MATH: return in->imm == MATH_FMA || in->imm == MATH_SQRT;
+    default: return false;
+    }
+}
+
+static bool never_denormal(SpvGen *G, IrValue v, u32 depth) {
+    IrFunc *f = G->f;
+    IrInst *in = &f->insts[v];
+    if (depth > 8) return false;
+    if (flushes(G, in)) return true;
+    switch (in->op) {
+    case IR_CONVERT: return !is_float_t(G, f->insts[in->a].type);
+    case IR_SPLAT: case IR_EXTRACT: case IR_NEG: case IR_SWIZZLE: return never_denormal(G, in->a, depth + 1);
+    case IR_SELECT: return never_denormal(G, in->b, depth + 1) && never_denormal(G, in->c, depth + 1);
+    case IR_MAKE: {
+        u32 *items = ir_list_items(f, in->list);
+        for (u32 i = 0; i < ir_list_count(f, in->list); i++) if (!never_denormal(G, items[i], depth + 1)) return false;
+        return true;
+    }
+    default: return false;
+    }
+}
+
+// Fills raw_use: the values used by anything but arithmetic and comparisons, directly or
+// through what only moves them.
+static void find_raw_uses(SpvGen *G) {
+    IrFunc *f = G->f;
+    for (u32 v = f->inst_count; v-- > 1;) {
+        IrInst *in = &f->insts[v];
+        if (in->removed || in->op == IR_NOP || flushes(G, in) || (in->op >= IR_EQ && in->op <= IR_GE)) continue;
+        bool moves = in->op == IR_SPLAT || in->op == IR_MAKE || in->op == IR_EXTRACT || in->op == IR_INSERT ||
+                     in->op == IR_SWIZZLE || in->op == IR_SELECT || in->op == IR_NEG;
+        IrValue ops[3] = { in->a, in->b, in->c };
+        for (u32 i = 0; i < 3; i++) if (ops[i]) G->raw_use[ops[i]] |= moves && ops[i] < v ? G->raw_use[v] : 1;
+        for (u32 i = 0; in->list && i < ir_list_count(f, in->list); i++) {
+            IrValue o = ir_list_items(f, in->list)[i];
+            if (o) G->raw_use[o] |= moves && o < v ? G->raw_use[v] : 1;
+        }
+    }
+}
+
 // Float min and max: when one operand is NaN, the other; otherwise a select
-// on <, written out because the built-in FMin/FMax leave NaN undefined.
-static u32 float_min_max(SpvGen *G, TypeId type, u32 a, u32 b, bool is_max) {
+// on <, written out because the built-in FMin/FMax leave NaN undefined (and NMin/NMax, or
+// the hardware under them, the sign of a zero). One compare does when an operand is never NaN.
+static u32 float_min_max(SpvGen *G, TypeId type, u32 a, bool a_num, u32 b, bool b_num, bool is_max) {
     u32 ty = vt(G, type, 0), bty = vt(G, bool_like_t(G, type), 0);
+    if (b_num && !a_num) {   // a when it is in order with b, equal included; b when a is NaN
+        u32 keep = op2(G, is_max ? SpvOpFOrdGreaterThanEqual : SpvOpFOrdLessThanEqual, bty, a, b);
+        return op3(G, SpvOpSelect, ty, keep, a, b);
+    }
     u32 better = op2(G, is_max ? SpvOpFOrdGreaterThan : SpvOpFOrdLessThan, bty, b, a);
     u32 r = op3(G, SpvOpSelect, ty, better, b, a);
+    if (a_num) return r;     // (a NaN b is not better: a)
     return op3(G, SpvOpSelect, ty, op1(G, SpvOpIsNan, bty, a), b, r);
 }
 
@@ -213,10 +302,13 @@ static u32 gen_math(SpvGen *G, IrInst *in) {
     case MATH_EXP:   return ext1(G, ty, GLSL_Exp, a);
     case MATH_LOG:   return ext1(G, ty, GLSL_Log, a);
     case MATH_POW:   return ext2(G, ty, GLSL_Pow, a, b);
-    case MATH_MIN:   return fl ? float_min_max(G, type, a, b, false) : ext2(G, ty, it.sg ? GLSL_SMin : GLSL_UMin, a, b);
-    case MATH_MAX:   return fl ? float_min_max(G, type, a, b, true) : ext2(G, ty, it.sg ? GLSL_SMax : GLSL_UMax, a, b);
+    case MATH_MIN:   return fl ? float_min_max(G, type, a, never_nan(G, in->a, 0), b, never_nan(G, in->b, 0), false) : ext2(G, ty, it.sg ? GLSL_SMin : GLSL_UMin, a, b);
+    case MATH_MAX:   return fl ? float_min_max(G, type, a, never_nan(G, in->a, 0), b, never_nan(G, in->b, 0), true) : ext2(G, ty, it.sg ? GLSL_SMax : GLSL_UMax, a, b);
     case MATH_CLAMP:
-        if (fl) return float_min_max(G, type, float_min_max(G, type, a, b, true), c, false);
+        if (fl) {
+            bool x = never_nan(G, in->a, 0), lo = never_nan(G, in->b, 0), hi = never_nan(G, in->c, 0);
+            return float_min_max(G, type, float_min_max(G, type, a, x, b, lo, true), x || lo, c, hi, false);
+        }
         return ext3(G, ty, it.sg ? GLSL_SClamp : GLSL_UClamp, a, b, c);
     case MATH_FMA:   return ext3(G, ty, GLSL_Fma, a, b, c);
     case MATH_DOT:   return exact_dot(G, at, a, b);
@@ -930,7 +1022,17 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
     case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
         return compare(G, in, val(G, in->a), val(G, in->b));
     case IR_NEG:
-        if (is_float_t(G, in->type)) return op1(G, SpvOpFNegate, ty, val(G, in->a));
+        if (is_float_t(G, in->type)) {
+            // An f32 times -1, where no denormal can show: AMD's compiler follows an OpFNegate with
+            // a step that flushes them (an instruction the fused a * b - c * d would pay for its
+            // sign, and a product no longer seen to be one the code has), and makes a -1 a sign alone.
+            if (type_kind(G->t, in->type) == TY_MATRIX || type_get(G->t, scalar_of_t(G, in->type))->bits != 32) {
+                return op1(G, SpvOpFNegate, ty, val(G, in->a));
+            }
+            if (f->insts[in->a].op == IR_CONST) return spv_const_of(G, in->type, (u32)f->consts[f->insts[in->a].imm] ^ 0x80000000u);
+            if (G->raw_use[v] && !never_denormal(G, in->a, 0)) return op1(G, SpvOpFNegate, ty, val(G, in->a));
+            return op2(G, SpvOpFMul, ty, val(G, in->a), spv_const_of(G, in->type, 0xBF800000u));
+        }
         return normalize(G, in->type, op1(G, SpvOpSNegate, ty, val(G, in->a)));
     case IR_NOT:
         if (is_bool_t(G, in->type)) return op1(G, SpvOpLogicalNot, ty, val(G, in->a));
@@ -1280,42 +1382,147 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
 // ---------------------------------------------------------------------------
 // Functions
 
-static u32 block_successors(IrFunc *f, u32 b, u32 succ[2]) {
-    IrBlock *bl = &f->blocks[b];
-    if (!bl->count) return 0;
-    IrInst *t = &f->insts[bl->insts[bl->count - 1]];
-    if (t->op == IR_JUMP) { succ[0] = t->imm; return 1; }
-    if (t->op == IR_BRANCH) { succ[0] = t->imm; succ[1] = t->imm2; return 2; }
-    return 0;
+// A phi of an aggregate is a phi per member and the aggregate made again from those: drivers
+// keep a phi of a struct whole (AMD's did not split a struct a loop carries), which hides what
+// each member is. The members are taken out at the end of each predecessor.
+typedef struct SpvLeaves {
+    u32 count;
+    u32 type[64];                   // SPIR-V types of the phis
+    bool byte[64];                  // a bool member, a byte in the aggregate: its phi is an integer
+    u8  path[64][6], depth[64];     // member indices from the aggregate
+} SpvLeaves;
+
+// An aggregate's members: how many, and the i-th one's type. 0: not one that is split.
+static u32 split_members(SpvGen *G, TypeId type, u32 i, TypeId *member) {
+    const Type *ty = type_get(G->t, type);
+    switch ((TypeKind)ty->kind) {
+    case TY_STRUCT: case TY_RESOURCES: {
+        Symbol *s = G->c->syms[ty->decl];
+        if (member) *member = s->fields[i].type;
+        return s->field_count;
+    }
+    case TY_TUPLE:
+        if (member) *member = type_tuple_elem(G->t, type, i);
+        return type_tuple_count(G->t, type);
+    case TY_ARRAY:
+        if (member) *member = ty->elem;
+        return ty->count <= 64 ? (u32)ty->count : 0;
+    default: return 0;
+    }
 }
 
-// The reachable blocks in reverse postorder, which puts every block after
-// its dominators, as SPIR-V requires. Returns how many there are.
-static u32 spv_block_order(IrFunc *f, u8 *seen, u32 *order) {
-    u32 n = f->block_count;
-    u32 *stack = calloc(n + 1, sizeof(u32)), *next = calloc(n + 1, sizeof(u32)), *post = calloc(n + 1, sizeof(u32));
-    u32 sp = 0, np = 0;
-    stack[sp++] = 0;
-    seen[0] = 1;
-    while (sp) {
-        u32 b = stack[sp - 1];
-        u32 succ[2];
-        u32 ns = block_successors(f, b, succ);
-        if (next[b] < ns) {
-            // Visit the second successor first, so the first (a then-branch, a
-            // loop body) comes first in the final order.
-            u32 s = succ[ns - 1 - next[b]++];
-            if (!seen[s]) { seen[s] = 1; stack[sp++] = s; }
-            continue;
-        }
-        post[np++] = b;
-        sp--;
+static bool split_walk(SpvGen *G, TypeId type, u8 *path, u32 depth, SpvLeaves *out) {
+    u32 n = split_members(G, type, 0, NULL);
+    if (!n) {
+        if (!depth || out->count == ARRAY_COUNT(out->type)) return false;
+        bool byte = out->byte[out->count] = type_kind(G->t, type) == TY_BOOL;
+        out->type[out->count] = byte ? spv_int(G, 32) : mt(G, type, 0);
+        out->depth[out->count] = (u8)depth;
+        memcpy(out->path[out->count++], path, depth);
+        return true;
     }
-    for (u32 i = 0; i < np; i++) order[i] = post[np - 1 - i];
-    free(stack);
-    free(next);
-    free(post);
-    return np;
+    if (depth == ARRAY_COUNT(out->path[0])) return false;
+    for (u32 i = 0; i < n; i++) {
+        TypeId m;
+        split_members(G, type, i, &m);
+        path[depth] = (u8)i;
+        if (!split_walk(G, m, path, depth + 1, out)) return false;
+    }
+    return true;
+}
+
+// Whether a phi of this type is split, and into what.
+static bool split_leaves(SpvGen *G, TypeId type, SpvLeaves *out) {
+    u8 path[8];
+    out->count = 0;
+    return split_members(G, type, 0, NULL) && split_walk(G, type, path, 0, out);
+}
+
+// The id of leaf l of a split phi's operand k is split_base + k * leaves + l: a predecessor
+// after the phi (a loop's latch) defines it later.
+static u32 split_base(SpvGen *G, IrValue phi, u32 preds, u32 leaves) {
+    if (!G->split[phi]) {
+        G->split[phi] = G->bound;
+        G->bound += preds * leaves;
+    }
+    return G->split[phi];
+}
+
+// At the end of block b: the members of what it passes to its successors' split phis.
+static void split_operands(SpvGen *G, u32 b) {
+    IrFunc *f = G->f;
+    u32 succ[2], ns = ir_successors(f, b, succ);
+    if (ns == 2 && succ[0] == succ[1]) ns = 1;
+    for (u32 s = 0; s < ns; s++) {
+        IrBlock *bl = &f->blocks[succ[s]];
+        for (u32 i = 0; i < bl->phi_count; i++) {
+            IrInst *in = &f->insts[bl->insts[i]];
+            SpvLeaves lv;
+            if (!split_leaves(G, in->type, &lv)) continue;
+            u32 *ops = ir_list_items(f, in->list);
+            u32 base = split_base(G, bl->insts[i], bl->pred_count, lv.count);
+            for (u32 k = 0; k < bl->pred_count; k++) {
+                if (bl->preds[k] != b) continue;
+                for (u32 l = 0; l < lv.count; l++) {
+                    u32 id = base + k * lv.count + l;
+                    u32 words[3 + 6] = { lv.byte[l] ? spv_int(G, 8) : lv.type[l], lv.byte[l] ? spv_id(G) : id, val(G, ops[k]) };
+                    for (u32 d = 0; d < lv.depth[l]; d++) words[3 + d] = lv.path[l][d];
+                    spv_emitv(G, &G->code, SpvOpCompositeExtract, words, 3 + lv.depth[l]);
+                    if (lv.byte[l]) SPV(G, &G->code, SpvOpUConvert, lv.type[l], id, words[1]);
+                }
+            }
+        }
+    }
+}
+
+// The aggregate made of its leaves, in order from *leaf; `id` names it.
+static void split_join(SpvGen *G, TypeId type, u32 id, u32 *leaf) {
+    u32 n = split_members(G, type, 0, NULL);
+    u32 words[2 + 64] = { mt(G, type, 0), id };
+    for (u32 i = 0; i < n; i++) {
+        TypeId m;
+        split_members(G, type, i, &m);
+        if (split_members(G, m, 0, NULL)) split_join(G, m, words[2 + i] = spv_id(G), leaf);
+        else if (type_kind(G->t, m) == TY_BOOL) words[2 + i] = op1(G, SpvOpUConvert, spv_int(G, 8), (*leaf)++);
+        else words[2 + i] = (*leaf)++;
+    }
+    spv_emitv(G, &G->code, SpvOpCompositeConstruct, words, 2 + n);
+}
+
+// Emits a phi; operand k's id is ids + k * stride, or val() of the IR operand when ids is 0.
+static void gen_phi(SpvGen *G, IrBlock *bl, u8 *reach, u32 *ops, u32 ty, u32 id, u32 ids, u32 stride) {
+    u32 words[2 + 2 * 64];
+    u32 nw = 0;
+    words[nw++] = ty;
+    words[nw++] = id;
+    u32 start = G->code.n + 1;   // where words[0] will land
+    for (u32 k = 0; k < bl->pred_count && nw + 2 <= ARRAY_COUNT(words); k++) {
+        u32 p = bl->preds[k];
+        if (!G->emitted[p]) continue;
+        u32 value;
+        if (reach[p]) {
+            value = ids ? ids + k * stride : val(G, ops[k]);
+        } else {
+            value = spv_id(G);
+            SPV(G, &G->globals, SpvOpUndef, ty, value);
+        }
+        words[nw++] = value;
+        if (G->patch_count == G->patch_cap) {
+            u32 cap = G->patch_cap ? G->patch_cap * 2 : 1024;
+            u32 *at = arena_array(G->arena, u32, cap), *block = arena_array(G->arena, u32, cap);
+            if (G->patch_count) {
+                memcpy(at, G->patch_at, sizeof(u32) * G->patch_count);
+                memcpy(block, G->patch_block, sizeof(u32) * G->patch_count);
+            }
+            G->patch_at = at;
+            G->patch_block = block;
+            G->patch_cap = cap;
+        }
+        G->patch_at[G->patch_count] = start + nw;   // filled with the predecessor's last label
+        G->patch_block[G->patch_count++] = p;
+        words[nw++] = 0;
+    }
+    spv_emitv(G, &G->code, SpvOpPhi, words, nw);
 }
 
 static void gen_function(SpvGen *G, u32 fi) {
@@ -1327,6 +1534,9 @@ static void gen_function(SpvGen *G, u32 fi) {
     G->logical = arena_array(G->arena, u8, f->inst_count + 1);
     G->known_true = arena_array(G->arena, u8, f->inst_count + 1);
     G->defined = arena_array(G->arena, u8, f->inst_count + 1);
+    G->raw_use = arena_array(G->arena, u8, f->inst_count + 1);
+    find_raw_uses(G);
+    G->split = arena_array(G->arena, u32, f->inst_count + 1);
     G->labels = arena_array(G->arena, u32, f->block_count + 1);
     G->last_labels = arena_array(G->arena, u32, f->block_count + 1);
     G->emitted = arena_array(G->arena, u8, f->block_count + 1);
@@ -1356,7 +1566,7 @@ static void gen_function(SpvGen *G, u32 fi) {
     // name, which structured control flow needs even when nothing reaches them.
     u8 *reach = arena_array(G->arena, u8, f->block_count + 1);
     u32 *order = arena_array(G->arena, u32, f->block_count + 1);
-    u32 norder = spv_block_order(f, reach, order);
+    u32 norder = ir_block_order(f, reach, order);
     u32 *loop_of = arena_array(G->arena, u32, f->block_count + 1);
     for (u32 b = 0; b < f->block_count; b++) {
         if (!reach[b]) continue;
@@ -1389,39 +1599,32 @@ static void gen_function(SpvGen *G, u32 fi) {
             G->last_labels[b] = G->cur_label;
             continue;
         }
+        u32 *joined = NULL;     // per phi: the first of its members' phis, when it is split
         for (u32 i = 0; i < bl->phi_count; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
             u32 ty = vt(G, in->type, in->node);
             u32 *ops = ir_list_items(f, in->list);
-            u32 words[2 + 2 * 64];
-            u32 nw = 0;
-            words[nw++] = ty;
-            words[nw++] = val(G, v);
             G->defined[v] = 1;
-            u32 start = G->code.n + 1;   // where words[0] will land
-            for (u32 k = 0; k < bl->pred_count && nw + 2 <= ARRAY_COUNT(words); k++) {
-                u32 p = bl->preds[k];
-                if (!G->emitted[p]) continue;
-                u32 value;
-                if (reach[p]) {
-                    value = val(G, ops[k]);
-                } else {
-                    value = spv_id(G);
-                    SPV(G, &G->globals, SpvOpUndef, ty, value);
-                }
-                words[nw++] = value;
-                if (G->patch_count < ARRAY_COUNT(G->patch_at)) {
-                    G->patch_at[G->patch_count] = start + nw;   // filled with the predecessor's last label
-                    G->patch_block[G->patch_count++] = p;
-                }
-                words[nw++] = 0;
+            SpvLeaves lv;
+            if (!split_leaves(G, in->type, &lv)) {
+                gen_phi(G, bl, reach, ops, ty, val(G, v), 0, 0);
+                continue;
             }
-            spv_emitv(G, &G->code, SpvOpPhi, words, nw);
+            u32 base = split_base(G, v, bl->pred_count, lv.count);
+            if (!joined) joined = arena_array(G->arena, u32, bl->phi_count);
+            joined[i] = G->bound;
+            G->bound += lv.count;
+            for (u32 l = 0; l < lv.count; l++) gen_phi(G, bl, reach, ops, lv.type[l], joined[i] + l, base + l, lv.count);
+        }
+        for (u32 i = 0; joined && i < bl->phi_count; i++) {
+            u32 leaf = joined[i];
+            if (leaf) split_join(G, f->insts[bl->insts[i]].type, val(G, bl->insts[i]), &leaf);
         }
         for (u32 i = bl->phi_count; i < bl->count && !G->failed; i++) {
             IrValue v = bl->insts[i];
             IrInst *in = &f->insts[v];
+            if (in->op == IR_JUMP || in->op == IR_BRANCH) split_operands(G, b);
             switch (in->op) {
             case IR_JUMP:
                 if (bl->construct == CONSTRUCT_LOOP) {
@@ -1486,44 +1689,6 @@ typedef struct SpvResult {
 } SpvResult;
 
 // Generates a module holding one kernel or stage and the spmd fns it calls.
-// Whether the device keeps invocations maximally reconverged (VK_KHR_shader_maximal_reconvergence):
-// a runtime that finds it missing clears this, and kernels with votes stay masked.
-static bool spirv_maximal_reconvergence = true;
-
-// Whether a kernel can run its varying control flow as branches (its GPU copy, f->simt):
-// the invocations a branch leaves out do not run, so nothing in it, or in an spmd function
-// it calls, may read lanes that are off: no shuffles, reductions or prefix sums, no
-// barriers, and no foreach (its gangs keep a mask of their own). Votes and ballots count
-// the invocations running, which maximal reconvergence makes exactly the lanes that are on
-// (*votes: some are made, and the SPIR-V asks for it); without it they stay masked too.
-static bool simt_ok(IrModule *m, u32 fi, u8 *seen, bool *votes) {
-    if (seen[fi]) return true;
-    seen[fi] = 1;
-    IrFunc *f = m->fns[fi];
-    for (u32 i = 0; i < f->note_count; i++) if (f->notes[i].kind == NOTE_FOREACH) return false;
-    for (u32 v = 1; v < f->inst_count; v++) {
-        IrInst *in = &f->insts[v];
-        switch (in->op) {
-        case IR_ANY: case IR_ALL: case IR_NONE:   // (one without a mask decides a varying loop for itself)
-            if (!in->c) break;
-            if (!spirv_maximal_reconvergence) return false;
-            *votes = true;
-            break;
-        case IR_BALLOT: case IR_BROADCAST_FIRST: case IR_ACTIVE_COUNT: case IR_FIRST_ACTIVE:
-            if (!spirv_maximal_reconvergence) return false;
-            *votes = true;
-            break;
-        case IR_REDUCE: case IR_PREFIX_ADD: case IR_EXTRACT_LANE: case IR_SHUFFLE: case IR_ROTATE: case IR_BARRIER: case IR_DEMOTE:
-            return false;
-        case IR_CALL:
-            if (m->fns[in->imm]->kind == FK_SPMD && !simt_ok(m, in->imm, seen, votes)) return false;
-            break;
-        default: break;
-        }
-    }
-    return true;
-}
-
 static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvResult *out) {
     SpvGen *G = arena_item(c->arena, SpvGen);
     G->c = c;
@@ -1537,11 +1702,8 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     Symbol *ks = c->syms[k->sym];
     memset(out, 0, sizeof *out);
     G->kernel_fi = kernel_fi;
-    if (k->kind == FK_KERNEL && k->simt && !getenv("LANE_GPU_MASKED")) {
-        u8 *seen = arena_array(c->arena, u8, m->fn_count + 1);
-        bool votes = false;
-        if (simt_ok(m, kernel_fi, seen, &votes)) { G->simt = k->simt; G->reconverge = votes; }
-    }
+    bool votes = false;
+    if (!getenv("LANE_GPU_MASKED") && simt_use(&c->types, m, kernel_fi, &votes)) { G->simt = k->simt; G->reconverge = votes; }
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
     G->stage = k->kind;
