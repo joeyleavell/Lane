@@ -79,6 +79,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 - `size_of(T)` and `align_of(T)` are a type's size and alignment in bytes, and `offset_of(T, field)` a struct field's byte offset (`offset_of(Header, bounds)`); all three are compile-time `u64` constants, usable in `const`s, array lengths and `static_assert`. A packed struct's fields are bits, so `offset_of` refuses one (L0200).
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
+- `p.*` is what `p` points to, to read or to write: `count.* += 1;`, `let old = p.*;`, `p.* = { a = 1, b = 2 };`. It works for a pointer to any type but `void` (L0200) and chains like any postfix operator (`pp.*.*`, `p.*[i]`, `p.*.bits[0]`); writing through a `*const T` is L0303. `&p.*` is `p`. A leading `*` always starts a pointer type, so C's `*p` is an error that says to write `p.*`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
 - A function type `fn(A, B) -> R` (no `-> R`: nothing) holds a `fn` as a value, and `extern "C" fn(A) -> R` a C function pointer (§12). A function's name converts to a function type of the same signature where one is expected (`let f: fn(u32) -> u32 = double;`, an argument, a field); `null` is the null value of either; `==` and `!=` compare them. `f(x)` calls through one, from `fn` code only (L0104): SPMD code calls functions by name. A function value is 8 bytes. Lane's own values are its code in executables, and only mean something inside one program (and one `lane run`).
 - For C: `*void` and `*const void` are C's `void *` and `const void *`. Any pointer converts to `*const void`, and a writable one to `*void`; `ptr_cast(T, p)` converts back. `null` is the null pointer of any pointer type (`let p: *u8 = null;`, `p == null`). `s.ptr` is a slice's pointer.
@@ -334,7 +335,7 @@ From lowest to highest. Binary operators are left-associative, except comparison
 | 8 | `+ - +\| -\|` |
 | 9 | `* / % *\|` |
 | unary | `- ! ~ &` (address-of) |
-| postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, struct literal `T{ … }` |
+| postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, pointee `p.*`, struct literal `T{ … }` |
 | primary | names, literals, `( … )`, array literal `[ … ]`, and the literals typed by context `{ … }` and `.member` (§4.3) |
 
 Unlike C, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`.
@@ -1166,6 +1167,7 @@ unary         = ( "-" | "!" | "~" | "&" ) unary | postfix ;
 postfix       = primary { "(" [ expr_list ] ")"
                         | "[" index "]"
                         | "." IDENT
+                        | "." "*"                           (* p.*: what p points to *)
                         | struct_body } ;                   (* struct_body only after a name_path *)
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;

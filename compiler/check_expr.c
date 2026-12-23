@@ -915,6 +915,30 @@ static Val check_field(Checker *c, u32 n) {
     return v_error(c);
 }
 
+// p.*: what a pointer points to, to read or to write.
+static Val check_deref(Checker *c, u32 n) {
+    Types *t = &c->types;
+    u32 base_node = cur_ast(c)->a[n];
+    char x[96];
+    Val base = check_value(c, base_node, 0);
+    if (v_err(c, base)) return base;
+    TypeKind k = type_kind(t, base.type);
+    if (k != TY_PTR) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'.*' reads through a pointer, found %s%s", TN(c, base.type, x),
+                 k == TY_SLICE ? "; index a slice: s[0]" : "");
+        return v_error(c);
+    }
+    const Type pt = *type_get(t, base.type);
+    if (type_kind(t, pt.elem) == TY_VOID) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "%s points to no type of its own; convert it first: ptr_cast(T, p).*",
+                 TN(c, base.type, x));
+        return v_error(c);
+    }
+    Val v = v_rvalue(pt.elem, base.varying);
+    v.flags = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
+    return v;
+}
+
 // ---------------------------------------------------------------------------
 // Indexing
 
@@ -2504,11 +2528,21 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
     case N_SLICE:       return check_slice_expr(c, n);
     case N_PART_SELECT: return check_part_select(c, n);
     case N_FIELD:       return check_field(c, n);
+    case N_DEREF:       return check_deref(c, n);
     case N_STRUCT_LIT:  return check_struct_lit(c, n, want);
     case N_ENUM_LIT:    return check_enum_lit(c, n, want);
     case N_ARRAY_LIT:   return check_array_lit(c, n, want);
     case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
     case N_TYPE_GENERIC: case N_TYPE_SLICE: case N_TYPE_ARRAY: case N_TYPE_PTR: case N_TYPE_FN: {   // a type argument
+        if (ast->kind[n] == N_TYPE_PTR && ast->kind[ast->a[n]] == N_IDENT) {   // C's *p
+            Str name = node_str(c, ast->a[n]);
+            i64 li = find_local(c, name);
+            if (li >= 0 && c->locals[li].kind != LK_TYPE) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "'*%.*s' would be a pointer type; what a pointer points to is '%.*s.*'",
+                         (int)name.len, name.ptr, (int)name.len, name.ptr);
+                return v_error(c);
+            }
+        }
         Val v = v_rvalue(resolve_type(c, n), false);
         if (v_err(c, v)) return v;
         v.flags |= VF_TYPE;

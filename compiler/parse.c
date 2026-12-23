@@ -509,6 +509,10 @@ static u32 parse_postfix(Parser *p) {
 
         case TOK_DOT: {
             advance(p);
+            if (peek(p) == TOK_STAR) {                           // p.*: what the pointer points to
+                e = node(p, N_DEREF, advance(p), e, 0, 0);
+                break;
+            }
             u32 name = expect_ident(p, "after '.'");
             e = node(p, N_FIELD, name, e, 0, 0);
         } break;

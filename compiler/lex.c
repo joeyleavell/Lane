@@ -384,6 +384,13 @@ static u32 lex_file(Arena *arena, Diags *diags, u32 file, Str text, Tokens *out)
             continue;
         }
 
+        // The '*' of p.* stands alone: p.*=1 is p.* = 1, not p. *= 1
+        if (c == '*' && out->count && out->kind[out->count - 1] == TOK_DOT) {
+            i++;
+            PUSH(TOK_STAR, start);
+            continue;
+        }
+
         // Punctuation, longest match first
         bool matched = false;
         for (u32 p = 0; p < ARRAY_COUNT(punct_table); p++) {

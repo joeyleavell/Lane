@@ -131,6 +131,7 @@ The idiom for this style of code: compute both sides with `select`, and wrap exp
 - An array value (a struct's `[4]Lod`) can be indexed with a varying index: `mesh.lods[lod]`.
 - There is no global allocator. Allocate up front from an arena: `mem.alloc(arena, T, n)`. Hot functions don't take an arena.
 - `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices, and `&x` takes an address.
+- `p.*` is what a pointer points to: `count.* += 1;`, `let old = p.*;` (not C's `*p`). Fields need no `.*`: `p.field`.
 - `defer stmt;` handles cleanup. There are no destructors and no exceptions.
 
 ## Cross-lane operations

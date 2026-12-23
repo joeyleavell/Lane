@@ -720,6 +720,37 @@ fn if_u32(c: bool, a: u32, b: u32) -> u32
     return b;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 9: small features
+
+struct Slot { count: u32, scale: f64, at: f32x3 }
+
+fn bump(p: *u32) -> u32
+{
+    p.* += 1;
+    return p.*;
+}
+
+fn deref()
+{
+    var n: u32 = 6;
+    check("p.* reads and writes", bump(&n) == 7 && n == 7);
+    var s = Slot{ count = 1, scale = 2.0, at = f32x3(1.0, 2.0, 3.0) };
+    let p = &s;
+    let old = p.*;
+    let at = &s.at;
+    let scale = &s.scale;
+    at.* = at.* + 1.0;
+    scale.* *= 1.5;
+    check("p.* on vectors and doubles", s.at.z == 4.0 && s.scale == 3.0 && old.at.z == 3.0);
+    p.* = old;
+    check("p.* on whole structs", s.at.z == 3.0 && scale.* == 2.0);
+    var bytes: [3]u8 = [1, 2, 3];
+    let b = &bytes[1];
+    b.* = 200;
+    check("p.* on a byte", bytes[0] == 1 && bytes[1] == 200 && bytes[2] == 3);
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -730,5 +761,6 @@ pub fn main() -> i32
     phase6();
     phase7();
     phase8();
+    deref();
     return failures;
 }

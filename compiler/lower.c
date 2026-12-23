@@ -566,6 +566,10 @@ static Place lower_place(Lower *L, u32 n) {
             place_step(L, &p, (Step){ .kind = ST_FIELD, .index = ni->ref, .type = fd->type });
         }
     } break;
+    case N_DEREF: {   // p.*
+        IrValue ptr = lv(L, ast->a[n]);
+        p = place_mem(L, ptr, ni->type, vary(L, ptr) ? ACC_GATHER : ACC_SCALAR);
+    } break;
     case N_INDEX: {
         u32 base = ast->a[n], index = ast->b[n];
         if (ni->kind == NK_BITS_INDEX) {
@@ -986,7 +990,7 @@ static IrValue union_addr(Lower *L, u32 n) {
     NodeKind k = (NodeKind)L->ast->kind[n];
     TypeId T = ni->type;
     IrValue v;
-    if ((k == N_IDENT || k == N_FIELD || k == N_INDEX) && ni->kind != NK_UNION_MAKE) {
+    if ((k == N_IDENT || k == N_FIELD || k == N_INDEX || k == N_DEREF) && ni->kind != NK_UNION_MAKE) {
         Place p = lower_place(L, n);
         if (p.kind == PL_MEM && !p.step_count) return p.addr;
         v = place_read(L, &p);
@@ -1911,7 +1915,7 @@ static IrValue lv_natural(Lower *L, u32 n) {
             v = place_read(L, &p);
         }
         break;
-    case N_FIELD: case N_INDEX: case N_PART_SELECT: {
+    case N_FIELD: case N_INDEX: case N_PART_SELECT: case N_DEREF: {
         Place p = lower_place(L, n);
         v = place_read(L, &p);
     } break;
