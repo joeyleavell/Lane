@@ -1,4 +1,5 @@
-// Small language features in kernels: p.* (more below), on the GPU as in the interpreter.
+// Small language features in kernels: p.*, vector defaults of struct fields, on the GPU as in the
+// interpreter.
 
 import std.mem;
 import std.cpu;
@@ -31,4 +32,36 @@ test "p.* in a kernel"
     cpu.dispatch(&pool, sf_deref, 128, xs, &by[0], &pair[0], out, &first[0]);
     for (i in 0..u32(128)) { expect(out[i] == f32(i) + 2.5); }
     expect(first[0] == 17);
+}
+
+struct SfStep
+{
+    dir: f32x3 = f32x3(1.0, -2.0, 0.5),
+    grid: i32x2 = i32x2(-3, 4),
+    turn: f32x2x2 = f32x2x2(f32x2(0.0, 1.0), f32x2(-1.0, 0.0)),
+    weight: f32,
+}
+
+kernel sf_defaults(xs: []f32, out: []f32x3) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let s = SfStep{ weight = xs[i] };
+    let t = s.turn * s.dir.xy;
+    out[i] = s.dir * s.weight + f32(s.grid.x) + f32x3(t, 0.0);
+}
+
+test "vector defaults in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 128);
+    let out = mem.alloc(&arena, f32x3, 128);
+    for (i in 0..u32(128)) { xs[i] = f32(i); }
+    cpu.dispatch(&pool, sf_defaults, 128, xs, out);
+    for (i in 0..u32(128))
+    {
+        let f = f32(i);
+        expect(out[i].x == f - 1.0 && out[i].y == f * -2.0 - 2.0 && out[i].z == f * 0.5 - 3.0);
+    }
 }

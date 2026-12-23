@@ -41,7 +41,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - Functions are free functions only: no methods, no overloading, no default arguments.
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
-- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();` (or `var (a, b) = f();` to change them).
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A`, `up: f32x3 = f32x3(0.0, 1.0, 0.0)`, `name: []const u8 = "none"` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();` (or `var (a, b) = f();` to change them).
 - Where the type is already known, leave it out: `{ x = 1, .. }` for a struct and `.member` for an enum value. It works for arguments, fields, array elements, assignments, typed `let`/`var`/`const`, `return`, comparisons and `case` values:
   ```
   gpu.barrier(dev, cmd, [], [{ image = img, dst_access = { copy_write = 1, .. }, old_layout = .discard, new_layout = .copy_dst, .. }]);

@@ -1,0 +1,13 @@
+// expect: L0200 L0200 L0200 L0200 L0218 L0204
+struct FeInner { a: u32 }
+var fe_global: f32 = 1.0;
+
+struct FeBad
+{
+    s: FeInner = FeInner{ a = 1 },      // L0200: not a kind of default
+    n: []const u32 = [1, 2],            // L0200
+    v: f32x3 = f32x2(1.0, 2.0),         // L0200: the wrong type
+    u: f32x3 = undefined,               // L0200
+    g: f32x2 = f32x2(fe_global, 1.0),   // L0218: not known at compile time
+    p: f32x2 = f32x2(1.0) + u32(1),     // L0204
+}

@@ -751,6 +751,31 @@ fn deref()
     check("p.* on a byte", bytes[0] == 1 && bytes[1] == 200 && bytes[2] == 3);
 }
 
+struct Theme
+{
+    accent: f32x4 = f32x4(0.25, 0.5, 0.75, 1.0),
+    cell: i16x2 = i16x2(-4, 9),
+    title: []const u8 = "untitled",
+    size: u32,
+}
+
+const DARK: Theme = { size = 12, accent = f32x4(0.0), .. };
+var current: Theme = { size = 3 };
+
+fn defaults()
+{
+    let t = Theme{ size = 1 };
+    check("vector defaults", t.accent.z == 0.75 && t.cell.x == -4 && t.cell.y == 9);
+    check("string defaults", str.equal(t.title, "untitled") && str.equal(DARK.title, "untitled"));
+    check(
+        "defaults in module data",
+        current.accent.w == 1.0 && DARK.accent.w == 0.0 && DARK.cell.y == 9,
+    );
+    current = Theme{ title = "given", .. };
+    check("a given field wins", str.equal(current.title, "given") && current.size == 0);
+    io.print(f"{t.title} {t.accent.x}\n");
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -762,5 +787,6 @@ pub fn main() -> i32
     phase7();
     phase8();
     deref();
+    defaults();
     return failures;
 }

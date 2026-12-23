@@ -1,0 +1,99 @@
+// Struct field defaults: scalars, vectors, matrices and strings, taken by a
+// literal that leaves the field out or ends in '..'.
+
+import std.mem;
+import std.cpu;
+import std.str;
+
+const FD_UP: f32x3 = f32x3(0.0, 1.0, 0.0);
+const FD_NAME: []const u8 = "from a const";
+
+fn fd_tint(k: f32) -> f32x4 { return f32x4(k, k * 2.0, 0.5, 1.0); }
+
+struct FdLight
+{
+    color: f32x3 = f32x3(1.0, 0.5, 0.25),
+    up: f32x3 = FD_UP,
+    tint: f32x4 = fd_tint(0.25),   // computed at compile time
+    white: f32x4 = f32x4(1.0),
+    cell: i32x2 = i32x2(-3, 7),
+    bytes: i8x4 = i8x4(-1, 2, -128, 127),
+    wide: f64x2 = f64x2(0.1, -0.0),
+    half: f16x2 = f16x2(0.5, -2.0),
+    on: boolx3 = boolx3(true, false, true),
+    basis: f32x2x2 = f32x2x2(f32x2(1.0, 2.0), f32x2(3.0, 4.0)),
+    name: []const u8 = "a \"light\"\n",
+    other: []const u8 = FD_NAME,
+    empty: []const u8 = "",
+    none: []const u8,              // no default: zero with '..'
+    power: f32 = 2.0,
+    id: u32,
+}
+
+fn fd_right(l: FdLight) -> bool
+{
+    return l.color.x == 1.0
+        && l.color.y == 0.5
+        && l.color.z == 0.25
+        && l.up.y == 1.0
+        && l.up.x == 0.0
+        && l.tint.y == 0.5
+        && l.tint.w == 1.0
+        && l.white.z == 1.0
+        && l.cell.x == -3
+        && l.cell.y == 7
+        && i32(l.bytes.x) == -1
+        && l.bytes.z == -128
+        && l.wide.x == 0.1
+        && bitcast(u64, l.wide.y) == 0x8000000000000000
+        && l.half.y == -2.0
+        && l.on.x
+        && !l.on.y
+        && l.on.z
+        && l.basis[1].x == 3.0
+        && l.basis[0].y == 2.0
+        && str.equal(l.name, "a \"light\"\n")
+        && str.equal(l.other, "from a const")
+        && len(l.empty) == 0
+        && l.power == 2.0;
+}
+
+const FD_CONST: FdLight = FdLight{ id = 3, .. };
+var fd_global: FdLight = { id = 4, none = "x" };
+
+test "defaults"
+{
+    expect(fd_right(FdLight{ id = 1, none = "given" }));
+    let l = FdLight{ id = 2, .. };
+    expect(fd_right(l) && l.id == 2 && len(l.none) == 0);
+    expect(fd_right(FD_CONST) && FD_CONST.id == 3);
+    expect(fd_right(fd_global) && str.equal(fd_global.none, "x"));
+
+    let g = FdLight{ color = f32x3(9.0), name = "mine", .. };   // given fields win
+    expect(g.color.y == 9.0 && str.equal(g.name, "mine") && g.up.y == 1.0);
+}
+
+struct FdStep
+{
+    dir: f32x3 = f32x3(1.0, -2.0, 0.5),
+    weight: f32x2 = f32x2(0.5),
+    k: u32x2 = u32x2(3, 4),
+}
+
+kernel fd_kernel(xs: []f32, out: []f32x3) grid(1) group(64)
+{
+    let i = global_id.x;
+    let step = FdStep{ weight = f32x2(xs[i], 1.0) };
+    out[i] = step.dir * step.weight.x + f32(step.k.y);
+}
+
+test "in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 64);
+    let out = mem.alloc(&arena, f32x3, 64);
+    for (i in 0..u32(64)) { xs[i] = f32(i); }
+    cpu.dispatch(&pool, fd_kernel, 64, xs, out);
+    for (i in 0..u32(64)) { expect(out[i].x == f32(i) + 4.0 && out[i].y == f32(i) * -2.0 + 4.0); }
+}

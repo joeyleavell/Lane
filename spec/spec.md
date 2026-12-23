@@ -180,7 +180,7 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 - A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
 - An enum has an explicit backing type, and every listed value must fit in it.
 - A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213. Padding fields named `_` in a packed struct may be left out.
-- A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
+- A struct field may have a default: `kind: Kind = KIND_B`, `up: f32x3 = f32x3(0.0, 1.0, 0.0)`, `title: []const u8 = "untitled"`. It is a number, bool, enum value, vector, matrix, string (`[]const u8`) or `null`, known at compile time (it may name a `const` or call a function), and a literal may leave that field out. Structs, arrays and other slices have no defaults yet (L0200).
 - A field may carry attributes, `@range(0.0, 10.0) @hidden power: f32`: the stage attributes of §9.4, or metadata that reflection reads (§11.1).
 - A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 

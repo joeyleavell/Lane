@@ -1062,6 +1062,25 @@ static IrValue field_fill(Lower *L, Field *fd) {
     if (!fd->has_def) return e_zero(L, fd->type);
     TypeKind k = tk(L, fd->type);
     if (k == TY_FLOAT || k == TY_PTR) return e_const_bits(L, fd->type, fd->def_bits);
+    if (k == TY_SLICE) return e_text(L, (const char *)fd->def_bytes, fd->def_bits);
+    if (k == TY_VECTOR || k == TY_MATRIX) {
+        const Type ty = *type_get(L->t, fd->type);
+        u64 es = type_size(L->c, ty.elem);
+        u32 rows = k == TY_MATRIX ? ty.bits : (u32)ty.count, cols = k == TY_MATRIX ? (u32)ty.count : 1;
+        TypeId col = k == TY_MATRIX ? type_vector(L->t, ty.elem, ty.bits) : fd->type;
+        IrValue cv[4], comps[16];
+        for (u32 i = 0; i < cols; i++) {
+            for (u32 r = 0; r < rows; r++) {
+                const u8 *e = fd->def_bytes + (i * rows + r) * es;
+                u64 bits = 0;
+                if (tk(L, ty.elem) == TY_FLOAT) memcpy(&bits, e, (size_t)es);
+                else bits = (u64)const_from_bytes(L->t, L->c->syms, ty.elem, e);   // signed ones sign-extended
+                comps[r] = e_const_bits(L, ty.elem, bits);
+            }
+            cv[i] = e_list(L, IR_MAKE, col, comps, rows, 0);
+        }
+        return k == TY_MATRIX ? e_list(L, IR_MAKE, fd->type, cv, cols, 0) : cv[0];
+    }
     return e_const(L, fd->type, (i64)fd->def_bits, false);
 }
 

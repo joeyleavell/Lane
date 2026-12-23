@@ -239,7 +239,9 @@ static void resolve_kernel_attrs(Checker *c, Symbol *s) {
     s->grid_dims = grid ? grid : 1;
 }
 
-// name: T = value: a scalar (number, bool, enum) or null, known at compile time.
+// name: T = value: a scalar (number, bool, enum), a vector or matrix, a string or null,
+// known at compile time.
+static Str slice_string(const u8 *p);   // comptime.c
 static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resources) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -253,13 +255,31 @@ static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resourc
     v = coerce(c, v, f->type, def);
     if (v_err(c, v)) return;
     if (ast->kind[def] == N_NULL_LIT) { f->has_def = true; return; }
+    if (v.flags & VF_UNDEF) {
+        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default is a value, not 'undefined'");
+        return;
+    }
     if (k == TY_FLOAT) {
         u8 b[8] = { 0 };
         if (comptime_eval(c, def, f->type, b)) { memcpy(&f->def_bits, b, 8); f->has_def = true; }
         return;
     }
+    if (k == TY_VECTOR || k == TY_MATRIX || f->type == t->t_string) {
+        u8 *b = arena_array(c->arena, u8, type_size(c, f->type));
+        if (!comptime_eval(c, def, f->type, b)) return;
+        if (f->type == t->t_string) {   // the text itself: each literal that takes it writes it as its own
+            Str s = slice_string(b);
+            b = arena_array(c->arena, u8, s.len + 1);
+            memcpy(b, s.ptr, (size_t)s.len);
+            f->def_bits = (u64)s.len;
+        }
+        f->def_bytes = b;
+        f->has_def = true;
+        return;
+    }
     if (k != TY_INT && k != TY_BOOL && k != TY_ENUM) {
-        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default must be a number, bool, enum value or null");
+        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default must be a number, bool, enum value, vector, "
+                 "matrix, string or null");
         return;
     }
     v = comptime_value(c, v);
