@@ -823,6 +823,19 @@ fn bool_vectors(a: f32x3, b: f32x3)
     check("! on bool vectors", !not.x && not.y && not.z);
 }
 
+packed struct Door : u16 { open: u1, locked: u1, key: u6, wing: i8 }
+
+fn packed_equal(d: Door)
+{
+    var e = d;
+    check("packed structs are equal", e == d && !(e != d));
+    e.wing = -3;
+    check(
+        "packed structs differ",
+        e != d && e == { open = d.open, locked = d.locked, key = d.key, wing = -3 },
+    );
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -837,5 +850,6 @@ pub fn main() -> i32
     defaults();
     const_slices(3);
     bool_vectors(f32x3(1.0, 2.0, 3.0), f32x3(2.0, 2.0, 2.0));
+    packed_equal({ open = 1, locked = 0, key = 33, wing = 3 });
     return failures;
 }

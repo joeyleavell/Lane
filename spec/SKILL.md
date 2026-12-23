@@ -103,7 +103,7 @@ let f:   u5  = w.bits[off +: 5];   // runtime offset, constant width
 let x:   u12 = concat(hi5, lo7);   // the first argument is the high bits
 w.bits[7..12] = rd;                // rd must fit in u5 (u1..u5 widen implicitly)
 
-packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8
+packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8; == and != compare every bit
 enum Op : u3 { add, sub, mul }
 ```
 

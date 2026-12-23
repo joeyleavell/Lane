@@ -178,6 +178,7 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 
 - `struct` layout is C layout. It is identical on the CPU and in SPIR-V (scalar block layout), so one definition serves both.
 - The field widths of a `packed struct` must add up to exactly the width of its backing type. Unused bits are named `_`: `_: u3`.
+- `==` and `!=` compare two values of one packed struct, bit for bit, as comparing their backing integers does; bits named `_` count too (a literal leaves them 0). `flags == { alive = 1, kind = 2, team = 3 }` and `flags != { .. }` work, since the literal takes the other side's type. There is no `<`, and a plain `struct` has neither (L0206).
 - A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
 - An enum has an explicit backing type, and every listed value must fit in it.
 - A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213. Padding fields named `_` in a packed struct may be left out.

@@ -497,9 +497,10 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
         if (ty_is_error(t, ty)) return v_error(c);
         TypeKind k = type_kind(t, ty_scalar(t, ty));
         bool ok = ty_is_numeric(t, ty) ||
-                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR || k == TY_FNPTR));
+                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR || k == TY_FNPTR || k == TY_PACKED));
         if (!ok) {
-            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s", op_text, TN(c, ty, x));
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s%s", op_text, TN(c, ty, x),
+                     k == TY_PACKED ? " (packed structs have == and != only)" : k == TY_STRUCT ? "; compare its fields" : "");
             return v_error(c);
         }
         r.type = bool_like(c, ty);

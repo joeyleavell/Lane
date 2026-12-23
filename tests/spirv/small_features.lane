@@ -1,5 +1,5 @@
-// Small language features in kernels: p.*, vector defaults of struct fields, &&, || and ! on bool
-// vectors, on the GPU as in the interpreter.
+// Small language features in kernels, on the GPU as in the interpreter: p.*, vector defaults of
+// struct fields, &&, || and ! on bool vectors, == on packed structs, fract and atan2.
 
 import std.mem;
 import std.cpu;
@@ -125,5 +125,50 @@ test "&&, || and ! on bool vectors in a kernel"
             + sf_bit(fy, 4)
             + sf_bit(fz, 5);
         expect(out[i] == want + picked * 64 + 256);
+    }
+}
+
+enum SfMode : u2 { off, slow, quick }
+packed struct SfFlags : u8 { alive: u1, kind: u3, mode: SfMode, _: u2 }
+packed struct SfKey : u64 { slot: u24, layer: i8, tag: u32 }
+
+const SF_IDLE: SfFlags = { alive = 1, kind = 0, mode = .off };
+
+kernel sf_packed(flags: []SfFlags, keys: []SfKey, find: SfKey, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(flags)) { return; }
+    let f = flags[i];
+    var r: u32 = 0;
+    if (f == flags[0]) { r += 1; }
+    if (f != { alive = 1, kind = 2, mode = .quick }) { r += 2; }
+    if (keys[i] == find) { r += 4; }
+    if (find != { slot = 5, layer = -1, tag = 9 }) { r += 8; }   // uniform
+    r += select(f == bitcast(SfFlags, u8(1)), u32(16), 0);
+    out[i] = r;
+}
+
+test "== on packed structs in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let flags = mem.alloc(&arena, SfFlags, 128);
+    let keys = mem.alloc(&arena, SfKey, 128);
+    let out = mem.alloc(&arena, u32, 128);
+    for (i in 0..u32(128))
+    {
+        flags[i] = bitcast(SfFlags, trunc(u8, i * 5 + 1));
+        keys[i] = { slot = 5, layer = trunc(i8, bitcast(i32, i % 4) - 2), tag = 9 + i / 64 };
+    }
+    let find: SfKey = { slot = 5, layer = -1, tag = 9 };
+    cpu.dispatch(&pool, sf_packed, 128, flags, keys, find, out);
+    for (i in 0..u32(128))
+    {
+        let f = trunc(u8, i * 5 + 1);
+        var want: u32 = 0;
+        if (f == 1) { want += 17; }
+        if (f != 0x25) { want += 2; }
+        if (i % 4 == 1 && i < 64) { want += 4; }
+        expect(out[i] == want);
     }
 }

@@ -864,6 +864,11 @@ static IrValue lower_binary(Lower *L, u32 n) {
     if (op >= IR_EQ && op <= IR_GE) {
         TypeId U = operand_type(L, an, bn);
         IrValue a = lv_to(L, an, U), b = lv_to(L, bn, U);
+        if (tk(L, U) == TY_PACKED) {   // every bit: the backing integers
+            TypeId B = L->c->syms[type_get(L->t, U)->decl]->backing;
+            a = e_op(L, IR_BITCAST, B, a, 0, 0);
+            b = e_op(L, IR_BITCAST, B, b, 0, 0);
+        }
         return e_op(L, op, R, a, b, 0);
     }
     if (op == IR_SHL || op == IR_SHR) {

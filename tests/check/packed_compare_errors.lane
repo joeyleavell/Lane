@@ -1,0 +1,12 @@
+// expect: L0206 L0204 L0206 L0204
+packed struct PceA : u8 { a: u4, b: u4 }
+packed struct PceB : u8 { a: u4, b: u4 }
+struct PceS { a: u32 }
+
+fn pce_errors(a: PceA, b: PceB, s: PceS)
+{
+    let c = a < a;    // L0206: == and != only
+    let d = a == b;   // L0204: different types
+    let e = s == s;   // L0206: a struct is compared by its fields
+    let f = a == 3;   // L0204: bitcast(PceA, u8(3))
+}
