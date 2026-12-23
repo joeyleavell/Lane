@@ -857,6 +857,14 @@ static bool native_data_section(NGen *G, u32 main_fi, u8 **data_out, u32 *total_
         }
         // (The interpreter's memory is kept: nothing else uses it.)
     }
+    // In the order of their addresses: lld makes the image's base relocations page by page as they
+    // come, and one that steps back gets an entry Windows refuses to move the image with.
+    for (u32 i = 1; i < ndrel; i++) {
+        CoffReloc r = drel[i];
+        u32 k = i;
+        while (k && drel[k - 1].at > r.at) { drel[k] = drel[k - 1]; k--; }
+        drel[k] = r;
+    }
     *data_out = data;
     *total_out = data_total;
     *globals_base_out = globals_base;

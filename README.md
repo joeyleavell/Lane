@@ -116,7 +116,7 @@ let (add, found) = lib.symbol(fn (u32, u32) -> u32, &game, "add");
 
 The library has its own runtime copy and module variables, shares the host's memory, and reports
 failures with its own source lines. Two copies (two versions) load side by side. Calls work in
-executables; `lane run` refuses them. Run `python tests/dll.py`.
+executables; `lane run` refuses them. Run `python tests/dll.py` and `python tests/data_relocs.py`.
 
 ### External modules
 
