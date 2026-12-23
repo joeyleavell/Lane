@@ -1,0 +1,7 @@
+import std.build;
+pub const project = build.Project{
+    name = "many_functions",
+    outputs = [build.exe("many_functions", ".")],
+    cpu_targets = [build.avx2],
+    ..
+};

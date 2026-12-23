@@ -56,7 +56,7 @@ for %%L in (4 32 64) do (
     )
 )
 if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
-for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%tests\exe\lang" "%ROOT%tests\exe\calls" "%ROOT%examples\stats") do (
+for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%tests\exe\lang" "%ROOT%tests\exe\calls" "%ROOT%tests\exe\many_functions" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
 call :args_check || exit /b 1
@@ -85,7 +85,7 @@ rem Step 9: the executables again, built by lane build --release (LLVM), and the
 :release_checks
 set "BUILD=--release"
 set "LABEL= (release)"
-for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%tests\exe\lang" "%ROOT%tests\exe\calls" "%ROOT%examples\stats") do (
+for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%tests\exe\lang" "%ROOT%tests\exe\calls" "%ROOT%tests\exe\many_functions" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
 )
 call :args_check || exit /b 1

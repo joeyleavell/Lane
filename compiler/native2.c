@@ -2050,12 +2050,20 @@ typedef struct N2Ext {
     N2ExtArg  args[24];
 } N2Ext;
 
+static const char *n2_cstr(NGen *G, Str s) {
+    char *p = arena_array(G->arena, char, (u64)s.len + 1);
+    memcpy(p, s.ptr, (size_t)s.len);
+    return p;
+}
+
 // An extern "C" call (Windows x64): every argument's memory image in the
 // extern area; the call loads registers and stack slots from them.
 static bool n2_call_extern(N2 *N, IrValue v, IrInst *in) {
     IrFunc *f = N->f;
-    if (!N->G->obj) return n2_no(N, in->op == IR_CALL_C ? "a call through a C function pointer in the JIT"
-                                                         : "an extern call in the JIT");
+    if (!N->G->obj) {   // the JIT: only the runtime's functions the compiler has too (std.cpu's atomics)
+        if (in->op == IR_CALL_C) return n2_no(N, "a call through a C function pointer in the JIT");
+        if (!nh_find(n2_cstr(N->G, N->G->c->syms[in->imm]->name))) return n2_no(N, "an extern call in the JIT");
+    }
     u32 *items = ir_list_items(f, in->list);
     u32 n = ir_list_count(f, in->list);
     bool has_ret = in->type && in->type != N->G->t->t_void;
@@ -10855,11 +10863,7 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
             memcpy(name, sym->name.ptr, (size_t)sym->name.len);
             ng_addr(G, P(i->d), ng_sym(G, name, NULL), 0);
-            if (G->extern_count < ARRAY_COUNT(G->externs)) {
-                bool seen = false;
-                for (u32 k = 0; k < G->extern_count; k++) seen |= G->externs[k] == (u32)i->imm;
-                if (!seen) G->externs[G->extern_count++] = (u32)i->imm;
-            }
+            ng_record_extern(G, (u32)i->imm);
             break;
         }
         ng_addr(G, P(i->d), ng_sym(G, NSYM_DATA, G->m->data), i->imm);
@@ -11942,17 +11946,12 @@ static void n2_emit_inst(N2Emit *E, MInst *i, u32 next_block) {
             x_call_reg(x, RAX);
         } else {
             Symbol *sym = G->c->syms[e->sym];
-            char *name = arena_array(G->arena, char, (u64)sym->name.len + 1);
-            memcpy(name, sym->name.ptr, (size_t)sym->name.len);
-            ng_addr(G, RAX, ng_sym(G, name, NULL), 0);
+            const char *name = n2_cstr(G, sym->name);
+            ng_addr(G, RAX, ng_sym(G, name, G->obj ? NULL : nh_find(name)), 0);
             x_vzeroupper(x);
             x_call_reg(x, RAX);
         }
-        if (!e->target_img && G->extern_count < ARRAY_COUNT(G->externs)) {
-            bool seen = false;
-            for (u32 k = 0; k < G->extern_count; k++) seen |= G->externs[k] == e->sym;
-            if (!seen) G->externs[G->extern_count++] = e->sym;
-        }
+        if (!e->target_img) ng_record_extern(G, e->sym);
         XMem r = xm(RSP, (i32)e->ret_img);
         if (e->ret_kind == 1) x_mov_store64(x, r, RAX);
         else if (e->ret_kind == 2) x_movss_store(x, r, 0);

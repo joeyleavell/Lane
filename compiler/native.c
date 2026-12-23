@@ -54,7 +54,7 @@ typedef struct NGen {
     NLeaves  *leaf_cache;
     u32       leaf_cap;
     u32      *fn_labels;     // per IR function: label + 1
-    u32       queue[4096], queue_count;
+    u32      *queue, queue_count, queue_cap;   // functions to generate, in order
     bool      failed;
     // The function being generated.
     IrFunc   *f;
@@ -71,7 +71,7 @@ typedef struct NGen {
     u32       globals_size;
     char     *strings;       // failure messages ("file:line:col: ..."), NUL-terminated
     u32       strings_n, strings_cap;
-    u32       externs[256], extern_count;   // extern "C" functions called
+    u32      *externs, extern_count, extern_cap;   // extern "C" functions called (ng_record_extern)
     bool      gpu_host;      // the program uses the std.gpu host API (not in the CPU runtime yet)
     u32       save_area;     // frame offset: callee-saved GPRs (7 x 8 bytes), then xmm6-15
     u32       used_gprs;     // bit per GPR the function uses
@@ -106,6 +106,24 @@ typedef struct NGen {
     struct NDiag *pend;
     u32       pend_count, pend_cap;
 } NGen;
+
+// Appends to one of NGen's growing lists.
+static void ng_push_u32(NGen *G, u32 **list, u32 *count, u32 *cap, u32 x) {
+    if (*count == *cap) {
+        u32 n = *cap ? *cap * 2 : 64;
+        u32 *p = arena_array(G->arena, u32, n);
+        if (*count) memcpy(p, *list, sizeof(u32) * *count);
+        *list = p;
+        *cap = n;
+    }
+    (*list)[(*count)++] = x;
+}
+
+// The program calls (or takes the address of) the extern "C" function sym.
+static void ng_record_extern(NGen *G, u32 sym) {
+    for (u32 k = 0; k < G->extern_count; k++) if (G->externs[k] == sym) return;
+    ng_push_u32(G, &G->externs, &G->extern_count, &G->extern_cap, sym);
+}
 
 typedef struct NDiag {
     DiagSeverity sev;
@@ -510,6 +528,18 @@ static void nh_tex_sample_ext(u32 index, u32 sampler, const float *in, u8 *out) 
     }
 }
 
+// std.cpu's atomics, as the runtime has them (runtime/cpu/lane_cpu.c): what kernels run by the test runner call.
+static u32 lane_atomic_load_32(u32 *p, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_LOAD, 4, p, 0, 0, o); }
+static u64 lane_atomic_load_64(u64 *p, u32 o) { return lane_os_atomic(LANE_ATOMIC_LOAD, 8, p, 0, 0, o); }
+static void lane_atomic_store_32(u32 *p, u32 v, u32 o) { lane_os_atomic(LANE_ATOMIC_STORE, 4, p, v, 0, o); }
+static void lane_atomic_store_64(u64 *p, u64 v, u32 o) { lane_os_atomic(LANE_ATOMIC_STORE, 8, p, v, 0, o); }
+static u32 lane_atomic_add_32(u32 *p, u32 v, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_ADD, 4, p, v, 0, o); }
+static u64 lane_atomic_add_64(u64 *p, u64 v, u32 o) { return lane_os_atomic(LANE_ATOMIC_ADD, 8, p, v, 0, o); }
+static u32 lane_atomic_exchange_32(u32 *p, u32 v, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_EXCHANGE, 4, p, v, 0, o); }
+static u64 lane_atomic_exchange_64(u64 *p, u64 v, u32 o) { return lane_os_atomic(LANE_ATOMIC_EXCHANGE, 8, p, v, 0, o); }
+static u32 lane_atomic_cas_32(u32 *p, u32 e, u32 d, u32 o) { return (u32)lane_os_atomic(LANE_ATOMIC_CAS, 4, p, e, d, o); }
+static u64 lane_atomic_cas_64(u64 *p, u64 e, u64 d, u32 o) { return lane_os_atomic(LANE_ATOMIC_CAS, 8, p, e, d, o); }
+
 // Every C function native code calls, by name: in an executable the runtime
 // defines each (runtime/cpu), in the JIT the compiler's own copy is called.
 static const struct { const char *name; const void *fn; } nh_table[] = {
@@ -524,7 +554,18 @@ static const struct { const char *name; const void *fn; } nh_table[] = {
     { "nh_tex_load", (const void *)nh_tex_load }, { "nh_tex_store", (const void *)nh_tex_store },
     { "nh_tex_sample", (const void *)nh_tex_sample },
     { "nh_tex_sample_ext", (const void *)nh_tex_sample_ext }, { "lane_gang_yield", (const void *)gang_yield },
+    { "lane_atomic_load_32", (const void *)lane_atomic_load_32 }, { "lane_atomic_load_64", (const void *)lane_atomic_load_64 },
+    { "lane_atomic_store_32", (const void *)lane_atomic_store_32 }, { "lane_atomic_store_64", (const void *)lane_atomic_store_64 },
+    { "lane_atomic_add_32", (const void *)lane_atomic_add_32 }, { "lane_atomic_add_64", (const void *)lane_atomic_add_64 },
+    { "lane_atomic_exchange_32", (const void *)lane_atomic_exchange_32 }, { "lane_atomic_exchange_64", (const void *)lane_atomic_exchange_64 },
+    { "lane_atomic_cas_32", (const void *)lane_atomic_cas_32 }, { "lane_atomic_cas_64", (const void *)lane_atomic_cas_64 },
 };
+
+// The compiler's own copy of the C function called name, for JIT code; NULL: it has none.
+static const void *nh_find(const char *name) {
+    for (u32 i = 0; i < ARRAY_COUNT(nh_table); i++) if (!strcmp(nh_table[i].name, name)) return nh_table[i].fn;
+    return NULL;
+}
 
 static void call_c(NGen *G, const void *fn) {
     const char *name = NULL;

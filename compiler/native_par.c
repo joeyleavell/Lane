@@ -144,7 +144,7 @@ static void npar_compile(NParWorker *W, u32 fi) {
     G->locs = NULL; G->loc_count = G->loc_cap = 0;
     G->wl = NULL; G->wl_count = G->wl_cap = 0;
     G->pend = NULL; G->pend_count = G->pend_cap = 0;
-    G->extern_count = 0;
+    G->externs = NULL; G->extern_count = G->extern_cap = 0;
     G->failed = false;
     G->gpu_host = false;
     G->last_line = 0;
@@ -370,11 +370,7 @@ static bool npar_merge(NGen *G, u32 fi, NParResult *R) {
         memcpy(G->strings + G->strings_n, R->strings, R->strings_n);
         G->strings_n += R->strings_n;
     }
-    for (u32 k = 0; k < R->extern_count; k++) {
-        bool seen = false;
-        for (u32 j = 0; j < G->extern_count; j++) seen |= G->externs[j] == R->externs[k];
-        if (!seen && G->extern_count < ARRAY_COUNT(G->externs)) G->externs[G->extern_count++] = R->externs[k];
-    }
+    for (u32 k = 0; k < R->extern_count; k++) ng_record_extern(G, R->externs[k]);
     u32 line_base = G->line_count, loc_base = G->loc_count;
     NPAR_GROW(G->arena, G->lines, G->line_count, G->line_cap, R->line_count);
     for (u32 k = 0; k < R->line_count; k++) G->lines[G->line_count++] = (NLine){ base + R->lines[k].offset, R->lines[k].line };

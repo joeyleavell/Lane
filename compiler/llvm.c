@@ -1461,8 +1461,9 @@ static bool ll_queue(LL *L, u32 fi) {
         cv_name(L->G, f, name, sizeof name);
         for (char *p = name; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';   // a type argument: extern "C" fn(...)
         bool clash = false;
-        for (u32 q = 0; q + 1 < L->queue_count; q++) if (!strcmp(L->fname[L->queue[q]], ls(L, "@\"%s\"", name))) clash = true;
-        L->fname[fi] = clash ? ls(L, "@\"%s#%u\"", name, fi) : ls(L, "@\"%s\"", name);
+        const char *quoted = ls(L, "@\"%s\"", name);
+        for (u32 q = 0; q + 1 < L->queue_count && !clash; q++) clash = !strcmp(L->fname[L->queue[q]], quoted);
+        L->fname[fi] = clash ? ls(L, "@\"%s#%u\"", name, fi) : quoted;
     }
     return true;
 }
@@ -1613,12 +1614,6 @@ static const char *ll_extern_decl(LL *L, Symbol *s, IrInst *in) {
     ll_declare(L, name, ls(L, "declare %s %s(%s)", crt, name, b.p ? b.p : ""));
     free(b.p);
     return name;
-}
-
-static void ll_record_extern(LL *L, u32 sym) {
-    NGen *G = L->G;
-    for (u32 k = 0; k < G->extern_count; k++) if (G->externs[k] == sym) return;
-    if (G->extern_count < ARRAY_COUNT(G->externs)) G->externs[G->extern_count++] = sym;
 }
 
 static const char *ll_helper1(LL *L, const char *name, LSc s, const char *x, bool v) {
@@ -2930,7 +2925,7 @@ static void ll_inst(LL *L, IrValue v) {
     } break;
     case IR_CALL_EXTERN: {
         Symbol *s = L->c->syms[in->imm];
-        ll_record_extern(L, in->imm);
+        ng_record_extern(L->G, in->imm);
         if (s->link.len) native_add_lib(s->link);
         const char *fn = ll_extern_decl(L, s, in);
         R = ll_call_c(L, fn, in);
@@ -2947,7 +2942,7 @@ static void ll_inst(LL *L, IrValue v) {
         break;
     case IR_EXTERN_ADDR: {
         Symbol *s = L->c->syms[in->imm];
-        ll_record_extern(L, in->imm);
+        ng_record_extern(L->G, in->imm);
         if (s->link.len) native_add_lib(s->link);
         R = ls(L, "@%.*s", (int)s->name.len, s->name.ptr);
         ll_declare(L, R, ls(L, "declare void %s()", R));
@@ -4201,7 +4196,8 @@ static bool llvm_compile(LL *L, Checker *c, const char *clang, LBuf *dbgh, const
 extern void __chkstk(void);
 
 static const void *llvm_jit_helper(const char *name) {
-    for (u32 i = 0; i < ARRAY_COUNT(nh_table); i++) if (!strcmp(nh_table[i].name, name)) return nh_table[i].fn;
+    const void *own = nh_find(name);
+    if (own) return own;
     static const struct { const char *name; const void *fn; } crt[] = {
         { "memcpy", (const void *)memcpy }, { "memmove", (const void *)memmove }, { "memset", (const void *)memset },
         { "fmodf", (const void *)fmodf }, { "fmod", (const void *)fmod }, { "__chkstk", (const void *)__chkstk },

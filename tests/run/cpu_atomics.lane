@@ -1,0 +1,41 @@
+// std.cpu's atomics in functions a kernel calls: the runtime's C functions,
+// which lane test --native calls from the kernel's x86 code too.
+
+import std.mem;
+import std.cpu;
+
+struct Shared
+{
+    a: u32,
+    b: u64,
+    seen: u32,
+    old: u64,
+}
+
+fn work(s: *Shared, k: u32)
+{
+    let before = cpu.atomic_add(&s.a, k, .acq_rel);
+    cpu.atomic_add(&s.b, (u64(1) << 40) + u64(before), .relaxed);
+    s.seen = s.seen * 3 + cpu.atomic_exchange(&s.a, cpu.atomic_load(&s.a, .acquire) + 1, .seq_cst);
+    s.old = s.old * 5 + cpu.atomic_load(&s.b, .acquire);
+    cpu.atomic_cas(&s.b, cpu.atomic_load(&s.b, .relaxed), s.old, .acq_rel);
+    if (k == 3) { cpu.atomic_store(&s.a, 1000, .release); }
+    if (k == 5) { cpu.atomic_store(&s.b, u64(7) << 33, .release); }
+}
+
+kernel run(s: *Shared) grid(1) group(64)
+{
+    if (subgroup_id != 0) { return; }
+    work(s, group_id.x);
+}
+
+test "a kernel's functions use std.cpu's atomics"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, { threads = 1 });
+    var s = Shared{ a = 0, b = 0, seen = 0, old = 0 };
+    cpu.dispatch(&pool, run, 64 * 8, &s);
+    var e = Shared{ a = 0, b = 0, seen = 0, old = 0 };
+    for (k in 0..u32(8)) { work(&e, k); }
+    expect(s.a == e.a && s.b == e.b && s.seen == e.seen && s.old == e.old);
+}

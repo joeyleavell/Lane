@@ -1168,7 +1168,9 @@ static void exec_extern(Interp *I, Frame *fr, IrInst *in, u8 *out) {
         return;
     }
     if (str_eq(s->name, STR("lane_pool_create")) && n == 2) {
-        memset(out, 0, tsize(I, in->type));   // the interpreter runs dispatches on the calling thread
+        u32 threads = 1;   // the interpreter runs dispatches on the calling thread, with no handle
+        memset(out, 0, tsize(I, in->type));
+        memcpy(out + 8, &threads, 4);
         return;
     }
     if (s->link.len) { exec_ffi(I, fr, in, s, out); return; }

@@ -1,0 +1,20 @@
+// More functions than the x86 backend once had room for (4096; LaneEngine's
+// editor reached it): each value of N is a function of its own, 6000 of them.
+
+import std.io;
+
+const COUNT: u32 = 6000;
+
+fn node(comptime N: u32, x: u32) -> u32
+{
+    var r = (x ^ N) * 31;
+    comptime if (N * 2 < COUNT) { r += node(N * 2, r); }
+    comptime if (N * 2 + 1 < COUNT) { r += node(N * 2 + 1, r); }
+    return r;
+}
+
+fn main() -> i32
+{
+    io.print(f"{node(1, 7)}\n");
+    return 0;
+}

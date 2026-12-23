@@ -6,6 +6,8 @@
 
 import std.mem;
 
+// (Under lane run and lane test the interpreter runs dispatches on the calling
+// thread: handle is null and threads is 1, whatever was asked for.)
 pub struct Pool
 {
     handle: *u8,

@@ -21,8 +21,7 @@ static u32 native_fn_label(NGen *G, u32 fi) {
     }
     if (!G->fn_labels[fi]) {
         G->fn_labels[fi] = x_label(&G->x) + 1;
-        if (G->queue_count < ARRAY_COUNT(G->queue)) G->queue[G->queue_count++] = fi;
-        else ng_fail(G, 0, "more than %u functions in one program", (unsigned)ARRAY_COUNT(G->queue));
+        ng_push_u32(G, &G->queue, &G->queue_count, &G->queue_cap, fi);
     }
     return G->fn_labels[fi] - 1;
 }
