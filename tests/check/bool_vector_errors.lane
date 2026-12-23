@@ -1,0 +1,9 @@
+// expect: L0206 L0206 L0206 L0206 L0208
+fn bve_errors(a: boolx3, b: boolx2, on: bool, v: f32x3)
+{
+    let c = a && b;           // L0206: not the same size
+    let d = on && a;          // L0206: write boolx3(on)
+    let e = a || v;           // L0206
+    let f = !v;               // L0206
+    if (a && a) { return; }   // L0208
+}

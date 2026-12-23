@@ -510,12 +510,22 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
         return r;
     }
     case TOK_AND_AND: case TOK_OR_OR: {
-        if (type_kind(t, a.type) != TY_BOOL || type_kind(t, b.type) != TY_BOOL) {
-            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs bools, found %s and %s", op_text,
-                     TN(c, a.type, x), TN(c, b.type, y));
+        if (!ty_is_bool_like(t, a.type) || a.type != b.type) {
+            // One bool with a vector is refused, not broadcast: 'i < n && v < w' reads as if it
+            // skipped the right side, and a vector's && never does.
+            TypeId vec = ty_is_bool_like(t, a.type) && ty_is_bool_like(t, b.type)
+                             ? (type_kind(t, a.type) == TY_VECTOR ? a.type : b.type) : 0;
+            char z[96];
+            if (vec && (a.type == t->t_bool || b.type == t->t_bool)) {
+                error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs two bools or two bool vectors of one size, found %s and %s; "
+                         "write the bool as %s(b)", op_text, TN(c, a.type, x), TN(c, b.type, y), TN(c, vec, z));
+            } else {
+                error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs bools, found %s and %s", op_text,
+                         TN(c, a.type, x), TN(c, b.type, y));
+            }
             return v_error(c);
         }
-        r.type = t->t_bool;
+        r.type = a.type;
         if ((a.flags & b.flags & VF_CONST) && a.cv.kind == CV_BOOL && b.cv.kind == CV_BOOL) {
             r.cv = (ConstVal){ .kind = CV_BOOL, .i = op == TOK_AND_AND ? (a.cv.i && b.cv.i) : (a.cv.i || b.cv.i) };
             r.flags |= VF_CONST;

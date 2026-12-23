@@ -800,6 +800,11 @@ static TypeId operand_type(Lower *L, u32 a, u32 b) {
 
 static IrValue lower_logical(Lower *L, u32 n, bool is_and) {
     Ast *ast = L->ast;
+    TypeId T = L->info[n].type;
+    if (tk(L, T) == TY_VECTOR) {   // element by element: both sides are always evaluated
+        IrValue x = lv_to(L, ast->a[n], T), y = lv_to(L, ast->b[n], T);
+        return e_op(L, is_and ? IR_AND : IR_OR, T, x, y, 0);
+    }
     IrValue a = lv_to(L, ast->a[n], L->t->t_bool);
     if (vary(L, a)) {
         IrValue b = lv_to(L, ast->b[n], L->t->t_bool);

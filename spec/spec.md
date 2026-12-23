@@ -280,6 +280,7 @@ switch (layout) { case .initial, .general: { ... } default: { ... } }
 - Denormals are flushed to zero for `f32` and `f16` on every target (the MXCSR FTZ/DAZ bits on CPU, `DenormFlushToZero` in SPIR-V). This avoids a well-known cliff where CPU work slows down dramatically. `f64` keeps denormals.
 - Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask. Comparing small vectors gives a vector of `bool` (`boolx3`), and `select` accepts one element-wise.
 - `&&` and `||` short-circuit when the left operand is uniform. When it is varying, both sides are evaluated (masked): a branch per lane would cost the same anyway.
+- On vectors of `bool` (`p >= lo && p <= hi`), `&&`, `||` and `!` work element by element and give a vector. Both sides are always evaluated, in `fn` code too: the elements may disagree, so there is no one answer to skip the right side on. So a vector and a single `bool` do not mix (L0206), since `i < n && v < w` would read as if it guarded the right side: write `boolx3(b) && v`. A condition is one `bool` (L0208): combine the elements (`v.x && v.y`), or choose per element with `select`.
 
 ### 5.2 Bits
 

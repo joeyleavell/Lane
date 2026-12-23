@@ -1,5 +1,5 @@
-// Small language features in kernels: p.*, vector defaults of struct fields, on the GPU as in the
-// interpreter.
+// Small language features in kernels: p.*, vector defaults of struct fields, &&, || and ! on bool
+// vectors, on the GPU as in the interpreter.
 
 import std.mem;
 import std.cpu;
@@ -63,5 +63,67 @@ test "vector defaults in a kernel"
     {
         let f = f32(i);
         expect(out[i].x == f - 1.0 && out[i].y == f * -2.0 - 2.0 && out[i].z == f * 0.5 - 3.0);
+    }
+}
+
+spmd fn sf_inside(p: varying f32x3, lo: uniform f32x3, hi: uniform f32x3) -> varying boolx3
+{
+    return p >= lo && p <= hi;
+}
+
+kernel sf_bools(ps: []f32x3, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(ps)) { return; }
+    let lo = f32x3(-1.0, 0.0, 1.0);
+    let hi = f32x3(1.0, 2.0, 3.0);
+    let ins = sf_inside(ps[i], lo, hi);
+    let far = ps[i] > f32x3(2.5) || !ins && ps[i] < f32x3(-1.5);
+    let both = lo < hi && !(lo == hi);   // uniform
+    let pick = select(ins || far, f32x3(1.0), f32x3(0.0));
+    out[i] = u32(u1(ins.x))
+        + u32(u1(ins.y)) * 2
+        + u32(u1(ins.z)) * 4
+        + u32(u1(far.x)) * 8
+        + u32(u1(far.y)) * 16
+        + u32(u1(far.z)) * 32
+        + u32(pick.x + pick.y + pick.z) * 64
+        + u32(u1(both.x && both.y && both.z)) * 256;
+}
+
+fn sf_bit(b: bool, at: u32) -> u32
+{
+    if (b) { return 1 << at; }
+    return 0;
+}
+
+test "&&, || and ! on bool vectors in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let ps = mem.alloc(&arena, f32x3, 128);
+    let out = mem.alloc(&arena, u32, 128);
+    for (i in 0..u32(128))
+    {
+        ps[i] = f32x3(f32(i % 8) - 4.0, f32(i % 9) - 3.0, f32(i % 11) - 5.0);
+    }
+    cpu.dispatch(&pool, sf_bools, 128, ps, out);
+    for (i in 0..u32(128))
+    {
+        let p = ps[i];
+        let ix = p.x >= -1.0 && p.x <= 1.0;
+        let iy = p.y >= 0.0 && p.y <= 2.0;
+        let iz = p.z >= 1.0 && p.z <= 3.0;
+        let fx = p.x > 2.5 || !ix && p.x < -1.5;
+        let fy = p.y > 2.5 || !iy && p.y < -1.5;
+        let fz = p.z > 2.5 || !iz && p.z < -1.5;
+        let picked = sf_bit(ix || fx, 0) + sf_bit(iy || fy, 0) + sf_bit(iz || fz, 0);
+        let want = sf_bit(ix, 0)
+            + sf_bit(iy, 1)
+            + sf_bit(iz, 2)
+            + sf_bit(fx, 3)
+            + sf_bit(fy, 4)
+            + sf_bit(fz, 5);
+        expect(out[i] == want + picked * 64 + 256);
     }
 }

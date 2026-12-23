@@ -819,7 +819,7 @@ static void check_condition(Checker *c, u32 n, Val *out) {
     Val v = check_value(c, n, c->types.t_bool);
     if (!v_err(c, v) && v.type != c->types.t_bool) {
         error_at(c, n, DIAG_CONDITION_NOT_BOOL, "a condition must be a bool, found %s%s", TN(c, v.type, x),
-                 type_kind(&c->types, v.type) == TY_VECTOR ? " (use any(...), all(...) or select)" : "");
+                 type_kind(&c->types, v.type) == TY_VECTOR ? " (combine its elements: v.x && v.y; or choose per element with select)" : "");
     }
     *out = v;
 }

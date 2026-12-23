@@ -812,6 +812,17 @@ fn const_slices(n: u32)
     check("changed", chosen[0].waves[1] == 5);
 }
 
+fn bool_vectors(a: f32x3, b: f32x3)
+{
+    let lt = a < b;
+    let both = lt && a > f32x3(0.0);
+    let either = lt || a == b;
+    let not = !lt;
+    check("&& on bool vectors", both.x && !both.y && !both.z);
+    check("|| on bool vectors", either.x && either.y && !either.z);
+    check("! on bool vectors", !not.x && not.y && not.z);
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -825,5 +836,6 @@ pub fn main() -> i32
     deref();
     defaults();
     const_slices(3);
+    bool_vectors(f32x3(1.0, 2.0, 3.0), f32x3(2.0, 2.0, 2.0));
     return failures;
 }

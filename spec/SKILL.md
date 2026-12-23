@@ -67,7 +67,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - To call a per-lane helper from a kernel, declare it `spmd fn`.
 - `fn` code can call an `spmd fn` directly when all of its parameters are `uniform`; it runs on one gang.
 - `foreach` loops are uniform control flow, so uniform counters can be updated inside one. They update **once per gang-iteration**: `count += 1` with a uniform `count` counts gangs, not elements. Declare `var count: varying u32 = 0;` and `reduce_add` it to count elements.
-- `&&` and `||` on varying values evaluate both sides.
+- `&&` and `||` on varying values evaluate both sides. On bool vectors (`p >= lo && p <= hi`) they and `!` go element by element, always evaluating both sides; both must be vectors (`boolx3(b) && v`).
 - A `fn` called from SPMD code must get uniform arguments.
 - No recursion in `spmd fn` or `kernel`.
 - Kernels are never called directly. Pass the kernel itself: `cpu.dispatch(&pool, k, count, args…)` or `gpu.run(&frame, k, gpu.groups(n, 64), args…)`; the args are checked against `k`'s parameters.
@@ -285,7 +285,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. Compare builtins take an
 | L0203 | packed struct widths add up to N, backing type is M | fix the widths or add a `_: uK` padding field |
 | L0204 | mixed operand types | convert one side explicitly; there are no implicit narrowing or sign changes |
 | L0207 | missing return | return on every path, or end with `return` |
-| L0208 | condition is not bool | compare: `if (x != 0)`; for vectors use `any`/`all` |
+| L0208 | condition is not bool | compare: `if (x != 0)`; for a bool vector combine its elements (`v.x && v.y`) |
 | L0213 | struct literal misses a field | name it, or end the literal with `..` (the rest are zero or their defaults) |
 | L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
 | L0221 | switch misses an enum value | add the `case` or a `default`; a switch with a case for every value (all returning) ends the function, no `return` after it |
