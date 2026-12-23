@@ -143,7 +143,7 @@ static const char *ir_reduce_names[] = { "add", "min", "max", "and", "or" };
 
 #define LANE_MATH(X) \
     X(ABS, "abs") X(SQRT, "sqrt") X(FLOOR, "floor") X(CEIL, "ceil") X(ROUND, "round") X(SIN, "sin") \
-    X(COS, "cos") X(TAN, "tan") X(EXP, "exp") X(LOG, "log") X(POW, "pow") X(MIN, "min") X(MAX, "max") X(CLAMP, "clamp") \
+    X(COS, "cos") X(TAN, "tan") X(EXP, "exp") X(LOG, "log") X(POW, "pow") X(ATAN2, "atan2") X(MIN, "min") X(MAX, "max") X(CLAMP, "clamp") \
     X(FMA, "fma") X(DOT, "dot") X(CROSS, "cross") X(LENGTH, "length") X(NORMALIZE, "normalize") \
     X(POPCOUNT, "popcount") X(CLZ, "clz") X(CTZ, "ctz") X(BIT_REVERSE, "bit_reverse") \
     X(BYTE_SWAP, "byte_swap") X(ROTL, "rotl") X(ROTR, "rotr")

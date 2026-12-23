@@ -117,6 +117,7 @@ enum Op : u3 { add, sub, mul }
 | per-lane conditional work | `if (c) { … }`: predicated, both sides always cost |
 | skip work when no lane needs it | `if (any(c)) { … }` |
 | choose a value per lane | `select(c, a, b)` |
+| fraction, angle (scalars and vectors) | `fract(x)` is `x - floor(x)`; `atan2(y, x)` as in C |
 | a loop where lanes split the iterations | `foreach (i in 0..n) { … }` |
 | a loop that every lane runs the same way | `for (i in 0..n) { … }` with a uniform `n` |
 

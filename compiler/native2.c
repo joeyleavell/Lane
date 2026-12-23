@@ -1606,7 +1606,7 @@ static void n2_leaf_regs(N2 *N, IrValue o, u32 idx, bool varying, u32 out[2]) {
     out[0] = n2_y(N, o, part);
 }
 
-// sin, cos, exp, log, pow and fma: the C helpers the first backend calls.
+// sin, cos, exp, log, pow, atan2 and fma: the C helpers the first backend calls.
 static bool n2_math_call(N2 *N, IrValue v, IrInst *in) {
     if (!n2_type_ok(N, in->type)) return n2_no(N, "math of this type");
     NLeaves *ls = leaves(N->G, in->type);
@@ -1614,12 +1614,12 @@ static bool n2_math_call(N2 *N, IrValue v, IrInst *in) {
     for (u32 li = 0; li < ls->n; li++) if (ls->l[li].kind != LF_FLOAT || ls->l[li].size != ls->l[0].size) return n2_no(N, "math on these leaves");
     u32 kind = in->imm;
     IrValue ops[3] = { in->a, in->b, in->c };
-    u32 nargs = kind == MATH_FMA ? 3 : kind == MATH_POW ? 2 : 1;
+    u32 nargs = kind == MATH_FMA ? 3 : kind == MATH_POW || kind == MATH_ATAN2 ? 2 : 1;
     for (u32 j = 0; j < nargs; j++) if (!ops[j] || (!in->varying && vy2(N, ops[j]))) return n2_no(N, "math operands");
     const void *fn = dbl ? (kind == MATH_FMA ? (const void *)nh_fma : kind == MATH_SIN ? (const void *)nh_sin : kind == MATH_COS ? (const void *)nh_cos : kind == MATH_TAN ? (const void *)nh_tan
-                                : kind == MATH_EXP ? (const void *)nh_exp : kind == MATH_LOG ? (const void *)nh_log : (const void *)nh_pow)
+                                : kind == MATH_EXP ? (const void *)nh_exp : kind == MATH_LOG ? (const void *)nh_log : kind == MATH_ATAN2 ? (const void *)nh_atan2 : (const void *)nh_pow)
                          : (kind == MATH_FMA ? (const void *)nh_fmaf : kind == MATH_SIN ? (const void *)nh_sinf : kind == MATH_COS ? (const void *)nh_cosf : kind == MATH_TAN ? (const void *)nh_tanf
-                                : kind == MATH_EXP ? (const void *)nh_expf : kind == MATH_LOG ? (const void *)nh_logf : (const void *)nh_powf);
+                                : kind == MATH_EXP ? (const void *)nh_expf : kind == MATH_LOG ? (const void *)nh_logf : kind == MATH_ATAN2 ? (const void *)nh_atan2f : (const void *)nh_powf);
     u32 *d = n2_parts_new(N, v, n2_nparts(N, in->type, in->varying));
     u32 k = 0;
     for (u32 li = 0; li < ls->n; li++) {
@@ -1745,7 +1745,7 @@ static bool n2_math(N2 *N, IrValue v, IrInst *in) {
     if (in->imm == MATH_FMA && n2_type_ok(N, vt2(N, in->a)) && lf2(N, in->a, 0)->kind == LF_FLOAT) return n2_fma(N, v, in);
     {
         u32 kind = in->imm;
-        if ((kind == MATH_SIN || kind == MATH_COS || kind == MATH_TAN || kind == MATH_EXP || kind == MATH_LOG || kind == MATH_POW || kind == MATH_FMA) &&
+        if ((kind == MATH_SIN || kind == MATH_COS || kind == MATH_TAN || kind == MATH_EXP || kind == MATH_LOG || kind == MATH_POW || kind == MATH_ATAN2 || kind == MATH_FMA) &&
             n2_type_ok(N, vt2(N, in->a)) && lf2(N, in->a, 0)->kind == LF_FLOAT)
             return n2_math_call(N, v, in);
     }

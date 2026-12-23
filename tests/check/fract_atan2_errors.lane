@@ -1,0 +1,10 @@
+// expect: L0200 L0200 L0204 L0204 L0028 L0028
+fn fae_errors(i: i32, x: f32, d: f64, v: f32x2, w: f32x3)
+{
+    let a = fract(i);
+    let b = atan2(i, i);
+    let c = atan2(x, d);
+    let e = atan2(v, w);
+    let f = atan2(x);
+    let g = fract(x, x);
+}

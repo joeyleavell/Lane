@@ -434,7 +434,7 @@ SIMD runtime wins intact and speeding up scalar benchmarks 1.3x-2.9x.
    conversions, signed division (vectors through f64, exact for 32-bit
    operands), matrix products, and run-time indexing of uniform aggregates.
    What AVX2 has no instruction for runs lane by lane inside one expansion:
-   sin/cos/exp/log/pow/fma/fmod (the C helpers), bit counts, bit reverse, byte
+   sin/cos/exp/log/pow/atan2/fma/fmod (the C helpers), bit counts, bit reverse, byte
    swap, rotates, 64-bit division, min, max and clamp, 64-bit integers to
    floats and floats to 64-bit integers. All 159 functions of the tests,
    examples and bench compile here.

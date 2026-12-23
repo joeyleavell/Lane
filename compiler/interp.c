@@ -636,6 +636,7 @@ static void exec_math(Interp *I, Frame *fr, IrInst *in, u8 *out) {
                     r = m != m ? hi : hi < m ? hi : m;
                 }
                 else if (kind == MATH_POW) r = f32 ? (double)powf((float)x, (float)rd_float(xb, s)) : pow(x, rd_float(xb, s));
+                else if (kind == MATH_ATAN2) r = f32 ? (double)atan2f((float)x, (float)rd_float(xb, s)) : atan2(x, rd_float(xb, s));
                 else r = math1(kind, x, f32);
                 wr_float(xr, sr, r);
                 continue;

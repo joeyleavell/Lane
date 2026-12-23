@@ -1636,9 +1636,9 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     }
     case B_ROTL: case B_ROTR:
         return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), lv_to(L, a[1], t->t_u32), b == B_ROTL ? MATH_ROTL : MATH_ROTR);
-    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_CROSS: {
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_ATAN2: case B_CROSS: {
         u32 kind = b == B_FMA ? MATH_FMA : b == B_MIN ? MATH_MIN : b == B_MAX ? MATH_MAX : b == B_CLAMP ? MATH_CLAMP
-                 : b == B_POW ? MATH_POW : MATH_CROSS;
+                 : b == B_POW ? MATH_POW : b == B_ATAN2 ? MATH_ATAN2 : MATH_CROSS;
         IrValue x = lv_to(L, a[0], T), y = lv_to(L, a[1], T), z = count > 2 ? lv_to(L, a[2], T) : 0;
         IrInst in = { .op = IR_MATH, .type = T, .a = x, .b = y, .c = z, .imm = kind,
                       .varying = vary(L, x) || vary(L, y) || vary(L, z) };
@@ -1655,6 +1655,10 @@ static IrValue lower_builtin(Lower *L, u32 n) {
                  : b == B_ROUND ? MATH_ROUND : b == B_SIN ? MATH_SIN : b == B_COS ? MATH_COS : b == B_TAN ? MATH_TAN : b == B_EXP ? MATH_EXP
                  : b == B_LOG ? MATH_LOG : MATH_NORMALIZE;
         return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), 0, kind);
+    }
+    case B_FRACT: {   // x - floor(x): exact on every target
+        IrValue x = lv_to(L, a[0], T);
+        return e_op(L, IR_SUB, T, x, e_imm(L, IR_MATH, T, x, 0, MATH_FLOOR), 0);
     }
     case B_LENGTH:
         return e_imm(L, IR_MATH, T, lv(L, a[0]), 0, MATH_LENGTH);

@@ -110,6 +110,7 @@ static bool uses_approximate_math(Types *t, IrModule *m, u32 fi, u8 *seen) {
         if (in->op == IR_MATH) {
             switch (in->imm) {
             case MATH_SQRT: case MATH_SIN: case MATH_COS: case MATH_TAN: case MATH_EXP: case MATH_LOG: case MATH_POW:
+            case MATH_ATAN2:
             case MATH_LENGTH: case MATH_NORMALIZE: return true;
             }
         }

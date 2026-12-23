@@ -66,6 +66,7 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(CLAMP, "clamp", 0) X(DOT, "dot", 0) X(CROSS, "cross", 0) X(LENGTH, "length", 0) \
     X(NORMALIZE, "normalize", 0) X(FLOOR, "floor", 0) X(CEIL, "ceil", 0) X(ROUND, "round", 0) \
     X(SIN, "sin", 0) X(COS, "cos", 0) X(TAN, "tan", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
+    X(FRACT, "fract", 0) X(ATAN2, "atan2", 0) \
     X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
     X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
     X(OFFSET_OF, "offset_of", 0) X(TAG_OF, "tag_of", 0) \
@@ -1839,10 +1840,10 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         return v_rvalue(v.type, v.varying || s.varying);
     }
-    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_DOT: case B_CROSS: {
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_ATAN2: case B_DOT: case B_CROSS: {
         u32 need = (b == B_FMA || b == B_CLAMP) ? 3 : 2;
         if (!arg_count(c, n, count, need, need, name)) return v_error(c);
-        bool floats = b == B_FMA || b == B_POW || b == B_DOT || b == B_CROSS;
+        bool floats = b == B_FMA || b == B_POW || b == B_ATAN2 || b == B_DOT || b == B_CROSS;
         Val v[3];
         bool varying = false;
         for (u32 i = 0; i < need; i++) {
@@ -1869,7 +1870,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         return v_rvalue(ty, varying);
     }
     case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_TAN: case B_EXP:
-    case B_LOG: case B_LENGTH: case B_NORMALIZE: {
+    case B_LOG: case B_FRACT: case B_LENGTH: case B_NORMALIZE: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
         Val v = numeric_arg(c, a[0], b != B_ABS, name);
         if (v_err(c, v)) return v;

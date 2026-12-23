@@ -836,6 +836,16 @@ fn packed_equal(d: Door)
     );
 }
 
+fn angles(one: f32)
+{
+    check("atan2 of numbers", abs(atan2(one, -one) - 2.3561945) < 1e-6);
+    check("atan2 of zeros", bitcast(u32, atan2(one * -0.0, one)) == 0x80000000);
+    let v = atan2(f32x2(one, 0.0), f32x2(0.0, one));
+    check("atan2 of vectors", abs(v.x - 1.5707964) < 1e-6 && v.y == 0.0);
+    check("atan2 of f64", abs(atan2(f64(one), f64(one)) - 0.7853981633974483) < 1e-15);
+    check("fract", fract(one * -1.25) == 0.75 && fract(f32x2(one, 2.5)).y == 0.5);
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -851,5 +861,6 @@ pub fn main() -> i32
     const_slices(3);
     bool_vectors(f32x3(1.0, 2.0, 3.0), f32x3(2.0, 2.0, 2.0));
     packed_equal({ open = 1, locked = 0, key = 33, wing = 3 });
+    angles(1.0);
     return failures;
 }

@@ -1740,6 +1740,7 @@ static const char *ll_math(LL *L, IrInst *in, bool v) {
             case MATH_EXP: res = ll_helper1(L, f32 ? "nh_expf" : "nh_exp", s, x, v); break;
             case MATH_LOG: res = ll_helper1(L, f32 ? "nh_logf" : "nh_log", s, x, v); break;
             case MATH_POW: res = ll_helper2(L, f32 ? "nh_powf" : "nh_pow", s, x, y, v); break;
+            case MATH_ATAN2: res = ll_helper2(L, f32 ? "nh_atan2f" : "nh_atan2", s, x, y, v); break;
             default: ll_fail(L, in->node, "math function %s", ir_math_names[kind]); return A;
             }
         } else {
