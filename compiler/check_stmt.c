@@ -654,7 +654,7 @@ static void resolve_symbol(Checker *c, u32 sym) {
         } else {
             // Not a number: computed now all the same, and kept as bytes.
             u64 size = type_size(c, v.type);
-            u8 *bytes = arena_array(c->arena, u8, size + 1);
+            u8 *bytes = arena_push(c->arena, size + 1, 16);   // (every interpreter reads it in place)
             if (comptime_eval(c, ast->b[n], v.type, bytes)) s->const_bytes = bytes;
         }
     } break;
@@ -751,7 +751,8 @@ static void declare_local(Checker *c, u32 node, Str name, u8 kind, TypeId type, 
 static void assign_to(Checker *c, Val lhs, Val rhs, u32 lhs_node) {
     if (v_err(c, lhs) || v_err(c, rhs)) return;
     if (!(lhs.flags & VF_LVALUE)) {
-        error_at(c, lhs_node, DIAG_NOT_ASSIGNABLE, "cannot assign to this expression");
+        error_at(c, lhs_node, DIAG_NOT_ASSIGNABLE, "%s", lhs.flags & VF_CONST_DATA ? "a constant cannot be changed"
+                 : "cannot assign to this expression");
         return;
     }
     if (lhs.flags & VF_CONST_MEM) {

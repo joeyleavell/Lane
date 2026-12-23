@@ -1205,11 +1205,14 @@ static u8 *global_address(Interp *I, Frame *fr, IrInst *in) {
     }
     I->global_state[g] = 1;
     u64 size = tsize(I, gl->type);
-    I->global_mem[g] = calloc(1, size ? size : 1);
     Symbol *sym = I->c->syms[gl->sym];
-    if (sym->const_bytes) {
-        memcpy(I->global_mem[g], sym->const_bytes, size);   // computed when the constant was checked
-    } else if (gl->init) {
+    if (sym->const_bytes) {   // a constant: computed when it was checked, and read where it is, so a
+        I->global_mem[g] = sym->const_bytes;   // slice of it held by another constant outlives this interpreter
+        I->global_state[g] = 2;
+        return I->global_mem[g];
+    }
+    I->global_mem[g] = calloc(1, size ? size : 1);
+    if (gl->init) {
         VRef none = { 0 };
         interp_call(I, gl->init - 1, NULL, none, I->global_mem[g]);
     }
@@ -2284,7 +2287,11 @@ static void interp_init(Interp *I, Checker *c, IrModule *m, u32 lanes, bool comp
 // point into it.
 static void interp_free(Interp *I, bool keep_globals) {
     VirtualFree(I->stack, 0, MEM_RELEASE);
-    if (!keep_globals) for (u32 g = 0; g < I->global_cap; g++) free(I->global_mem[g]);
+    if (!keep_globals) {
+        for (u32 g = 0; g < I->global_cap; g++) {
+            if (I->global_mem[g] && I->global_mem[g] != I->c->syms[I->m->globals[g].sym]->const_bytes) free(I->global_mem[g]);
+        }
+    }
 }
 
 // Runs a function with no arguments (a test, or a compile-time expression),

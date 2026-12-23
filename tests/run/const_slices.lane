@@ -1,0 +1,86 @@
+// Slices of constants: a[..] of a const array, of a field or element of one, from
+// other constants, and of a const inside a function.
+
+import std.mem;
+import std.cpu;
+import std.str;
+
+struct CsTable { id: u32, xs: [4]f32, rows: [2][3]u16 }
+
+const CS_ODD: [5]u32 = [1, 3, 5, 7, 9];
+const CS_MADE: [16]u32 = cs_squares();
+const CS_NAMES: [3][]const u8 = ["zero", "one", "two"];
+const CS_TABLE: CsTable = { id = 7, xs = [0.5, 1.5, 2.5, 3.5], rows = [[1, 2, 3], [4, 5, 6]] };
+const CS_TABLES: [2]CsTable = [
+    CS_TABLE,
+    { id = 8, xs = [1.0, 1.0, 1.0, 1.0], rows = [[0, 0, 0], [9, 8, 7]] },
+];
+
+// Constants that are slices of constants, and of those.
+const CS_MIDDLE: []const u32 = CS_ODD[1..4];
+const CS_INNER: []const u32 = CS_MIDDLE[1..];
+const CS_NONE: []const u32 = CS_ODD[5..];
+const CS_SUM: u32 = cs_sum(CS_ODD[..]);
+var cs_view: []const u32 = CS_MADE[4..8];
+
+fn cs_squares() -> [16]u32
+{
+    var a: [16]u32 = undefined;
+    for (i in 0..u32(16)) { a[i] = i * i; }
+    return a;
+}
+
+fn cs_sum(xs: []const u32) -> u32
+{
+    var s: u32 = 0;
+    for (i in 0..len(xs)) { s += xs[i]; }
+    return s;
+}
+
+fn cs_part(k: u32) -> []const u32 { return CS_MADE[k..k + 2]; }
+
+test "slices of constants"
+{
+    expect(len(CS_ODD[..]) == 5 && cs_sum(CS_ODD[..]) == 25 && cs_sum(CS_ODD[1..3]) == 8);
+    let part = cs_part(3);   // still there after the function returns
+    expect(len(part) == 2 && part[0] == 9 && part[1] == 16);
+    var total: u32 = 0;
+    for (n in 1..u32(5)) { total += cs_sum(CS_ODD[n - 1..n]); }
+    expect(total == 16);
+    expect(str.equal(CS_NAMES[1..][1], "two"));
+    expect(CS_TABLE.xs[2..][1] == 3.5 && CS_TABLE.rows[1][..][2] == 6);
+    expect(CS_TABLES[1].rows[1][1..][0] == 8
+        && len(CS_TABLES[1..]) == 1
+        && CS_TABLES[1..][0].id == 8);
+}
+
+test "in other constants and module variables"
+{
+    expect(CS_SUM == 25 && cs_sum(CS_MIDDLE) == 15 && cs_sum(CS_INNER) == 12 && len(CS_NONE) == 0);
+    expect(cs_sum(cs_view) == 16 + 25 + 36 + 49);
+    cs_view = CS_ODD[..2];
+    expect(cs_sum(cs_view) == 4);
+}
+
+test "a const in a function"
+{
+    const LOCAL: [3]u32 = [10, 20, 30];
+    expect(cs_sum(LOCAL[1..]) == 50 && LOCAL[0] == 10);
+}
+
+spmd fn cs_at(xs: uniform []const u32, i: varying u32) -> varying u32 { return gather(xs, i); }
+
+kernel cs_kernel(out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    out[i] = cs_at(CS_MADE[2..10], i % 8) + cs_at(CS_INNER, i % 2);
+}
+
+test "in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, u32, 64);
+    cpu.dispatch(&pool, cs_kernel, 64, out);
+    for (i in 0..u32(64)) { expect(out[i] == (i % 8 + 2) * (i % 8 + 2) + 5 + 2 * (i % 2)); }
+}

@@ -130,7 +130,7 @@ The idiom for this style of code: compute both sides with `select`, and wrap exp
 - Atomics in `kernel`/`spmd fn` code, every target: `let slot = atomic_add(&count[0], 1);` (each lane that is on adds, and gets its own old value), `atomic_add(&bins[v], 1)` (`&a[v]` with any varying `v` is fine here), `atomic_min/max/and/or/xor/exchange`, `let (old, swapped) = atomic_cas(&p[k], expected, desired);`, on u32/i32/u64/i64. Optional scope and order, together: `atomic_add(p, v, .device, .relaxed)` (`.subgroup/.group/.device`; `.relaxed/.acquire/.release/.acq_rel`, no `.seq_cst`). CPU targets run lanes in lane order; the GPU in its own order. In `fn` code use `cpu.atomic_*`.
 - An array value (a struct's `[4]Lod`) can be indexed with a varying index: `mesh.lods[lod]`.
 - There is no global allocator. Allocate up front from an arena: `mem.alloc(arena, T, n)`. Hot functions don't take an arena.
-- `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices, and `&x` takes an address.
+- `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices (of a module `const` too: `TABLE[..]` is a `[]const T`), and `&x` takes an address.
 - `p.*` is what a pointer points to: `count.* += 1;`, `let old = p.*;` (not C's `*p`). Fields need no `.*`: `p.field`.
 - `defer stmt;` handles cleanup. There are no destructors and no exceptions.
 

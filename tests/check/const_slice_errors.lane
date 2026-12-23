@@ -1,0 +1,15 @@
+// expect: L0303 L0200 L0214 L0200 L0214
+const CE_XS: [3]u32 = [1, 2, 3];
+const CE_N: u32 = 3;
+
+fn ce_make() -> [3]u32 { return CE_XS; }
+fn ce_fill(xs: []u32) { xs[0] = 1; }
+
+fn ce_errors()
+{
+    CE_XS[..][0] = 4;        // L0303: read-only
+    ce_fill(CE_XS[..]);      // L0200: a []const u32
+    CE_XS[0] = 4;            // L0214
+    let n = CE_N[0..1];      // L0200: not an array
+    let s = ce_make()[..];   // L0214: name it first
+}

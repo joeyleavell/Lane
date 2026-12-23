@@ -75,6 +75,7 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 
 - Pointer arithmetic is not allowed; index a slice instead.
 - A slice can be made from a pointer and a length: `slice(p, n)`. It can also be taken from an array or another slice: `a[lo..hi]`, `a[lo..]`, `a[..]`.
+- A slice of a constant array is a `[]const T` of its one copy in the program's data, so it stays valid for the whole run: `TABLE[..]`, `TABLE[4..8]`, `LEVELS[i].xs[..]`. Other constants can hold one (`const FIRST: []const u32 = TABLE[..4];`). A `const` declared inside a function lives like a `let`, as long as the function's call. An array that has no name (a call's result) must be given one first (L0214).
 - `len(s)` gives the length of a slice or array as `u64`.
 - `size_of(T)` and `align_of(T)` are a type's size and alignment in bytes, and `offset_of(T, field)` a struct field's byte offset (`offset_of(Header, bounds)`); all three are compile-time `u64` constants, usable in `const`s, array lengths and `static_assert`. A packed struct's fields are bits, so `offset_of` refuses one (L0200).
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.

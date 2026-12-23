@@ -24,6 +24,7 @@ enum {
     VF_UNDEF     = 1 << 9,
     VF_CONST_MEM = 1 << 10,  // lvalue is read-only memory ([]const T, *const T)
     VF_BITFIELD  = 1 << 11,  // lvalue is a bit range or packed field: assignable, no address
+    VF_CONST_DATA = 1 << 12, // a module constant, or part of one: not an lvalue, but stored for good, so it can be sliced
 };
 
 static Val check_expr(Checker *c, u32 n, TypeId want);
@@ -539,6 +540,7 @@ static Val val_of_symbol(Checker *c, u32 sym, u32 n) {
     case SYM_CONST: {
         Val v = v_rvalue(s->type, false);
         if (s->value.kind != CV_NONE) { v.cv = s->value; v.flags |= VF_CONST; }
+        else v.flags |= VF_CONST_DATA;
         return v;
     }
     case SYM_GLOBAL: {
@@ -597,6 +599,7 @@ static Val check_ident(Checker *c, u32 n) {
         v.pattern = l->pattern;
         if (l->kind == LK_CONST || (l->kind == LK_LET && l->value.kind != CV_NONE)) {
             if (l->value.kind != CV_NONE) { v.cv = l->value; v.flags |= VF_CONST; }
+            else v.flags |= VF_CONST_DATA;   // (a local const that is not a number lives like a let)
         }
         if (l->kind != LK_CONST) {
             v.flags |= VF_LVALUE;
@@ -843,7 +846,7 @@ static Val check_field(Checker *c, u32 n) {
 
     // One level of automatic dereference.
     TypeId bt = base.type;
-    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM | VF_CONST_DATA);
     u32 root = base.local;
     if (type_kind(t, bt) == TY_PTR) {
         const Type pt = *type_get(t, bt);
@@ -989,7 +992,7 @@ static Val check_index(Checker *c, u32 n) {
 
     if (!v_is_value(c, base, ast->a[n])) return v_error(c);
     TypeId bt = base.type;
-    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM | VF_CONST_DATA);
     u32 root = base.local;
     if (type_kind(t, bt) == TY_PTR && type_kind(t, type_get(t, bt)->elem) == TY_ARRAY) {
         const Type pt = *type_get(t, bt);
@@ -1086,8 +1089,8 @@ static Val check_slice_expr(Checker *c, u32 n) {
     const Type ty = *type_get(t, base.type);
     TypeId result;
     if (ty.kind == TY_ARRAY) {
-        if (!(base.flags & VF_LVALUE)) {
-            error_at(c, n, DIAG_NOT_ASSIGNABLE, "only a named array can be sliced");
+        if (!(base.flags & (VF_LVALUE | VF_CONST_DATA))) {
+            error_at(c, n, DIAG_NOT_ASSIGNABLE, "only a named array can be sliced; name this one first (let a = ...;)");
             return v_error(c);
         }
         bool writable = (base.flags & VF_MUTABLE) != 0;

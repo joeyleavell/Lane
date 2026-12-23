@@ -776,6 +776,42 @@ fn defaults()
     io.print(f"{t.title} {t.accent.x}\n");
 }
 
+struct Level { name: []const u8, waves: []const u32 }
+
+// Only LEVELS points to WAVES, and only VIEW to HIDDEN: each is still in the executable.
+const WAVES: [6]u32 = [3, 5, 8, 13, 21, 34];
+const LEVELS: [3]Level = [
+    { name = "first", waves = WAVES[..2] },
+    { name = "second", waves = WAVES[2..5] },
+    { name = "none", waves = WAVES[6..] },
+];
+const HIDDEN: [4]f32x2 = [f32x2(1.0), f32x2(2.0), f32x2(3.0), f32x2(4.0)];
+const VIEW: []const f32x2 = HIDDEN[1..];
+var chosen: []const Level = LEVELS[1..];
+
+fn total(xs: []const u32) -> u32
+{
+    var s: u32 = 0;
+    for (i in 0..len(xs)) { s += xs[i]; }
+    return s;
+}
+
+fn const_slices(n: u32)
+{
+    check("a slice of a constant", total(WAVES[1..n]) == 13 && len(WAVES[..]) == 6);
+    check(
+        "constants that point to constants",
+        total(LEVELS[0].waves) == 8 && total(LEVELS[1].waves) == 42 && len(LEVELS[2].waves) == 0,
+    );
+    check("in constant data only", VIEW[2].x == 4.0 && len(VIEW) == 3);
+    check(
+        "from a module variable",
+        str.equal(chosen[0].name, "second") && total(chosen[0].waves) == 42,
+    );
+    chosen = LEVELS[..1];
+    check("changed", chosen[0].waves[1] == 5);
+}
+
 pub fn main() -> i32
 {
     phase1();
@@ -788,5 +824,6 @@ pub fn main() -> i32
     phase8();
     deref();
     defaults();
+    const_slices(3);
     return failures;
 }
