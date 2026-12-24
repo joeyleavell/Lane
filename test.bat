@@ -223,8 +223,8 @@ rem formats to itself.
 rem Texture handles of lanes that are off (tests\spirv\texture_handles.lane), read in the SPIR-V: a
 rem GPU that gets a bad one resets, so no test draws with one.
 where spirv-dis >nul 2>nul || (echo texture handles: spirv-dis not found, not checked & exit /b 0)
-for %%S in (implicit explicit loaded uniform whole) do spirv-dis --no-color "%SPV%\handle_%%S.spv" > "%SPV%\handle_%%S.txt" || exit /b 1
-findstr "OpGroupNonUniformBroadcast" "%SPV%\handle_implicit.txt" >nul || (echo texture handles: sample takes the handle of a lane that is off & exit /b 1)
+for %%S in (implicit explicit loaded passed gathered uniform whole) do spirv-dis --no-color "%SPV%\handle_%%S.spv" > "%SPV%\handle_%%S.txt" || exit /b 1
+for %%S in (implicit passed gathered) do findstr "OpGroupNonUniformBroadcast" "%SPV%\handle_%%S.txt" >nul || (echo texture handles: sample takes the handle of a lane that is off in handle_%%S & exit /b 1)
 findstr "OpBranchConditional" "%SPV%\handle_explicit.txt" >nul || (echo texture handles: sample_lod runs on lanes that are off & exit /b 1)
 rem handle_loaded: as branches the read and the sample are inside the one if; under masks (LANE_GPU_MASKED) each has a guard.
 powershell -NoProfile -Command "if (([regex]::Matches((Get-Content -Raw '%SPV%\handle_loaded.txt'), 'OpBranchConditional')).Count -ne 1) { exit 1 }" || (echo texture handles: a handle read inside an if is not used there alone & exit /b 1)

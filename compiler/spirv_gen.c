@@ -726,14 +726,40 @@ static u32 texture_op(SpvGen *G, IrInst *in, u32 tex, u32 smpl) {
     }
 }
 
-// Whether a lane that is off can hold any bits as this texture or sampler: one of its own
-// (varying), or one a stage loads under a mask (gen_load leaves it undefined in those lanes).
-static bool handle_unsure(SpvGen *G, IrValue h) {
-    IrFunc *f = G->f;
-    if (f->insts[h].varying) return true;
-    while (f->insts[h].op == IR_CONVERT || f->insts[h].op == IR_BITCAST || f->insts[h].op == IR_EXTRACT) h = f->insts[h].a;
-    return f->insts[h].op == IR_LOAD && fk_stage(G->stage) && needs_guard(G, f->insts[h].c);
+// Whether a mask is every lane, in function `fi` (f: it, or its GPU copy).
+static bool mask_is_full(SpvGen *G, IrFunc *f, u32 fi, IrValue mask) {
+    return !mask || (f->insts[mask].op == IR_ENTRY_MASK && (fk_entry(f->kind) || f->is_simt || !G->some_off[fi]));
 }
+
+// Whether a lane that is off can hold any bits as this value: one of its own (varying), or a
+// uniform one that comes from a load under a mask, here or in a caller (gen_load).
+static bool value_unsure(SpvGen *G, IrFunc *f, u32 fi, IrValue v, u32 depth) {
+    IrInst *in = &f->insts[v];
+    if (in->varying || depth > 16) return true;
+    switch (in->op) {
+    case IR_CONST: case IR_GROUP_ID: case IR_GROUP_COUNT: return false;
+    case IR_PARAM:
+        return !fk_entry(f->kind) && (in->imm >= 64 || (G->unsure_params[fi] >> in->imm & 1));
+    case IR_LOAD: return !mask_is_full(G, f, fi, in->c) || value_unsure(G, f, fi, in->a, depth + 1);
+    case IR_CONVERT: case IR_BITCAST: case IR_EXTRACT: case IR_SWIZZLE: case IR_SPLAT: case IR_NEG: case IR_NOT:
+    case IR_SLICE_PTR: case IR_SLICE_LEN: case IR_FIELD_ADDR: case IR_BITS_GET:
+        return value_unsure(G, f, fi, in->a, depth + 1) || (in->op == IR_BITS_GET && value_unsure(G, f, fi, in->b, depth + 1));
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_AND: case IR_OR: case IR_XOR: case IR_SHL:
+    case IR_SHR: case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE: case IR_ELEM_ADDR:
+    case IR_SLICE_MAKE: case IR_EXTRACT_DYN: case IR_INSERT:
+        return value_unsure(G, f, fi, in->a, depth + 1) || value_unsure(G, f, fi, in->b, depth + 1);
+    case IR_SELECT:
+        return value_unsure(G, f, fi, in->a, depth + 1) || value_unsure(G, f, fi, in->b, depth + 1) || value_unsure(G, f, fi, in->c, depth + 1);
+    case IR_MAKE: case IR_CONCAT: {
+        u32 *items = ir_list_items(f, in->list), n = ir_list_count(f, in->list);
+        for (u32 i = 0; i < n; i++) if (value_unsure(G, f, fi, items[i], depth + 1)) return true;
+        return false;
+    }
+    default: return true;   // (a phi, a call: a guard too many is only slower)
+    }
+}
+
+static bool handle_unsure(SpvGen *G, IrValue h) { return value_unsure(G, G->f, G->fi, h, 0); }
 
 // Texture operations under a mask. A lane that is off may hold a handle that is no texture's,
 // and a GPU that reads such a descriptor faults. So lanes that are off stay out of the operation,
@@ -1780,22 +1806,29 @@ typedef struct SpvResult {
     u32      push_size;
 } SpvResult;
 
-// Marks the spmd fns that `fi` leads to and calls with a mask that may leave lanes off. The others
-// need no guards: drivers do not find that out where a mask goes through a ballot.
-// (seen: 1 once visited, 2 once visited as a function whose own mask may leave lanes off)
-static void find_masked_calls(SpvGen *G, u32 fi, u8 *seen) {
+// Marks the spmd fns that `fi` leads to and calls with a mask that may leave lanes off, and the
+// uniform arguments those lanes may not have. The other functions need no guards: drivers do not
+// find that out where a mask goes through a ballot. Marks are only added; true when any was.
+static bool find_masked_calls(SpvGen *G, u32 fi, u8 *seen) {
     IrFunc *f = G->m->fns[fi];
-    u8 as = G->some_off[fi] ? 2 : 1;
-    if (seen[fi] >= as) return;
-    seen[fi] = as;
+    if (seen[fi]) return false;
+    seen[fi] = 1;
     if (G->simt && f->simt) f = f->simt;
+    bool added = false;
     for (u32 v = 1; v < f->inst_count; v++) {
         IrInst *in = &f->insts[v];
-        if (in->op != IR_CALL || G->m->fns[in->imm]->kind != FK_SPMD) continue;
-        bool all_on = !in->c || (f->insts[in->c].op == IR_ENTRY_MASK && (as == 1 || f->is_simt));
-        if (!all_on) G->some_off[in->imm] = 1;
-        find_masked_calls(G, in->imm, seen);
+        if (in->op != IR_CALL) continue;
+        u32 g = (u32)in->imm;
+        if (G->m->fns[g]->kind == FK_SPMD && !G->some_off[g] && !mask_is_full(G, f, fi, in->c)) added = G->some_off[g] = 1;
+        u32 *items = ir_list_items(f, in->list), n = ir_list_count(f, in->list);
+        for (u32 i = 0; i < n && i < 64; i++) {
+            if ((G->unsure_params[g] >> i & 1) || !value_unsure(G, f, fi, items[i], 0)) continue;
+            G->unsure_params[g] |= (u64)1 << i;
+            added = true;
+        }
+        if (find_masked_calls(G, g, seen)) added = true;
     }
+    return added;
 }
 
 // Generates a module holding one kernel or stage and the spmd fns it calls.
@@ -1815,7 +1848,9 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     bool votes = false;
     if (!getenv("LANE_GPU_MASKED") && simt_use(&c->types, m, kernel_fi, &votes)) { G->simt = k->simt; G->reconverge = votes; }
     G->some_off = arena_array(c->arena, u8, m->fn_count + 1);
-    find_masked_calls(G, kernel_fi, arena_array(c->arena, u8, m->fn_count + 1));
+    G->unsure_params = arena_array(c->arena, u64, m->fn_count + 1);
+    u8 *seen_calls = arena_array(c->arena, u8, m->fn_count + 1);
+    while (find_masked_calls(G, kernel_fi, seen_calls)) memset(seen_calls, 0, m->fn_count + 1);
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
     G->stage = k->kind;

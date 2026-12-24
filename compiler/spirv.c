@@ -118,6 +118,7 @@ typedef struct SpvGen {
     u32       sampled_image_types[32];   // OpTypeSampledImage per tex_images entry
     u32      *fn_ids;        // per IR function: SPIR-V function id (0 = not generated)
     u8       *some_off;      // per IR function: a call to it may leave lanes off (find_masked_calls)
+    u64      *unsure_params; // per IR function: its uniform parameters that lanes that are off may not have
     u32       queue[256], queue_count;
     bool      uses_f32;
     bool      ray_queries;   // SPV_KHR_ray_query

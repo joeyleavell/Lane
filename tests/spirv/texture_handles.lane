@@ -100,6 +100,52 @@ pub fragment handle_loaded(
     return { color = c };
 }
 
+// The same through a call: `row` is uniform in `of_row`, but the lanes that are off hold no row.
+struct Row { map: u32, tint: f32 }
+
+spmd fn of_row(row: uniform Row, smp: uniform sampler, uv: varying f32x2) -> varying f32x4
+{
+    return sample(bitcast(tex2d<f32x4>, row.map & 4095), smp, uv) * row.tint;
+}
+
+pub fragment handle_passed(
+    maps: []const u32,
+    rows: []const Row,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0) { c = of_row(rows[1], smp, input.uv); }
+    return { color = c };
+}
+
+// A row per lane, loaded and used by a function that only some lanes call.
+spmd fn of_rows(
+    rows: uniform []const Row,
+    i: varying u32,
+    smp: uniform sampler,
+    uv: varying f32x2,
+) -> varying f32x4
+{
+    let row = gather(rows, i);
+    return sample(bitcast(tex2d<f32x4>, row.map), smp, uv) * row.tint;
+}
+
+pub fragment handle_gathered(
+    maps: []const u32,
+    rows: []const Row,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0) { c = of_rows(rows, input.map, smp, input.uv); }
+    return { color = c };
+}
+
 // A uniform handle is as good on every lane: no guard.
 pub fragment handle_uniform(
     maps: []const u32,
