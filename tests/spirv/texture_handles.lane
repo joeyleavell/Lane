@@ -1,0 +1,133 @@
+// Texture operations under a varying if, with a texture per lane. On the lanes the if leaves
+// out the handle can be any bits, and a GPU that samples such a descriptor faults and resets,
+// so the compiler keeps those lanes out (spec 9.1). Every handle here is valid on every lane all
+// the same: a regression must fail a test, not the machine's graphics. What shows the guards is
+// test.bat's :handles_check, on the SPIR-V of the stages below.
+
+import std.gpu;
+import std.mem;
+import std.cpu;
+
+kernel fill(base: u32, size: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i % 3 != 1)
+    {
+        let page = bitcast(rwtex2d<f32>, base + i % 4);
+        store(page, u32x2((i / 4) % size, (i / 4) / size), f32(i));
+    }
+}
+
+kernel read(base: u32, size: u32, smp: sampler, out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    var c = f32x4(-1.0);
+    if (i % 5 > 1)
+    {
+        let page = bitcast(tex2d<f32>, base + (i * 7) % 4);
+        let p = u32x2(i % size, (i / size) % size);
+        let uv = (f32x2(p) + 0.5) / f32(size);
+        c = f32x4(load(page, p), sample_lod(page, smp, uv, 0.0), gather4(page, smp, uv, 0).x, 0.0);
+        if (i % 2 == 0) { c.w = load(page, u32x2(size, 0)) + load(page, p.yx); }
+    }
+    out[i] = c;
+}
+
+test "a texture per lane under a varying if"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let first = gpu.texture2d(f32, 8, 8);
+    for (k in 0..3) { let more = gpu.texture2d(f32, 8, 8); }
+    let base = bitcast(u32, first);
+    cpu.dispatch(&pool, fill, 256, base, 8);
+    let out = mem.alloc(&arena, f32x4, 128);
+    cpu.dispatch(&pool, read, 128, base, 8, gpu.sampler(.nearest, .clamp), out);
+    expect(out[0].x == -1.0);                       // off: it reads nothing
+    expect(out[2].x == 0.0);                        // page 2 at (2, 0): fill's lane 10 was off
+    expect(out[8].x == 32.0 && out[8].y == 32.0);   // page 0 at (0, 1): fill's lane 32
+}
+
+struct Pixel
+{
+    @position clip: f32x4,
+    uv: f32x2,
+    @flat map: u32,   // a texture + 1, or 0: none
+}
+
+struct Color { @target(0) color: f32x4 }
+
+// The level of detail comes from the quad: every lane samples, those without a map with
+// another lane's.
+pub fragment handle_implicit(
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0) { c = sample(bitcast(tex2d<f32x4>, input.map - 1), smp, input.uv); }
+    return { color = c };
+}
+
+// Only the lanes with a map sample.
+pub fragment handle_explicit(
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0)
+    {
+        c = sample_lod(bitcast(tex2d<f32x4>, input.map - 1), smp, input.uv, 0.0);
+    }
+    return { color = c };
+}
+
+// A uniform handle, but only read (in a stage) by the lanes that are on.
+pub fragment handle_loaded(
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0) { c = sample_lod(bitcast(tex2d<f32x4>, maps[1]), smp, input.uv, 0.0); }
+    return { color = c };
+}
+
+// A uniform handle is as good on every lane: no guard.
+pub fragment handle_uniform(
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(0.0);
+    if (input.map != 0)
+    {
+        c = sample(plain, smp, input.uv) + sample_lod(plain, smp, input.uv, 0.0);
+    }
+    return { color = c };
+}
+
+// Nor does a function need one that is only called with every lane on.
+spmd fn whole(map: varying u32, smp: uniform sampler, uv: varying f32x2) -> varying f32x4
+{
+    return sample(bitcast(tex2d<f32x4>, map), smp, uv);
+}
+
+pub fragment handle_whole(
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    return { color = whole(input.map, smp, input.uv) };
+}

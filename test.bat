@@ -55,6 +55,7 @@ for %%L in (4 32 64) do (
         for %%F in ("%SPV%\*.spv") do spirv-val --target-env vulkan1.3 --scalar-block-layout "%%F" || exit /b 1
     )
 )
+call :handles_check || exit /b 1
 if "%HAVE_SPIRV_VAL%"=="0" (echo SPIR-V: all kernels valid at lane counts 4, 32, 64) else (echo SPIR-V: spirv-val not found, modules generated but not validated)
 for %%P in ("%ROOT%tests\exe\features" "%ROOT%tests\exe\bounds" "%ROOT%tests\exe\many_failures" "%ROOT%tests\exe\strings" "%ROOT%tests\exe\ffi" "%ROOT%tests\exe\lang" "%ROOT%tests\exe\calls" "%ROOT%tests\exe\many_functions" "%ROOT%examples\stats") do (
     call :exe_check "%%~P" || exit /b 1
@@ -218,6 +219,24 @@ exit /b 0
 
 rem lane fmt: each tests\fmt\*.in formats to the .lane file of its name, and that file
 rem formats to itself.
+:handles_check
+rem Texture handles of lanes that are off (tests\spirv\texture_handles.lane), read in the SPIR-V: a
+rem GPU that gets a bad one resets, so no test draws with one.
+where spirv-dis >nul 2>nul || (echo texture handles: spirv-dis not found, not checked & exit /b 0)
+for %%S in (implicit explicit loaded uniform whole) do spirv-dis --no-color "%SPV%\handle_%%S.spv" > "%SPV%\handle_%%S.txt" || exit /b 1
+findstr "OpGroupNonUniformBroadcast" "%SPV%\handle_implicit.txt" >nul || (echo texture handles: sample takes the handle of a lane that is off & exit /b 1)
+findstr "OpBranchConditional" "%SPV%\handle_explicit.txt" >nul || (echo texture handles: sample_lod runs on lanes that are off & exit /b 1)
+rem handle_loaded: as branches the read and the sample are inside the one if; under masks (LANE_GPU_MASKED) each has a guard.
+powershell -NoProfile -Command "if (([regex]::Matches((Get-Content -Raw '%SPV%\handle_loaded.txt'), 'OpBranchConditional')).Count -ne 1) { exit 1 }" || (echo texture handles: a handle read inside an if is not used there alone & exit /b 1)
+set "LANE_GPU_MASKED=1"
+"%ROOT%bin\lane.exe" spirv --lanes 64 -o "%SPV%\masked" "%ROOT%tests\spirv\texture_handles.lane" >nul || exit /b 1
+set "LANE_GPU_MASKED="
+spirv-dis --no-color "%SPV%\masked\handle_loaded.spv" > "%SPV%\masked\handle_loaded.txt" || exit /b 1
+powershell -NoProfile -Command "if (([regex]::Matches((Get-Content -Raw '%SPV%\masked\handle_loaded.txt'), 'OpBranchConditional')).Count -ne 2) { exit 1 }" || (echo texture handles: a handle read under a mask is used on lanes that are off & exit /b 1)
+for %%S in (uniform whole) do findstr "OpBranchConditional OpGroupNonUniform" "%SPV%\handle_%%S.txt" >nul && (echo texture handles: a guard that is not needed in handle_%%S & exit /b 1)
+echo texture handles: lanes that are off use none of their own, and nothing else is guarded
+exit /b 0
+
 :fmt_check
 if not exist "%ROOT%lane-out" mkdir "%ROOT%lane-out"
 for %%F in ("%ROOT%tests\fmt\*.in") do (

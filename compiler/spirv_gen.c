@@ -551,6 +551,19 @@ static u32 gen_load(SpvGen *G, IrInst *in) {
     return phi;
 }
 
+// Ends a guard around what made r (0: nothing). Lanes that did not take part get an undefined
+// value: the IR never uses it.
+static u32 guarded(SpvGen *G, u32 r, u32 ty, u32 before, u32 after) {
+    u32 inner = G->cur_label;
+    end_guard(G, after);
+    if (!r) return 0;
+    u32 undef = spv_id(G);
+    SPV(G, &G->globals, SpvOpUndef, ty, undef);
+    u32 phi = spv_id(G);
+    SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
+    return phi;
+}
+
 // IR_ATOMIC: OpAtomic* on the lane's pointer (a buffer address, or group_shared
 // memory), under the lane's mask. Each lane gets its old value.
 static u32 gen_atomic(SpvGen *G, IrInst *in) {
@@ -587,15 +600,7 @@ static u32 gen_atomic(SpvGen *G, IrInst *in) {
         u16 op = in->imm == ATOM_MIN ? (sg ? 236 : 237) : in->imm == ATOM_MAX ? (sg ? 238 : 239) : ops[in->imm];
         SPV(G, &G->code, op, ty, r, p, sc, sm, val(G, items[0]));
     }
-    if (!after) return r;
-    // Lanes that are off get an undefined value: the IR never uses it.
-    u32 inner = G->cur_label;
-    end_guard(G, after);
-    u32 undef = spv_id(G);
-    SPV(G, &G->globals, SpvOpUndef, ty, undef);
-    u32 phi = spv_id(G);
-    SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
-    return phi;
+    return after ? guarded(G, r, ty, before, after) : r;
 }
 
 static bool member_in_memory(SpvGen *G, TypeId agg) {
@@ -603,12 +608,11 @@ static bool member_in_memory(SpvGen *G, TypeId agg) {
     return k == TY_STRUCT || k == TY_RESOURCES || k == TY_TUPLE || k == TY_ARRAY;
 }
 
-// load, store and sample_lod.
-static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
+// The texture operation itself, with the texture's and sampler's values (0: it has none).
+static u32 texture_op(SpvGen *G, IrInst *in, u32 tex, u32 smpl) {
     IrFunc *f = G->f;
     u32 *args = ir_list_items(f, in->list);
     u32 node = in->node;
-    (void)v;
     switch (in->imm) {
     case B_LOAD: case B_STORE: {
         TypeId tt = f->insts[args[0]].type;
@@ -618,7 +622,7 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         u32 img_type;
         u32 var = tex_var(G, ti, &img_type, node);
         if (!var) return 0;
-        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+        u32 img = load_descriptor(G, var, img_type, tex, f->insts[args[0]].varying,
                                   storage ? SpvCapStorageImageArrayNonUniformIndexing : SpvCapSampledImageArrayNonUniformIndexing);
         TypeId ct = f->insts[args[1]].type;
         u32 coords = val(G, args[1]);
@@ -662,10 +666,10 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         u32 var = tex_var(G, ti, &img_type, node);
         if (!var) return 0;
         bool varying = f->insts[args[0]].varying || f->insts[args[1]].varying;
-        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+        u32 img = load_descriptor(G, var, img_type, tex, f->insts[args[0]].varying,
                                   SpvCapSampledImageArrayNonUniformIndexing);
         u32 svar = sampler_var(G);
-        u32 smp = load_descriptor(G, svar, G->sampler_type, val(G, args[1]), f->insts[args[1]].varying, 0);
+        u32 smp = load_descriptor(G, svar, G->sampler_type, smpl, f->insts[args[1]].varying, 0);
         u32 si = op2(G, SpvOpSampledImage, sampled_image_type(G, img_type), img, smp);
         if (varying) SPV(G, &G->annot, SpvOpDecorate, si, SpvDecNonUniform);
         u32 v4 = spv_id(G);
@@ -689,10 +693,10 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         u32 var = tex_var(G, ti, &img_type, node);
         if (!var) return 0;
         bool varying = f->insts[args[0]].varying || f->insts[args[1]].varying;
-        u32 img = load_descriptor(G, var, img_type, val(G, args[0]), f->insts[args[0]].varying,
+        u32 img = load_descriptor(G, var, img_type, tex, f->insts[args[0]].varying,
                                   SpvCapSampledImageArrayNonUniformIndexing);
         u32 svar = sampler_var(G);
-        u32 smp = load_descriptor(G, svar, G->sampler_type, val(G, args[1]), f->insts[args[1]].varying, 0);
+        u32 smp = load_descriptor(G, svar, G->sampler_type, smpl, f->insts[args[1]].varying, 0);
         u32 si = op2(G, SpvOpSampledImage, sampled_image_type(G, img_type), img, smp);
         if (varying) SPV(G, &G->annot, SpvOpDecorate, si, SpvDecNonUniform);
         u32 uv = val(G, args[2]), r = spv_id(G);
@@ -720,6 +724,53 @@ static u32 gen_texture(SpvGen *G, IrValue v, IrInst *in) {
         spv_fail(G, node, "%s in GPU code", builtin_info[in->imm].name);
         return 0;
     }
+}
+
+// Whether a lane that is off can hold any bits as this texture or sampler: one of its own
+// (varying), or one a stage loads under a mask (gen_load leaves it undefined in those lanes).
+static bool handle_unsure(SpvGen *G, IrValue h) {
+    IrFunc *f = G->f;
+    if (f->insts[h].varying) return true;
+    while (f->insts[h].op == IR_CONVERT || f->insts[h].op == IR_BITCAST || f->insts[h].op == IR_EXTRACT) h = f->insts[h].a;
+    return f->insts[h].op == IR_LOAD && fk_stage(G->stage) && needs_guard(G, f->insts[h].c);
+}
+
+// Texture operations under a mask. A lane that is off may hold a handle that is no texture's,
+// and a GPU that reads such a descriptor faults. So lanes that are off stay out of the operation,
+// except where the level of detail comes from the quad: there they take part with the first
+// lane's handle that is on. With uniform handles every lane takes part as it is.
+static u32 gen_texture(SpvGen *G, IrInst *in) {
+    IrFunc *f = G->f;
+    u32 *args = ir_list_items(f, in->list);
+    if (in->imm == B_DDX || in->imm == B_DDY || in->imm == B_FWIDTH) return texture_op(G, in, 0, 0);
+    bool sampled = in->imm != B_LOAD && in->imm != B_STORE;
+    bool unsure[2] = { handle_unsure(G, args[0]), sampled && handle_unsure(G, args[1]) };
+    u32 h[2] = { val(G, args[0]), sampled ? val(G, args[1]) : 0 };
+    if (!needs_guard(G, in->c) || !(unsure[0] || unsure[1])) return texture_op(G, in, h[0], h[1]);
+    u32 on = val(G, in->c), ty = in->imm == B_STORE ? 0 : vt(G, in->type, in->node);
+    if (in->imm == B_SAMPLE || in->imm == B_SAMPLE_CMP) {
+        // The first lane and whether there is one, from one ballot: they agree about helpers.
+        u32 b = ballot_raw(G, on), u32t = spv_int(G, 32), sg = spv_const_u32(G, SpvScopeSubgroup);
+        u32 bits = 0, first = spv_id(G);
+        for (u32 i = 0; i < 4; i++) {
+            u32 w = spv_id(G);
+            SPV(G, &G->code, SpvOpCompositeExtract, u32t, w, b, i);
+            bits = bits ? op2(G, SpvOpBitwiseOr, u32t, bits, w) : w;
+        }
+        SPV(G, &G->code, SpvOpGroupNonUniformBallotFindLSB, u32t, first, sg, b);
+        u32 before = G->cur_label, after, any = op2(G, SpvOpINotEqual, spv_bool(G), bits, spv_const_u32(G, 0));
+        begin_guard(G, any, &after);
+        for (u32 i = 0; i < 2; i++) {
+            if (!unsure[i]) continue;
+            u32 one = spv_id(G), hty = vt(G, f->insts[args[i]].type, in->node);
+            SPV(G, &G->code, 337, hty, one, sg, h[i], first);   // OpGroupNonUniformBroadcast
+            h[i] = op3(G, SpvOpSelect, hty, on, h[i], one);
+        }
+        return guarded(G, texture_op(G, in, h[0], h[1]), ty, before, after);
+    }
+    u32 before = G->cur_label, after;
+    begin_guard(G, on, &after);
+    return guarded(G, texture_op(G, in, h[0], h[1]), ty, before, after);
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,7 +1073,8 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
     }
     case IR_ENTRY_MASK:
         // (in a GPU copy, the lanes that run are the lanes on: a call's mask is the invocation running)
-        if (fk_entry(f->kind) || f->is_simt) { G->known_true[v] = 1; return spv_const_bool(G, true); }
+        // (so is an spmd fn's that is only called with every lane on)
+        if (fk_entry(f->kind) || f->is_simt || !G->some_off[G->fi]) { G->known_true[v] = 1; return spv_const_bool(G, true); }
         return G->mask_param;
     case IR_LANE_ID:      if (stage_refuses(G, node, "lane_id")) return 0; return load_builtin(G, BV_SPV_LANE_ID);
     case IR_LANE_COUNT:   if (stage_refuses(G, node, "lane_count")) return 0; return spv_const_u32(G, G->lanes);
@@ -1412,7 +1464,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         return 0;
     case IR_DISPATCH:    spv_fail(G, node, "cpu.dispatch in GPU code"); return 0;
     case IR_GPU_SPIRV:   spv_fail(G, node, "gpu.spirv in GPU code"); return 0;
-    case IR_INTRINSIC: return builtin_traces(in->imm) ? gen_ray(G, v, in) : gen_texture(G, v, in);
+    case IR_INTRINSIC: return builtin_traces(in->imm) ? gen_ray(G, v, in) : gen_texture(G, in);
     case IR_JUMP: case IR_BRANCH: case IR_RETURN: case IR_UNREACHABLE: case IR_COUNT:
         return 0;
     }
@@ -1728,6 +1780,24 @@ typedef struct SpvResult {
     u32      push_size;
 } SpvResult;
 
+// Marks the spmd fns that `fi` leads to and calls with a mask that may leave lanes off. The others
+// need no guards: drivers do not find that out where a mask goes through a ballot.
+// (seen: 1 once visited, 2 once visited as a function whose own mask may leave lanes off)
+static void find_masked_calls(SpvGen *G, u32 fi, u8 *seen) {
+    IrFunc *f = G->m->fns[fi];
+    u8 as = G->some_off[fi] ? 2 : 1;
+    if (seen[fi] >= as) return;
+    seen[fi] = as;
+    if (G->simt && f->simt) f = f->simt;
+    for (u32 v = 1; v < f->inst_count; v++) {
+        IrInst *in = &f->insts[v];
+        if (in->op != IR_CALL || G->m->fns[in->imm]->kind != FK_SPMD) continue;
+        bool all_on = !in->c || (f->insts[in->c].op == IR_ENTRY_MASK && (as == 1 || f->is_simt));
+        if (!all_on) G->some_off[in->imm] = 1;
+        find_masked_calls(G, in->imm, seen);
+    }
+}
+
 // Generates a module holding one kernel or stage and the spmd fns it calls.
 static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvResult *out) {
     SpvGen *G = arena_item(c->arena, SpvGen);
@@ -1744,6 +1814,8 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     G->kernel_fi = kernel_fi;
     bool votes = false;
     if (!getenv("LANE_GPU_MASKED") && simt_use(&c->types, m, kernel_fi, &votes)) { G->simt = k->simt; G->reconverge = votes; }
+    G->some_off = arena_array(c->arena, u8, m->fn_count + 1);
+    find_masked_calls(G, kernel_fi, arena_array(c->arena, u8, m->fn_count + 1));
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
     G->f = k;
     G->stage = k->kind;
