@@ -9,6 +9,18 @@
 
 #define ARENA_COMMIT_CHUNK MB(1)
 
+// Commits memory (at `at`, or anywhere when NULL), or ends the compiler saying what it was for. Windows
+// refuses for a moment while its page file grows or another program lets go of memory: tried for 1 s.
+static void *memory_commit(void *at, u64 size, const char *what) {
+    for (u32 i = 0; i < 50; i++) {
+        void *p = VirtualAlloc(at, (SIZE_T)size, at ? MEM_COMMIT : MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return p;
+        Sleep(20);
+    }
+    fprintf(stderr, "fatal: out of memory %s\n", what);
+    exit(1);
+}
+
 static Arena arena_reserve(u64 size) {
     Arena a = {0};
     a.base = (u8 *)VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
@@ -36,10 +48,7 @@ static void *arena_push(Arena *a, u64 size, u64 align) {
     if (end > a->committed) {
         u64 new_commit = (end + ARENA_COMMIT_CHUNK - 1) & ~(ARENA_COMMIT_CHUNK - 1);
         if (new_commit > a->reserved) new_commit = a->reserved;
-        if (!VirtualAlloc(a->base + a->committed, (SIZE_T)(new_commit - a->committed), MEM_COMMIT, PAGE_READWRITE)) {
-            fprintf(stderr, "fatal: out of memory committing arena\n");
-            exit(1);
-        }
+        memory_commit(a->base + a->committed, new_commit - a->committed, "committing arena");
         a->committed = new_commit;   // freshly committed pages are already zero
     }
     a->used = end;

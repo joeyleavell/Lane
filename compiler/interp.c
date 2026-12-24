@@ -886,7 +886,7 @@ static InterpThread *interp_thread_new(Interp *I) {
     InterpThread *ts = calloc(1, sizeof *ts);
     ts->I = I;
     ts->stack_size = 16ull << 20;
-    ts->stack = VirtualAlloc(NULL, ts->stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ts->stack = memory_commit(NULL, ts->stack_size, "for a thread's interpreter stack");
     return ts;
 }
 
@@ -1361,7 +1361,7 @@ static void exec_dispatch_cpu(Interp *I, Frame *fr, IrInst *in) {
         gs->main_stack = I->stack;
         gs->main_top = I->stack_top;
         for (u32 g = 0; g < ctx.gangs; g++) {
-            gs->stacks[g] = VirtualAlloc(NULL, 4 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            gs->stacks[g] = memory_commit(NULL, 4 << 20, "for a gang's interpreter stack");
             for (u32 l = 0; l < I->lanes; l++) gs->masks[g][l] = g * I->lanes + l < group_lanes;
         }
     }
@@ -2281,7 +2281,7 @@ static void interp_init(Interp *I, Checker *c, IrModule *m, u32 lanes, bool comp
     I->comptime = comptime;
     I->fuel = 10000000;
     I->stack_size = comptime ? 4ull << 20 : 64ull << 20;
-    I->stack = VirtualAlloc(NULL, I->stack_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    I->stack = memory_commit(NULL, I->stack_size, "for the interpreter's stack");
 }
 
 // Global memory is kept when `keep_globals` is set: compile-time values may
