@@ -166,6 +166,7 @@ typedef struct IrInst {
     u8      flags;
     u8      removed;    // a trivial phi that was replaced
     u8      masked;     // runs under a partial mask: varying control flow, or after some lanes returned
+    u8      partial;    // as masked, or in a loop lanes may have left: some lanes may be off here
     TypeId  type;       // result type; void when the instruction defines no value
     IrValue a, b, c;
     u32     imm, imm2;
@@ -240,6 +241,10 @@ typedef struct IrFunc {
     bool     is_test, is_init, is_comptime, built, broken;
     bool     is_simt;        // a GPU copy (f->simt of the masked function)
     bool     outside;        // used as a value or exported: code that is not the x86 backend's (C, LLVM) may call it
+    bool     lanes_leave;    // lanes leave a loop before others: a varying condition, break, or return in it
+    bool     continue_lost;  // masks do not bring lanes that continued back: an inner loop, or a break or
+                             // return of all lanes, follows (branches do: the two answers differ)
+    struct VoteUndo *votes;  // a GPU copy: what simt.c changed to drop its needless votes
     u32      module, unit;
     TypeId   ret;
     u8       ret_varying;

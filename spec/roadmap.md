@@ -163,8 +163,21 @@ Milestones are ordered so that each one produces something that runs.
       x86 FMA3, SPIR-V Fma), and `dot` a fused chain: nbody on the GPU 1.24x -> 1.05x of GLSL; the C bench mirrors
       the rule so checksums stay equal. Next: `fast { }` / `@fast` scopes (reassociation) once an optimization uses them
 - Compile time: the link (lld-link, a process, and its PDB: about 150 ms of a 220 ms build) done in process
-- GPU: divergent control flow as structured branches instead of explicit masks (collatz 1.8x, nbody 1.5x and the
-  ray tracer 2.2x slower than GLSL carry the CPU's masking: a per-iteration mask, selects, a subgroup any)
+- [x] GPU: varying control flow as branches instead of masks, in kernels and stages, and votes that only skip work
+      dropped (`compiler/simt.c`): the ray tracer 1.35x -> 1.08x of GLSL; LaneEngine's Sponza GPU frame 6-13% shorter, 22-25% with fog and
+      screen-space effects
+- GPU: the ray tracer's last 8% is the exact float rules: GLSL held to them (`precise`) is 9% slower than Lane. A
+  `fast { }` scope would give it back. Mandelbrot's 1.2x is where the driver places its loop (320 bytes into the
+  code, across a 128-byte cache line; the same loop at 256 or 384 is at parity)
+- **Open: lanes that `continue`, under masks.** They should be back in the next iteration (spec/ir.md), but the masked
+  lowering (interpreter, x86, masked GPU code) loses them when an inner loop follows in the body (`v_cont` is one
+  variable for all loops), and takes them along when all lanes that are left `break` or `return`. GPU branches bring them
+  back, so kernels can differ from the interpreter; stages and kernels with barriers stay masked there
+  (`IrFunc.continue_lost`). LaneEngine's `ssr/temporal.lane` never tries its second candidate because of it
+- A uniform local counted before a varying `break` in a loop stays uniform, so a lane that left has the later
+  iterations' count too; assigned after the `break`, the same local is varying
+- LLVM (`--release`): minus a denormal f32 is not flushed to zero, as everywhere else
+- GPU: `min` and `max` of +0 and -0, and of denormal operands, can differ from the CPU (no `SignedZeroInfNanPreserve`)
 - Contiguity through loop-carried indices (`at += stride` needs `gather`; `k * stride + i` works)
 - `u32(x)` of an `i32` is refused (sign change: `bitcast` only); `var (a, b) = f();` does not parse
 

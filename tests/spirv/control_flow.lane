@@ -1,0 +1,506 @@
+// Varying control flow, votes and what may run beside them. SPIR-V branches where it can
+// (a kernel's GPU copy, compiler/simt.c) and drops votes a lane cannot notice; the interpreter
+// runs the masks as written, and `lane test --gpu` compares the two at 32 and 64 lanes.
+// The kernels named keep_* have a vote, or a mask, the result depends on.
+
+import std.mem;
+import std.cpu;
+
+// ---------------------------------------------------------------------------
+// Uniform locals and lanes that leave a loop
+
+kernel keep_count_break(out: []u32, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var count: u32 = 0;   // uniform: every lane has the whole loop's count
+    for (k in 0..n)
+    {
+        count += 1;
+        if ((i & 7) == k) { break; }
+    }
+    out[i] = count;
+}
+
+kernel count_continue(out: []u32, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var count: u32 = 0;   // varying: added to after some lanes may have left
+    var mine: u32 = 0;
+    for (k in 0..n)
+    {
+        if ((i & 3) == (k & 3)) { continue; }
+        count += k + 1;
+        mine += k;
+    }
+    out[i] = count * 1000 + mine;
+}
+
+// The break leaves the inner loop only: the count belongs to the outer one, where all lanes meet.
+kernel count_outer(out: []u32, n: u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var count: u32 = 0;
+    var mine: u32 = 0;
+    for (k in 0..n)
+    {
+        for (j in 0..u32(9))
+        {
+            if (((i + k) & 7) == j) { break; }
+            mine += 1;
+        }
+        count += k;
+    }
+    out[i] = count * 1000 + mine;
+}
+
+// ---------------------------------------------------------------------------
+// Votes around an if
+
+kernel vote_if(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var r: u32 = x;
+    let odd = (x & 1) == 1;
+    if (any(odd)) { if (odd) { r = r * 3 + 1; } }
+    let big = x > 40;
+    if (!none(big && odd)) { r = select(big && odd, r + 1000, r); }
+    if (!all(!big)) { if (big) { r += 5000; } }
+    out[i] = r;
+}
+
+// Every lane sees whether any lane was odd.
+kernel keep_vote_if(xs: []const u32, out: []u32, seen: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var gangs: u32 = 0;
+    var r: u32 = x;
+    if (any(x > 20)) { gangs += 1; }
+    if (any(x == 3)) { r += 100; } else { r += 200; }
+    if (all(x < 64)) { gangs += 10; }
+    if (none(x == 77)) { seen[i] = r; }
+    if (any(x > 60)) { if (x > 60) { r += reduce_add(u32(1)); } }
+    out[i] = r * 100 + gangs;
+}
+
+// The vote guards a store, a count of lanes, or a nested vote.
+kernel keep_vote_effects(xs: []const u32, out: []u32, side: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    let p = x % 5 == 0;
+    var r: u32 = 0;
+    if (any(p)) { side[i] = x + 1; }
+    if (any(p)) { r = active_count(); }
+    if (x > 9)
+    {
+        if (any(p)) { r += 100; }
+        r += popcount(ballot(p)) * 1000 + first_active();
+    }
+    out[i] = r;
+}
+
+// ---------------------------------------------------------------------------
+// Votes that leave a loop
+
+kernel vote_march(xs: []const u32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var alive = (xs[i] & 3) != 0;
+    var t: f32 = f32(xs[i]);
+    var sum: f32 = 0.0;
+    for (step in 0..32)
+    {
+        if (none(alive)) { break; }
+        if (alive)
+        {
+            t = t * 0.75;
+            sum += t * f32(step + 1);
+            if (t < 1.0) { alive = false; }
+        }
+    }
+    out[i] = sum + t;
+}
+
+kernel vote_march_all(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var done = false;
+    var x = xs[i];
+    var n: u32 = 0;
+    for (step in 0..200)
+    {
+        if (all(done)) { break; }
+        if (!done)
+        {
+            if (x <= 1)
+            {
+                done = true;
+            }
+            else if ((x & 1) == 0)
+            {
+                x = x >> 1;
+                n += 1;
+            }
+            else
+            {
+                x = 3 * x + 1;
+                n += 1;
+            }
+        }
+    }
+    if (any(n > 50)) { if (n > 50) { n = 50; } }   // an if where the loop ends
+    out[i] = n;
+}
+
+// How many steps the gang took, the same with a side effect in each, and a value that a lane
+// that is done keeps changing.
+kernel keep_march_steps(xs: []const u32, out: []u32, side: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var left = xs[i] & 15;
+    var steps: u32 = 0;
+    for (step in 0..32)
+    {
+        if (none(left > 0)) { break; }
+        if (left > 0) { left -= 1; }
+        steps += 1;
+    }
+    left = xs[i] & 15;
+    for (step in 0..32)
+    {
+        if (none(left > 0)) { break; }
+        if (left > 0) { left -= 1; }
+        side[i] = bitcast(u32, step);
+    }
+    left = xs[i] & 15;
+    var spin = i;
+    for (step in 0..32)
+    {
+        if (none(left > 0)) { break; }
+        if (left > 0) { left -= 1; }
+        spin = spin * 5 + 1;
+    }
+    left = xs[i] & 15;
+    var back: u32 = 0;
+    for (step in 0..32)   // lanes come alive again
+    {
+        if (none(left > 0)) { break; }
+        if (left > 0) { left -= 1; } else if (step == 3) { left = 2; back += 1; }
+    }
+    out[i] = steps * 1000000 + (spin & 0xffff) * 10 + back;
+}
+
+// A lane leaves by its own break, beside a vote that stays (it counts in n). AMD's compiler
+// gave p a later iteration's value here under maximal reconvergence.
+kernel late_exits(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var a = x;
+    var c: u32 = 1;
+    var n: u32 = 0;
+    var p = (x & 1) == 1;
+    let small = x <= 20;
+    for (k in 0..u32(4))
+    {
+        if (!p) { break; }
+        if (p)
+        {
+            c = (i + c) & 1023;
+            if (any((n + i) != (x * i) && small))
+            {
+                if ((n + i) != (x * i) && small) { a = x & 1023; p = x != 0; }
+                n += 1;
+            }
+        }
+    }
+    out[i] = a + c * 77 + n * 100003 + select(p, u32(5), u32(0)) + select(!p, u32(9), u32(0));
+}
+
+kernel vote_while(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var left = xs[i] & 31;
+    var sum: u32 = 0;
+    while (any(left > 0))
+    {
+        if (left > 0) { sum += left; left -= 1; }
+    }
+    out[i] = sum;
+}
+
+// ---------------------------------------------------------------------------
+// Reductions, barriers and other lanes after and inside varying control flow
+
+kernel lanes_after_if(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    group_shared var slots: [64]u32;
+    let i = global_id.x;
+    var x = xs[i];
+    for (k in 0..u32(4)) { if ((x & 1) == 0) { x = x >> 1; } }
+    if (x > 9) { x -= 9; }
+    let total = reduce_add(x) + reduce_max(x) * 7 + prefix_add(x);
+    let next = rotate(x, 1) + shuffle(x, lane_id ^ 1) + extract(x, 2);
+    scatter(slots, local_id.x, x);
+    group_barrier();
+    var r = gather(slots, 63 - local_id.x);
+    if (r > 3) { r += 100; }
+    group_barrier();
+    var sum: u32 = 0;
+    for (k in 0..u32(3)) { if (r > k) { sum += r; } sum += reduce_min(sum); }
+    out[i] = total + next * 100 + r * 10000 + sum;
+}
+
+// Under a varying if, after some lanes returned, and in a loop lanes leave.
+kernel keep_lanes_partial(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var r: u32 = 0;
+    if (x > 20) { r = reduce_add(x) + prefix_add(u32(1)); }
+    for (k in 0..u32(6))
+    {
+        r += reduce_max(x + k);
+        if ((x & 7) == k) { break; }
+        r += reduce_add(u32(1));
+    }
+    out[i] = r;
+    if ((x & 1) == 1) { return; }
+    out[i] = r + reduce_add(u32(1)) * 100000;
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+spmd fn first_multiple(x: varying u32, m: varying u32) -> varying u32
+{
+    for (k in 0..u32(20))
+    {
+        if (m == 0) { return 999; }
+        if ((x + k) % m == 0) { return x + k; }
+    }
+    return 0;
+}
+
+spmd fn crowd(x: varying u32) -> varying u32
+{
+    var r = active_count();
+    if (any(x == 12)) { r += 50; }
+    if (x > 30) { return r + active_count() * 100; }
+    return r;
+}
+
+kernel calls_under_if(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var r = first_multiple(x, i % 7);
+    if ((x & 1) == 0) { r += first_multiple(x + 3, 5) * 100; }
+    out[i] = r;
+}
+
+kernel keep_calls_votes(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = xs[i];
+    var r = crowd(x);
+    if ((x & 1) == 0) { r = r * 1000 + crowd(x + 2); }
+    out[i] = r;
+}
+
+kernel switches(xs: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var x = xs[i];
+    var r: u32 = 0;
+    for (k in 0..u32(12))
+    {
+        switch (x & 7)
+        {
+            case 0: { r += 1; }
+            case 1, 2: { r += 10; if (k > 5) { break; } }
+            case 3: { x += 2; continue; }
+            case 4: { if (r > 40) { out[i] = r + 70000; return; } r += 5; }
+            default: { r += 100; }
+        }
+        x = x * 5 + 3 + k;
+    }
+    out[i] = r;
+}
+
+// ---------------------------------------------------------------------------
+// Structs that loops and branches carry (a phi per member in SPIR-V)
+
+struct Hit { t: f32, n: f32x3, ok: bool }
+struct Trail { hit: Hit, last: u32x3, m: f32x2x2, count: u16 }
+
+kernel structs(xs: []const u32, ys: []const u32, out: []f32) grid(1) group(64)
+{
+    let i = global_id.x;
+    var x = xs[i];
+    var tr = Trail{
+        hit = Hit{ t = 1e9, n = f32x3(0.0), ok = false },
+        last = u32x3(0, 1, 2),
+        m = f32x2x2(f32x2(1.0, 0.0), f32x2(0.0, 1.0)),
+        count = 0,
+    };
+    var from = xs;
+    for (k in 0..u32(10))
+    {
+        let t = f32((x * 7 + k * 5) % 31);
+        if (t < tr.hit.t)
+        {
+            tr.hit = Hit{ t = t, n = f32x3(t, f32(k), 1.0), ok = k > 2 };
+        }
+        else
+        {
+            tr.last = u32x3(x, tr.last.xy);
+            tr.count += 1;
+        }
+        if (tr.hit.ok && t > 25.0) { break; }
+        x += k * 3 + 1;
+    }
+    for (k in 0..u32(6))   // a uniform slice
+    {
+        if (k == 3) { from = ys; }
+        if (x > from[k]) { x -= from[k] % 13; }
+    }
+    var r = tr.hit.t
+        + dot(tr.hit.n, f32x3(2.0, 3.0, 5.0))
+        + (tr.m * f32x2(2.0, 3.0)).y
+        + f32(tr.count);
+    if (tr.hit.ok) { r += 1000.0; }
+    out[i] = r + f32(tr.last.x + tr.last.y * 2 + tr.last.z * 3) + f32(len(from)) + f32(x);
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+// (which NaN is unspecified: told apart from numbers only. The + 0.0: which zero min and
+// max give is the driver's, for want of SignedZeroInfNanPreserve)
+spmd fn mix_in(h: varying u32, e: varying f32) -> varying u32
+{
+    return h * 31 + select(e == e, bitcast(u32, e), 7);
+}
+
+kernel floats(a: []const u32, b: []const u32, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = bitcast(f32, a[i]);
+    let y = bitcast(f32, b[i]);
+    var h: u32 = 0;
+    h = mix_in(h, min(x, y) + 0.0);
+    h = mix_in(h, max(x, y) + 0.0);
+    h = mix_in(h, min(x, 0.0) + 0.0);
+    h = mix_in(h, max(x, 0.0) + 0.0);
+    h = mix_in(h, min(0.0, x) + 0.0);
+    h = mix_in(h, max(-0.0, x) + 0.0);
+    h = mix_in(h, clamp(x, 0.0, 1.0) + 0.0);
+    h = mix_in(h, clamp(x, y, 2.0) + 0.0);
+    h = mix_in(h, -x);
+    h = mix_in(h, -y);
+    h = mix_in(h, -(x * y));
+    h = mix_in(h, max(min(x, 4.0), y) + 0.0);
+    h = mix_in(h, select(x > 1.0, -y, x * y));
+    out[i] = h;
+}
+
+kernel divisions(
+    a: []const u32,
+    b: []const u32,
+    out: []u32,
+    zero: u32,
+    seven: u32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    let x = a[i];
+    let y = b[i];
+    out[i] = x / y
+        + (x % y) * 3
+        + x / zero
+        + (x % zero) * 5
+        + x / seven
+        + (x % seven) * 9
+        + x / 10
+        + x % 10
+        + bitcast(u32, bitcast(i32, x) / bitcast(i32, y)) * 11
+        + bitcast(u32, bitcast(i32, x) % bitcast(i32, y)) * 13;
+}
+
+test "uniform locals of loops that lanes leave"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let out = mem.alloc(&arena, u32, 128);
+    cpu.dispatch(&pool, keep_count_break, 128, out, 5);
+    expect(out[0] == 5 && out[7] == 5);
+    cpu.dispatch(&pool, count_continue, 128, out, 6);
+    expect(out[0] == 15000 + 11 && out[2] == 18000 + 13);
+    cpu.dispatch(&pool, count_outer, 128, out, 4);
+    expect(out[0] == 6000 + 6 && out[7] == 6000 + 10);
+}
+
+test "votes, branches and other lanes"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let n: u32 = 256;
+    let xs = mem.alloc(&arena, u32, n);
+    let out = mem.alloc(&arena, u32, n);
+    let side = mem.alloc(&arena, u32, n);
+    let fout = mem.alloc(&arena, f32, n);
+    // Lanes that differ, gangs that agree, and gangs of which one lane differs.
+    for (round in 0..u32(4))
+    {
+        for (i in 0..n)
+        {
+            var x = (i * 37 + 11) % 97;
+            if (round == 1) { x = i / 64 * 9; }
+            if (round == 2) { x = select(i % 64 == 5, u32(63), u32(0)); }
+            if (round == 3) { x = select(i % 32 == 31, u32(4), i / 32 * 2 + 1); }
+            xs[i] = x;
+            side[i] = 0;
+        }
+        cpu.dispatch(&pool, vote_if, n, xs, out);
+        if (round == 0) { expect(out[0] == 34 && out[1] == 48 + 5000); }
+        cpu.dispatch(&pool, keep_vote_if, n, xs, out, side);
+        cpu.dispatch(&pool, keep_vote_effects, n, xs, out, side);
+        cpu.dispatch(&pool, vote_march, n, xs, fout);
+        cpu.dispatch(&pool, vote_march_all, n, xs, out);
+        if (round == 0) { expect(out[0] == 14 && out[1] == 11); }
+        cpu.dispatch(&pool, keep_march_steps, n, xs, out, side);
+        cpu.dispatch(&pool, late_exits, n, xs, out);
+        cpu.dispatch(&pool, vote_while, n, xs, out);
+        if (round == 0) { expect(out[0] == 66 && out[1] == 136); }
+        cpu.dispatch(&pool, lanes_after_if, n, xs, out);
+        cpu.dispatch(&pool, keep_lanes_partial, n, xs, out);
+        cpu.dispatch(&pool, calls_under_if, n, xs, out);
+        cpu.dispatch(&pool, keep_calls_votes, n, xs, out);
+        cpu.dispatch(&pool, switches, n, xs, out);
+        cpu.dispatch(&pool, structs, n, xs, xs[1..9], fout);
+    }
+}
+
+test "min, max and negation of every kind of float, and division by zero"
+{
+    var arena = mem.arena_reserve(1 << 16);
+    defer mem.arena_release(&arena);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let kinds: [16]u32 = [
+        0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000,
+        0x40a00000, 0xc0a00000, 0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff, 0x3f000000,
+        0x3e800000,
+    ];
+    let a = mem.alloc(&arena, u32, 256);
+    let b = mem.alloc(&arena, u32, 256);
+    let out = mem.alloc(&arena, u32, 256);
+    for (i in 0..u32(256)) { a[i] = kinds[i % 16]; b[i] = kinds[i / 16]; }
+    cpu.dispatch(&pool, floats, 256, a, b, out);
+    cpu.dispatch(&pool, divisions, 256, a, b, out, 0, 7);
+    expect(out[0] == 0 && out[2] == 1156309735);
+}

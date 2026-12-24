@@ -65,6 +65,10 @@ Rules that keep it fair:
   buffer references, so their parameters are laid out as Lane's), the same
   subgroup size (32, full subgroups), alternating Lane and GLSL, timed with
   GPU timestamps around the dispatch alone.
+  To compare builds of the compiler, give it more folders of Lane SPIR-V
+  (`harness <lane> <glsl> [more...]`: all alternate in one process);
+  `HARNESS_ONLY=<kernel>` runs one kernel, `HARNESS_STATS=<folder>` writes the
+  driver's code and statistics.
 - **The C AVX2 code of matmul, nbody, collatz, grayscale, particles and
   horner is the Lane kernel written with intrinsics**: the same loops, eight
   values at a time, so the gap is code quality alone. (sum and blur's AVX2

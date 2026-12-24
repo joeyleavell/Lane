@@ -4,7 +4,7 @@
 // timed with GPU timestamps around the dispatch alone. Both pipelines get
 // Lane's requirements: a subgroup size of 32 and full subgroups.
 //
-//   harness <lane spv dir> <glsl spv dir>
+//   harness <lane spv dir> <glsl spv dir> [more lane spv dirs]
 // prints, like the CPU benches:
 //   R <lane-gpu|glsl-gpu> <kernel> <checksum> <ms> <ms> ...
 #include "../common.h"
@@ -241,28 +241,36 @@ static double check_rgb(Buf *b) {
     return s;
 }
 
-static const char *lane_dir, *glsl_dir;
+// The folders compared: Lane's, GLSL's, then any others with Lane's SPIR-V (compilers or variants
+// side by side: timed in turn in one run, so noise falls on all of them alike).
+enum { MAX_DIRS = 8 };
+static const char *dirs[MAX_DIRS];
+static int dir_count;
+
+// HARNESS_ONLY names one kernel to run (comparing builds): the others allocate and fill nothing.
+static int wanted(const char *name) {
+    const char *only = getenv("HARNESS_ONLY");
+    return !only || !strcmp(only, name);
+}
 
 // Times `name` from Lane and from GLSL, alternating (and which goes first), then checks each one's output.
 static void bench(const char *name, Push *push, uint32_t items, uint32_t group, Buf *out, Checksum check) {
-    const char *only = getenv("HARNESS_ONLY");   // one kernel (comparing builds)
-    if (only && strcmp(only, name)) return;
     uint32_t size = (push->n + 3) & ~3u;
-    Pipe pipes[2] = { pipe_new(lane_dir, name, name, size), pipe_new(glsl_dir, name, "main", size) };
-    const char *impls[2] = { "lane-gpu", "glsl-gpu" };
+    Pipe pipes[MAX_DIRS];
+    for (int k = 0; k < dir_count; k++) pipes[k] = pipe_new(dirs[k], name, k == 1 ? "main" : name, size);
     uint32_t groups = (items + group - 1) / group;
-    double ms[2][REPS];
+    static double ms[MAX_DIRS][REPS];
     for (int r = 0; r < WARM + REPS; r++) {
-        for (int j = 0; j < 2; j++) {   // each first every other time: the second of a pair ran ~20% faster
-            int k = r & 1 ? 1 - j : j;
+        for (int j = 0; j < dir_count; j++) {   // each first every other time: the second of a pair ran ~20% faster
+            int k = r & 1 ? dir_count - 1 - j : j;
             double t = run(&pipes[k], push->b, size, groups);
             if (r >= WARM) ms[k][r - WARM] = t;
         }
     }
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < dir_count; k++) {
         memset(out->map, 0, out->size);
         run(&pipes[k], push->b, size, groups);
-        printf("R %s %s %.9g", impls[k], name, check(out));
+        printf("R %s %s %.9g", k == 0 ? "lane-gpu" : k == 1 ? "glsl-gpu" : dirs[k], name, check(out));
         for (int r = 0; r < REPS; r++) printf(" %.4f", ms[k][r]);
         printf("\n");
         fflush(stdout);
@@ -273,13 +281,13 @@ static void bench(const char *name, Push *push, uint32_t items, uint32_t group, 
 static void fill_unit(Buf *b, uint32_t stream) { float *x = b->map; for (uint32_t i = 0; i < b->size / 4; i++) x[i] = bench_unit(i, stream); }
 
 int main(int argc, char **argv) {
-    if (argc != 3) { fprintf(stderr, "usage: harness <lane spv dir> <glsl spv dir>\n"); return 2; }
-    lane_dir = argv[1];
-    glsl_dir = argv[2];
+    if (argc < 3 || argc - 1 > MAX_DIRS) { fprintf(stderr, "usage: harness <lane spv dir> <glsl spv dir> [more lane spv dirs]\n"); return 2; }
+    dir_count = argc - 1;
+    for (int i = 0; i < dir_count; i++) dirs[i] = argv[1 + i];
     init();
     const uint64_t N = BENCH_N;
 
-    {   // saxpy
+    if (wanted("saxpy")) {   // saxpy
         Buf out = buf_new(N * 4), xs = buf_new(N * 4), ys = buf_new(N * 4);
         fill_unit(&xs, 1);
         fill_unit(&ys, 2);
@@ -288,7 +296,7 @@ int main(int argc, char **argv) {
         bench("saxpy", &p, BENCH_N, 256, &out, check_f32);
         buf_free(&out); buf_free(&xs); buf_free(&ys);
     }
-    {   // sum
+    if (wanted("sum_strided")) {   // sum
         Buf partials = buf_new((uint64_t)BENCH_PARTIALS * 4), xs = buf_new(N * 4);
         fill_unit(&xs, 1);
         Push p = { 0 };
@@ -296,7 +304,7 @@ int main(int argc, char **argv) {
         bench("sum_strided", &p, BENCH_PARTIALS, 256, &partials, check_f32);
         buf_free(&partials); buf_free(&xs);
     }
-    {   // Mandelbrot
+    if (wanted("mandelbrot")) {   // Mandelbrot
         uint64_t n = (uint64_t)BENCH_MW * BENCH_MW;
         Buf out = buf_new(n * 4);
         Push p = { 0 };
@@ -304,7 +312,7 @@ int main(int argc, char **argv) {
         bench("mandelbrot", &p, (uint32_t)n, 64, &out, check_u32);
         buf_free(&out);
     }
-    {   // gather
+    if (wanted("gather_table")) {   // gather
         Buf out = buf_new(N * 4), idx = buf_new(N * 4), table = buf_new((uint64_t)BENCH_TABLE * 4);
         uint32_t *ix = idx.map;
         for (uint32_t i = 0; i < BENCH_N; i++) ix[i] = bench_index(i, 5, BENCH_TABLE - 1);
@@ -314,7 +322,7 @@ int main(int argc, char **argv) {
         bench("gather_table", &p, BENCH_N, 256, &out, check_f32);
         buf_free(&out); buf_free(&idx); buf_free(&table);
     }
-    {   // blur
+    if (wanted("blur")) {   // blur
         uint64_t n = (uint64_t)BENCH_BW * BENCH_BW;
         Buf out = buf_new(n * 4), src = buf_new(n * 4);
         fill_unit(&src, 6);
@@ -323,7 +331,7 @@ int main(int argc, char **argv) {
         bench("blur", &p, (uint32_t)n, 64, &out, check_f32);
         buf_free(&out); buf_free(&src);
     }
-    {   // ray tracer
+    if (wanted("shade")) {   // ray tracer
         uint64_t n = (uint64_t)BENCH_RW * BENCH_RH;
         Scene scene;
         Sphere sp[4];
@@ -337,7 +345,7 @@ int main(int argc, char **argv) {
         bench("shade", &p, (uint32_t)n, 64, &out, check_rgb);
         buf_free(&out); buf_free(&spheres);
     }
-    {   // matmul
+    if (wanted("matmul")) {   // matmul
         uint64_t n = (uint64_t)BENCH_MN * BENCH_MN;
         Buf c = buf_new(n * 4), a = buf_new(n * 4), b = buf_new(n * 4);
         fill_unit(&a, 17);
@@ -347,7 +355,7 @@ int main(int argc, char **argv) {
         bench("matmul", &p, (uint32_t)n, BENCH_MN, &c, check_f32);
         buf_free(&c); buf_free(&a); buf_free(&b);
     }
-    {   // n-body
+    if (wanted("nbody")) {   // n-body
         uint64_t n = BENCH_NB;
         Buf out = buf_new(n * 4), x = buf_new(n * 4), y = buf_new(n * 4), z = buf_new(n * 4), m = buf_new(n * 4);
         fill_unit(&x, 13); fill_unit(&y, 14); fill_unit(&z, 15); fill_unit(&m, 16);
@@ -356,14 +364,14 @@ int main(int argc, char **argv) {
         bench("nbody", &p, (uint32_t)n, 64, &out, check_f32);
         buf_free(&out); buf_free(&x); buf_free(&y); buf_free(&z); buf_free(&m);
     }
-    {   // Collatz
+    if (wanted("collatz")) {   // Collatz
         Buf steps = buf_new((uint64_t)BENCH_NC * 4);
         Push p = { 0 };
         push_slice(&p, &steps, BENCH_NC);
         bench("collatz", &p, BENCH_NC, 64, &steps, check_u32);
         buf_free(&steps);
     }
-    {   // grayscale
+    if (wanted("grayscale")) {   // grayscale
         Buf out = buf_new(N * 4), px = buf_new(N * 4);
         uint32_t *c = px.map;
         for (uint32_t i = 0; i < BENCH_N; i++) c[i] = bench_index(i, 19, 0xFFFFFFFFu);
@@ -372,7 +380,7 @@ int main(int argc, char **argv) {
         bench("grayscale", &p, BENCH_N, 256, &out, check_f32);
         buf_free(&out); buf_free(&px);
     }
-    {   // particles
+    if (wanted("particles")) {   // particles
         uint64_t n = BENCH_NP;
         Buf out = buf_new(n * sizeof(Particle)), ps = buf_new(n * sizeof(Particle));
         Particle *q = ps.map;
@@ -382,7 +390,7 @@ int main(int argc, char **argv) {
         bench("particles", &p, (uint32_t)n, 64, &out, check_f32);
         buf_free(&out); buf_free(&ps);
     }
-    {   // Horner
+    if (wanted("horner")) {   // Horner
         Buf out = buf_new(N * 4), xs = buf_new(N * 4);
         fill_unit(&xs, 1);
         Push p = { 0 };

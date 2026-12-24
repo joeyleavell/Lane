@@ -16,6 +16,10 @@ typedef struct LoopCtx {
     u32  exit;           // break target
     u32  vcf;            // varying control flow depth inside the loop body
     u32  defer_depth;
+    u32  first_var;      // variables from here on are declared inside
+    bool uniform_write;  // a uniform local from outside is assigned in the body
+    bool lanes_left;     // a break or continue under varying control flow
+    bool continued;      // a continue under varying control flow
 } LoopCtx;
 
 typedef struct LocalSlot {
@@ -66,6 +70,8 @@ typedef struct Lower {
     LocalSlot *slots;
     u32       slot_cap, slot_count;
     u32       vcf;
+    u32       leaky;          // loops around here that lanes may leave early (IrInst.partial)
+    bool      split_uniform;  // a uniform local lanes would disagree about if they branched (assign_var)
     bool      varying_return;
     LoopCtx   loops[64];
     u32       loop_depth;
@@ -107,6 +113,7 @@ static TypeId vtype(Lower *L, IrValue v) { return L->f->insts[v].type; }
 static IrValue emit(Lower *L, IrInst in) {
     if (!in.node) in.node = L->node;
     in.masked = L->spmd && (L->vcf > 0 || L->varying_return);
+    in.partial = in.masked || (L->spmd && L->leaky > 0);
     return ir_add(L->m, L->f, L->block, in);
 }
 
@@ -178,7 +185,8 @@ static IrValue e_alloca(Lower *L, TypeId type, bool varying) {
 }
 
 static IrValue mask_now(Lower *L) { return L->spmd ? ir_read_var(L->m, L->f, L->v_mask, L->block) : 0; }
-static void mask_set(Lower *L, IrValue m) { ir_write_var(L->m, L->f, L->v_mask, L->block, m); }
+// (In a GPU copy the mask stays the entry mask: the lanes that run are the lanes that are on.)
+static void mask_set(Lower *L, IrValue m) { if (!L->simt) ir_write_var(L->m, L->f, L->v_mask, L->block, m); }
 static IrValue read_var(Lower *L, u32 var) { return ir_read_var(L->m, L->f, var, L->block); }
 static void write_var(Lower *L, u32 var, IrValue v) {
     ir_write_var(L->m, L->f, var, L->block, v);
@@ -210,6 +218,11 @@ static void assign_var(Lower *L, u32 var, IrValue v) {
         bool own = var < L->decl_mask_cap && L->decl_mask[var] && L->decl_mask[var] == m;
     // (a GPU copy is used only where the lanes on are the entry mask: no foreach, no varying return)
     if (m != L->entry_mask && !own && !L->simt) v = e_op(L, IR_SELECT, L->f->vars[var].type, m, v, read_var(L, var));
+    }
+    // A uniform local from outside a loop: were lanes to leave the loop (or an iteration) by
+    // branching, those that left would miss this. lower_loop decides, once it knows whether any do.
+    if (L->spmd && !L->f->vars[var].varying) {
+        for (u32 i = 0; i < L->loop_depth; i++) if (var < L->loops[i].first_var) L->loops[i].uniform_write = true;
     }
     write_var(L, var, v);
 }
@@ -2090,14 +2103,21 @@ static void lower_assign(Lower *L, u32 n) {
     place_write(L, &p, e_op(L, bop, lt, old, rhs, 0));
 }
 
+// Notes a loop, or a jump of all lanes, where some have continued (IrFunc.continue_lost).
+static void note_continue_lost(Lower *L) {
+    for (u32 i = 0; i < L->loop_depth; i++) if (L->loops[i].continued) L->f->continue_lost = true;
+}
+
 static void loop_push(Lower *L, u32 latch, u32 exit) {
+    note_continue_lost(L);
     if (L->loop_depth == ARRAY_COUNT(L->loops)) { lower_fail(L, "loops nested this deep"); return; }
-    L->loops[L->loop_depth++] = (LoopCtx){ latch, exit, L->vcf, L->defer_count };
+    L->loops[L->loop_depth++] = (LoopCtx){ .latch = latch, .exit = exit, .vcf = L->vcf,
+                                             .defer_depth = L->defer_count, .first_var = L->f->var_count };
 }
 
 // The lanes active after a loop: those active before it that have not returned.
 static void restore_mask_after(Lower *L, IrValue before) {
-    if (!L->spmd) return;
+    if (!L->spmd || L->simt) return;
     IrValue ret = read_var(L, L->v_ret_mask);
     mask_set(L, e_op(L, IR_AND, L->t->t_bool, before, e_op(L, IR_NOT, L->t->t_bool, ret, 0, 0), 0));
 }
@@ -2139,6 +2159,9 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     jump(L, cond_b);
     ir_seal(L->m, L->f, cond_b);
     begin(L, cond_b);
+    bool exits = L->spmd && may_exit(L, body);
+    if (exits) L->leaky++;
+    u32 cond_first = L->f->inst_count;
     IrValue cond;
     if (cond_node) cond = lv_to(L, cond_node, L->t->t_bool);
     else cond = e_op(L, IR_LT, L->t->t_bool, read_var(L, range_var), hi, 0);
@@ -2146,6 +2169,9 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     IrValue inside = 0;
     if (varying) note(L, NOTE_VARYING_LOOP);
     if (varying) {
+        L->f->lanes_leave = true;
+        // (from the second time around, some lanes are done)
+        for (u32 v = cond_first; v < L->f->inst_count; v++) L->f->insts[v].partial = 1;
         inside = e_op(L, IR_AND, L->t->t_bool, mask_now(L), cond, 0);
         branch(L, emit(L, (IrInst){ .op = IR_ANY, .type = L->t->t_bool, .a = inside }), body_b, exit);
     } else {
@@ -2155,18 +2181,19 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     begin(L, body_b);
     // a uniform loop no lane leaves early: its lanes are those it was entered with, as one
     // value (not a phi): what is declared outside and updated inside keeps its mask (no select)
-    bool same = L->spmd && !varying && !may_exit(L, body);
+    bool same = L->spmd && !varying && !exits;
     if (same) mask_set(L, before);
     if (varying) { mask_set(L, inside); L->vcf++; }
     if (L->spmd) write_var(L, L->v_cont, e_bool(L, false));
     loop_push(L, latch, exit);
     if (range_addr) e_op(L, IR_STORE, 0, range_addr, read_var(L, range_var), 0);
     lower_block(L, body);
-    L->loop_depth--;
+    LoopCtx *lp = &L->loops[--L->loop_depth];
+    if (lp->lanes_left && lp->uniform_write) L->split_uniform = true;
     if (!terminated(L)) jump(L, latch);
     ir_seal(L->m, L->f, latch);
     begin(L, latch);
-    if (L->spmd && !same) mask_set(L, e_op(L, IR_OR, L->t->t_bool, mask_now(L), read_var(L, L->v_cont), 0));
+    if (L->spmd && !L->simt && !same) mask_set(L, e_op(L, IR_OR, L->t->t_bool, mask_now(L), read_var(L, L->v_cont), 0));
     if (range_var != UINT32_MAX) {
         IrValue i = read_var(L, range_var);
         write_var(L, range_var, e_op(L, IR_ADD, vtype(L, i), i, step, 0));
@@ -2174,6 +2201,7 @@ static void lower_loop(Lower *L, u32 cond_node, u32 range_var, IrValue hi, u32 b
     jump(L, header);
     ir_seal(L->m, L->f, header);
     if (varying) L->vcf--;
+    if (exits) L->leaky--;
     ir_seal(L->m, L->f, exit);
     begin(L, exit);
     if (same) mask_set(L, before);
@@ -2454,6 +2482,7 @@ static void lower_return(Lower *L, u32 n) {
     if (L->spmd && L->vcf > 0) {
         // Under varying control flow, the current lanes return; the others go on.
         note(L, NOTE_VARYING_RETURN);
+        if (L->loop_depth) L->f->lanes_leave = true;
         IrValue m = mask_now(L);
         if (v) write_var(L, L->v_ret_val, e_op(L, IR_SELECT, f->ret, m, v, read_var(L, L->v_ret_val)));
         write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
@@ -2461,6 +2490,7 @@ static void lower_return(Lower *L, u32 n) {
         L->varying_return = true;
         return;
     }
+    note_continue_lost(L);
     if (L->spmd && v && L->varying_return && f->ret_varying) {
         v = e_op(L, IR_SELECT, f->ret, mask_now(L), v, read_var(L, L->v_ret_val));
     }
@@ -2474,6 +2504,13 @@ static void lower_return(Lower *L, u32 n) {
 static void lower_discard(Lower *L) {
     IrValue m = mask_now(L);
     emit(L, (IrInst){ .op = IR_DEMOTE, .type = L->t->t_void, .a = m });
+    if (L->simt) {   // a GPU copy: it returns. (Not used when a derivative comes after: simt.c)
+        emit_defers(L, 0);
+        IrFunc *f = L->f;
+        IrValue v = f->kind == FK_SPMD && f->ret != L->t->t_void ? emit(L, (IrInst){ .op = IR_UNDEF, .type = f->ret }) : 0;
+        emit(L, (IrInst){ .op = IR_RETURN, .a = v });
+        return;
+    }
     write_var(L, L->v_ret_mask, e_op(L, IR_OR, L->t->t_bool, read_var(L, L->v_ret_mask), m, 0));
     mask_set(L, e_bool(L, false));
     L->varying_return = true;
@@ -2483,11 +2520,15 @@ static void lower_break_continue(Lower *L, u32 n, bool is_break) {
     if (!L->loop_depth) { lower_fail(L, "break outside a loop"); return; }
     LoopCtx *lp = &L->loops[L->loop_depth - 1];
     if (!L->spmd || L->vcf == lp->vcf) {
+        if (is_break) note_continue_lost(L);
         emit_defers(L, lp->defer_depth);
         jump(L, is_break ? lp->exit : lp->latch);
         return;
     }
     (void)n;
+    lp->lanes_left = true;
+    if (is_break) L->f->lanes_leave = true;
+    else lp->continued = true;
     note(L, is_break ? NOTE_VARYING_BREAK : NOTE_VARYING_CONTINUE);
     // Under varying control flow, the current lanes leave the loop (break) or
     // this iteration (continue); they rejoin after the loop or at the latch.
@@ -2694,7 +2735,8 @@ static void kernel_group(Checker *c, Symbol *ks, u32 group[3]) {
 }
 
 // Lowers one checked function body (or test). Called in the body's unit.
-static void lower_body(Checker *c, IrModule *m, IrFunc *f, u32 sym, FnSig *sig, u32 body, bool simt) {
+// Returns whether its lanes would disagree about a uniform local if they branched.
+static bool lower_body(Checker *c, IrModule *m, IrFunc *f, u32 sym, FnSig *sig, u32 body, bool simt) {
     Symbol *s = c->syms[sym];
     Lower L = { .c = c, .m = m, .spmd = f->kind != FK_FN, .node = s->node, .simt = simt };
     lower_init(&L, f);
@@ -2724,6 +2766,7 @@ static void lower_body(Checker *c, IrModule *m, IrFunc *f, u32 sym, FnSig *sig, 
     }
     ir_finish(m, f);
     f->broken = L.failed;
+    return L.split_uniform;
 }
 
 static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig *sig, u32 body) {
@@ -2731,12 +2774,12 @@ static void lower_function(Checker *c, IrModule *m, u32 sym, u32 instance, FnSig
     IrFunc *f = m->fns[id];
     if (f->built) return;
     f->built = true;
-    lower_body(c, m, f, sym, sig, body, false);
-    // A compute kernel's GPU copy, and an spmd function's (a kernel's GPU copy calls them),
+    bool split = lower_body(c, m, f, sym, sig, body, false);
+    // A kernel's or stage's GPU copy, and an spmd function's (a kernel's GPU copy calls them),
     // lowered now while the node info describes this body: its varying control flow
     // branches. Not one of the module's functions (only SPIR-V reads it, through f->simt,
-    // when nothing in the kernel needs every lane running; spirv_gen.c).
-    if ((f->kind == FK_KERNEL || f->kind == FK_SPMD) && !f->broken) {
+    // when nothing in the kernel needs lanes a branch would leave out; simt.c).
+    if (f->kind != FK_FN && !f->broken && !split) {
         IrFunc *g = ir_new_func(m, f->name);
         m->fn_count--;
         g->sym = f->sym; g->instance = f->instance; g->module = f->module; g->unit = f->unit; g->kind = f->kind;

@@ -26,6 +26,7 @@
 #include "interp.c"
 #include "comptime.c"
 #include "explain.c"
+#include "simt.c"
 #include "spirv.c"
 #include "spirv_gen.c"
 #include "../runtime/gpu/lane_gpu.h"
