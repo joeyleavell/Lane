@@ -64,10 +64,18 @@ pub fragment cover_fs(
     if (input.clip.x < 8.0) { discard; }   // the fragment's @position is its frag_coord
     let texel = sample(picture, smp, input.uv);
     // a clip distance the fragment reads is interpolated as any input (here 1 everywhere)
+    // under a varying if, with a texture per lane (the same one, but the compiler cannot know)
+    let mine = bitcast(tex2d<f32x4>, bitcast(u32, picture) + input.id - 7);
+    var picked = texel.x;
+    if (u32(input.clip.y) % 3 == 1) { picked = sample(mine, smp, input.uv).x; }
+    if (u32(input.clip.x) % 5 == 2)
+    {
+        picked = min(picked, sample_lod(mine, smp, input.uv, 0.0).x);
+    }
     let planes_ok = abs(input.planes.y - 1.0) < 1.0e-5;
     let id = input.id + select(planes_ok, u32(0), u32(1000));
     return {
-        color = f32x4(input.uv, texel.x, 1.0),
+        color = f32x4(input.uv, picked, 1.0),
         ids = u32x2(id, per_pixel(input.uv.x)),
         depth = 0.25,
     };
