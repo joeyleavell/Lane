@@ -146,6 +146,61 @@ pub fragment handle_gathered(
     return { color = c };
 }
 
+// A frame's data through a pointer, read after some lanes returned (LaneEngine's lighting and sky).
+struct Frame { exposure: f32, contact: tex2d<f32x4>, air: u32, smp: sampler }
+
+pub fragment handle_returned(
+    frame: *const Frame,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    if (input.uv.x <= 0.0) { return { color = f32x4(0.0) }; }
+    let c = load(frame.contact, u32x2(input.clip.xy));
+    let a = sample_lod(bitcast(tex2d<f32x4>, frame.air), frame.smp, input.uv, 0.0);
+    return { color = (c + a + sample(frame.contact, frame.smp, input.uv)) * frame.exposure };
+}
+
+// The same once every lane has read the frame: the pointer is valid, so its other fields are read
+// by every lane too, in functions it is passed to as well, and the handles need no guards.
+spmd fn air_at(frame: uniform *const Frame, uv: varying f32x2) -> varying f32x4
+{
+    return sample_lod(bitcast(tex2d<f32x4>, frame.air), frame.smp, uv, 0.0);
+}
+
+pub fragment handle_read_before(
+    frame: *const Frame,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    if (input.uv.x <= frame.exposure) { return { color = f32x4(0.0) }; }
+    return { color = air_at(frame, input.uv) + sample(frame.contact, frame.smp, input.uv) };
+}
+
+// But a pointer that a lane may find to be null, an index that is only in bounds under the
+// condition, and a pointer read from the frame prove nothing: only the lanes that are on read.
+struct Scene { exposure: f32, count: u32, frame: *const Frame }
+
+pub fragment handle_unproven(
+    scene: *const Scene,
+    maps: []const u32,
+    plain: tex2d<f32x4>,
+    smp: sampler,
+    input: Pixel,
+) -> Color
+{
+    var c = f32x4(scene.exposure);
+    if (scene.frame != null && input.map != 0)
+    {
+        c = sample_lod(plain, smp, input.uv, scene.frame.exposure);
+    }
+    if (scene.count < len(maps) && input.map != 1) { c.x += f32(maps[scene.count]); }
+    return { color = c };
+}
+
 // A uniform handle is as good on every lane: no guard.
 pub fragment handle_uniform(
     maps: []const u32,

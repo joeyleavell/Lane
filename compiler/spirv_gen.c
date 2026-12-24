@@ -507,17 +507,20 @@ static void gen_store(SpvGen *G, IrInst *in) {
     if (after) end_guard(G, after);
 }
 
-static u32 gen_load(SpvGen *G, IrInst *in) {
+static bool load_masked(SpvGen *G, IrFunc *f, u32 fi, IrValue v);
+
+static u32 gen_load(SpvGen *G, IrValue v, IrInst *in) {
     u32 ty = vt(G, in->type, in->node);
     u32 after = 0, before = G->cur_label;
     // A uniform load must give every invocation of the gang the same value, the lanes that are
     // off too: they still run the uniform loops and branches it decides, and the cross-lane
-    // operations in them. It loads when any lane is on (its address is uniform), and gives
-    // zero when none is.
-    bool uniform = !in->varying && !fk_stage(G->stage);
-    if (needs_guard(G, in->c)) {
+    // operations in them. Where its address is known to be valid it just loads. Else it loads
+    // when any lane is on (its address is uniform), and gives zero when none is. (Not in a stage:
+    // no cross-lane operation there depends on it.)
+    bool uniform = !in->varying;
+    if (load_masked(G, G->f, G->fi, v)) {
         u32 m = val(G, in->c);
-        if (uniform) {
+        if (uniform && !fk_stage(G->stage)) {
             spv_cap(G, SpvCapGroupNonUniformVote);
             u32 any = spv_id(G);
             SPV(G, &G->code, SpvOpGroupNonUniformAny, spv_bool(G), any, spv_const_u32(G, SpvScopeSubgroup), m);
@@ -540,12 +543,12 @@ static u32 gen_load(SpvGen *G, IrInst *in) {
         note_narrow_access(G, in->type, false);
     }
     if (!after) return r;
-    // Lanes that do not load get an undefined value: the IR never uses it. (A uniform load
-    // that no lane makes gives zero, the same in every invocation.)
+    // Lanes that do not load a varying value get an undefined one (zero costs about
+    // 2% in LaneEngine's lighting), as for any load in a stage: the IR never uses it.
     u32 inner = G->cur_label;
     end_guard(G, after);
     u32 undef = spv_id(G);
-    SPV(G, &G->globals, uniform ? 46 : SpvOpUndef, ty, undef);   // OpConstantNull
+    SPV(G, &G->globals, uniform && !fk_stage(G->stage) ? 46 : SpvOpUndef, ty, undef);   // OpConstantNull
     u32 phi = spv_id(G);
     SPV(G, &G->code, SpvOpPhi, ty, phi, r, inner, undef, before);
     return phi;
@@ -731,6 +734,100 @@ static bool mask_is_full(SpvGen *G, IrFunc *f, u32 fi, IrValue mask) {
     return !mask || (f->insts[mask].op == IR_ENTRY_MASK && (fk_entry(f->kind) || f->is_simt || !G->some_off[fi]));
 }
 
+// The pointer an address is a fixed number of bytes (*off) into.
+static IrValue address_root(IrFunc *f, IrValue a, u64 *off) {
+    *off = 0;
+    for (; f->insts[a].op == IR_FIELD_ADDR; a = f->insts[a].a) *off += (u64)f->insts[a].imm;
+    return a;
+}
+
+// Where the first block, which always runs, first loads through pointer `root` with every lane on
+// (an index into the block; UINT32_MAX: nowhere). Such a pointer is a valid one.
+static u32 when_read(SpvGen *G, IrFunc *f, u32 fi, IrValue root) {
+    // (cached while this holds: whether the function's own mask may leave lanes off)
+    u32 *at = G->first_reads[fi], state = 1 + G->some_off[fi];
+    if (!at) at = G->first_reads[fi] = arena_array(G->arena, u32, f->inst_count + 1);
+    if (at[0] != state) {
+        memset(at, 0, sizeof(u32) * (f->inst_count + 1));
+        at[0] = state;
+        IrBlock *b = &f->blocks[0];
+        for (u32 i = 0; i < b->count; i++) {
+            IrInst *in = &f->insts[b->insts[i]];
+            if (in->op != IR_LOAD || !mask_is_full(G, f, fi, in->c)) continue;
+            u64 off;
+            IrValue r = address_root(f, in->a, &off);
+            if (!at[r]) at[r] = i + 1;
+        }
+    }
+    return at[root] ? at[root] - 1 : UINT32_MAX;
+}
+
+// Whether every lane may read `size` bytes at uniform address `a` where instruction `v` is: they
+// are inside the one value a pointer points to, and the pointer is valid (every lane has read
+// through it by then, here or in every caller). A null check, or an index that is only in bounds
+// under a condition, proves nothing here.
+static bool address_valid(SpvGen *G, IrFunc *f, u32 fi, IrValue a, u64 size, IrValue v) {
+    u64 off, whole, align;
+    IrValue root = address_root(f, a, &off);
+    IrInst *r = &f->insts[root];
+    if (r->varying || type_kind(G->t, r->type) != TY_PTR || type_get(G->t, r->type)->elem == G->t->t_void) return false;
+    type_layout(G->c, type_get(G->t, r->type)->elem, &whole, &align);
+    if (off + size > whole) return false;
+    if (r->op == IR_PARAM && !fk_entry(f->kind) && r->imm < 64 && !(G->unread_params[fi] >> r->imm & 1)) return true;
+    u32 first = when_read(G, f, fi, root);
+    if (first == UINT32_MAX) return false;
+    IrBlock *b = &f->blocks[0];
+    for (u32 i = 0; i <= first && i < b->count; i++) if (b->insts[i] == v) return false;   // (v comes before it)
+    return true;
+}
+
+static void mark_deciding(IrFunc *f, u8 *mark, IrValue v) {
+    if (!v || mark[v]) return;
+    mark[v] = 1;
+    IrInst *in = &f->insts[v];
+    switch (in->op) {
+    case IR_AND: case IR_OR: case IR_XOR: case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM: case IR_SHL: case IR_SHR: case IR_EXTRACT_DYN:
+        mark_deciding(f, mark, in->b);
+        // fall through
+    case IR_NOT: case IR_NEG: case IR_CONVERT: case IR_BITCAST: case IR_EXTRACT: case IR_SWIZZLE: case IR_BITS_GET:
+        mark_deciding(f, mark, in->a);
+        return;
+    case IR_PHI: {
+        u32 *items = ir_list_items(f, in->list), n = ir_list_count(f, in->list);
+        for (u32 i = 0; i < n; i++) mark_deciding(f, mark, items[i]);
+        return;
+    }
+    default: return;
+    }
+}
+
+// Whether a branch depends on a load. In `if (lit) { if (frame.shadows == 1) { ... } }` with a
+// varying `lit`, a gang without a lit lane still comes to the inner if, which is a branch. As its
+// load leaves out lanes that are off, such a gang does not find the flag set, and skips the work.
+static bool decides_branch(SpvGen *G, IrFunc *f, u32 fi, IrValue v) {
+    u8 *mark = G->deciding[fi];
+    if (!mark) {
+        mark = G->deciding[fi] = arena_array(G->arena, u8, f->inst_count + 1);
+        for (u32 b = 0; b < f->block_count; b++) {
+            IrBlock *bl = &f->blocks[b];
+            IrInst *t = bl->count ? &f->insts[bl->insts[bl->count - 1]] : NULL;
+            if (t && t->op == IR_BRANCH) mark_deciding(f, mark, t->a);
+        }
+    }
+    return mark[v] != 0;
+}
+
+// Whether a load leaves out the lanes that are off: where it has to, or had better.
+static bool load_masked(SpvGen *G, IrFunc *f, u32 fi, IrValue v) {
+    IrInst *in = &f->insts[v];
+    if (mask_is_full(G, f, fi, in->c)) return false;
+    if (in->varying || f->insts[in->a].varying || decides_branch(G, f, fi, v)) return true;
+    u64 size, align;
+    type_layout(G->c, in->type, &size, &align);
+    return !address_valid(G, f, fi, in->a, size, v);
+}
+
 // Whether a lane that is off can hold any bits as this value: one of its own (varying), or a
 // uniform one that comes from a load under a mask, here or in a caller (gen_load).
 static bool value_unsure(SpvGen *G, IrFunc *f, u32 fi, IrValue v, u32 depth) {
@@ -740,7 +837,7 @@ static bool value_unsure(SpvGen *G, IrFunc *f, u32 fi, IrValue v, u32 depth) {
     case IR_CONST: case IR_GROUP_ID: case IR_GROUP_COUNT: return false;
     case IR_PARAM:
         return !fk_entry(f->kind) && (in->imm >= 64 || (G->unsure_params[fi] >> in->imm & 1));
-    case IR_LOAD: return !mask_is_full(G, f, fi, in->c) || value_unsure(G, f, fi, in->a, depth + 1);
+    case IR_LOAD: return load_masked(G, f, fi, v) || value_unsure(G, f, fi, in->a, depth + 1);
     case IR_CONVERT: case IR_BITCAST: case IR_EXTRACT: case IR_SWIZZLE: case IR_SPLAT: case IR_NEG: case IR_NOT:
     case IR_SLICE_PTR: case IR_SLICE_LEN: case IR_FIELD_ADDR: case IR_BITS_GET:
         return value_unsure(G, f, fi, in->a, depth + 1) || (in->op == IR_BITS_GET && value_unsure(G, f, fi, in->b, depth + 1));
@@ -1376,7 +1473,7 @@ static u32 gen_inst(SpvGen *G, IrValue v, IrInst *in) {
         u32 u64t = spv_int(G, 64);
         return op2(G, SpvOpIAdd, u64t, val(G, in->a), spv_const(G, u64t, in->imm, 2));
     }
-    case IR_LOAD:  return gen_load(G, in);
+    case IR_LOAD:  return gen_load(G, v, in);
     case IR_STORE: gen_store(G, in); return 0;
     case IR_ATOMIC: return gen_atomic(G, in);
     case IR_SHARED_ADDR:
@@ -1807,7 +1904,7 @@ typedef struct SpvResult {
 } SpvResult;
 
 // Marks the spmd fns that `fi` leads to and calls with a mask that may leave lanes off, and the
-// uniform arguments those lanes may not have. The other functions need no guards: drivers do not
+// uniform arguments those lanes may not have, or that are pointers not known to be valid. The other functions need no guards: drivers do not
 // find that out where a mask goes through a ballot. Marks are only added; true when any was.
 static bool find_masked_calls(SpvGen *G, u32 fi, u8 *seen) {
     IrFunc *f = G->m->fns[fi];
@@ -1822,9 +1919,13 @@ static bool find_masked_calls(SpvGen *G, u32 fi, u8 *seen) {
         if (G->m->fns[g]->kind == FK_SPMD && !G->some_off[g] && !mask_is_full(G, f, fi, in->c)) added = G->some_off[g] = 1;
         u32 *items = ir_list_items(f, in->list), n = ir_list_count(f, in->list);
         for (u32 i = 0; i < n && i < 64; i++) {
-            if ((G->unsure_params[g] >> i & 1) || !value_unsure(G, f, fi, items[i], 0)) continue;
-            G->unsure_params[g] |= (u64)1 << i;
-            added = true;
+            u64 bit = (u64)1 << i;
+            if (!(G->unsure_params[g] & bit) && value_unsure(G, f, fi, items[i], 0)) { G->unsure_params[g] |= bit; added = true; }
+            if (G->unread_params[g] & bit) continue;
+            TypeId pt = f->insts[items[i]].type;
+            u64 size = 0, align;
+            if (type_kind(G->t, pt) == TY_PTR && type_get(G->t, pt)->elem != G->t->t_void) type_layout(G->c, type_get(G->t, pt)->elem, &size, &align);
+            if (!size || !address_valid(G, f, fi, items[i], size, v)) { G->unread_params[g] |= bit; added = true; }
         }
         if (find_masked_calls(G, g, seen)) added = true;
     }
@@ -1849,6 +1950,9 @@ static bool spirv_kernel(Checker *c, IrModule *m, u32 kernel_fi, u32 lanes, SpvR
     if (!getenv("LANE_GPU_MASKED") && simt_use(&c->types, m, kernel_fi, &votes)) { G->simt = k->simt; G->reconverge = votes; }
     G->some_off = arena_array(c->arena, u8, m->fn_count + 1);
     G->unsure_params = arena_array(c->arena, u64, m->fn_count + 1);
+    G->unread_params = arena_array(c->arena, u64, m->fn_count + 1);
+    G->first_reads = arena_array(c->arena, u32 *, m->fn_count + 1);
+    G->deciding = arena_array(c->arena, u8 *, m->fn_count + 1);
     u8 *seen_calls = arena_array(c->arena, u8, m->fn_count + 1);
     while (find_masked_calls(G, kernel_fi, seen_calls)) memset(seen_calls, 0, m->fn_count + 1);
     SavedCtx saved = ctx_enter(c, k->module, k->unit);
