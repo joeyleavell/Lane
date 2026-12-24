@@ -1,0 +1,57 @@
+// &&, || and ! on vectors of bools: element by element, both sides always evaluated.
+
+var bv_calls: u32 = 0;
+
+fn bv_count(v: boolx2) -> boolx2
+{
+    bv_calls += 1;
+    return v;
+}
+
+fn bv_scalar(b: bool) -> bool
+{
+    bv_calls += 1;
+    return b;
+}
+
+fn bv_code(v: boolx4) -> u32 { return concat(u1(v.x), u1(v.y), u1(v.z), u1(v.w)); }
+
+const BV_BOTH: boolx2 = boolx2(true, false) && boolx2(true, true);
+const BV_NEITHER: boolx2 = !(boolx2(true, false) || boolx2(false, false));
+
+test "every combination"
+{
+    let a = boolx4(true, true, false, false);
+    let b = boolx4(true, false, true, false);
+    expect(bv_code(a && b) == 8);
+    expect(bv_code(a || b) == 14);
+    expect(bv_code(!a) == 3);
+    expect(bv_code(!(a && b) && (a || b)) == 6);
+    expect(bv_code(a && b || !a && !b) == 9);
+    expect(BV_BOTH.x && !BV_BOTH.y && !BV_NEITHER.x && BV_NEITHER.y);
+}
+
+test "with comparisons and select"
+{
+    let p = f32x3(0.5, -1.0, 3.0);
+    let ins = p >= f32x3(0.0) && p <= f32x3(1.0);
+    expect(ins.x && !ins.y && !ins.z);
+    let out = p < f32x3(0.0) || p > f32x3(1.0);
+    expect(!out.x && out.y && out.z);
+    let c = select(!ins && p > f32x3(1.0), f32x3(1.0), p);
+    expect(c.x == 0.5 && c.y == -1.0 && c.z == 1.0);
+    let on = true;
+    let with_bool = ins || boolx3(on);
+    expect(with_bool.y && with_bool.z);
+}
+
+test "both sides are evaluated"
+{
+    bv_calls = 0;
+    let no = bv_count(boolx2(false)) && bv_count(boolx2(true));
+    let yes = bv_count(boolx2(true)) || bv_count(boolx2(false));
+    expect(bv_calls == 4 && !no.x && !no.y && yes.x && yes.y);
+    bv_calls = 0;   // bools still short-circuit
+    expect(!(bv_scalar(false) && bv_scalar(true)) && (bv_scalar(true) || bv_scalar(false)));
+    expect(bv_calls == 2);
+}

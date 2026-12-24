@@ -239,7 +239,9 @@ static void resolve_kernel_attrs(Checker *c, Symbol *s) {
     s->grid_dims = grid ? grid : 1;
 }
 
-// name: T = value: a scalar (number, bool, enum) or null, known at compile time.
+// name: T = value: a scalar (number, bool, enum), a vector or matrix, a string or null,
+// known at compile time.
+static Str slice_string(const u8 *p);   // comptime.c
 static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resources) {
     Types *t = &c->types;
     Ast *ast = cur_ast(c);
@@ -253,13 +255,31 @@ static void field_default(Checker *c, Symbol *s, Field *f, u32 def, bool resourc
     v = coerce(c, v, f->type, def);
     if (v_err(c, v)) return;
     if (ast->kind[def] == N_NULL_LIT) { f->has_def = true; return; }
+    if (v.flags & VF_UNDEF) {
+        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default is a value, not 'undefined'");
+        return;
+    }
     if (k == TY_FLOAT) {
         u8 b[8] = { 0 };
         if (comptime_eval(c, def, f->type, b)) { memcpy(&f->def_bits, b, 8); f->has_def = true; }
         return;
     }
+    if (k == TY_VECTOR || k == TY_MATRIX || f->type == t->t_string) {
+        u8 *b = arena_array(c->arena, u8, type_size(c, f->type));
+        if (!comptime_eval(c, def, f->type, b)) return;
+        if (f->type == t->t_string) {   // the text itself: each literal that takes it writes it as its own
+            Str s = slice_string(b);
+            b = arena_array(c->arena, u8, s.len + 1);
+            memcpy(b, s.ptr, (size_t)s.len);
+            f->def_bits = (u64)s.len;
+        }
+        f->def_bytes = b;
+        f->has_def = true;
+        return;
+    }
     if (k != TY_INT && k != TY_BOOL && k != TY_ENUM) {
-        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default must be a number, bool, enum value or null");
+        error_at(c, def, DIAG_TYPE_MISMATCH, "a field's default must be a number, bool, enum value, vector, "
+                 "matrix, string or null");
         return;
     }
     v = comptime_value(c, v);
@@ -634,7 +654,7 @@ static void resolve_symbol(Checker *c, u32 sym) {
         } else {
             // Not a number: computed now all the same, and kept as bytes.
             u64 size = type_size(c, v.type);
-            u8 *bytes = arena_array(c->arena, u8, size + 1);
+            u8 *bytes = arena_push(c->arena, size + 1, 16);   // (every interpreter reads it in place)
             if (comptime_eval(c, ast->b[n], v.type, bytes)) s->const_bytes = bytes;
         }
     } break;
@@ -731,7 +751,8 @@ static void declare_local(Checker *c, u32 node, Str name, u8 kind, TypeId type, 
 static void assign_to(Checker *c, Val lhs, Val rhs, u32 lhs_node) {
     if (v_err(c, lhs) || v_err(c, rhs)) return;
     if (!(lhs.flags & VF_LVALUE)) {
-        error_at(c, lhs_node, DIAG_NOT_ASSIGNABLE, "cannot assign to this expression");
+        error_at(c, lhs_node, DIAG_NOT_ASSIGNABLE, "%s", lhs.flags & VF_CONST_DATA ? "a constant cannot be changed"
+                 : "cannot assign to this expression");
         return;
     }
     if (lhs.flags & VF_CONST_MEM) {
@@ -798,7 +819,7 @@ static void check_condition(Checker *c, u32 n, Val *out) {
     Val v = check_value(c, n, c->types.t_bool);
     if (!v_err(c, v) && v.type != c->types.t_bool) {
         error_at(c, n, DIAG_CONDITION_NOT_BOOL, "a condition must be a bool, found %s%s", TN(c, v.type, x),
-                 type_kind(&c->types, v.type) == TY_VECTOR ? " (use any(...), all(...) or select)" : "");
+                 type_kind(&c->types, v.type) == TY_VECTOR ? " (combine its elements: v.x && v.y; or choose per element with select)" : "");
     }
     *out = v;
 }

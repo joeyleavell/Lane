@@ -545,7 +545,8 @@ static u64 lane_atomic_cas_64(u64 *p, u64 e, u64 d, u32 o) { return lane_os_atom
 static const struct { const char *name; const void *fn; } nh_table[] = {
     { "nh_sinf", (const void *)nh_sinf }, { "nh_cosf", (const void *)nh_cosf }, { "nh_tanf", (const void *)nh_tanf },
     { "nh_tan", (const void *)nh_tan }, { "nh_expf", (const void *)nh_expf },
-    { "nh_logf", (const void *)nh_logf }, { "nh_powf", (const void *)nh_powf }, { "nh_fmaf", (const void *)nh_fmaf },
+    { "nh_logf", (const void *)nh_logf }, { "nh_powf", (const void *)nh_powf }, { "nh_atan2f", (const void *)nh_atan2f },
+    { "nh_atan2", (const void *)nh_atan2 }, { "nh_fmaf", (const void *)nh_fmaf },
     { "nh_fmodf", (const void *)nh_fmodf }, { "nh_u64_to_f32", (const void *)nh_u64_to_f32 },
     { "nh_i64_to_f32", (const void *)nh_i64_to_f32 }, { "nh_sin", (const void *)nh_sin }, { "nh_cos", (const void *)nh_cos },
     { "nh_exp", (const void *)nh_exp }, { "nh_log", (const void *)nh_log }, { "nh_pow", (const void *)nh_pow },

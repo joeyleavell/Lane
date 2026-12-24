@@ -1,0 +1,124 @@
+// fract(x) = x - floor(x), and atan2(y, x): the angle of the point (x, y), as C defines it.
+
+import std.mem;
+import std.cpu;
+
+const FA_PI: f32 = 3.14159265;
+const FA_INF: f32 = bitcast(f32, u32(0x7F800000));
+const FA_NAN: f32 = bitcast(f32, u32(0x7FC00000));
+const FA_TINY: f32 = bitcast(f32, u32(1));   // a denormal: 0 for f32
+const FA_QUARTER: f32 = atan2(1.0, 1.0);
+const FA_FRACT: f32 = fract(-1.25);
+
+fn fa_bits(x: f32) -> u32 { return bitcast(u32, x); }
+
+fn fa_same(x: f32, y: f32) -> bool { return fa_bits(x) == fa_bits(y); }
+
+fn fa_near(x: f32, y: f32) -> bool { return abs(x - y) <= 1e-6; }
+
+test "fract"
+{
+    expect(fract(f32(2.75)) == 0.75 && fract(f32(-2.75)) == 0.25);
+    expect(FA_FRACT == 0.75 && fa_same(fract(f32(3.0)), 0.0) && fa_same(fract(f32(-3.0)), 0.0));
+    expect(fa_same(fract(f32(-0.0)), 0.0));
+    // Just below 0 the exact answer rounds to 1.
+    expect(fract(f32(-1e-10)) == 1.0);
+    let i = fract(FA_INF);
+    let n = fract(FA_NAN);
+    expect(i != i && n != n);
+    let v = fract(f32x4(1.5, -1.5, 8388609.0, 0.125));
+    expect(v.x == 0.5 && v.y == 0.5 && v.z == 0.0 && v.w == 0.125);
+    expect(fract(f64(-0.1)) == f64(-0.1) + 1.0);
+    let d = fract(f64x2(2.25, -2.25));
+    expect(d.x == 0.25 && d.y == 0.75);
+    expect(fract(f16(1.5)) == 0.5);
+}
+
+test "atan2 in every quadrant"
+{
+    expect(fa_near(atan2(f32(1.0), 1.0), FA_PI / 4.0)
+        && fa_near(atan2(f32(1.0), -1.0), FA_PI * 0.75));
+    expect(fa_near(atan2(f32(-1.0), -1.0), -FA_PI * 0.75)
+        && fa_near(atan2(f32(-1.0), 1.0), -FA_PI / 4.0));
+    expect(fa_near(atan2(f32(1.0), 2.0), 0.4636476) && fa_near(atan2(f32(2.0), 1.0), 1.1071487));
+    expect(FA_QUARTER == atan2(f32(3.0), 3.0));
+    let v = atan2(f32x3(1.0, 0.0, -2.0), f32x3(0.0, -1.0, 0.0));
+    expect(fa_near(v.x, FA_PI / 2.0) && fa_near(v.y, FA_PI) && fa_near(v.z, -FA_PI / 2.0));
+    expect(abs(atan2(f64(1.0), 2.0) - 0.4636476090008061) < 1e-15);
+    let d = atan2(f64x2(0.0, -1.0), f64x2(-1.0, 0.0));
+    expect(abs(d.x - 3.141592653589793) < 1e-15 && abs(d.y + 1.5707963267948966) < 1e-15);
+    expect(abs(f32(atan2(f16(1.0), f16(1.0))) - 0.7853) < 0.001);
+}
+
+test "atan2 of signed zeros, infinities and NaN"
+{
+    let pi = atan2(f32(0.0), -1.0);
+    expect(fa_near(pi, FA_PI));
+    expect(fa_same(atan2(f32(0.0), 0.0), 0.0) && fa_same(atan2(f32(-0.0), 0.0), -0.0));
+    expect(fa_same(atan2(f32(0.0), -0.0), pi) && fa_same(atan2(f32(-0.0), -0.0), -pi));
+    expect(fa_same(atan2(f32(0.0), 5.0), 0.0) && fa_same(atan2(f32(-0.0), 5.0), -0.0));
+    expect(fa_same(atan2(f32(-0.0), -5.0), -pi));
+    expect(fa_near(atan2(f32(5.0), -0.0), pi / 2.0) && fa_near(atan2(f32(-5.0), 0.0), -pi / 2.0));
+    expect(fa_near(atan2(FA_INF, FA_INF), pi / 4.0) && fa_near(atan2(-FA_INF, -FA_INF), -pi * 0.75));
+    expect(fa_same(atan2(f32(5.0), FA_INF), 0.0) && fa_same(atan2(f32(-5.0), FA_INF), -0.0));
+    expect(fa_same(atan2(f32(5.0), -FA_INF), pi) && fa_near(atan2(-FA_INF, 5.0), -pi / 2.0));
+    let a = atan2(FA_NAN, 1.0);
+    let b = atan2(f32(1.0), FA_NAN);
+    expect(a != a && b != b);
+}
+
+test "denormals are zeros to atan2, as to all f32 code"
+{
+    expect(fa_same(atan2(FA_TINY, FA_TINY), 0.0));
+    expect(fa_same(atan2(-FA_TINY, -FA_TINY), atan2(f32(-0.0), -0.0)));
+    expect(fa_same(atan2(f32(1.0), FA_TINY), atan2(f32(1.0), 0.0)));
+}
+
+// Every pair of a table of awkward numbers, on every lane, bit for bit with the interpreter.
+kernel fa_pairs(
+    t: []f32,
+    dt: []f64,
+    angle: []u32,
+    angle64: []f64,
+    vec: []f32x2,
+    part: []f32,
+) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(angle)) { return; }
+    let y = gather(t, i / 16);
+    let x = gather(t, i % 16);
+    let dx = gather(dt, i % 16);
+    angle[i] = bitcast(u32, atan2(y, x));
+    angle64[i] = atan2(gather(dt, i / 16), dx) + fract(dx);
+    vec[i] = atan2(f32x2(y, x), f32x2(x, 2.0)) + fract(f32x2(x, y));
+    part[i] = fract(x * 1.7);
+}
+
+test "atan2 and fract in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let bits: [16]u32 = [
+        0, 0x80000000, 1, 0x80000001, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x7F7FFFFF,
+        0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0x40490FDB, 0xC2F6E979, 0x7E800000,
+    ];
+    let t = mem.alloc(&arena, f32, 16);
+    let dt = mem.alloc(&arena, f64, 16);
+    for (i in 0..16)
+    {
+        t[i] = bitcast(f32, bits[i]);
+        dt[i] = f64(t[i]);
+    }
+    let angle = mem.alloc(&arena, u32, 256);
+    let angle64 = mem.alloc(&arena, f64, 256);
+    let vec = mem.alloc(&arena, f32x2, 256);
+    let part = mem.alloc(&arena, f32, 256);
+    cpu.dispatch(&pool, fa_pairs, 256, t, dt, angle, angle64, vec, part);
+    for (i in 0..256)
+    {
+        let want = atan2(t[i / 16], t[i % 16]);
+        let got = bitcast(f32, angle[i]);
+        expect(angle[i] == bitcast(u32, want) || (got != got && want != want));
+    }
+}

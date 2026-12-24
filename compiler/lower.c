@@ -566,6 +566,10 @@ static Place lower_place(Lower *L, u32 n) {
             place_step(L, &p, (Step){ .kind = ST_FIELD, .index = ni->ref, .type = fd->type });
         }
     } break;
+    case N_DEREF: {   // p.*
+        IrValue ptr = lv(L, ast->a[n]);
+        p = place_mem(L, ptr, ni->type, vary(L, ptr) ? ACC_GATHER : ACC_SCALAR);
+    } break;
     case N_INDEX: {
         u32 base = ast->a[n], index = ast->b[n];
         if (ni->kind == NK_BITS_INDEX) {
@@ -796,6 +800,11 @@ static TypeId operand_type(Lower *L, u32 a, u32 b) {
 
 static IrValue lower_logical(Lower *L, u32 n, bool is_and) {
     Ast *ast = L->ast;
+    TypeId T = L->info[n].type;
+    if (tk(L, T) == TY_VECTOR) {   // element by element: both sides are always evaluated
+        IrValue x = lv_to(L, ast->a[n], T), y = lv_to(L, ast->b[n], T);
+        return e_op(L, is_and ? IR_AND : IR_OR, T, x, y, 0);
+    }
     IrValue a = lv_to(L, ast->a[n], L->t->t_bool);
     if (vary(L, a)) {
         IrValue b = lv_to(L, ast->b[n], L->t->t_bool);
@@ -855,6 +864,11 @@ static IrValue lower_binary(Lower *L, u32 n) {
     if (op >= IR_EQ && op <= IR_GE) {
         TypeId U = operand_type(L, an, bn);
         IrValue a = lv_to(L, an, U), b = lv_to(L, bn, U);
+        if (tk(L, U) == TY_PACKED) {   // every bit: the backing integers
+            TypeId B = L->c->syms[type_get(L->t, U)->decl]->backing;
+            a = e_op(L, IR_BITCAST, B, a, 0, 0);
+            b = e_op(L, IR_BITCAST, B, b, 0, 0);
+        }
         return e_op(L, op, R, a, b, 0);
     }
     if (op == IR_SHL || op == IR_SHR) {
@@ -986,7 +1000,7 @@ static IrValue union_addr(Lower *L, u32 n) {
     NodeKind k = (NodeKind)L->ast->kind[n];
     TypeId T = ni->type;
     IrValue v;
-    if ((k == N_IDENT || k == N_FIELD || k == N_INDEX) && ni->kind != NK_UNION_MAKE) {
+    if ((k == N_IDENT || k == N_FIELD || k == N_INDEX || k == N_DEREF) && ni->kind != NK_UNION_MAKE) {
         Place p = lower_place(L, n);
         if (p.kind == PL_MEM && !p.step_count) return p.addr;
         v = place_read(L, &p);
@@ -1059,6 +1073,25 @@ static IrValue field_fill(Lower *L, Field *fd) {
     if (!fd->has_def) return e_zero(L, fd->type);
     TypeKind k = tk(L, fd->type);
     if (k == TY_FLOAT || k == TY_PTR) return e_const_bits(L, fd->type, fd->def_bits);
+    if (k == TY_SLICE) return e_text(L, (const char *)fd->def_bytes, fd->def_bits);
+    if (k == TY_VECTOR || k == TY_MATRIX) {
+        const Type ty = *type_get(L->t, fd->type);
+        u64 es = type_size(L->c, ty.elem);
+        u32 rows = k == TY_MATRIX ? ty.bits : (u32)ty.count, cols = k == TY_MATRIX ? (u32)ty.count : 1;
+        TypeId col = k == TY_MATRIX ? type_vector(L->t, ty.elem, ty.bits) : fd->type;
+        IrValue cv[4], comps[16];
+        for (u32 i = 0; i < cols; i++) {
+            for (u32 r = 0; r < rows; r++) {
+                const u8 *e = fd->def_bytes + (i * rows + r) * es;
+                u64 bits = 0;
+                if (tk(L, ty.elem) == TY_FLOAT) memcpy(&bits, e, (size_t)es);
+                else bits = (u64)const_from_bytes(L->t, L->c->syms, ty.elem, e);   // signed ones sign-extended
+                comps[r] = e_const_bits(L, ty.elem, bits);
+            }
+            cv[i] = e_list(L, IR_MAKE, col, comps, rows, 0);
+        }
+        return k == TY_MATRIX ? e_list(L, IR_MAKE, fd->type, cv, cols, 0) : cv[0];
+    }
     return e_const(L, fd->type, (i64)fd->def_bits, false);
 }
 
@@ -1605,9 +1638,9 @@ static IrValue lower_builtin(Lower *L, u32 n) {
     }
     case B_ROTL: case B_ROTR:
         return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), lv_to(L, a[1], t->t_u32), b == B_ROTL ? MATH_ROTL : MATH_ROTR);
-    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_CROSS: {
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_ATAN2: case B_CROSS: {
         u32 kind = b == B_FMA ? MATH_FMA : b == B_MIN ? MATH_MIN : b == B_MAX ? MATH_MAX : b == B_CLAMP ? MATH_CLAMP
-                 : b == B_POW ? MATH_POW : MATH_CROSS;
+                 : b == B_POW ? MATH_POW : b == B_ATAN2 ? MATH_ATAN2 : MATH_CROSS;
         IrValue x = lv_to(L, a[0], T), y = lv_to(L, a[1], T), z = count > 2 ? lv_to(L, a[2], T) : 0;
         IrInst in = { .op = IR_MATH, .type = T, .a = x, .b = y, .c = z, .imm = kind,
                       .varying = vary(L, x) || vary(L, y) || vary(L, z) };
@@ -1624,6 +1657,10 @@ static IrValue lower_builtin(Lower *L, u32 n) {
                  : b == B_ROUND ? MATH_ROUND : b == B_SIN ? MATH_SIN : b == B_COS ? MATH_COS : b == B_TAN ? MATH_TAN : b == B_EXP ? MATH_EXP
                  : b == B_LOG ? MATH_LOG : MATH_NORMALIZE;
         return e_imm(L, IR_MATH, T, lv_to(L, a[0], T), 0, kind);
+    }
+    case B_FRACT: {   // x - floor(x): exact on every target
+        IrValue x = lv_to(L, a[0], T);
+        return e_op(L, IR_SUB, T, x, e_imm(L, IR_MATH, T, x, 0, MATH_FLOOR), 0);
     }
     case B_LENGTH:
         return e_imm(L, IR_MATH, T, lv(L, a[0]), 0, MATH_LENGTH);
@@ -1913,7 +1950,7 @@ static IrValue lv_natural(Lower *L, u32 n) {
             v = place_read(L, &p);
         }
         break;
-    case N_FIELD: case N_INDEX: case N_PART_SELECT: {
+    case N_FIELD: case N_INDEX: case N_PART_SELECT: case N_DEREF: {
         Place p = lower_place(L, n);
         v = place_read(L, &p);
     } break;

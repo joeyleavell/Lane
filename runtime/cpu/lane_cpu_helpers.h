@@ -28,6 +28,15 @@ LANE_HELPER float nh_tanf(float x) { float r; NH_DEFAULT_CSR(r = tanf(x)); retur
 LANE_HELPER float nh_expf(float x) { float r; NH_DEFAULT_CSR(r = expf(x)); return r; }
 LANE_HELPER float nh_logf(float x) { float r; NH_DEFAULT_CSR(r = logf(x)); return r; }
 LANE_HELPER float nh_powf(float x, float y) { float r; NH_DEFAULT_CSR(r = powf(x, y)); return r; }
+// atan2f looks at its operands' bits, so denormals (0 to native code) are made
+// 0 here: atan2(1e-40, -1e-40) is atan2(0, -0) on every target. A denormal
+// angle is made 0 too.
+static inline float nh_flush_(float x) {
+    union { float f; uint32_t u; } b = { x };
+    if (!(b.u & 0x7F800000u)) b.u &= 0x80000000u;
+    return b.f;
+}
+LANE_HELPER float nh_atan2f(float y, float x) { float r; NH_DEFAULT_CSR(r = atan2f(nh_flush_(y), nh_flush_(x))); return nh_flush_(r); }
 LANE_HELPER float nh_fmaf(float x, float y, float z) { float r; NH_DEFAULT_CSR(r = fmaf(x, y, z)); return r; }
 LANE_HELPER float nh_fmodf(float x, float y) { float r; NH_DEFAULT_CSR(r = (float)fmod((double)x, (double)y)); return r; }
 LANE_HELPER float nh_u64_to_f32(uint64_t v) { float r; NH_DEFAULT_CSR(r = (float)(double)v); return r; }
@@ -39,6 +48,7 @@ LANE_HELPER double nh_tan(double x) { return tan(x); }
 LANE_HELPER double nh_exp(double x) { return exp(x); }
 LANE_HELPER double nh_log(double x) { return log(x); }
 LANE_HELPER double nh_pow(double x, double y) { return pow(x, y); }
+LANE_HELPER double nh_atan2(double y, double x) { return atan2(y, x); }
 LANE_HELPER double nh_fma(double x, double y, double z) { return fma(x, y, z); }
 LANE_HELPER double nh_fmod(double x, double y) { return fmod(x, y); }
 LANE_HELPER double nh_u64_to_f64(uint64_t v) { return (double)v; }

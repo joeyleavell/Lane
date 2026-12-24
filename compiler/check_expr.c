@@ -24,6 +24,7 @@ enum {
     VF_UNDEF     = 1 << 9,
     VF_CONST_MEM = 1 << 10,  // lvalue is read-only memory ([]const T, *const T)
     VF_BITFIELD  = 1 << 11,  // lvalue is a bit range or packed field: assignable, no address
+    VF_CONST_DATA = 1 << 12, // a module constant, or part of one: not an lvalue, but stored for good, so it can be sliced
 };
 
 static Val check_expr(Checker *c, u32 n, TypeId want);
@@ -65,6 +66,7 @@ enum { BF_SPMD = 1, BF_KERNEL = 2, BF_ATTR = 4, BF_CROSS = 8, BF_FRAGMENT = 16 }
     X(CLAMP, "clamp", 0) X(DOT, "dot", 0) X(CROSS, "cross", 0) X(LENGTH, "length", 0) \
     X(NORMALIZE, "normalize", 0) X(FLOOR, "floor", 0) X(CEIL, "ceil", 0) X(ROUND, "round", 0) \
     X(SIN, "sin", 0) X(COS, "cos", 0) X(TAN, "tan", 0) X(EXP, "exp", 0) X(LOG, "log", 0) X(POW, "pow", 0) \
+    X(FRACT, "fract", 0) X(ATAN2, "atan2", 0) \
     X(TRUNC, "trunc", 0) X(SAT, "sat", 0) X(BITCAST, "bitcast", 0) X(CONCAT, "concat", 0) \
     X(SLICE, "slice", 0) X(PTR_CAST, "ptr_cast", 0) X(SIZE_OF, "size_of", 0) X(ALIGN_OF, "align_of", 0) \
     X(OFFSET_OF, "offset_of", 0) X(TAG_OF, "tag_of", 0) \
@@ -496,9 +498,10 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
         if (ty_is_error(t, ty)) return v_error(c);
         TypeKind k = type_kind(t, ty_scalar(t, ty));
         bool ok = ty_is_numeric(t, ty) ||
-                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR || k == TY_FNPTR));
+                  (!ordered && (k == TY_BOOL || k == TY_ENUM || k == TY_PTR || k == TY_FNPTR || k == TY_PACKED));
         if (!ok) {
-            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s", op_text, TN(c, ty, x));
+            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' cannot compare %s%s", op_text, TN(c, ty, x),
+                     k == TY_PACKED ? " (packed structs have == and != only)" : k == TY_STRUCT ? "; compare its fields" : "");
             return v_error(c);
         }
         r.type = bool_like(c, ty);
@@ -509,12 +512,22 @@ static Val check_binary_vals(Checker *c, TokenKind op, Val a, Val b, u32 n, Type
         return r;
     }
     case TOK_AND_AND: case TOK_OR_OR: {
-        if (type_kind(t, a.type) != TY_BOOL || type_kind(t, b.type) != TY_BOOL) {
-            error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs bools, found %s and %s", op_text,
-                     TN(c, a.type, x), TN(c, b.type, y));
+        if (!ty_is_bool_like(t, a.type) || a.type != b.type) {
+            // One bool with a vector is refused, not broadcast: 'i < n && v < w' reads as if it
+            // skipped the right side, and a vector's && never does.
+            TypeId vec = ty_is_bool_like(t, a.type) && ty_is_bool_like(t, b.type)
+                             ? (type_kind(t, a.type) == TY_VECTOR ? a.type : b.type) : 0;
+            char z[96];
+            if (vec && (a.type == t->t_bool || b.type == t->t_bool)) {
+                error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs two bools or two bool vectors of one size, found %s and %s; "
+                         "write the bool as %s(b)", op_text, TN(c, a.type, x), TN(c, b.type, y), TN(c, vec, z));
+            } else {
+                error_at(c, n, DIAG_BAD_OPERATOR, "operator '%s' needs bools, found %s and %s", op_text,
+                         TN(c, a.type, x), TN(c, b.type, y));
+            }
             return v_error(c);
         }
-        r.type = t->t_bool;
+        r.type = a.type;
         if ((a.flags & b.flags & VF_CONST) && a.cv.kind == CV_BOOL && b.cv.kind == CV_BOOL) {
             r.cv = (ConstVal){ .kind = CV_BOOL, .i = op == TOK_AND_AND ? (a.cv.i && b.cv.i) : (a.cv.i || b.cv.i) };
             r.flags |= VF_CONST;
@@ -539,6 +552,7 @@ static Val val_of_symbol(Checker *c, u32 sym, u32 n) {
     case SYM_CONST: {
         Val v = v_rvalue(s->type, false);
         if (s->value.kind != CV_NONE) { v.cv = s->value; v.flags |= VF_CONST; }
+        else v.flags |= VF_CONST_DATA;
         return v;
     }
     case SYM_GLOBAL: {
@@ -597,6 +611,7 @@ static Val check_ident(Checker *c, u32 n) {
         v.pattern = l->pattern;
         if (l->kind == LK_CONST || (l->kind == LK_LET && l->value.kind != CV_NONE)) {
             if (l->value.kind != CV_NONE) { v.cv = l->value; v.flags |= VF_CONST; }
+            else v.flags |= VF_CONST_DATA;   // (a local const that is not a number lives like a let)
         }
         if (l->kind != LK_CONST) {
             v.flags |= VF_LVALUE;
@@ -843,7 +858,7 @@ static Val check_field(Checker *c, u32 n) {
 
     // One level of automatic dereference.
     TypeId bt = base.type;
-    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM | VF_CONST_DATA);
     u32 root = base.local;
     if (type_kind(t, bt) == TY_PTR) {
         const Type pt = *type_get(t, bt);
@@ -915,6 +930,30 @@ static Val check_field(Checker *c, u32 n) {
     return v_error(c);
 }
 
+// p.*: what a pointer points to, to read or to write.
+static Val check_deref(Checker *c, u32 n) {
+    Types *t = &c->types;
+    u32 base_node = cur_ast(c)->a[n];
+    char x[96];
+    Val base = check_value(c, base_node, 0);
+    if (v_err(c, base)) return base;
+    TypeKind k = type_kind(t, base.type);
+    if (k != TY_PTR) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "'.*' reads through a pointer, found %s%s", TN(c, base.type, x),
+                 k == TY_SLICE ? "; index a slice: s[0]" : "");
+        return v_error(c);
+    }
+    const Type pt = *type_get(t, base.type);
+    if (type_kind(t, pt.elem) == TY_VOID) {
+        error_at(c, n, DIAG_TYPE_MISMATCH, "%s points to no type of its own; convert it first: ptr_cast(T, p).*",
+                 TN(c, base.type, x));
+        return v_error(c);
+    }
+    Val v = v_rvalue(pt.elem, base.varying);
+    v.flags = VF_LVALUE | VF_MEMORY | ((pt.flags & TF_CONST) ? VF_CONST_MEM : VF_MUTABLE);
+    return v;
+}
+
 // ---------------------------------------------------------------------------
 // Indexing
 
@@ -965,7 +1004,7 @@ static Val check_index(Checker *c, u32 n) {
 
     if (!v_is_value(c, base, ast->a[n])) return v_error(c);
     TypeId bt = base.type;
-    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM);
+    u16 lv = base.flags & (VF_LVALUE | VF_MUTABLE | VF_MEMORY | VF_CONST_MEM | VF_CONST_DATA);
     u32 root = base.local;
     if (type_kind(t, bt) == TY_PTR && type_kind(t, type_get(t, bt)->elem) == TY_ARRAY) {
         const Type pt = *type_get(t, bt);
@@ -1062,8 +1101,8 @@ static Val check_slice_expr(Checker *c, u32 n) {
     const Type ty = *type_get(t, base.type);
     TypeId result;
     if (ty.kind == TY_ARRAY) {
-        if (!(base.flags & VF_LVALUE)) {
-            error_at(c, n, DIAG_NOT_ASSIGNABLE, "only a named array can be sliced");
+        if (!(base.flags & (VF_LVALUE | VF_CONST_DATA))) {
+            error_at(c, n, DIAG_NOT_ASSIGNABLE, "only a named array can be sliced; name this one first (let a = ...;)");
             return v_error(c);
         }
         bool writable = (base.flags & VF_MUTABLE) != 0;
@@ -1801,10 +1840,10 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         }
         return v_rvalue(v.type, v.varying || s.varying);
     }
-    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_DOT: case B_CROSS: {
+    case B_FMA: case B_MIN: case B_MAX: case B_CLAMP: case B_POW: case B_ATAN2: case B_DOT: case B_CROSS: {
         u32 need = (b == B_FMA || b == B_CLAMP) ? 3 : 2;
         if (!arg_count(c, n, count, need, need, name)) return v_error(c);
-        bool floats = b == B_FMA || b == B_POW || b == B_DOT || b == B_CROSS;
+        bool floats = b == B_FMA || b == B_POW || b == B_ATAN2 || b == B_DOT || b == B_CROSS;
         Val v[3];
         bool varying = false;
         for (u32 i = 0; i < need; i++) {
@@ -1831,7 +1870,7 @@ static Val check_builtin(Checker *c, u16 b, u32 n, u32 args, TypeId want, u32 de
         return v_rvalue(ty, varying);
     }
     case B_ABS: case B_SQRT: case B_FLOOR: case B_CEIL: case B_ROUND: case B_SIN: case B_COS: case B_TAN: case B_EXP:
-    case B_LOG: case B_LENGTH: case B_NORMALIZE: {
+    case B_LOG: case B_FRACT: case B_LENGTH: case B_NORMALIZE: {
         if (!arg_count(c, n, count, 1, 1, name)) return v_error(c);
         Val v = numeric_arg(c, a[0], b != B_ABS, name);
         if (v_err(c, v)) return v;
@@ -2504,11 +2543,21 @@ static Val check_expr_inner(Checker *c, u32 n, TypeId want) {
     case N_SLICE:       return check_slice_expr(c, n);
     case N_PART_SELECT: return check_part_select(c, n);
     case N_FIELD:       return check_field(c, n);
+    case N_DEREF:       return check_deref(c, n);
     case N_STRUCT_LIT:  return check_struct_lit(c, n, want);
     case N_ENUM_LIT:    return check_enum_lit(c, n, want);
     case N_ARRAY_LIT:   return check_array_lit(c, n, want);
     case N_TUPLE_LIT:   return check_tuple_lit(c, n, want);
     case N_TYPE_GENERIC: case N_TYPE_SLICE: case N_TYPE_ARRAY: case N_TYPE_PTR: case N_TYPE_FN: {   // a type argument
+        if (ast->kind[n] == N_TYPE_PTR && ast->kind[ast->a[n]] == N_IDENT) {   // C's *p
+            Str name = node_str(c, ast->a[n]);
+            i64 li = find_local(c, name);
+            if (li >= 0 && c->locals[li].kind != LK_TYPE) {
+                error_at(c, n, DIAG_TYPE_MISMATCH, "'*%.*s' would be a pointer type; what a pointer points to is '%.*s.*'",
+                         (int)name.len, name.ptr, (int)name.len, name.ptr);
+                return v_error(c);
+            }
+        }
         Val v = v_rvalue(resolve_type(c, n), false);
         if (v_err(c, v)) return v;
         v.flags |= VF_TYPE;

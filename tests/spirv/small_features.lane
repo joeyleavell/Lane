@@ -1,0 +1,248 @@
+// Small language features in kernels, on the GPU as in the interpreter: p.*, vector defaults of
+// struct fields, &&, || and ! on bool vectors, == on packed structs, fract and atan2.
+
+import std.mem;
+import std.cpu;
+
+struct SfPair { a: u32, b: f32 }
+
+spmd fn sf_scaled(x: varying f32, by: uniform *const f32) -> varying f32 { return x * by.*; }
+
+kernel sf_deref(xs: []f32, by: *const f32, pair: *SfPair, out: []f32, first: *u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let p = pair.*;
+    out[i] = sf_scaled(xs[i], by) + p.b + f32(pair.*.a);
+    if (group_id.x == 1 && subgroup_id == 0) { first.* = 17; }
+}
+
+test "p.* in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 128);
+    let out = mem.alloc(&arena, f32, 128);
+    let by = mem.alloc(&arena, f32, 1);
+    let pair = mem.alloc(&arena, SfPair, 1);
+    let first = mem.alloc(&arena, u32, 1);
+    for (i in 0..u32(128)) { xs[i] = f32(i) * 0.25; }
+    by[0] = 4.0;
+    pair[0] = { a = 2, b = 0.5 };
+    cpu.dispatch(&pool, sf_deref, 128, xs, &by[0], &pair[0], out, &first[0]);
+    for (i in 0..u32(128)) { expect(out[i] == f32(i) + 2.5); }
+    expect(first[0] == 17);
+}
+
+struct SfStep
+{
+    dir: f32x3 = f32x3(1.0, -2.0, 0.5),
+    grid: i32x2 = i32x2(-3, 4),
+    turn: f32x2x2 = f32x2x2(f32x2(0.0, 1.0), f32x2(-1.0, 0.0)),
+    weight: f32,
+}
+
+kernel sf_defaults(xs: []f32, out: []f32x3) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    let s = SfStep{ weight = xs[i] };
+    let t = s.turn * s.dir.xy;
+    out[i] = s.dir * s.weight + f32(s.grid.x) + f32x3(t, 0.0);
+}
+
+test "vector defaults in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 128);
+    let out = mem.alloc(&arena, f32x3, 128);
+    for (i in 0..u32(128)) { xs[i] = f32(i); }
+    cpu.dispatch(&pool, sf_defaults, 128, xs, out);
+    for (i in 0..u32(128))
+    {
+        let f = f32(i);
+        expect(out[i].x == f - 1.0 && out[i].y == f * -2.0 - 2.0 && out[i].z == f * 0.5 - 3.0);
+    }
+}
+
+spmd fn sf_inside(p: varying f32x3, lo: uniform f32x3, hi: uniform f32x3) -> varying boolx3
+{
+    return p >= lo && p <= hi;
+}
+
+kernel sf_bools(ps: []f32x3, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(ps)) { return; }
+    let lo = f32x3(-1.0, 0.0, 1.0);
+    let hi = f32x3(1.0, 2.0, 3.0);
+    let ins = sf_inside(ps[i], lo, hi);
+    let far = ps[i] > f32x3(2.5) || !ins && ps[i] < f32x3(-1.5);
+    let both = lo < hi && !(lo == hi);   // uniform
+    let pick = select(ins || far, f32x3(1.0), f32x3(0.0));
+    out[i] = u32(u1(ins.x))
+        + u32(u1(ins.y)) * 2
+        + u32(u1(ins.z)) * 4
+        + u32(u1(far.x)) * 8
+        + u32(u1(far.y)) * 16
+        + u32(u1(far.z)) * 32
+        + u32(pick.x + pick.y + pick.z) * 64
+        + u32(u1(both.x && both.y && both.z)) * 256;
+}
+
+fn sf_bit(b: bool, at: u32) -> u32
+{
+    if (b) { return 1 << at; }
+    return 0;
+}
+
+test "&&, || and ! on bool vectors in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let ps = mem.alloc(&arena, f32x3, 128);
+    let out = mem.alloc(&arena, u32, 128);
+    for (i in 0..u32(128))
+    {
+        ps[i] = f32x3(f32(i % 8) - 4.0, f32(i % 9) - 3.0, f32(i % 11) - 5.0);
+    }
+    cpu.dispatch(&pool, sf_bools, 128, ps, out);
+    for (i in 0..u32(128))
+    {
+        let p = ps[i];
+        let ix = p.x >= -1.0 && p.x <= 1.0;
+        let iy = p.y >= 0.0 && p.y <= 2.0;
+        let iz = p.z >= 1.0 && p.z <= 3.0;
+        let fx = p.x > 2.5 || !ix && p.x < -1.5;
+        let fy = p.y > 2.5 || !iy && p.y < -1.5;
+        let fz = p.z > 2.5 || !iz && p.z < -1.5;
+        let picked = sf_bit(ix || fx, 0) + sf_bit(iy || fy, 0) + sf_bit(iz || fz, 0);
+        let want = sf_bit(ix, 0)
+            + sf_bit(iy, 1)
+            + sf_bit(iz, 2)
+            + sf_bit(fx, 3)
+            + sf_bit(fy, 4)
+            + sf_bit(fz, 5);
+        expect(out[i] == want + picked * 64 + 256);
+    }
+}
+
+enum SfMode : u2 { off, slow, quick }
+packed struct SfFlags : u8 { alive: u1, kind: u3, mode: SfMode, _: u2 }
+packed struct SfKey : u64 { slot: u24, layer: i8, tag: u32 }
+
+const SF_IDLE: SfFlags = { alive = 1, kind = 0, mode = .off };
+
+kernel sf_packed(flags: []SfFlags, keys: []SfKey, find: SfKey, out: []u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(flags)) { return; }
+    let f = flags[i];
+    var r: u32 = 0;
+    if (f == flags[0]) { r += 1; }
+    if (f != { alive = 1, kind = 2, mode = .quick }) { r += 2; }
+    if (keys[i] == find) { r += 4; }
+    if (find != { slot = 5, layer = -1, tag = 9 }) { r += 8; }   // uniform
+    r += select(f == bitcast(SfFlags, u8(1)), u32(16), 0);
+    out[i] = r;
+}
+
+test "== on packed structs in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let flags = mem.alloc(&arena, SfFlags, 128);
+    let keys = mem.alloc(&arena, SfKey, 128);
+    let out = mem.alloc(&arena, u32, 128);
+    for (i in 0..u32(128))
+    {
+        flags[i] = bitcast(SfFlags, trunc(u8, i * 5 + 1));
+        keys[i] = { slot = 5, layer = trunc(i8, bitcast(i32, i % 4) - 2), tag = 9 + i / 64 };
+    }
+    let find: SfKey = { slot = 5, layer = -1, tag = 9 };
+    cpu.dispatch(&pool, sf_packed, 128, flags, keys, find, out);
+    for (i in 0..u32(128))
+    {
+        let f = trunc(u8, i * 5 + 1);
+        var want: u32 = 0;
+        if (f == 1) { want += 17; }
+        if (f != 0x25) { want += 2; }
+        if (i % 4 == 1 && i < 64) { want += 4; }
+        expect(out[i] == want);
+    }
+}
+
+// Exact on the GPU: no approximate function here.
+kernel sf_fract(xs: []f32, vs: []f32x3, out: []f32, vout: []f32x3) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(xs)) { return; }
+    out[i] = fract(xs[i]);
+    vout[i] = fract(vs[i] * 0.37);
+}
+
+test "fract in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 128);
+    let vs = mem.alloc(&arena, f32x3, 128);
+    let out = mem.alloc(&arena, f32, 128);
+    let vout = mem.alloc(&arena, f32x3, 128);
+    for (i in 0..128)
+    {
+        xs[i] = (f32(i) - 64.0) * 0.3;
+        vs[i] = f32x3(xs[i], -xs[i], 1e7 * xs[i]);
+    }
+    xs[0] = -1e-10;
+    cpu.dispatch(&pool, sf_fract, 128, xs, vs, out, vout);
+    for (i in 0..128)
+    {
+        expect(out[i] == xs[i] - floor(xs[i]) && out[i] >= 0.0 && out[i] <= 1.0);
+        expect(vout[i].x == fract(vs[i].x * 0.37) && vout[i].z == fract(vs[i].z * 0.37));
+    }
+    expect(out[0] == 1.0);
+}
+
+// The angles are compared within a tolerance, so signs and NaNs have outputs of their own.
+kernel sf_atan2(t: []f32, angle: []f32, kind: []u32, pair: []f32x2) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i >= len(angle)) { return; }
+    let y = gather(t, i / 16);
+    let x = gather(t, i % 16);
+    let bits = bitcast(u32, atan2(y, x));
+    let nan = (bits & 0x7FFFFFFF) > 0x7F800000;
+    angle[i] = select(nan, 0.0, bitcast(f32, bits));
+    kind[i] = select(nan, u32(2), bits >> 31);
+    let a = f32(i) * 0.05;
+    pair[i] = atan2(f32x2(a - 6.0, 1.0), f32x2(1.5 - a, a));
+}
+
+// f16 is computed in f32. Compiled only: the CPU backends have no f16 to compare with.
+kernel sf_atan2_half(a: []f16x2, out: []f16x2) grid(1) group(64)
+{
+    let i = global_id.x;
+    if (i < len(a)) { out[i] = atan2(a[i], f16x2(-1.5, 2.0)); }
+}
+
+test "atan2 in a kernel: every quadrant, signed zeros, infinities and NaN"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let bits: [16]u32 = [
+        0, 0x80000000, 1, 0x80000001, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x7F7FFFFF,
+        0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0x40490FDB, 0xC2F6E979, 0x7E800000,
+    ];
+    let t = mem.alloc(&arena, f32, 16);
+    for (i in 0..16) { t[i] = bitcast(f32, bits[i]); }
+    let angle = mem.alloc(&arena, f32, 256);
+    let kind = mem.alloc(&arena, u32, 256);
+    let pair = mem.alloc(&arena, f32x2, 256);
+    cpu.dispatch(&pool, sf_atan2, 256, t, angle, kind, pair);
+    expect(kind[0] == 0 && kind[16] == 1 && kind[17] == 1 && kind[12] == 2 && kind[12 * 16] == 2);
+    expect(angle[1] > 3.14159
+        && angle[17] < -3.14159
+        && abs(angle[10 * 16 + 11] - 2.3561945) < 0.001);
+}

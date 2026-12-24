@@ -741,6 +741,19 @@ static bool native_translate_ptr(NGen *G, Interp *I, u64 p, u32 *sym, i64 *adden
         u64 base = (u64)(uintptr_t)I->global_mem[g], size = type_size(G->c, G->m->globals[g].type);
         if (p >= base && p < base + size) { *sym = ng_sym(G, NSYM_GLOBALS, NULL); *addend = (i64)(G->global_off[g] - 1 + (p - base)); return true; }
     }
+    // Into a constant only other data points to (const PART: []const u32 = TABLE[1..3];): it gets
+    // its place now (native_data_section asks for every pointer before it lays the data out).
+    for (u32 g = 0; g < G->m->global_count; g++) {
+        const u8 *bytes = G->c->syms[G->m->globals[g].sym]->const_bytes;
+        if (!bytes || G->global_off[g]) continue;
+        u64 base = (u64)(uintptr_t)bytes, size = type_size(G->c, G->m->globals[g].type);
+        if (p < base || p >= base + size) continue;
+        G->global_off[g] = G->globals_size + 1;
+        G->globals_size += (u32)((size + 15) & ~15ull);
+        *sym = ng_sym(G, NSYM_GLOBALS, NULL);
+        *addend = (i64)(G->global_off[g] - 1 + (p - base));
+        return true;
+    }
     return false;
 }
 
@@ -755,7 +768,13 @@ static bool native_global_ptrs(NGen *G, Interp *I, TypeId t, u8 *bytes, u32 off,
         if (!p) return true;
         u32 sym;
         i64 addend;
-        if (!native_translate_ptr(G, I, p, &sym, &addend) || *nrel == cap) return false;
+        bool found = native_translate_ptr(G, I, p, &sym, &addend);
+        if (!found && ty.kind == TY_SLICE) {   // empty, at the end of what it is a slice of: it points to nothing
+            u64 len;
+            memcpy(&len, bytes + off + 8, 8);
+            if (!len) { memset(bytes + off, 0, 8); return true; }
+        }
+        if (!found || *nrel == cap) return false;
         memcpy(bytes + off, &addend, 8);
         relocs[(*nrel)++] = (CoffReloc){ globals_base + off, sym, 0 };
         return true;
@@ -803,34 +822,54 @@ static bool native_data_section(NGen *G, u32 main_fi, u8 **data_out, u32 *total_
                                 u32 *nrel_out) {
     Checker *c = G->c;
     IrModule *m = G->m;
-    // Module variables: the values their initializers give, computed now.
+    // Module variables: the values their initializers give, computed now. Following their
+    // pointers can place more constants, so this goes on until every one is computed.
+    CoffReloc *drel = arena_array(c->arena, CoffReloc, 4096);
+    u32 ndrel = 0;
+    Interp *I = NULL;
+    if (G->globals_size) {
+        I = calloc(1, sizeof *I);
+        interp_init(I, c, m, 8, false);
+        u8 *done = calloc(m->global_count + 1, 1);
+        for (bool more = true; more && !G->failed;) {
+            more = false;
+            for (u32 g = 0; g < m->global_count && !G->failed; g++) {
+                if (!G->global_off[g] || done[g]) continue;
+                done[g] = 1;
+                more = true;
+                IrGlobal *gl = &m->globals[g];
+                Frame fr = { m->fns[main_fi], NULL, NULL };
+                IrInst probe = { .op = IR_GLOBAL_ADDR, .imm = g };
+                u8 *p = global_address(I, &fr, &probe);
+                Symbol *s = c->syms[gl->sym];
+                Unit *u = &c->modules[s->module]->units[s->unit];
+                u32 tok = u->ast.token[s->node];
+                if (I->failed || !p) {
+                    diag_emit(c->diags, DIAG_ERROR, 703, u->file, u->toks.offset[tok], u->toks.length[tok],
+                              "the initial value of '%.*s' could not be computed at build time: %s", (int)s->name.len, s->name.ptr, I->message);
+                    G->failed = true;
+                    break;
+                }
+                if (!type_has_pointers(c, gl->type)) continue;
+                u64 size = type_size(c, gl->type);
+                u8 *copy = calloc(1, size + 8);
+                memcpy(copy, p, size);
+                u32 unused = 0;
+                native_global_ptrs(G, I, gl->type, copy, 0, drel, &unused, 4096, 0);   // (places what it points to)
+                free(copy);
+            }
+        }
+        free(done);
+    }
     u32 data_size = (u32)((m->data_size + 15) & ~15ull);
     u32 globals_base = data_size;
     u32 data_total = globals_base + G->globals_size;
     u8 *data = calloc(1, data_total + 16);
     if (m->data_size) memcpy(data, m->data, m->data_size);
-    CoffReloc *drel = arena_array(c->arena, CoffReloc, 4096);
-    u32 ndrel = 0;
     if (G->globals_size) {
-        Interp *I = calloc(1, sizeof *I);
-        interp_init(I, c, m, 8, false);
         for (u32 g = 0; g < m->global_count && !G->failed; g++) {
             if (!G->global_off[g]) continue;
-            IrGlobal *gl = &m->globals[g];
-            Frame fr = { m->fns[main_fi], NULL, NULL };
-            IrInst probe = { .op = IR_GLOBAL_ADDR, .imm = g };
-            u8 *p = global_address(I, &fr, &probe);
-            Symbol *s = c->syms[gl->sym];
-            Unit *u = &c->modules[s->module]->units[s->unit];
-            u32 tok = u->ast.token[s->node];
-            if (I->failed || !p) {
-                diag_emit(c->diags, DIAG_ERROR, 703, u->file, u->toks.offset[tok], u->toks.length[tok],
-                          "the initial value of '%.*s' could not be computed at build time: %s", (int)s->name.len, s->name.ptr, I->message);
-                G->failed = true;
-                break;
-            }
-            u32 off = globals_base + G->global_off[g] - 1;
-            memcpy(data + off, p, type_size(c, gl->type));
+            memcpy(data + globals_base + G->global_off[g] - 1, I->global_mem[g], type_size(c, m->globals[g].type));
         }
         // Pointers in module variables become relocations.
         for (u32 g = 0; g < m->global_count && !G->failed; g++) {

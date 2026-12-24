@@ -1,0 +1,59 @@
+// == and != on packed structs: every bit of the backing integer.
+
+enum PeOp : u3 { add, sub, mul }
+
+packed struct PeFlags : u8 { alive: u1, kind: u3, team: u4 }
+packed struct PeWord : u32 { op: PeOp, on: bool, delta: i12, flags: PeFlags, _: u8 }
+packed struct PeOdd : u5 { a: u2, b: i3 }
+
+struct PeUnit { id: u32, flags: PeFlags }
+
+const PE_NONE: PeFlags = { alive = 0, kind = 0, team = 0 };
+const PE_SAME: bool = PeFlags{ alive = 1, kind = 2, team = 3 } == bitcast(PeFlags, u8(0x35));
+
+fn pe_make(alive: u1, kind: u3, team: u4) -> PeFlags
+{
+    return { alive = alive, kind = kind, team = team };
+}
+
+test "equal and different"
+{
+    let a = pe_make(1, 5, 9);
+    expect(a == pe_make(1, 5, 9) && !(a != pe_make(1, 5, 9)));
+    expect(a != pe_make(0, 5, 9) && a != pe_make(1, 4, 9) && a != pe_make(1, 5, 8));
+    expect(PE_SAME && PE_NONE == bitcast(PeFlags, u8(0)) && a != PE_NONE);
+    expect(a == { alive = 1, kind = 5, team = 9 });
+    expect({ alive = 1, kind = 5, team = 9 } == a);
+    expect(a != { .. });
+}
+
+test "enums, bools, signed fields and packed structs inside"
+{
+    let w = PeWord{ op = .mul, on = true, delta = -7, flags = pe_make(1, 2, 3) };
+    var v = w;
+    expect(v == w);
+    v.delta = 7;
+    expect(v != w);
+    v.delta = -7;
+    v.flags.team = 4;
+    expect(v != w && v.flags != w.flags);
+    v.flags = w.flags;
+    expect(v == w);
+    // The padding counts: it is part of the value.
+    expect(bitcast(PeWord, bitcast(u32, w) | 0x80000000) != w);
+    expect(PeOdd{ a = 3, b = -4 } == PeOdd{ a = 3, b = -4 }
+        && PeOdd{ a = 3, b = -4 } != PeOdd{ a = 3, b = 3 });
+}
+
+test "in memory"
+{
+    var units: [3]PeUnit = [
+        { id = 1, .. },
+        { id = 2, flags = pe_make(1, 1, 1) },
+        { id = 3, flags = pe_make(1, 1, 1) },
+    ];
+    let p = &units[1].flags;
+    expect(units[1].flags == units[2].flags && units[0].flags == PE_NONE && p.* == units[2].flags);
+    p.*.kind = 0;
+    expect(units[1].flags != units[2].flags);
+}

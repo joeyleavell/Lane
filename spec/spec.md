@@ -75,10 +75,12 @@ struct S { … }  structure, C layout (natural alignment, fields in order)
 
 - Pointer arithmetic is not allowed; index a slice instead.
 - A slice can be made from a pointer and a length: `slice(p, n)`. It can also be taken from an array or another slice: `a[lo..hi]`, `a[lo..]`, `a[..]`.
+- A slice of a constant array is a `[]const T` of its one copy in the program's data, so it stays valid for the whole run: `TABLE[..]`, `TABLE[4..8]`, `LEVELS[i].xs[..]`. Other constants can hold one (`const FIRST: []const u32 = TABLE[..4];`). A `const` declared inside a function lives like a `let`, as long as the function's call. An array that has no name (a call's result) must be given one first (L0214).
 - `len(s)` gives the length of a slice or array as `u64`.
 - `size_of(T)` and `align_of(T)` are a type's size and alignment in bytes, and `offset_of(T, field)` a struct field's byte offset (`offset_of(Header, bounds)`); all three are compile-time `u64` constants, usable in `const`s, array lengths and `static_assert`. A packed struct's fields are bits, so `offset_of` refuses one (L0200).
 - A type can be an argument: `mem.alloc(a, []const u8, n)`. In an expression, `[]` followed by a type, `[N]` followed by a type name or `*`, and a leading `*` start a type; any other `[` starts an array literal.
 - `&x` takes the address of a variable. `.` dereferences one level of pointer automatically: `p.field` works when `p` is `*S`.
+- `p.*` is what `p` points to, to read or to write: `count.* += 1;`, `let old = p.*;`, `p.* = { a = 1, b = 2 };`. It works for a pointer to any type but `void` (L0200) and chains like any postfix operator (`pp.*.*`, `p.*[i]`, `p.*.bits[0]`); writing through a `*const T` is L0303. `&p.*` is `p`. A leading `*` always starts a pointer type, so C's `*p` is an error that says to write `p.*`.
 - `*T` converts to `*const T` implicitly, and `[]T` converts to `[]const T` implicitly. Neither converts back.
 - A function type `fn(A, B) -> R` (no `-> R`: nothing) holds a `fn` as a value, and `extern "C" fn(A) -> R` a C function pointer (§12). A function's name converts to a function type of the same signature where one is expected (`let f: fn(u32) -> u32 = double;`, an argument, a field); `null` is the null value of either; `==` and `!=` compare them. `f(x)` calls through one, from `fn` code only (L0104): SPMD code calls functions by name. A function value is 8 bytes. Lane's own values are its code in executables, and only mean something inside one program (and one `lane run`).
 - For C: `*void` and `*const void` are C's `void *` and `const void *`. Any pointer converts to `*const void`, and a writable one to `*void`; `ptr_cast(T, p)` converts back. `null` is the null pointer of any pointer type (`let p: *u8 = null;`, `p == null`). `s.ptr` is a slice's pointer.
@@ -176,10 +178,11 @@ enum Op : u3 { add, sub, mul, div, load, store }   // values 0.. unless assigned
 
 - `struct` layout is C layout. It is identical on the CPU and in SPIR-V (scalar block layout), so one definition serves both.
 - The field widths of a `packed struct` must add up to exactly the width of its backing type. Unused bits are named `_`: `_: u3`.
+- `==` and `!=` compare two values of one packed struct, bit for bit, as comparing their backing integers does; bits named `_` count too (a literal leaves them 0). `flags == { alive = 1, kind = 2, team = 3 }` and `flags != { .. }` work, since the literal takes the other side's type. There is no `<`, and a plain `struct` has neither (L0206).
 - A field of a packed struct reads and writes as its declared type. `f.kind = 9;` is a compile error because 9 does not fit in `u3`.
 - An enum has an explicit backing type, and every listed value must fit in it.
 - A struct literal names every field: `P{ x = 1.0, y = 2.0 }`. A missing field is L0213. Padding fields named `_` in a packed struct may be left out.
-- A struct field may have a default: `kind: Kind = KIND_B`. It is a number, bool, enum value or `null`, known at compile time, and a literal may leave that field out.
+- A struct field may have a default: `kind: Kind = KIND_B`, `up: f32x3 = f32x3(0.0, 1.0, 0.0)`, `title: []const u8 = "untitled"`. It is a number, bool, enum value, vector, matrix, string (`[]const u8`) or `null`, known at compile time (it may name a `const` or call a function), and a literal may leave that field out. Structs, arrays and other slices have no defaults yet (L0200).
 - A field may carry attributes, `@range(0.0, 10.0) @hidden power: f32`: the stage attributes of §9.4, or metadata that reflection reads (§11.1).
 - A literal ending in `..` leaves out any fields: each takes its default, or zero (every bit 0), as C's `= { ... }` does. `VkBufferCreateInfo{ size = 1024, usage = BITS, .. }` gets its `sType` default and a null `pNext`.
 
@@ -274,10 +277,14 @@ switch (layout) { case .initial, .general: { ... } default: { ... } }
 - Both operands of a binary operator must have the same type after implicit widening (§5.3).
 - Floats: every target computes the same bits (the interpreter, x86 and the GPU), with no reassociation. **A product written directly as an operand of `+` or `-` is fused**: `a * b + c`, `c + a * b`, `a * b - c`, `c - a * b`, `acc += a * b` and `acc -= a * b` are each one multiply-add rounded once, `fma(a, b, c)` (with `-a` or `-c` for the minus forms), for `f32` and `f64` scalars and vectors. When both operands of `+` or `-` are products, the left one is fused (`a*b + c*d` is `fma(a, b, c*d)`). The rule is syntactic and Lane applies it itself, so it never depends on a driver: x86 uses FMA3 (`vfmadd`), SPIR-V an explicit `Fma`. To round a product on its own, name it: `let p = a * b; p + c`. `dot(a, b)` is a fused chain: the first product, then `fma` per element (`fma(a.z, b.z, fma(a.y, b.y, a.x * b.x))`); `length` and `normalize` use it. Constant expressions are folded as before. Fusing is one rounding instead of two, so it is also the more accurate result. `fast { … }` blocks additionally allow reassociation and reciprocal approximations inside the block only.
 - `min(a, b)` and `max(a, b)` on floats return the other operand when one is NaN; otherwise `min` is `b < a ? b : a` and `max` is `b > a ? b : a`. `clamp(x, lo, hi)` is `min(max(x, lo), hi)`. Every target computes exactly this.
+- `fract(x)` is `x - floor(x)`, so it is never negative: `fract(-1.25)` is 0.75. Just below 0 it rounds to 1.0 (`fract(-1e-10)`), and infinities give NaN. Every target gives the same bits.
+- `atan2(y, x)` is the angle in radians of the point `(x, y)`, from -π to π, with C's argument order and C's special cases on every target: `atan2(0.0, -1.0)` is π and `atan2(-0.0, -1.0)` is -π, two infinities give the diagonals, and a NaN gives NaN. Denormal `f32`s count as zeros.
+- Both take a float scalar or vector (`atan2` two of one type) and work element by element. `atan2` of `f64` does not compile for the GPU (L0601): Vulkan has no `f64` version.
 - The bits of a NaN (its sign and payload) are unspecified; only `bitcast` can see them.
 - Denormals are flushed to zero for `f32` and `f16` on every target (the MXCSR FTZ/DAZ bits on CPU, `DenormFlushToZero` in SPIR-V). This avoids a well-known cliff where CPU work slows down dramatically. `f64` keeps denormals.
 - Comparisons `== != < <= > >=` produce `bool`. Comparing varying values gives a varying `bool`, which acts as a mask. Comparing small vectors gives a vector of `bool` (`boolx3`), and `select` accepts one element-wise.
 - `&&` and `||` short-circuit when the left operand is uniform. When it is varying, both sides are evaluated (masked): a branch per lane would cost the same anyway.
+- On vectors of `bool` (`p >= lo && p <= hi`), `&&`, `||` and `!` work element by element and give a vector. Both sides are always evaluated, in `fn` code too: the elements may disagree, so there is no one answer to skip the right side on. So a vector and a single `bool` do not mix (L0206), since `i < n && v < w` would read as if it guarded the right side: write `boolx3(b) && v`. A condition is one `bool` (L0208): combine the elements (`v.x && v.y`), or choose per element with `select`.
 
 ### 5.2 Bits
 
@@ -334,7 +341,7 @@ From lowest to highest. Binary operators are left-associative, except comparison
 | 8 | `+ - +\| -\|` |
 | 9 | `* / % *\|` |
 | unary | `- ! ~ &` (address-of) |
-| postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, struct literal `T{ … }` |
+| postfix | call `f(x)`, index `a[i]`, slice `a[lo..hi]`, part-select `a[o +: n]`, field `.x`, pointee `p.*`, struct literal `T{ … }` |
 | primary | names, literals, `( … )`, array literal `[ … ]`, and the literals typed by context `{ … }` and `.member` (§4.3) |
 
 Unlike C, the bitwise operators bind tighter than comparisons, so `x & mask == 0` means `(x & mask) == 0`.
@@ -594,8 +601,8 @@ How a kernel runs on the GPU:
 - **Cross-lane operations:** these are subgroup operations. Reductions use a butterfly of shuffles in the same tree order as the CPU, so float results match bit for bit. A float `prefix_add` adds in lane order.
 - **Defined behaviour:** division by zero, `MIN / -1`, oversized shifts, and float-to-int conversions are guarded, so they give the same results as on the CPU. Integers of other widths are wrapped after every operation.
 - **Floats:** float arithmetic is decorated `NoContraction`, and f32 denormals flush to zero (`DenormFlushToZero`).
-- **Exact results:** integer arithmetic, bits, conversions, comparisons, `min`/`max`/`clamp`, `floor`/`ceil`/`round`, `abs`, float `+ - *`, `dot`, `cross`, and matrix products give the same bits on the GPU as on the CPU. `dot`, `cross` and matrix products are written out as separate rounded multiplies and adds in a fixed order, so they never fuse. Reductions give the same bits too.
-- **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `tan`, `exp`, `log` and `pow` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
+- **Exact results:** integer arithmetic, bits, conversions, comparisons, `min`/`max`/`clamp`, `floor`/`ceil`/`round`/`fract`, `abs`, float `+ - *`, `dot`, `cross`, and matrix products give the same bits on the GPU as on the CPU. `dot`, `cross` and matrix products are written out as separate rounded multiplies and adds in a fixed order, so they never fuse. Reductions give the same bits too.
+- **Bounded results:** float division and `%`, `sqrt`, `length`, `normalize`, `sin`, `cos`, `tan`, `exp`, `log`, `pow` and `atan2` are only bounded by Vulkan. For example, f32 division is within 2.5 ULP. GPU results can differ from the CPU's correctly rounded ones in the last bits.
 - **Conflicting writes:** when several lanes `scatter` to the same element, one of them wins, and which one is unspecified. The same holds for two gangs writing the same address. Atomics (§10.1) run in an order the GPU picks.
 - **Aggregates:** a matrix in memory (a parameter, a struct field, an array element) is an array of its columns, Lane's layout, converted to an `OpTypeMatrix` when loaded. An array value indexed at run time is a select over its elements; on every target, an array of up to 16 elements indexed with a varying index (or a varying array) is lowered that way already.
 - **Textures and samplers:** these use descriptor set 0, which `runtime/gpu` binds for every kernel. The three bindings below are runtime arrays indexed by the texture's or sampler's value. A per-lane (varying) index is marked `NonUniform`.
@@ -1166,6 +1173,7 @@ unary         = ( "-" | "!" | "~" | "&" ) unary | postfix ;
 postfix       = primary { "(" [ expr_list ] ")"
                         | "[" index "]"
                         | "." IDENT
+                        | "." "*"                           (* p.*: what p points to *)
                         | struct_body } ;                   (* struct_body only after a name_path *)
 index         = expr | expr ".." [ expr ] | ".." [ expr ] | expr "+:" expr ;
 field_init    = IDENT "=" expr ;

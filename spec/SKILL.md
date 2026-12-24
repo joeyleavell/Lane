@@ -41,7 +41,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - Functions are free functions only: no methods, no overloading, no default arguments.
 - **Precedence differs from C:** `& ^ |` bind tighter than comparisons, so `x & m == 0` is `(x & m) == 0`. Comparisons don't chain (`a < b < c` is an error).
 - Assignment is a statement: no `a = b = c` and no `if (x = y)`.
-- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();` (or `var (a, b) = f();` to change them).
+- Struct literals are written `Point{ x = 1, y = 2 }`, with `=` and not `:`, and must name every field that has no default (`kind: Kind = KIND_A`, `up: f32x3 = f32x3(0.0, 1.0, 0.0)`, `name: []const u8 = "none"` in the struct). End with `..` to zero the rest: `Point{ x = 1, .. }`. Tuples are `(a, b)`, destructured with `let (a, b) = f();` (or `var (a, b) = f();` to change them).
 - Where the type is already known, leave it out: `{ x = 1, .. }` for a struct and `.member` for an enum value. It works for arguments, fields, array elements, assignments, typed `let`/`var`/`const`, `return`, comparisons and `case` values:
   ```
   gpu.barrier(dev, cmd, [], [{ image = img, dst_access = { copy_write = 1, .. }, old_layout = .discard, new_layout = .copy_dst, .. }]);
@@ -67,7 +67,7 @@ kernel step(ps: []Particle, dt: f32) grid(1) group(64) {
 - To call a per-lane helper from a kernel, declare it `spmd fn`.
 - `fn` code can call an `spmd fn` directly when all of its parameters are `uniform`; it runs on one gang.
 - `foreach` loops are uniform control flow, so uniform counters can be updated inside one. They update **once per gang-iteration**: `count += 1` with a uniform `count` counts gangs, not elements. Declare `var count: varying u32 = 0;` and `reduce_add` it to count elements.
-- `&&` and `||` on varying values evaluate both sides.
+- `&&` and `||` on varying values evaluate both sides. On bool vectors (`p >= lo && p <= hi`) they and `!` go element by element, always evaluating both sides; both must be vectors (`boolx3(b) && v`).
 - A `fn` called from SPMD code must get uniform arguments.
 - No recursion in `spmd fn` or `kernel`.
 - Kernels are never called directly. Pass the kernel itself: `cpu.dispatch(&pool, k, count, args…)` or `gpu.run(&frame, k, gpu.groups(n, 64), args…)`; the args are checked against `k`'s parameters.
@@ -103,7 +103,7 @@ let f:   u5  = w.bits[off +: 5];   // runtime offset, constant width
 let x:   u12 = concat(hi5, lo7);   // the first argument is the high bits
 w.bits[7..12] = rd;                // rd must fit in u5 (u1..u5 widen implicitly)
 
-packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8
+packed struct Flags : u8 { alive: u1, kind: u3, team: u4 }  // widths must add up to 8; == and != compare every bit
 enum Op : u3 { add, sub, mul }
 ```
 
@@ -117,6 +117,7 @@ enum Op : u3 { add, sub, mul }
 | per-lane conditional work | `if (c) { … }`: predicated, both sides always cost |
 | skip work when no lane needs it | `if (any(c)) { … }` |
 | choose a value per lane | `select(c, a, b)` |
+| fraction, angle (scalars and vectors) | `fract(x)` is `x - floor(x)`; `atan2(y, x)` as in C |
 | a loop where lanes split the iterations | `foreach (i in 0..n) { … }` |
 | a loop that every lane runs the same way | `for (i in 0..n) { … }` with a uniform `n` |
 
@@ -130,7 +131,8 @@ The idiom for this style of code: compute both sides with `select`, and wrap exp
 - Atomics in `kernel`/`spmd fn` code, every target: `let slot = atomic_add(&count[0], 1);` (each lane that is on adds, and gets its own old value), `atomic_add(&bins[v], 1)` (`&a[v]` with any varying `v` is fine here), `atomic_min/max/and/or/xor/exchange`, `let (old, swapped) = atomic_cas(&p[k], expected, desired);`, on u32/i32/u64/i64. Optional scope and order, together: `atomic_add(p, v, .device, .relaxed)` (`.subgroup/.group/.device`; `.relaxed/.acquire/.release/.acq_rel`, no `.seq_cst`). CPU targets run lanes in lane order; the GPU in its own order. In `fn` code use `cpu.atomic_*`.
 - An array value (a struct's `[4]Lod`) can be indexed with a varying index: `mesh.lods[lod]`.
 - There is no global allocator. Allocate up front from an arena: `mem.alloc(arena, T, n)`. Hot functions don't take an arena.
-- `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices, and `&x` takes an address.
+- `len(s)` gives a slice's length. `a[lo..hi]` and `a[..]` take slices (of a module `const` too: `TABLE[..]` is a `[]const T`), and `&x` takes an address.
+- `p.*` is what a pointer points to: `count.* += 1;`, `let old = p.*;` (not C's `*p`). Fields need no `.*`: `p.field`.
 - `defer stmt;` handles cleanup. There are no destructors and no exceptions.
 
 ## Cross-lane operations
@@ -284,7 +286,7 @@ Texels are `f32`/`u32`/`i32` with 1, 2 or 4 components. Compare builtins take an
 | L0203 | packed struct widths add up to N, backing type is M | fix the widths or add a `_: uK` padding field |
 | L0204 | mixed operand types | convert one side explicitly; there are no implicit narrowing or sign changes |
 | L0207 | missing return | return on every path, or end with `return` |
-| L0208 | condition is not bool | compare: `if (x != 0)`; for vectors use `any`/`all` |
+| L0208 | condition is not bool | compare: `if (x != 0)`; for a bool vector combine its elements (`v.x && v.y`) |
 | L0213 | struct literal misses a field | name it, or end the literal with `..` (the rest are zero or their defaults) |
 | L0215 | `bitcast` widths differ | bitcast between types of the same width; convert widths first |
 | L0221 | switch misses an enum value | add the `case` or a `default`; a switch with a case for every value (all returning) ends the function, no `return` after it |

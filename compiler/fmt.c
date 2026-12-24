@@ -40,6 +40,7 @@ enum {
     FR_BINARY,         // binary operator
     FR_UNARY,          // prefix - ! ~ &
     FR_PTR,            // '*' of a pointer type
+    FR_DEREF,          // '*' of p.*
     FR_TYPE_OPEN,      // '[' of []T or [N]T
     FR_TYPE_CLOSE,     // its ']'
     FR_GENERIC,        // '<' of tex2d<T>
@@ -198,6 +199,7 @@ static void fmt_set_roles(Fmt *f, Ast *ast, Tokens *parsed) {
         case N_BINARY:       f->role[t] = FR_BINARY; f->prec[t] = (u8)binary_precedence(fk(f, t)); break;
         case N_UNARY:        f->role[t] = FR_UNARY; break;
         case N_TYPE_PTR:     f->role[t] = FR_PTR; break;
+        case N_DEREF:        f->role[t] = FR_DEREF; break;
         case N_TYPE_SLICE:
         case N_TYPE_ARRAY:   f->role[t] = FR_TYPE_OPEN; break;
         case N_TYPE_GENERIC: f->role[t] = FR_GENERIC; break;
@@ -296,6 +298,7 @@ static u32 fmt_space(Fmt *f, u32 a, u32 b) {
     if (ka == TOK_AT) return 0;
     if (ra == FR_UNARY) return ka == TOK_AMP && kb == TOK_AMP ? 1 : 0;   // & &x, not &&x
     if (ra == FR_PTR) return 0;
+    if (ra == FR_DEREF && (kb == TOK_LPAREN || kb == TOK_LBRACKET)) return 0;   // p.*[i], p.*(x)
     if (ra == FR_GENERIC || rb == FR_GENERIC) return 0;
     if (((kb == TOK_GT || kb == TOK_RSHIFT) && rb != FR_BINARY) || rb == FR_ANGLE_SPLIT) return 0;   // closes type arguments
     if (ka == TOK_RBRACKET && ra == FR_TYPE_CLOSE) return 0;              // [4]u32, []const u8

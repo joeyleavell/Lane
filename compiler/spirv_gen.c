@@ -194,6 +194,45 @@ static u32 exact_dot(SpvGen *G, TypeId vec, u32 a, u32 b) {
     return acc;
 }
 
+// atan2(y, x) of f32s as C defines it. GLSL's Atan2 leaves (0, 0) undefined and
+// may ignore signed zeros and infinities, so the quadrant and the special cases
+// are decided on the bits; only atan of a ratio in 0..1 is the driver's.
+static u32 gen_atan2(SpvGen *G, IrInst *in, u32 y, u32 x) {
+    TypeId ft = G->t->t_f32, ut = G->t->t_u32;
+    if (type_kind(G->t, in->type) == TY_VECTOR) {
+        u32 n = (u32)type_get(G->t, in->type)->count;
+        ft = type_vector(G->t, ft, n);
+        ut = type_vector(G->t, ut, n);
+    }
+    if (ft != in->type) {
+        if (type_get(G->t, scalar_of_t(G, in->type))->bits == 64) { spv_fail(G, in->node, "atan2 of f64 (Vulkan's functions take f16 and f32)"); return y; }
+        y = convert(G, in->type, ft, y, 0, in->node);
+        x = convert(G, in->type, ft, x, 0, in->node);
+    }
+    u32 f = vt(G, ft, in->node), u = vt(G, ut, in->node), b = vt(G, bool_like_t(G, ut), in->node);
+    u32 mag = c_int(G, ut, 0x7FFFFFFF), sign = c_int(G, ut, 0x80000000u), zero = c_int(G, ut, 0);
+    u32 pi = spv_const_of(G, ft, 0x40490FDB), half_pi = spv_const_of(G, ft, 0x3FC90FDB);
+    u32 yb = op1(G, SpvOpBitcast, u, y), xb = op1(G, SpvOpBitcast, u, x);
+    u32 ay = op2(G, SpvOpBitwiseAnd, u, yb, mag), ax = op2(G, SpvOpBitwiseAnd, u, xb, mag);
+    u32 x_neg = op2(G, SpvOpINotEqual, b, op2(G, SpvOpBitwiseAnd, u, xb, sign), zero);
+    u32 hi = ext2(G, u, GLSL_UMax, ay, ax), lo = ext2(G, u, GLSL_UMin, ay, ax);
+    // Above 2^125 the reciprocal of hi would be denormal: divide both by 2^32 first.
+    u32 scale = op3(G, SpvOpSelect, f, op2(G, SpvOpUGreaterThanEqual, b, hi, c_int(G, ut, 0x7E000000)),
+                    spv_const_of(G, ft, 0x2F800000), spv_const_of(G, ft, 0x3F800000));
+    u32 t = op2(G, SpvOpFDiv, f, op2(G, SpvOpFMul, f, op1(G, SpvOpBitcast, f, lo), scale),
+                op2(G, SpvOpFMul, f, op1(G, SpvOpBitcast, f, hi), scale));
+    t = op3(G, SpvOpSelect, f, op2(G, SpvOpIEqual, b, ay, ax), spv_const_of(G, ft, 0x3F800000), t);   // inf / inf too
+    u32 r = ext1(G, f, 18, t);   // GLSL.std.450 Atan
+    r = op3(G, SpvOpSelect, f, op2(G, SpvOpUGreaterThan, b, ay, ax), op2(G, SpvOpFSub, f, half_pi, r), r);
+    r = op3(G, SpvOpSelect, f, x_neg, op2(G, SpvOpFSub, f, pi, r), r);
+    u32 on_axis = op3(G, SpvOpSelect, f, x_neg, pi, spv_const_of(G, ft, 0));   // y is 0 or denormal
+    r = op3(G, SpvOpSelect, f, op2(G, SpvOpULessThan, b, ay, c_int(G, ut, 0x00800000)), on_axis, r);
+    u32 bits = op2(G, SpvOpBitwiseOr, u, op1(G, SpvOpBitcast, u, r), op2(G, SpvOpBitwiseAnd, u, yb, sign));
+    bits = op3(G, SpvOpSelect, u, op2(G, SpvOpUGreaterThan, b, hi, c_int(G, ut, 0x7F800000)), c_int(G, ut, 0x7FC00000), bits);
+    r = op1(G, SpvOpBitcast, f, bits);
+    return ft == in->type ? r : convert(G, ft, in->type, r, 0, in->node);
+}
+
 static u32 gen_math(SpvGen *G, IrInst *in) {
     TypeId type = in->type;
     u32 ty = vt(G, type, in->node);
@@ -213,6 +252,7 @@ static u32 gen_math(SpvGen *G, IrInst *in) {
     case MATH_EXP:   return ext1(G, ty, GLSL_Exp, a);
     case MATH_LOG:   return ext1(G, ty, GLSL_Log, a);
     case MATH_POW:   return ext2(G, ty, GLSL_Pow, a, b);
+    case MATH_ATAN2: return gen_atan2(G, in, a, b);
     case MATH_MIN:   return fl ? float_min_max(G, type, a, b, false) : ext2(G, ty, it.sg ? GLSL_SMin : GLSL_UMin, a, b);
     case MATH_MAX:   return fl ? float_min_max(G, type, a, b, true) : ext2(G, ty, it.sg ? GLSL_SMax : GLSL_UMax, a, b);
     case MATH_CLAMP:

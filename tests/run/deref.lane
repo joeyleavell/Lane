@@ -1,0 +1,169 @@
+// p.*: what a pointer points to, read and written, for scalars and every other type.
+
+import std.mem;
+import std.cpu;
+
+struct DrPair { a: u32, b: f32 }
+struct DrNode { value: *u32, next: *DrNode }
+packed struct DrBits : u8 { low: u3, high: u5 }
+union DrShape { none, size: u32 }
+
+fn dr_bump(p: *u32, by: u32) { p.* += by; }
+fn dr_read(p: *const f32) -> f32 { return p.*; }
+fn dr_swap(a: *f32, b: *f32)
+{
+    let t = a.*;
+    a.* = b.*;
+    b.* = t;
+}
+
+test "scalars"
+{
+    var n: u32 = 40;
+    let p = &n;
+    dr_bump(p, 2);
+    expect(n == 42 && p.* == 42);
+    p.* = p.* * 2 - 4;
+    expect(n == 80);
+    p.*.bits[0..4] = 5;
+    expect(n == 85 && p.*.bits[0] == 1);
+    p.* <<= 1;
+    expect(n == 170);
+    p.* = 170;
+    p.* *= 2;
+    p.* /= 2;   // the '*' of p.* is a token of its own
+    expect(n == 170);
+
+    var x: f32 = 1.5;
+    var y: f32 = -2.0;
+    dr_swap(&x, &y);
+    expect(x == -2.0 && y == 1.5 && dr_read(&y) == 1.5);
+    expect(-(&x).* == 2.0);
+
+    var flag = false;
+    let f = &flag;
+    f.* = !f.*;
+    expect(flag);
+
+    var wide: u64 = 0;
+    let w = &wide;
+    w.* = ~w.*;
+    expect(wide == 0xFFFFFFFFFFFFFFFF);
+}
+
+test "elements, fields and pointers to pointers"
+{
+    var xs: [4]u32 = [1, 2, 3, 4];
+    let e = &xs[2];
+    e.* = 30;
+    expect(xs[2] == 30 && xs[1] == 2 && xs[3] == 4);
+
+    var pair = DrPair{ a = 1, b = 2.0 };
+    let b = &pair.b;
+    b.* += 0.5;
+    expect(pair.b == 2.5 && pair.a == 1);
+
+    var p = &xs[0];
+    let pp = &p;
+    pp.*.* = 10;
+    pp.* = &xs[3];
+    p.* = 40;
+    expect(xs[0] == 10 && xs[3] == 40);
+
+    let node = DrNode{ value = &xs[1], next = null };
+    node.value.* = 20;
+    expect(xs[1] == 20);
+    let same = &p.*;   // the pointer again
+    expect(same == p);
+}
+
+test "whole values"
+{
+    var pair = DrPair{ a = 1, b = 2.0 };
+    let p = &pair;
+    let old = p.*;
+    p.* = { a = 7, b = 8.0 };
+    expect(pair.a == 7 && old.a == 1 && p.*.b == 8.0);
+
+    var v = f32x3(1.0, 2.0, 3.0);
+    let pv = &v;
+    pv.* = pv.* * 2.0;
+    pv.*.y = 0.0;
+    expect(v.x == 2.0 && v.y == 0.0 && v.z == 6.0);
+
+    var xs: [3]u32 = [1, 2, 3];
+    let px = &xs;
+    px.*[1] = 9;
+    let copy = px.*;
+    px.* = [0, 0, 0];
+    expect(copy[1] == 9 && xs[1] == 0 && len(px.*[..]) == 3);
+
+    var bits = DrBits{ low = 1, high = 2 };
+    let pb = &bits;
+    pb.*.high = 31;
+    expect(bits.high == 31 && bits.low == 1);
+
+    var shape: DrShape = .none;
+    let ps = &shape;
+    ps.* = { size = 5 };
+    var size: u32 = 0;
+    switch (ps.*) { case .size(s): { size = s; } case .none: {} }
+    expect(size == 5);
+
+    var s = mem.arena_reserve(1 << 16);
+    let q = &mem.alloc(&s, u32, 1)[0];
+    q.* = 3;
+    expect(q.* == 3);
+}
+
+const DR_AT_COMPILE_TIME: u32 = dr_const();
+fn dr_const() -> u32
+{
+    var n: u32 = 1;
+    dr_bump(&n, 6);
+    return n;
+}
+
+test "at compile time" { expect(DR_AT_COMPILE_TIME == 7); }
+
+spmd fn dr_scale(xs: uniform []f32, by: uniform *const f32, i: varying u32) -> varying f32
+{
+    return gather(xs, i) * by.*;
+}
+
+kernel dr_kernel(xs: []f32, by: *const f32, out: []f32, total: *u32) grid(1) group(64)
+{
+    let i = global_id.x;
+    out[i] = dr_scale(xs, by, i) + by.*;
+    if (subgroup_id == 0) { total.* = 5; }
+    var local: f32 = xs[i];
+    let p = &local;
+    p.* += 1.0;
+    if (xs[i] > 10.0) { p.* = 0.0; }
+    out[i] += p.*;
+}
+
+test "in a kernel"
+{
+    var arena = mem.arena_reserve(1 << 20);
+    var pool = cpu.create_pool(&arena, { threads = 0 });
+    let xs = mem.alloc(&arena, f32, 64);
+    let out = mem.alloc(&arena, f32, 64);
+    let by = mem.alloc(&arena, f32, 1);
+    let total = mem.alloc(&arena, u32, 1);
+    by[0] = 3.0;
+    for (i in 0..u32(64)) { xs[i] = f32(i); }
+    cpu.dispatch(&pool, dr_kernel, 64, xs, &by[0], out, &total[0]);
+    for (i in 0..u32(64))
+    {
+        let x = f32(i);
+        expect(out[i] == x * 3.0 + 3.0 + if_f32(x > 10.0, 0.0, x + 1.0));
+    }
+    expect(total[0] == 5);
+}
+
+fn if_f32(c: bool, a: f32, b: f32) -> f32
+{
+    if (c) { return a; }
+    return b;
+}

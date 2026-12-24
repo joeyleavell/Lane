@@ -98,7 +98,8 @@ typedef struct Field {
     u32    bit_offset;   // packed structs
     u64    offset;       // structs: byte offset (scalar block layout)
     bool   has_def;      // declared with a default: name: T = value
-    u64    def_bits;     // the default's bits (a scalar or null)
+    u64    def_bits;     // the default's bits (a scalar or null); a string's length
+    const u8 *def_bytes; // a vector or matrix default in memory layout, or a string's text
     u8     io;           // stage interface: FIO_* from @position, @depth, @target(n), @clip_distance
     u8     interp;       // FINTERP_*: @flat, @noperspective
     u8     target;       // @target(n)
