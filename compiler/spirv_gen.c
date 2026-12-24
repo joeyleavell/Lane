@@ -627,6 +627,7 @@ static u32 texture_op(SpvGen *G, IrInst *in, u32 tex, u32 smpl) {
         if (!var) return 0;
         u32 img = load_descriptor(G, var, img_type, tex, f->insts[args[0]].varying,
                                   storage ? SpvCapStorageImageArrayNonUniformIndexing : SpvCapSampledImageArrayNonUniformIndexing);
+        if (storage) spv_cap(G, in->imm == B_STORE ? SpvCapStorageImageWriteWithoutFormat : SpvCapStorageImageReadWithoutFormat);
         TypeId ct = f->insts[args[1]].type;
         u32 coords = val(G, args[1]);
         u32 inside = coords_in_range(G, ti, img, ct, coords);

@@ -195,6 +195,8 @@ LaneGpu *lane_gpu_create(uint64_t heap_size, char *err, size_t err_size) {
     enable.features.shaderInt16 = VK_TRUE;
     enable.features.shaderFloat64 = feats.features.shaderFloat64;
     enable.features.shaderStorageImageExtendedFormats = feats.features.shaderStorageImageExtendedFormats;
+    enable.features.shaderStorageImageWriteWithoutFormat = feats.features.shaderStorageImageWriteWithoutFormat;
+    enable.features.shaderStorageImageReadWithoutFormat = feats.features.shaderStorageImageReadWithoutFormat;
 
     VkQueueFamilyProperties families[16];
     uint32_t nf = 16;

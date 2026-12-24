@@ -793,7 +793,7 @@ enum {
 };
 enum { SpvStorageUniformConstant = 0, SpvDecBinding = 33, SpvDecDescriptorSet = 34, SpvDecNonUniform = 5300 };
 enum {
-    SpvCapSampled1D = 43, SpvCapImage1D = 44, SpvCapStorageImageExtendedFormats = 49, SpvCapImageQuery = 50,
+    SpvCapSampled1D = 43, SpvCapImage1D = 44, SpvCapStorageImageReadWithoutFormat = 55, SpvCapStorageImageWriteWithoutFormat = 56, SpvCapImageQuery = 50,
     SpvCapShaderNonUniform = 5301, SpvCapRuntimeDescriptorArray = 5302,
     SpvCapSampledImageArrayNonUniformIndexing = 5307, SpvCapStorageImageArrayNonUniformIndexing = 5309,
 };
@@ -843,27 +843,17 @@ static u32 image_vec4(SpvGen *G, TexInfo ti) {
 // The image type and descriptor-array variable for a texture type.
 static u32 tex_var(SpvGen *G, TexInfo ti, u32 *image_type, u32 node) {
     if (ti.dim == TEX_CUBE && ti.storage) { spv_fail(G, node, "storage access to cube textures"); return 0; }
-    // A sampled image's type does not depend on its components (its format is
-    // Unknown), so tex2d<f32x2> and tex2d<f32x4> share one type and array.
-    u32 key = (ti.storage ? 1u : 0u) | ti.dim << 1 | ti.kind << 4 | (ti.storage ? ti.comps << 6 : 0u);
+    // The format is Unknown: it is the image's own (an rwtex2d<f32x4> may be an RGBA16F image), so
+    // the type does not depend on the components, and tex2d<f32x2> and tex2d<f32x4> share one.
+    u32 key = (ti.storage ? 1u : 0u) | ti.dim << 1 | ti.kind << 4;
     for (u32 i = 0; i < G->tex_count; i++) {
         if (G->tex_keys[i] == key) { *image_type = G->tex_images[i]; return G->tex_vars[i]; }
     }
     if (G->tex_count == ARRAY_COUNT(G->tex_keys)) { spv_fail(G, node, "this many texture kinds in one kernel"); return 0; }
     u32 dim = ti.dim == TEX_1D ? 0 : ti.dim == TEX_2D ? 1 : ti.dim == TEX_3D ? 2 : 3;
-    u32 format = 0;   // Unknown: sampled images
-    if (ti.storage) {
-        static const u32 formats[3][5] = {   // [kind][comps]
-            { 0, 3, 6, 0, 1 },     // R32f, Rg32f, Rgba32f
-            { 0, 33, 35, 0, 30 },  // R32ui, Rg32ui, Rgba32ui
-            { 0, 24, 25, 0, 21 },  // R32i, Rg32i, Rgba32i
-        };
-        format = formats[ti.kind][ti.comps];
-        if (ti.comps == 2) spv_cap(G, SpvCapStorageImageExtendedFormats);
-    }
     if (dim == 0) spv_cap(G, ti.storage ? SpvCapImage1D : SpvCapSampled1D);
     u32 img = spv_id(G);
-    SPV(G, &G->globals, SpvOpTypeImage, img, image_scalar(G, ti), dim, 0, 0, 0, ti.storage ? 2u : 1u, format);
+    SPV(G, &G->globals, SpvOpTypeImage, img, image_scalar(G, ti), dim, 0, 0, 0, ti.storage ? 2u : 1u, 0);
     u32 arr = spv_id(G);
     SPV(G, &G->globals, SpvOpTypeRuntimeArray, arr, img);
     u32 var = spv_id(G);

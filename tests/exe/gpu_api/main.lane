@@ -33,6 +33,21 @@ kernel write_texels(img: rwtex2d<u32>, size: u32) grid(2) group(64, 1)
     if (p.x < size && p.y < size) { store(img, p, p.x + p.y * 1000); }
 }
 
+// Writes an image (pass 0), then reads it back through the same handle (pass 1).
+kernel through_image(img: rwtex2d<f32x4>, pass: u32, out: []f32x4) grid(1) group(64)
+{
+    let i = global_id.x;
+    let p = u32x2(i % 8, i / 8);
+    if (pass == 0)
+    {
+        store(img, p, f32x4(f32(i) * 0.25, -f32(i), 0.1, 1.0));
+    }
+    else
+    {
+        out[i] = load(img, p);
+    }
+}
+
 kernel sample_texels(src: tex2d<f32x4>, smp: sampler, size: u32, out: []f32x4) grid(1) group(64)
 {
     let i = global_id.x;
@@ -281,6 +296,68 @@ pub fn main() -> i32
         for (x in 0..size) { if (tex_out[y * size + x] != x + y * 1000) { good = false; } }
     }
     failures += u32(u1(!check(good, "storage image: written by a kernel, copied to a buffer")));
+
+    // --- A storage image of 16-bit floats behind an rwtex2d<f32x4>: SPIR-V names no format.
+    let (halves, h_ok) = gpu.create_image(
+        dev,
+        { format = .rgba16_float, usage = { storage = 1, .. }, width = 8, height = 8, .. },
+    );
+    let (through_p, tp_ok) = gpu.create_compute_pipeline(
+        dev,
+        { code = gpu.spirv(through_image), info = gpu.kernel_info(through_image), .. },
+    );
+    if (!need(dev, h_ok, "16-bit float image") || !need(dev, tp_ok, "pipeline")) { return 1; }
+    let read_back = gpu.range(work, 0, 64 * 16);
+    gpu.begin(dev, cmd, .once);
+    gpu.bind_pipeline(dev, cmd, through_p);
+    for (pass in 0..u32(2))
+    {
+        gpu.barrier(
+            dev,
+            cmd,
+            [],
+            [
+                {
+                    image = halves,
+                    src_stages = STAGE_COMPUTE,
+                    src_access = WRITE,
+                    dst_stages = STAGE_COMPUTE,
+                    dst_access = { storage_read = 1, storage_write = 1, .. },
+                    old_layout = select(pass == 0, gpu.Layout.discard, gpu.Layout.general),
+                    new_layout = .general,
+                    ..
+                },
+            ],
+        );
+        var pc_h = gpu.push_constants(
+            through_image,
+            bitcast(rwtex2d<f32x4>, gpu.texture(halves)),
+            pass,
+            read_back,
+        );
+        gpu.push(dev, cmd, pc_h[..]);
+        gpu.dispatch(dev, cmd, 1, 1, 1);
+    }
+    gpu.barrier(dev, cmd, [compute_to_copy()], []);
+    gpu.copy_buffer(dev, cmd, read_back, gpu.range(back, 0, read_back.size));
+    gpu.barrier(dev, cmd, [copy_to_host()], []);
+    gpu.end(dev, cmd);
+    if (!run(dev, cmd, timeline, &counter)) { return 1; }
+    let half_out = gpu.values(dev, gpu.range(back, 0, read_back.size), f32x4);
+    good = true;
+    for (i in 0..u32(64))
+    {
+        let h = half_out[i];   // 0.1 comes back as the nearest 16-bit float
+        if (h.x != f32(i) * 0.25
+            || h.y != -f32(i)
+            || h.z == 0.1
+            || abs(h.z - 0.1) > 0.0001
+            || h.w != 1.0)
+        {
+            good = false;
+        }
+    }
+    failures += u32(u1(!check(good, "storage image: 16-bit floats through an rwtex2d<f32x4>")));
 
     // --- A sampled image, uploaded from a buffer, read through a sampler.
     let (upload, u_ok) = gpu.create_buffer(

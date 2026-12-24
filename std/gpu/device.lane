@@ -430,6 +430,10 @@ fn missing(f: Features) -> []const u8
     if (f.f12.timelineSemaphore == 0) { return "timelineSemaphore"; }
     if (f.f12.hostQueryReset == 0) { return "hostQueryReset"; }
     if (f.f12.drawIndirectCount == 0) { return "drawIndirectCount"; }
+    if (f.f10.shaderStorageImageWriteWithoutFormat == 0)
+    {
+        return "shaderStorageImageWriteWithoutFormat";
+    }
     if (f.f12.shaderSubgroupExtendedTypes == 0) { return "shaderSubgroupExtendedTypes"; }
     if (f.f12.runtimeDescriptorArray == 0) { return "runtimeDescriptorArray"; }
     if (f.f12.descriptorBindingPartiallyBound == 0) { return "descriptorBindingPartiallyBound"; }
